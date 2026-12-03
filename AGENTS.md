@@ -7,6 +7,7 @@ This file is the short instruction sheet for coding agents. The full product, so
 ## Current state
 
 - **One authoritative stack: Java 25 + Swing** (ADR-0001, `.project/decisions/ADR-0001-java25-swing-pivot.toml`). Skia (via Skija) renders engineering canvases; Java FFM is the native boundary.
+- **Migration direction (ADR-0002, `accepted-direction`; NOT complete):** moving to **Rust + gpui + gpui-kit** (`rust/` workspace; `icstudio-ui`, `icstudio-project`; https://gpui-kit.com/). ADR-0001 remains authoritative until ADR-0002 is effective (constitution + this file amended; `ArchitectureContractTest` updated in a separate reviewed change; truth reset; `java/**` removed). Conformance-first; nothing claims more than tests show.
 - **Migration complete.** J0 is accepted at `CP-JAVA-M0-FACTORY` (2/100). J1 is accepted at `CP-JAVA-M1-KERNEL` (8/100). J2 removed the Rust crates and the Electron/React workbench. The behaviour recorded from the Rust M1 kernel survives as a conformance corpus under `java/icstudio-conformance/src/test/resources/rust-oracle/`.
 - Live truth score: `just truth` (8/100, from `.project/truth.json`).
 - M2 (schematic to reference simulation) is unblocked by J1 acceptance, but no M2 capability is implemented yet. Start M2 only through a workpack.
