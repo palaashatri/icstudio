@@ -10,6 +10,7 @@
 mod collaboration;
 mod drc;
 mod em;
+mod emir;
 pub mod jobs;
 mod layout;
 mod lvs;
@@ -124,6 +125,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"thermal.solve\",\"title\":\"Solve layout thermal conduction\",\
 \"description\":\"Map a stored layout's flattened shapes to planar heat sources (power density times area) on a layered stack, solve steady or transient heat conduction with the finite-volume thermal solver, and return a bounded summary (max temperature and rise, node count, residual, at most 16 sampled time points and 16 sampled source regions); persist stores the full result under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"powerDensityWPerUm2\":{\"type\":\"number\",\"default\":1e-6,\"description\":\"Heat power per square micrometre of each flattened shape (default 1 W/mm2)\"},\"stack\":{\"type\":\"object\",\"properties\":{\"layers\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"thicknessUm\":{\"type\":\"number\"},\"conductivity\":{\"type\":\"number\"}},\"required\":[\"thicknessUm\",\"conductivity\"],\"additionalProperties\":false},\"description\":\"Bottom-to-top layers; heat capacity is the silicon default\"},\"ambient\":{\"type\":\"number\",\"default\":300.15,\"description\":\"Ambient temperature in kelvin\"},\"convection\":{\"type\":\"number\",\"default\":10,\"description\":\"Top-plane heat-transfer coefficient in W/(m2 K)\"}},\"additionalProperties\":false,\"description\":\"Vertical stack; defaults to one 500 um silicon layer\"},\"transient\":{\"type\":\"object\",\"properties\":{\"timeStep\":{\"type\":\"number\"},\"stopTime\":{\"type\":\"number\"}},\"required\":[\"timeStep\",\"stopTime\"],\"additionalProperties\":false,\"description\":\"Backward-Euler transient in seconds; omitted means steady\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full result under <activeProject>/.icstudio/thermal and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"emir.solve\",\"title\":\"Solve layout EM/IR\",\
+\"description\":\"Extract the resistive network of a stored layout, solve static IR drop for one net with an ideal supply pad and a load current, and return a bounded summary (max IR drop, worst electromigration ratio, at most 32 violated branches and 64 sampled nodes, dissipated power, residual); persist stores the full result under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"supplyNet\":{\"type\":\"string\",\"description\":\"Extracted net to solve (default: the first net)\"},\"supplyVoltage\":{\"type\":\"number\",\"default\":1.8,\"description\":\"Supply pad voltage in volts\"},\"loadCurrentA\":{\"type\":\"number\",\"default\":0.001,\"description\":\"Load current drawn at the net's last node, in amperes\"},\"currentDensityLimitAPerUm2\":{\"type\":\"number\",\"default\":0.01,\"description\":\"Electromigration current-density limit in A per square micrometre\"},\"temperatureK\":{\"type\":\"number\",\"default\":300.15,\"description\":\"Operating temperature in kelvin\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full result under <activeProject>/.icstudio/emir and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -484,7 +489,7 @@ impl McpServer {
             }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
-            | "digital.simulate" | "em.extract" | "thermal.solve" => {
+            | "digital.simulate" | "em.extract" | "thermal.solve" | "emir.solve" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -502,6 +507,7 @@ impl McpServer {
                     "digital.simulate" => self.digital_simulate_tool(id, &arguments),
                     "em.extract" => self.em_extract_tool(id, &arguments),
                     "thermal.solve" => self.thermal_solve_tool(id, &arguments),
+                    "emir.solve" => self.emir_solve_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

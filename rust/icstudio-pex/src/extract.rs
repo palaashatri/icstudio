@@ -130,7 +130,7 @@ fn visit(
 }
 
 /// Bounding rectangle of the drawn geometry in cell coordinates.
-fn bounding_rect(geometry: &Geometry) -> Rect {
+pub(crate) fn bounding_rect(geometry: &Geometry) -> Rect {
     match geometry {
         Geometry::Rectangle(rect) => *rect,
         Geometry::Path { points, width } => {
@@ -172,7 +172,7 @@ fn bounds(points: &[(i64, i64)]) -> (i64, i64, i64, i64) {
 }
 
 /// Maps a cell-coordinate rectangle through the instance chain.
-fn map_rect(rect: Rect, chain: &[(Transform, (i64, i64))]) -> Result<Rect, PexError> {
+pub(crate) fn map_rect(rect: Rect, chain: &[(Transform, (i64, i64))]) -> Result<Rect, PexError> {
     let corners = [
         (rect.min_x, rect.min_y),
         (rect.max_x, rect.min_y),
@@ -225,7 +225,7 @@ fn to_i64(value: i128, axis: &str) -> Result<i64, PexError> {
 }
 
 /// Closed-rectangle intersection: edge contact counts as touching.
-fn touches(a: Rect, b: Rect) -> bool {
+pub(crate) fn touches(a: Rect, b: Rect) -> bool {
     a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
 }
 
@@ -258,7 +258,7 @@ fn area_um2(rect: Rect, um_per_dbu: f64) -> f64 {
 }
 
 /// `sheet * length / width` with the longer extent as length.
-fn shape_resistance(sheet_ohms: f64, rect: Rect) -> Result<f64, PexError> {
+pub(crate) fn shape_resistance(sheet_ohms: f64, rect: Rect) -> Result<f64, PexError> {
     let (x, y) = (extent_x(rect), extent_y(rect));
     let (length, width) = if x >= y { (x, y) } else { (y, x) };
     if width == 0 {
@@ -278,20 +278,20 @@ fn rect_text(rect: Rect) -> String {
 }
 
 /// Disjoint-set forest with path compression and union by rank.
-struct UnionFind {
+pub(crate) struct UnionFind {
     parent: Vec<usize>,
     rank: Vec<u8>,
 }
 
 impl UnionFind {
-    fn new(count: usize) -> Self {
+    pub(crate) fn new(count: usize) -> Self {
         UnionFind {
             parent: (0..count).collect(),
             rank: vec![0; count],
         }
     }
 
-    fn find(&mut self, mut value: usize) -> usize {
+    pub(crate) fn find(&mut self, mut value: usize) -> usize {
         while self.parent[value] != value {
             self.parent[value] = self.parent[self.parent[value]];
             value = self.parent[value];
@@ -299,7 +299,7 @@ impl UnionFind {
         value
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    pub(crate) fn union(&mut self, a: usize, b: usize) {
         let (mut a, mut b) = (self.find(a), self.find(b));
         if a == b {
             return;

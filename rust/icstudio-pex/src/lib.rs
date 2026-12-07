@@ -91,10 +91,17 @@
 //! top Robin convection, insulated sides), and [`ThermalSolver::transient`]
 //! integrates the same system by backward Euler with the lumped capacity
 //! matrix.
+//!
+//! EM/IR is a resistive network over the same flattened shapes:
+//! [`extract_emir_network`] groups them into nets and turns every conductor
+//! shape into a resistor, [`solve_emir`] solves one net's static voltage drop
+//! and electromigration ratios, [`EmirSolver`] drives the whole layout, and
+//! [`black_mttf`] estimates the electromigration lifetime.
 
 mod annotate;
 mod deck;
 mod electrostatic;
+mod emir;
 mod extract;
 mod linalg;
 mod mesh;
@@ -108,6 +115,11 @@ pub use deck::{ConductorProperties, CouplingSpec, HEADER, LayerSpec, PexRuleDeck
 pub use electrostatic::{
     CapacitanceMatrix, Conductor, DEFAULT_MAX_ITERATIONS, DEFAULT_TOLERANCE, DielectricLayer, EPS0,
     ElectrostaticExtraction, ElectrostaticOptions, extract_electrostatic,
+};
+pub use emir::{
+    BOLTZMANN_EV_PER_K, Branch, EmirAnchor, EmirInjection, EmirNetwork, EmirNode, EmirOptions,
+    EmirResistor, EmirResult, EmirSolver, EmirStack, LoadCurrent, Node, black_mttf,
+    extract_emir_network, solve_emir,
 };
 pub use extract::{FlatRect, extract, flatten_rectangles};
 pub use mesh::{MAX_CELLS, Mesh};

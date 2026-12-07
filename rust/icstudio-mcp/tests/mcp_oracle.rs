@@ -71,8 +71,8 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 /// `pex.run`, `layout.inspect`, `layout.patch`, `agent.recipe`, `rf.sparams`,
 /// `fastspice.report`, `digital.simulate`, `em.extract`, `branch.create`,
 /// `branch.list`, `branch.compare`, `review.package`, `job.status`,
-/// `job.cancel`, `thermal.solve`). They are validated as JSON here; nothing
-/// else in the recorded response may change.
+/// `job.cancel`, `thermal.solve`, `emir.solve`). They are validated as JSON
+/// here; nothing else in the recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -116,7 +116,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "review.package",
             "job.status",
             "job.cancel",
-            "thermal.solve"
+            "thermal.solve",
+            "emir.solve"
         ]
     );
 }

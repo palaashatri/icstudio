@@ -222,7 +222,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "review.package",
             "job.status",
             "job.cancel",
-            "thermal.solve"
+            "thermal.solve",
+            "emir.solve"
         ]
     );
 
