@@ -4,7 +4,9 @@
 //! gpui-kit presentation layer. Neither owns authoritative engineering state.
 
 pub mod project;
+pub mod schematic_scene;
 pub mod workbench;
 
 pub use project::{ProjectSnapshot, ProjectStore};
+pub use schematic_scene::SchematicScene;
 pub use workbench::Workbench;

@@ -3630,6 +3630,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "icstudio-project",
+ "icstudio-schematic",
 ]
 
 [[package]]

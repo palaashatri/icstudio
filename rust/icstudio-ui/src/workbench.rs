@@ -10,8 +10,10 @@ use gpui_kit::{
     ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Render, Role,
     SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div,
 };
+use icstudio_schematic::Schematic;
 
 use crate::project::{ObjectId, ProjectSnapshot};
+use crate::schematic_scene::{PIN_RADIUS, SceneInstance, ScenePin, SchematicScene, WireSegment};
 
 /// Placeholder text shown in the empty engineering canvas.
 pub const CANVAS_PLACEHOLDER: &str =
@@ -48,11 +50,18 @@ struct Selection {
     id: ObjectId,
 }
 
+/// Schematic canvas state: the laid-out scene plus the selected instance.
+struct SchematicCanvas {
+    scene: SchematicScene,
+    selected: Option<String>,
+}
+
 /// The top-level workbench view.
 pub struct Workbench {
     snapshot: Option<ProjectSnapshot>,
     project_root: Option<PathBuf>,
     selection: Option<Selection>,
+    schematic: Option<SchematicCanvas>,
 }
 
 impl Workbench {
@@ -62,7 +71,17 @@ impl Workbench {
             snapshot,
             project_root,
             selection: None,
+            schematic: None,
         }
+    }
+
+    /// Attaches a schematic to the centre canvas, laid out deterministically.
+    pub fn with_schematic(mut self, schematic: Schematic) -> Self {
+        self.schematic = Some(SchematicCanvas {
+            scene: SchematicScene::layout(&schematic),
+            selected: None,
+        });
+        self
     }
 
     /// Load a project read-only from a root directory.
@@ -121,18 +140,12 @@ impl Render for Workbench {
                     .flex_row()
                     .flex_grow(1.0)
                     .child(sidebar(self.snapshot.as_ref(), self.selection.as_ref(), cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_grow(1.0)
-                            .items_center()
-                            .justify_center()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(gpui_kit::rgb(0xd4d4d8))
-                            .child(Label::new(CANVAS_PLACEHOLDER)),
-                    )
-                    .child(inspector(self.snapshot.as_ref(), self.selection.as_ref())),
+                    .child(canvas(self.schematic.as_ref(), cx))
+                    .child(inspector(
+                        self.snapshot.as_ref(),
+                        self.selection.as_ref(),
+                        self.schematic.as_ref(),
+                    )),
             )
             // Status bar
             .child(
@@ -275,9 +288,135 @@ fn hierarchy_row(
     row
 }
 
+/// Centre canvas: the schematic scene when one is attached, the placeholder otherwise.
+fn canvas(schematic: Option<&SchematicCanvas>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut area = div()
+        .flex_grow(1.0)
+        .relative()
+        .overflow_hidden()
+        .border_l_1()
+        .border_r_1()
+        .border_color(gpui_kit::rgb(0xd4d4d8))
+        .bg(gpui_kit::rgb(0xffffff));
+
+    let Some(schematic) = schematic else {
+        return area
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Label::new(CANVAS_PLACEHOLDER));
+    };
+
+    // Wires first so instance boxes paint over them.
+    for (index, wire) in schematic.scene.wires().iter().enumerate() {
+        area = area.child(wire_segment(wire, index));
+    }
+    for instance in schematic.scene.instances() {
+        let selected = schematic.selected.as_deref() == Some(instance.name());
+        area = area.child(instance_box(instance, selected, cx));
+    }
+    area
+}
+
+/// One thin div per orthogonal wire segment.
+fn wire_segment(wire: &WireSegment, index: usize) -> impl IntoElement {
+    let from = wire.from();
+    let to = wire.to();
+    div()
+        .id(format!("schematic-wire-{}-{index}", wire.net()))
+        .absolute()
+        .left(gpui_kit::px(from.x.min(to.x)))
+        .top(gpui_kit::px(from.y.min(to.y)))
+        .w(gpui_kit::px((to.x - from.x).abs().max(1.0)))
+        .h(gpui_kit::px((to.y - from.y).abs().max(1.0)))
+        .bg(gpui_kit::rgb(0x71717a))
+}
+
+/// One absolutely positioned, clickable instance box with pin dots.
+fn instance_box(
+    instance: &SceneInstance,
+    selected: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let name = instance.name().to_string();
+    let rect = instance.rect();
+    let subtitle = if instance.model().is_empty() {
+        instance.master().to_string()
+    } else {
+        instance.model().to_string()
+    };
+    let click_name = name.clone();
+    let on_click = cx.listener(
+        move |this: &mut Workbench, _: &ClickEvent, _: &mut Window, cx: &mut Context<Workbench>| {
+            if let Some(schematic) = this.schematic.as_mut() {
+                schematic.selected = Some(click_name.clone());
+            }
+            cx.notify();
+        },
+    );
+
+    let mut card = div()
+        .id(format!("schematic-instance-{name}"))
+        .test_support()
+        .role(Role::ListItem)
+        .aria_label(name.clone())
+        .aria_selected(selected)
+        .on_click(on_click)
+        .absolute()
+        .left(gpui_kit::px(rect.x))
+        .top(gpui_kit::px(rect.y))
+        .w(gpui_kit::px(rect.width))
+        .h(gpui_kit::px(rect.height))
+        .rounded_md()
+        .border_1()
+        .cursor_pointer()
+        .bg(if selected {
+            gpui_kit::rgb(0xdbeafe)
+        } else {
+            gpui_kit::rgb(0xffffff)
+        })
+        .border_color(if selected {
+            gpui_kit::rgb(0x2563eb)
+        } else {
+            gpui_kit::rgb(0xa1a1aa)
+        })
+        .hover(|style| style.bg(gpui_kit::rgb(0xf4f4f5)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .child(Label::new(name.clone()).id(format!("schematic-instance-{name}-title")))
+                .child(Label::new(subtitle).id(format!("schematic-instance-{name}-model"))),
+        );
+
+    for pin in instance.pins() {
+        card = card.child(pin_dot(instance, pin));
+    }
+    card
+}
+
+/// A terminal pin dot, positioned inside its instance box.
+fn pin_dot(instance: &SceneInstance, pin: &ScenePin) -> impl IntoElement {
+    let rect = instance.rect();
+    div()
+        .id(format!("schematic-pin-{}-{}", instance.name(), pin.index()))
+        .test_support()
+        .aria_label(format!("{} terminal {}", pin.terminal(), pin.index()))
+        .absolute()
+        .left(gpui_kit::px(pin.position().x - rect.x - PIN_RADIUS))
+        .top(gpui_kit::px(pin.position().y - rect.y - PIN_RADIUS))
+        .w(gpui_kit::px(PIN_RADIUS * 2.0))
+        .h(gpui_kit::px(PIN_RADIUS * 2.0))
+        .rounded_full()
+        .bg(gpui_kit::rgb(0x2563eb))
+}
+
 fn inspector(
     snapshot: Option<&ProjectSnapshot>,
     selection: Option<&Selection>,
+    schematic: Option<&SchematicCanvas>,
 ) -> impl IntoElement {
     let mut panel = div()
         .flex()
@@ -288,31 +427,102 @@ fn inspector(
         .bg(gpui_kit::rgb(0xefeff1))
         .child(Label::new("Inspector"));
 
-    let Some(snapshot) = snapshot else {
-        return panel.child(Label::new("nothing selected"));
-    };
+    match snapshot {
+        Some(snapshot) => {
+            panel = panel
+                .child(Label::new(format!("name: {}", snapshot.name)).id("inspector-project-name"))
+                .child(
+                    Label::new(format!(
+                        "revision: {}",
+                        snapshot.revision.to_unsigned_string()
+                    ))
+                    .id("inspector-revision"),
+                )
+                .child(
+                    Label::new(format!("schemaVersion: {}", snapshot.schema_version))
+                        .id("inspector-schema"),
+                );
 
-    panel = panel
-        .child(Label::new(format!("name: {}", snapshot.name)).id("inspector-project-name"))
-        .child(
-            Label::new(format!(
-                "revision: {}",
-                snapshot.revision.to_unsigned_string()
-            ))
-            .id("inspector-revision"),
-        )
-        .child(
-            Label::new(format!("schemaVersion: {}", snapshot.schema_version))
-                .id("inspector-schema"),
-        );
-
-    match selection {
-        Some(selected) => panel
-            .child(Label::new(format!("kind: {}", selected.kind.label())).id("inspector-kind"))
-            .child(Label::new(format!("name: {}", selected.name)).id("inspector-name"))
-            .child(Label::new(format!("id: {}", selected.id.to_hex())).id("inspector-id")),
-        None => panel.child(Label::new("selection: none").id("inspector-selection")),
+            match selection {
+                Some(selected) => {
+                    panel = panel
+                        .child(
+                            Label::new(format!("kind: {}", selected.kind.label()))
+                                .id("inspector-kind"),
+                        )
+                        .child(Label::new(format!("name: {}", selected.name)).id("inspector-name"))
+                        .child(
+                            Label::new(format!("id: {}", selected.id.to_hex())).id("inspector-id"),
+                        );
+                }
+                None => {
+                    panel = panel.child(Label::new("selection: none").id("inspector-selection"));
+                }
+            }
+        }
+        None => {
+            panel = panel.child(Label::new("nothing selected"));
+        }
     }
+
+    if let Some(schematic) = schematic {
+        panel = panel.child(
+            Label::new(format!("schematic: {}", schematic.scene.name()))
+                .id("inspector-schematic-name"),
+        );
+        match schematic
+            .selected
+            .as_deref()
+            .and_then(|name| schematic.scene.instance(name))
+        {
+            Some(instance) => {
+                let terminals = instance
+                    .pins()
+                    .iter()
+                    .map(ScenePin::terminal)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let parameters = if instance.parameters().is_empty() {
+                    "none".to_string()
+                } else {
+                    instance
+                        .parameters()
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let model = if instance.model().is_empty() {
+                    "\u{2014}"
+                } else {
+                    instance.model()
+                };
+                panel = panel
+                    .child(
+                        Label::new(format!("name: {}", instance.name()))
+                            .id("inspector-instance-name"),
+                    )
+                    .child(
+                        Label::new(format!("master: {}", instance.master()))
+                            .id("inspector-instance-master"),
+                    )
+                    .child(Label::new(format!("model: {model}")).id("inspector-instance-model"))
+                    .child(
+                        Label::new(format!("terminals: {terminals}"))
+                            .id("inspector-instance-terminals"),
+                    )
+                    .child(
+                        Label::new(format!("parameters: {parameters}"))
+                            .id("inspector-instance-parameters"),
+                    );
+            }
+            None => {
+                panel = panel.child(Label::new("instance: none").id("inspector-instance-none"));
+            }
+        }
+    }
+
+    panel
 }
 
 #[cfg(test)]
@@ -438,6 +648,99 @@ mod tests {
             assert_eq!(
                 window.find("inspector-schema").value(),
                 Some("schemaVersion: 1")
+            );
+        })
+        .unwrap();
+    }
+
+    /// Two instances sharing `out`/`gnd`, with a parameter on M1.
+    fn fixture_schematic() -> icstudio_schematic::Schematic {
+        use icstudio_schematic::{DeviceKind, Instance};
+
+        let m1 = Instance::primitive(
+            "M1",
+            DeviceKind::Mosfet,
+            vec!["vdd".into(), "out".into(), "in".into(), "gnd".into()],
+            "nmos",
+        )
+        .expect("mosfet instance")
+        .with_parameter("w", "1u")
+        .expect("parameter");
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "10k",
+        )
+        .expect("resistor instance");
+        icstudio_schematic::Schematic::new("amp")
+            .expect("schematic")
+            .with_instance(m1)
+            .expect("add M1")
+            .with_instance(r1)
+            .expect("add R1")
+    }
+
+    #[gpui_kit::test]
+    fn renders_schematic_canvas_and_selects_instance(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        // Wide enough for two instance boxes beside both panels.
+                        size: size(px(1200.), px(800.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(None, None).with_schematic(fixture_schematic())),
+            )
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            let m1 = window.find("schematic-instance-M1");
+            assert!(m1.visible());
+            assert_eq!(m1.label(), Some("M1"));
+            assert_eq!(m1.selected(), Some(false));
+            let r1 = window.find("schematic-instance-R1");
+            assert!(r1.visible());
+            assert_eq!(
+                window.find("schematic-instance-M1-title").value(),
+                Some("M1")
+            );
+            assert_eq!(
+                window.find("schematic-instance-R1-title").value(),
+                Some("R1")
+            );
+
+            window.click("schematic-instance-M1", cx);
+
+            assert_eq!(window.find("schematic-instance-M1").selected(), Some(true));
+            assert_eq!(window.find("schematic-instance-R1").selected(), Some(false));
+            assert_eq!(
+                window.find("inspector-instance-name").value(),
+                Some("name: M1")
+            );
+            assert_eq!(
+                window.find("inspector-instance-master").value(),
+                Some("master: primitive:mosfet")
+            );
+            assert_eq!(
+                window.find("inspector-instance-model").value(),
+                Some("model: nmos")
+            );
+            assert_eq!(
+                window.find("inspector-instance-terminals").value(),
+                Some("terminals: vdd, out, in, gnd")
+            );
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: w=1u")
             );
         })
         .unwrap();
