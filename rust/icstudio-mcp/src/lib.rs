@@ -8,6 +8,7 @@
 //! `dev.icstudio.mcp.McpServer`.
 
 pub mod request;
+mod results;
 mod tools;
 
 use std::io::{BufRead, Write};
@@ -17,6 +18,7 @@ use icstudio_command::TransactionalProjectService;
 use icstudio_platform::ProgrammeEvidence;
 use icstudio_platform::json::escape;
 use icstudio_platform::text::trim;
+use icstudio_results::ResultStore;
 
 pub use request::JsonRpcRequest;
 
@@ -43,8 +45,8 @@ const TOOLS: &str = "{\"tools\":[\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"dryRun\":{\"type\":\"boolean\"},\"operations\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"name\",\"expectedRevision\",\"operations\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"simulate\",\"title\":\"Simulate stored schematic\",\
-\"description\":\"Netlist against all stored schematics and run the native SPICE engine (op or dc), returning a bounded summary.\",\
-\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"package\":{\"type\":\"string\",\"enum\":[\"sky130_style\",\"gf180_style\"],\"default\":\"sky130_style\",\"description\":\"Primitive-device package used to resolve MOSFET models\"},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
+\"description\":\"Netlist against all stored schematics and run the native SPICE engine (op or dc), returning a bounded summary; persist stores the exact result set under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"package\":{\"type\":\"string\",\"enum\":[\"sky130_style\",\"gf180_style\"],\"default\":\"sky130_style\",\"description\":\"Primitive-device package used to resolve MOSFET models\"},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results and return persistedRun\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -159,23 +161,38 @@ impl McpServer {
     }
 
     fn resources_list(&self, id: &str) -> String {
-        let mut project_resource = String::new();
-        if let Some(active) = &self.active_project
-            && let Ok(service) = TransactionalProjectService::open(active)
-        {
-            let revision = service.snapshot().revision.0;
-            project_resource = format!(
-                ",{{\"uri\":\"icstudio://project/revision/{revision}\",\"name\":\"Active ICStudio project\",\
-\"description\":\"Authoritative project hierarchy summary at revision {revision}\",\"mimeType\":\"application/json\"}}"
-            );
+        let mut resources = vec![resource_entry(
+            "icstudio://status",
+            "ICStudio programme status",
+            "Evidence-backed capability and truth state",
+        )];
+        if let Some(active) = &self.active_project {
+            if let Ok(service) = TransactionalProjectService::open(active) {
+                let revision = service.snapshot().revision.0;
+                resources.push(resource_entry(
+                    &format!("icstudio://project/revision/{revision}"),
+                    "Active ICStudio project",
+                    &format!("Authoritative project hierarchy summary at revision {revision}"),
+                ));
+            }
+            // M2 extension: result resources are appended after the recorded
+            // M1 entries, so the recorded transcript stays a byte-exact prefix.
+            resources.push(resource_entry(
+                "icstudio://results",
+                "Persisted simulation results",
+                "Run ids stored under the active project's result database",
+            ));
+            if let Ok(runs) = ResultStore::list(&results::results_root(active)) {
+                for run in runs.iter().take(results::MAX_LISTED_RUNS) {
+                    resources.push(resource_entry(
+                        &format!("icstudio://result/{run}"),
+                        &format!("Simulation result {run}"),
+                        "Bounded manifest, signal statistics, and decimated previews",
+                    ));
+                }
+            }
         }
-        success(
-            id,
-            &format!(
-                "{{\"resources\":[{{\"uri\":\"icstudio://status\",\"name\":\"ICStudio programme status\",\
-\"description\":\"Evidence-backed capability and truth state\",\"mimeType\":\"application/json\"}}{project_resource}]}}"
-            ),
-        )
+        success(id, &format!("{{\"resources\":[{}]}}", resources.join(",")))
     }
 
     fn resources_read(&self, id: &str, params: &icstudio_platform::Members) -> String {
@@ -189,7 +206,46 @@ impl McpServer {
         if uri == "icstudio://project" || uri.starts_with("icstudio://project/revision/") {
             return self.project_resource(id, &uri);
         }
+        if uri == "icstudio://results" {
+            return self.results_index(id);
+        }
+        if let Some(run_id) = uri.strip_prefix("icstudio://result/") {
+            return self.result_resource(id, run_id);
+        }
         error_response(id, -32002, &format!("unknown resource: {uri}"))
+    }
+
+    /// `icstudio://results`: the sorted persisted run ids of the active project.
+    fn results_index(&self, id: &str) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ResultStore::list(&results::results_root(active)) {
+            Ok(runs) => text_resource(id, "icstudio://results", &results::index_json(&runs)),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `icstudio://result/{runId}`: one bounded result read.
+    fn result_resource(&self, id: &str, run_id: &str) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let unknown = || error_response(id, -32002, &format!("unknown result run: {run_id}"));
+        if !results::valid_run_id(run_id) {
+            return unknown();
+        }
+        let directory = results::results_root(active).join(run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return unknown();
+        }
+        match ResultStore::open(&directory) {
+            Ok(stored) => match results::bounded_result_json(&stored) {
+                Ok(body) => text_resource(id, &format!("icstudio://result/{run_id}"), &body),
+                Err(error) => error_response(id, -32001, &error.to_string()),
+            },
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
     }
 
     fn programme_status(&self, id: &str) -> String {
@@ -322,6 +378,16 @@ impl McpServer {
             other => error_response(id, -32602, &format!("unknown prompt: {other}")),
         }
     }
+}
+
+/// One JSON entry of a `resources/list` result.
+fn resource_entry(uri: &str, name: &str, description: &str) -> String {
+    format!(
+        "{{\"uri\":\"{}\",\"name\":\"{}\",\"description\":\"{}\",\"mimeType\":\"application/json\"}}",
+        escape(uri),
+        escape(name),
+        escape(description)
+    )
 }
 
 fn text_resource(id: &str, uri: &str, body: &str) -> String {

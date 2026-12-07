@@ -7,14 +7,17 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use icstudio_command::TransactionalProjectService;
 use icstudio_netlist::{DeviceKind, Netlist};
 use icstudio_pdk::{DevicePackage, PrimitiveDeviceKind};
 use icstudio_platform::json::{JsonValue, Members, escape};
+use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
 use icstudio_spice::{Circuit, Element, MosfetModel, from_netlist};
 
+use crate::results::{results_root, run_identity};
 use crate::{McpServer, error_response, success};
 
 /// Maximum number of ports, instances, parameters, or nodes in one response.
@@ -128,8 +131,12 @@ impl McpServer {
                 ),
             );
         };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         match analysis.as_str() {
-            "op" => self.simulate_operating_point(id, &name, &package),
+            "op" => self.simulate_operating_point(id, &name, &package, persist),
             "dc" => {
                 let source = match required_string(arguments, "source") {
                     Ok(source) => source,
@@ -147,7 +154,7 @@ impl McpServer {
                     Ok(step) => step,
                     Err(message) => return error_response(id, -32602, &message),
                 };
-                self.simulate_dc(id, &name, &source, start, stop, step, &package)
+                self.simulate_dc(id, &name, &source, start, stop, step, &package, persist)
             }
             other => error_response(
                 id,
@@ -157,22 +164,31 @@ impl McpServer {
         }
     }
 
-    fn simulate_operating_point(&self, id: &str, name: &str, package: &DevicePackage) -> String {
-        let circuit = match self.simulation_circuit(name, package) {
-            Ok(circuit) => circuit,
+    fn simulate_operating_point(
+        &self,
+        id: &str,
+        name: &str,
+        package: &DevicePackage,
+        persist: bool,
+    ) -> String {
+        let (circuit, canonical) = match self.simulation_input(name, package) {
+            Ok(input) => input,
             Err((code, message)) => return error_response(id, code, &message),
         };
         let solution = match circuit.operating_point() {
             Ok(solution) => solution,
             Err(error) => return error_response(id, -32001, &error.0),
         };
-        let mut entries = Vec::new();
-        for node in circuit.node_names().iter().take(MAX_ENTRIES) {
-            let voltage = match solution.voltage(node) {
-                Ok(voltage) => voltage,
+        let mut voltages = Vec::with_capacity(circuit.node_names().len());
+        for node in circuit.node_names() {
+            match solution.voltage(node) {
+                Ok(voltage) => voltages.push((node.clone(), voltage)),
                 Err(error) => return error_response(id, -32001, &error.0),
-            };
-            let text = match significant(voltage, VOLTAGE_DIGITS) {
+            }
+        }
+        let mut entries = Vec::new();
+        for (node, voltage) in voltages.iter().take(MAX_ENTRIES) {
+            let text = match significant(*voltage, VOLTAGE_DIGITS) {
                 Ok(text) => text,
                 Err(message) => return error_response(id, -32001, &message),
             };
@@ -181,11 +197,30 @@ impl McpServer {
                 json_string(node)
             ));
         }
+        let mut persisted = None;
+        if persist {
+            // One sample per node; the operating point has no sweep axis.
+            let signals = voltages
+                .iter()
+                .skip(1)
+                .map(|(node, voltage)| Signal {
+                    name: node.clone(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0],
+                    values: vec![*voltage],
+                })
+                .collect();
+            match self.persist_result(name, "op", &canonical, signals) {
+                Ok(run) => persisted = Some(run),
+                Err((code, message)) => return error_response(id, code, &message),
+            }
+        }
         tool_result(
             id,
             &format!(
-                "{{\"analysis\":\"op\",\"nodeVoltages\":[{}]}}",
-                entries.join(",")
+                "{{\"analysis\":\"op\",\"nodeVoltages\":[{}]{}}}",
+                entries.join(","),
+                persisted_field(persisted)
             ),
         )
     }
@@ -200,9 +235,10 @@ impl McpServer {
         stop: f64,
         step: f64,
         package: &DevicePackage,
+        persist: bool,
     ) -> String {
-        let circuit = match self.simulation_circuit(name, package) {
-            Ok(circuit) => circuit,
+        let (circuit, canonical) = match self.simulation_input(name, package) {
+            Ok(input) => input,
             Err((code, message)) => return error_response(id, code, &message),
         };
         let Some(node) = swept_node(&circuit, source) else {
@@ -233,26 +269,50 @@ impl McpServer {
                 Err(message) => return error_response(id, -32001, &message),
             }
         }
+        let mut persisted = None;
+        if persist {
+            // Every non-ground node becomes a signal over the swept source axis.
+            let axis: Vec<f64> = sweeps.iter().map(|(value, _)| *value).collect();
+            let mut signals = Vec::new();
+            for node in circuit.node_names().iter().skip(1) {
+                let values = sweeps
+                    .iter()
+                    .map(|(_, solution)| solution.voltage(node).unwrap_or(0.0))
+                    .collect();
+                signals.push(Signal {
+                    name: node.clone(),
+                    unit: "V".to_string(),
+                    axis: axis.clone(),
+                    values,
+                });
+            }
+            match self.persist_result(name, "dc", &canonical, signals) {
+                Ok(run) => persisted = Some(run),
+                Err((code, message)) => return error_response(id, code, &message),
+            }
+        }
         tool_result(
             id,
             &format!(
-                "{{\"analysis\":\"dc\",\"points\":{},\"source\":{},\"output\":{{\"min\":{},\"max\":{},\"final\":{}}}}}",
+                "{{\"analysis\":\"dc\",\"points\":{},\"source\":{},\"output\":{{\"min\":{},\"max\":{},\"final\":{}}}{}}}",
                 sweeps.len(),
                 json_string(source),
                 texts[0],
                 texts[1],
-                texts[2]
+                texts[2],
+                persisted_field(persisted)
             ),
         )
     }
 
-    /// Netlists the named schematic against every stored schematic and binds
-    /// MOSFET models through the selected device package.
-    fn simulation_circuit(
+    /// Netlists the named schematic against every stored schematic, binds
+    /// MOSFET models through the selected device package, and returns the
+    /// circuit plus the canonical netlist text used as the run input hash.
+    fn simulation_input(
         &self,
         name: &str,
         package: &DevicePackage,
-    ) -> Result<Circuit, (i32, String)> {
+    ) -> Result<(Circuit, String), (i32, String)> {
         let Some(active) = &self.active_project else {
             return Err((
                 -32003,
@@ -262,6 +322,8 @@ impl McpServer {
         let top = SchematicStore::open(active, name).map_err(|error| (-32001, error.0))?;
         let library = schematic_library(active).map_err(|error| (-32001, error.0))?;
         let flattened = netlist(&top, &library).map_err(|error| (-32001, error.0))?;
+        let canonical = icstudio_netlist::SpiceWriter::canonical_text(&flattened)
+            .map_err(|error| (-32001, error.0))?;
         let top_circuit = flattened
             .circuits()
             .get(flattened.top())
@@ -282,7 +344,47 @@ impl McpServer {
                 models.insert(instance.model_or_value.clone(), model);
             }
         }
-        from_netlist(&flattened, &models, &BTreeMap::new()).map_err(|error| (-32001, error.0))
+        let circuit = from_netlist(&flattened, &models, &BTreeMap::new())
+            .map_err(|error| (-32001, error.0))?;
+        Ok((circuit, canonical))
+    }
+
+    /// Saves one exact result set under the active project and returns its run id.
+    ///
+    /// The manifest records the active project snapshot's id and revision, the
+    /// analysis, the canonical-netlist input hash, and the reference solver
+    /// identity; the run id is `<schematic>-<analysis>-<input hash>`.
+    fn persist_result(
+        &self,
+        schematic: &str,
+        analysis: &str,
+        canonical_netlist: &str,
+        signals: Vec<Signal>,
+    ) -> Result<String, (i32, String)> {
+        let Some(active) = &self.active_project else {
+            return Err((
+                -32003,
+                "ICSTUDIO_ACTIVE_PROJECT is not configured".to_string(),
+            ));
+        };
+        let service = TransactionalProjectService::open(active)
+            .map_err(|error| (-32001, error.to_string()))?;
+        let snapshot = service.snapshot();
+        let (run_id, input_hash) = run_identity(schematic, analysis, canonical_netlist);
+        let manifest = RunManifest {
+            run_id: run_id.clone(),
+            project_id: snapshot.project_id.to_hex(),
+            project_revision: snapshot.revision.0,
+            analysis: analysis.to_string(),
+            input_hash,
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        let stored =
+            ResultSet::new(manifest, signals).map_err(|error| (-32001, error.to_string()))?;
+        let directory = results_root(active).join(&run_id);
+        ResultStore::save(&directory, &stored).map_err(|error| (-32001, error.to_string()))?;
+        Ok(run_id)
     }
 }
 
@@ -419,6 +521,14 @@ fn netlist_summary(netlist: &Netlist) -> String {
         json_string(netlist.top()),
         circuits.join(",")
     )
+}
+
+/// The optional `persistedRun` member appended to a simulation summary.
+fn persisted_field(run: Option<String>) -> String {
+    match run {
+        Some(run) => format!(",\"persistedRun\":{}", json_string(&run)),
+        None => String::new(),
+    }
 }
 
 fn tool_result(id: &str, structured: &str) -> String {

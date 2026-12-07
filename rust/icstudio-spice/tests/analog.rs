@@ -195,6 +195,60 @@ fn transient_waveforms_are_stored_with_provenance() {
 }
 
 #[test]
+fn ac_results_store_magnitudes_over_a_logarithmic_sweep() {
+    // RC low-pass driven by a unit AC source: |H| = 1 / sqrt(1 + (f/fc)^2).
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source_ac("V1", input, ground, 0.0, Complex::real(1.0));
+    circuit.resistor("R1", input, output, 1000.0);
+    circuit.capacitor("C1", output, ground, 1e-6);
+
+    let cutoff = 1.0 / (2.0 * std::f64::consts::PI * 1e-3);
+    let manifest = icstudio_results::RunManifest {
+        run_id: "run-ac".to_string(),
+        project_id: "0123456789abcdef0123456789abcdef".to_string(),
+        project_revision: 3,
+        analysis: "ac".to_string(),
+        input_hash: "rc-lowpass".to_string(),
+        solver: "icstudio-reference".to_string(),
+        solver_version: "0.1.0".to_string(),
+    };
+    let results = circuit
+        .ac_results(manifest, cutoff / 10.0, cutoff * 10.0, 3)
+        .unwrap();
+
+    // Three points over two decades are spaced logarithmically.
+    let signal = &results.signals()["out|mag|"];
+    assert_eq!(signal.unit, "V");
+    assert_eq!(signal.axis[0], cutoff / 10.0);
+    assert_eq!(signal.axis[2], cutoff * 10.0);
+    close(signal.axis[1], cutoff, 1e-12, "log spacing");
+
+    let expected = |frequency: f64| 1.0 / (1.0 + (frequency / cutoff).powi(2)).sqrt();
+    for (index, frequency) in signal.axis.iter().enumerate() {
+        close(
+            signal.values[index],
+            expected(*frequency),
+            1e-6,
+            "RC magnitude",
+        );
+    }
+    // Ground is not a stored signal, and every signal shares the axis.
+    assert!(!results.signals().contains_key("0|mag|"));
+    for stored in results.signals().values() {
+        assert_eq!(stored.axis, signal.axis);
+    }
+
+    // Malformed sweeps are rejected instead of producing a non-monotonic axis.
+    let manifest = results.manifest().clone();
+    assert!(circuit.ac_results(manifest.clone(), 1.0, 10.0, 0).is_err());
+    assert!(circuit.ac_results(manifest.clone(), 0.0, 10.0, 2).is_err());
+    assert!(circuit.ac_results(manifest, 10.0, 1.0, 2).is_err());
+}
+
+#[test]
 fn current_mirror_copies_the_reference_current() {
     let mut circuit = Circuit::new();
     let vdd_node = circuit.node("vdd");

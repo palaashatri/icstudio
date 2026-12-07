@@ -14,6 +14,8 @@ gpui-kit = { version = "=0.12.0" }
 icstudio-project = { path = "../icstudio-project" }
 # Authoritative schematic IR rendered by the canvas (M2).
 icstudio-schematic = { path = "../icstudio-schematic" }
+# Exact waveform storage rendered by the results panel (M2).
+icstudio-results = { path = "../icstudio-results" }
 
 [dev-dependencies]
 # Headless UI integration testing; feature unifies with the normal dependency in tests.

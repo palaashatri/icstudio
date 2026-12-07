@@ -761,6 +761,50 @@ impl Circuit {
             .map_err(|error| invalid(error.to_string()))
     }
 
+    /// Runs an AC sweep and stores every non-ground node's phasor magnitude as
+    /// an exact result set bound to `manifest` (the M2 AC waveform contract).
+    ///
+    /// Frequencies are spaced logarithmically (SPICE `dec` semantics), so
+    /// every point covers the same ratio of the sweep; the first point is
+    /// exactly `start_frequency` and the last is exactly `stop_frequency`.
+    /// Each signal is named `<node>|mag|` with unit `V`; its axis is the
+    /// frequency vector and its values are the magnitudes of the complex node
+    /// voltage.
+    pub fn ac_results(
+        &self,
+        manifest: icstudio_results::RunManifest,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> Result<icstudio_results::ResultSet, SimError> {
+        let frequencies = ac_frequencies(start_frequency, stop_frequency, points)?;
+        let solutions = frequencies
+            .iter()
+            .map(|frequency| self.ac(*frequency))
+            .collect::<Result<Vec<_>, _>>()?;
+        let signals = self.node_names.iter().enumerate().skip(1).map(|(_, name)| {
+            let values = solutions
+                .iter()
+                .map(|solution| {
+                    solution
+                        .node_voltages
+                        .get(name)
+                        .copied()
+                        .unwrap_or(Complex::ZERO)
+                        .magnitude()
+                })
+                .collect();
+            icstudio_results::Signal {
+                name: format!("{name}|mag|"),
+                unit: "V".to_string(),
+                axis: frequencies.clone(),
+                values,
+            }
+        });
+        icstudio_results::ResultSet::new(manifest, signals)
+            .map_err(|error| invalid(error.to_string()))
+    }
+
     fn transient_waveforms(
         &self,
         time_step: f64,
@@ -996,6 +1040,35 @@ impl Circuit {
             }
         }
     }
+}
+
+/// Frequencies of a logarithmic AC sweep, always including both endpoints
+/// exactly. A single point is the start frequency; equal endpoints repeat it.
+fn ac_frequencies(start: f64, stop: f64, points: usize) -> Result<Vec<f64>, SimError> {
+    if points == 0 {
+        return Err(invalid("AC sweep needs at least one point"));
+    }
+    if !start.is_finite() || !stop.is_finite() || start <= 0.0 || stop < start {
+        return Err(invalid(
+            "AC sweep needs finite frequencies with 0 < start <= stop",
+        ));
+    }
+    if points == 1 {
+        return Ok(vec![start]);
+    }
+    let ratio = stop / start;
+    let mut frequencies = Vec::with_capacity(points);
+    for index in 0..points {
+        let frequency = if index == 0 {
+            start
+        } else if index == points - 1 {
+            stop
+        } else {
+            start * ratio.powf(index as f64 / (points - 1) as f64)
+        };
+        frequencies.push(frequency);
+    }
+    Ok(frequencies)
 }
 
 fn node_voltage(x: &[f64], nodes: usize, node: usize) -> f64 {

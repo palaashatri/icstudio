@@ -3585,6 +3585,7 @@ dependencies = [
  "icstudio-pdk",
  "icstudio-platform",
  "icstudio-project",
+ "icstudio-results",
  "icstudio-schematic",
  "icstudio-spice",
 ]
@@ -3632,6 +3633,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "icstudio-project",
+ "icstudio-results",
  "icstudio-schematic",
 ]
 

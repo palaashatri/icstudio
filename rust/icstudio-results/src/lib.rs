@@ -346,6 +346,55 @@ impl ResultStore {
         let text = std::fs::read_to_string(root.join(Self::MANIFEST))?;
         ResultCodec::deserialize(&text)
     }
+
+    /// Lists the sorted run ids stored directly under a results `root`.
+    ///
+    /// A run is a subdirectory containing a [`Self::MANIFEST`] file; other
+    /// entries are ignored. A missing root is an empty store, so a project
+    /// that has never persisted a result lists nothing rather than failing.
+    pub fn list(root: &Path) -> Result<Vec<String>, ResultError> {
+        let entries = match std::fs::read_dir(root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut runs = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || !entry.path().join(Self::MANIFEST).is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                runs.push(name.to_string());
+            }
+        }
+        runs.sort();
+        Ok(runs)
+    }
+
+    /// Bounded one-line summary text: run id, project revision, signal count,
+    /// and total sample count.
+    ///
+    /// The run id is capped at 128 characters so the text stays bounded even
+    /// for the longest provenance token the result model accepts.
+    pub fn summary(results: &ResultSet) -> String {
+        const MAX_RUN_ID: usize = 128;
+        let manifest = results.manifest();
+        let mut run_id: String = manifest.run_id.chars().take(MAX_RUN_ID).collect();
+        if run_id.len() < manifest.run_id.len() {
+            run_id.push_str("...");
+        }
+        let samples: usize = results
+            .signals()
+            .values()
+            .map(|signal| signal.values.len())
+            .sum();
+        format!(
+            "run {run_id} revision {}: {} signals, {samples} samples",
+            manifest.project_revision,
+            results.signals().len()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -437,5 +486,47 @@ mod tests {
             "{\"runId\":\"run-1\",\"projectId\":\"0123456789abcdef0123456789abcdef\",\"projectRevision\":3,\"analysis\":\"transient\",\"solver\":\"reference\",\"signalCount\":1,\"sampleCount\":3}"
         );
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    fn temporary(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "icstudio-results-{label}-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+        ))
+    }
+
+    #[test]
+    fn list_returns_sorted_runs_and_ignores_other_entries() {
+        let root = temporary("list");
+        ResultStore::save(&root.join("run-b"), &fixture()).unwrap();
+        ResultStore::save(&root.join("run-a"), &fixture()).unwrap();
+        // A directory without a manifest and a plain file are not runs.
+        std::fs::create_dir_all(root.join("not-a-run")).unwrap();
+        std::fs::write(root.join("stray.txt"), "x").unwrap();
+        assert_eq!(
+            ResultStore::list(&root).unwrap(),
+            ["run-a".to_string(), "run-b".to_string()]
+        );
+        // A missing root is an empty store.
+        assert!(ResultStore::list(&root.join("missing")).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn summary_reports_counts_and_stays_bounded() {
+        let fixture = fixture();
+        assert_eq!(
+            ResultStore::summary(&fixture),
+            "run run-1 revision 3: 1 signals, 3 samples"
+        );
+        let long_manifest = RunManifest {
+            run_id: "r".repeat(256),
+            ..fixture.manifest().clone()
+        };
+        let long = ResultSet::new(long_manifest, fixture.signals().values().cloned()).unwrap();
+        let summary = ResultStore::summary(&long);
+        assert!(summary.len() <= 200, "summary is bounded: {summary}");
+        assert!(summary.contains("..."), "a truncated run id is marked");
     }
 }

@@ -1,5 +1,6 @@
 //! M2 MCP write surface: tools/list, schematic patch dry-run/commit/stale
-//! revision, and bounded op/dc simulation summaries.
+//! revision, bounded op/dc simulation summaries, persisted results, and the
+//! bounded result resources.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -7,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
+use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -47,7 +49,7 @@ fn tool_call(id: u64, name: &str, arguments: &str) -> String {
 fn structured(response: &JsonValue) -> &JsonValue {
     response
         .get("result")
-        .expect("successful result")
+        .unwrap_or_else(|| panic!("successful result: {response:?}"))
         .get("structuredContent")
         .expect("structured content")
 }
@@ -84,9 +86,15 @@ fn divider() -> Schematic {
         .unwrap()
 }
 
-/// A stored divider at revision 1.
+/// A stored divider at revision 1 inside an openable project.
 fn divider_project() -> PathBuf {
     let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "divider-demo",
+        icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+    )
+    .unwrap();
     let saved = SchematicStore::save(&root, 0, &divider()).unwrap();
     assert_eq!(saved.revision(), 1);
     root
@@ -407,6 +415,259 @@ fn simulate_rejects_an_unknown_device_model() {
     );
     assert_eq!(error_code(&responses[0]), -32001);
     assert!(error_message(&responses[0]).contains("nope"));
+}
+
+fn resources_list(id: u64) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"resources/list\",\"params\":{{}}}}")
+}
+
+fn resource_read(id: u64, uri: &str) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"resources/read\",\"params\":{{\"uri\":\"{uri}\"}}}}"
+    )
+}
+
+/// Text of the first content entry of a successful resource read.
+fn resource_text(response: &JsonValue) -> String {
+    response
+        .get("result")
+        .expect("successful resource read")
+        .get("contents")
+        .expect("contents")
+        .as_array()
+        .expect("contents array")[0]
+        .get("text")
+        .and_then(JsonValue::as_str)
+        .expect("text body")
+        .to_string()
+}
+
+fn persisted_run(summary: &JsonValue) -> String {
+    summary
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persisted run id")
+        .to_string()
+}
+
+#[test]
+fn simulate_persist_writes_a_manifest() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Without persist nothing is written and no run id is reported.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            30,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\"}",
+        )],
+    );
+    assert!(structured(&responses[0]).get("persistedRun").is_none());
+    assert!(!root.join(".icstudio/results").exists());
+
+    let arguments = "{\"name\":\"divider\",\"analysis\":\"op\",\"persist\":true}";
+    let responses = serve(&server, &[tool_call(31, "simulate", arguments)]);
+    let run = persisted_run(structured(&responses[0]));
+    assert!(run.starts_with("divider-op-"), "{run}");
+    assert_eq!(run.len(), "divider-op-".len() + 8, "{run}");
+
+    let directory = root.join(".icstudio/results").join(&run);
+    let stored = ResultStore::open(&directory).expect("persisted manifest");
+    let manifest = stored.manifest();
+    assert_eq!(manifest.run_id, run);
+    assert_eq!(manifest.analysis, "op");
+    assert_eq!(manifest.solver, "icstudio-reference");
+    assert_eq!(manifest.solver_version, "0.1.0");
+    assert_eq!(manifest.input_hash, run[run.len() - 8..]);
+    let snapshot = icstudio_project::ProjectStore::open(&root)
+        .expect("open project")
+        .project()
+        .snapshot();
+    assert_eq!(manifest.project_id, snapshot.project_id.to_hex());
+    assert_eq!(manifest.project_revision, snapshot.revision.0);
+    // Divider nodes `in` and `out` become one-sample signals (ground is not stored).
+    let names: Vec<&str> = stored.signals().keys().map(String::as_str).collect();
+    assert_eq!(names, ["in", "out"]);
+    assert!(stored.signals()["in"].axis == [0.0]);
+
+    // The run id is deterministic for the same netlist and analysis.
+    let responses = serve(&server, &[tool_call(32, "simulate", arguments)]);
+    assert_eq!(persisted_run(structured(&responses[0])), run);
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results")).unwrap(),
+        [run]
+    );
+}
+
+#[test]
+fn result_resources_round_trip() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            33,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"dc\",\"source\":\"V_V1\",\
+\"start\":0,\"stop\":2,\"step\":1,\"persist\":true}",
+        )],
+    );
+    let run = persisted_run(structured(&responses[0]));
+
+    let result_uri = format!("icstudio://result/{run}");
+    let responses = serve(
+        &server,
+        &[
+            resources_list(34),
+            resource_read(35, "icstudio://results"),
+            resource_read(36, &result_uri),
+        ],
+    );
+
+    // resources/list appends the M2 entries after the recorded M1 ones.
+    let resources = responses[0]
+        .get("result")
+        .unwrap()
+        .get("resources")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let uris: Vec<&str> = resources
+        .iter()
+        .filter_map(|resource| resource.get("uri"))
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(uris[0], "icstudio://status");
+    assert!(uris.contains(&"icstudio://results"));
+    assert!(uris.contains(&result_uri.as_str()));
+
+    // The index lists the persisted run id.
+    let index = parse(&resource_text(&responses[1])).unwrap();
+    assert_eq!(
+        index.get("runIds").unwrap().as_array().unwrap()[0].as_str(),
+        Some(run.as_str())
+    );
+
+    // The bounded read carries the manifest, counts, and per-signal statistics.
+    let body = parse(&resource_text(&responses[2])).unwrap();
+    let manifest = body.get("manifest").unwrap();
+    assert_eq!(manifest.get("runId").unwrap().as_str(), Some(run.as_str()));
+    assert_eq!(manifest.get("analysis").unwrap().as_str(), Some("dc"));
+    assert_eq!(
+        manifest.get("solver").unwrap().as_str(),
+        Some("icstudio-reference")
+    );
+    assert_eq!(body.get("signalCount").unwrap().as_i64(), Some(2));
+    assert_eq!(body.get("truncated").unwrap(), &JsonValue::Bool(false));
+    let signals = body.get("signals").unwrap().as_array().unwrap();
+    assert_eq!(signals.len(), 2);
+    let output = signals
+        .iter()
+        .find(|signal| signal.get("name").unwrap().as_str() == Some("out"))
+        .expect("out signal");
+    assert_eq!(output.get("unit").unwrap().as_str(), Some("V"));
+    assert_eq!(output.get("samples").unwrap().as_i64(), Some(3));
+    assert_eq!(output.get("min").unwrap().as_f64(), Some(0.0));
+    // The shunt conductance makes the maximum infinitesimally below 1 V.
+    assert!((output.get("max").unwrap().as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert_eq!(output.get("first").unwrap().as_f64(), Some(0.0));
+    assert!((output.get("last").unwrap().as_f64().unwrap() - 1.0).abs() < 1e-6);
+    assert_eq!(output.get("preview").unwrap().as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn bounded_result_read_caps_signals_and_preview_points() {
+    let root = divider_project();
+    let run = "big-dc-00000000";
+    let manifest = RunManifest {
+        run_id: run.to_string(),
+        project_id: "0123456789abcdef0123456789abcdef".to_string(),
+        project_revision: 1,
+        analysis: "dc".to_string(),
+        input_hash: "00000000".to_string(),
+        solver: "icstudio-reference".to_string(),
+        solver_version: "0.1.0".to_string(),
+    };
+    let signals: Vec<Signal> = (0..20)
+        .map(|index| Signal {
+            name: format!("n{index:02}"),
+            unit: "V".to_string(),
+            axis: (0..300).map(|point| point as f64).collect(),
+            values: (0..300)
+                .map(|point| point as f64 * (index as f64 + 1.0))
+                .collect(),
+        })
+        .collect();
+    ResultStore::save(
+        &root.join(".icstudio/results").join(run),
+        &ResultSet::new(manifest, signals).unwrap(),
+    )
+    .unwrap();
+
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[resource_read(37, &format!("icstudio://result/{run}"))],
+    );
+    let body = parse(&resource_text(&responses[0])).unwrap();
+    assert_eq!(body.get("signalCount").unwrap().as_i64(), Some(20));
+    assert_eq!(body.get("truncated").unwrap(), &JsonValue::Bool(true));
+    let signals = body.get("signals").unwrap().as_array().unwrap();
+    assert_eq!(signals.len(), 16);
+    for signal in signals {
+        let preview = signal.get("preview").unwrap().as_array().unwrap();
+        assert_eq!(preview.len(), 256);
+        // First and last samples are always included.
+        assert_eq!(preview[0].as_array().unwrap()[0].as_f64(), Some(0.0));
+        assert_eq!(preview[255].as_array().unwrap()[0].as_f64(), Some(299.0));
+    }
+}
+
+#[test]
+fn unknown_result_run_is_an_unknown_resource() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[
+            resource_read(38, "icstudio://result/nope-op-00000000"),
+            // A run id is one path component: traversal is unknown, not opened.
+            resource_read(39, "icstudio://result/../../escape"),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32002);
+    assert_eq!(error_code(&responses[1]), -32002);
+}
+
+#[test]
+fn result_resources_require_an_active_project() {
+    let root = unique_temp();
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &[
+            resources_list(40),
+            resource_read(41, "icstudio://results"),
+            resource_read(42, "icstudio://result/any-op-00000000"),
+        ],
+    );
+    // The recorded resources still list; no result entries are appended.
+    let uris: Vec<&str> = responses[0]
+        .get("result")
+        .unwrap()
+        .get("resources")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|resource| resource.get("uri"))
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(uris, ["icstudio://status"]);
+    assert_eq!(error_code(&responses[1]), -32003);
+    assert_eq!(error_code(&responses[2]), -32003);
 }
 
 #[test]

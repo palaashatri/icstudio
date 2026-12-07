@@ -8,12 +8,14 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::{button::Button, label::Label};
 use gpui_kit::{
     ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Window, div,
+    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled, Window, div,
 };
+use icstudio_results::ResultSet;
 use icstudio_schematic::Schematic;
 
 use crate::project::{ObjectId, ProjectSnapshot};
 use crate::schematic_scene::{PIN_RADIUS, SceneInstance, ScenePin, SchematicScene, WireSegment};
+use crate::waveform_view::{PLOT_PADDING, WaveformPoint, WaveformView};
 
 /// Placeholder text shown in the empty engineering canvas.
 pub const CANVAS_PLACEHOLDER: &str =
@@ -62,6 +64,7 @@ pub struct Workbench {
     project_root: Option<PathBuf>,
     selection: Option<Selection>,
     schematic: Option<SchematicCanvas>,
+    waveform: Option<WaveformView>,
 }
 
 impl Workbench {
@@ -72,6 +75,7 @@ impl Workbench {
             project_root,
             selection: None,
             schematic: None,
+            waveform: None,
         }
     }
 
@@ -81,6 +85,15 @@ impl Workbench {
             scene: SchematicScene::layout(&schematic),
             selected: None,
         });
+        self
+    }
+
+    /// Attaches a result set to the centre canvas as a waveform panel.
+    ///
+    /// A schematic takes precedence when both are attached: the canvas paints
+    /// the schematic and the waveform panel is not shown.
+    pub fn with_results(mut self, results: ResultSet) -> Self {
+        self.waveform = Some(WaveformView::new(results));
         self
     }
 
@@ -140,11 +153,12 @@ impl Render for Workbench {
                     .flex_row()
                     .flex_grow(1.0)
                     .child(sidebar(self.snapshot.as_ref(), self.selection.as_ref(), cx))
-                    .child(canvas(self.schematic.as_ref(), cx))
+                    .child(canvas(self.schematic.as_ref(), self.waveform.as_ref(), cx))
                     .child(inspector(
                         self.snapshot.as_ref(),
                         self.selection.as_ref(),
                         self.schematic.as_ref(),
+                        self.waveform.as_ref(),
                     )),
             )
             // Status bar
@@ -288,8 +302,13 @@ fn hierarchy_row(
     row
 }
 
-/// Centre canvas: the schematic scene when one is attached, the placeholder otherwise.
-fn canvas(schematic: Option<&SchematicCanvas>, cx: &mut Context<Workbench>) -> impl IntoElement {
+/// Centre canvas: the schematic scene when one is attached, then the waveform
+/// panel, then the placeholder. A schematic wins when both are attached.
+fn canvas(
+    schematic: Option<&SchematicCanvas>,
+    waveform: Option<&WaveformView>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     let mut area = div()
         .flex_grow(1.0)
         .relative()
@@ -299,23 +318,227 @@ fn canvas(schematic: Option<&SchematicCanvas>, cx: &mut Context<Workbench>) -> i
         .border_color(gpui_kit::rgb(0xd4d4d8))
         .bg(gpui_kit::rgb(0xffffff));
 
-    let Some(schematic) = schematic else {
-        return area
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(Label::new(CANVAS_PLACEHOLDER));
-    };
+    if let Some(schematic) = schematic {
+        // Wires first so instance boxes paint over them.
+        for (index, wire) in schematic.scene.wires().iter().enumerate() {
+            area = area.child(wire_segment(wire, index));
+        }
+        for instance in schematic.scene.instances() {
+            let selected = schematic.selected.as_deref() == Some(instance.name());
+            area = area.child(instance_box(instance, selected, cx));
+        }
+        return area;
+    }
 
-    // Wires first so instance boxes paint over them.
-    for (index, wire) in schematic.scene.wires().iter().enumerate() {
-        area = area.child(wire_segment(wire, index));
+    if let Some(waveform) = waveform {
+        return area.flex().flex_row().child(waveform_panel(waveform, cx));
     }
-    for instance in schematic.scene.instances() {
-        let selected = schematic.selected.as_deref() == Some(instance.name());
-        area = area.child(instance_box(instance, selected, cx));
+
+    area.flex()
+        .items_center()
+        .justify_center()
+        .child(Label::new(CANVAS_PLACEHOLDER))
+}
+
+/// Plot size reserved by the waveform panel, in canvas units.
+const WAVEFORM_WIDTH: f32 = 520.0;
+const WAVEFORM_HEIGHT: f32 = 320.0;
+
+/// One colour per visible signal, cycled deterministically.
+const WAVEFORM_COLORS: [u32; 6] = [0x2563eb, 0xdc2626, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2];
+
+fn waveform_color(index: usize) -> u32 {
+    WAVEFORM_COLORS[index % WAVEFORM_COLORS.len()]
+}
+
+/// Waveform panel: the plotted signals beside the signal list.
+fn waveform_panel(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap_3()
+        .p_3()
+        .child(waveform_plot(view))
+        .child(waveform_signal_list(view, cx))
+}
+
+/// Axes, legend, and one staircase polyline per visible signal.
+///
+/// Every pair of consecutive samples becomes a 1.5px vertical span plus a 1px
+/// horizontal join, so a diagonal polyline is drawn as connected div segments
+/// (this gpui-kit version has no rotated div transform).
+fn waveform_plot(view: &WaveformView) -> impl IntoElement {
+    let plotted = view.plot_rect(WAVEFORM_WIDTH, WAVEFORM_HEIGHT);
+    let mut plot = div()
+        .id("waveform-plot")
+        .test_support()
+        .relative()
+        .w(gpui_kit::px(WAVEFORM_WIDTH))
+        .h(gpui_kit::px(WAVEFORM_HEIGHT))
+        .bg(gpui_kit::rgb(0xffffff))
+        .border_1()
+        .border_color(gpui_kit::rgb(0xd4d4d8));
+
+    plot = plot
+        .child(
+            div()
+                .id("waveform-axis-x")
+                .test_support()
+                .absolute()
+                .left(gpui_kit::px(PLOT_PADDING))
+                .top(gpui_kit::px(WAVEFORM_HEIGHT - PLOT_PADDING))
+                .w(gpui_kit::px(WAVEFORM_WIDTH - 2.0 * PLOT_PADDING))
+                .h(gpui_kit::px(1.0))
+                .bg(gpui_kit::rgb(0x71717a)),
+        )
+        .child(
+            div()
+                .id("waveform-axis-y")
+                .test_support()
+                .absolute()
+                .left(gpui_kit::px(PLOT_PADDING))
+                .top(gpui_kit::px(PLOT_PADDING))
+                .w(gpui_kit::px(1.0))
+                .h(gpui_kit::px(WAVEFORM_HEIGHT - 2.0 * PLOT_PADDING))
+                .bg(gpui_kit::rgb(0x71717a)),
+        );
+
+    // Legend: one entry per visible signal; hidden signals leave no entry.
+    for (index, name) in view.visible().iter().enumerate() {
+        plot = plot.child(
+            Label::new(*name)
+                .id(format!("waveform-legend-{name}"))
+                .absolute()
+                .left(gpui_kit::px(PLOT_PADDING + 6.0))
+                .top(gpui_kit::px(PLOT_PADDING + 6.0 + index as f32 * 16.0)),
+        );
     }
-    area
+
+    for (signal_index, (name, points)) in plotted.iter().enumerate() {
+        let color = waveform_color(signal_index);
+        if let [point] = points.as_slice() {
+            plot = plot.child(waveform_dot(name, *point, color));
+        }
+        for (index, pair) in points.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            plot = plot
+                .child(
+                    div()
+                        .id(format!("waveform-segment-{name}-{index}"))
+                        .test_support()
+                        .absolute()
+                        .left(gpui_kit::px(a.x))
+                        .top(gpui_kit::px(a.y.min(b.y)))
+                        .w(gpui_kit::px(1.5))
+                        .h(gpui_kit::px((b.y - a.y).abs().max(1.0)))
+                        .bg(gpui_kit::rgb(color)),
+                )
+                .child(
+                    div()
+                        .id(format!("waveform-join-{name}-{index}"))
+                        .test_support()
+                        .absolute()
+                        .left(gpui_kit::px(a.x.min(b.x)))
+                        .top(gpui_kit::px(b.y))
+                        .w(gpui_kit::px((b.x - a.x).abs().max(1.0)))
+                        .h(gpui_kit::px(1.0))
+                        .bg(gpui_kit::rgb(color)),
+                );
+        }
+    }
+    plot
+}
+
+/// A single-sample marker (operating-point results have one point per node).
+fn waveform_dot(name: &str, point: WaveformPoint, color: u32) -> impl IntoElement {
+    div()
+        .id(format!("waveform-dot-{name}-0"))
+        .test_support()
+        .absolute()
+        .left(gpui_kit::px(point.x - 1.0))
+        .top(gpui_kit::px(point.y - 1.0))
+        .w(gpui_kit::px(2.0))
+        .h(gpui_kit::px(2.0))
+        .rounded_full()
+        .bg(gpui_kit::rgb(color))
+}
+
+/// Clickable signal list: a visibility toggle and a selection row per signal.
+fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .w(gpui_kit::px(220.0))
+        .gap_1()
+        .child(Label::new("Signals"));
+
+    for name in view.signals() {
+        let visible = view.is_visible(name);
+        let selected = view.selected() == Some(name);
+
+        let toggle_name = name.to_string();
+        let toggle = div()
+            .id(format!("waveform-toggle-{name}"))
+            .test_support()
+            .role(Role::CheckBox)
+            .aria_label(format!("toggle {name}"))
+            .aria_toggled(if visible {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    if let Some(waveform) = this.waveform.as_mut() {
+                        waveform.toggle(&toggle_name);
+                    }
+                    cx.notify();
+                },
+            ))
+            .w(gpui_kit::px(12.0))
+            .h(gpui_kit::px(12.0))
+            .rounded_sm()
+            .border_1()
+            .border_color(gpui_kit::rgb(0x71717a))
+            .cursor_pointer()
+            .bg(if visible {
+                gpui_kit::rgb(0x2563eb)
+            } else {
+                gpui_kit::rgb(0xffffff)
+            });
+
+        let select_name = name.to_string();
+        list = list.child(
+            div()
+                .id(format!("waveform-select-{name}"))
+                .test_support()
+                .role(Role::ListItem)
+                .aria_selected(selected)
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        if let Some(waveform) = this.waveform.as_mut() {
+                            waveform.select(&select_name);
+                        }
+                        cx.notify();
+                    },
+                ))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .child(toggle)
+                .child(Label::new(name.to_string()).id(format!("waveform-signal-{name}"))),
+        );
+    }
+    list
 }
 
 /// One thin div per orthogonal wire segment.
@@ -417,6 +640,7 @@ fn inspector(
     snapshot: Option<&ProjectSnapshot>,
     selection: Option<&Selection>,
     schematic: Option<&SchematicCanvas>,
+    waveform: Option<&WaveformView>,
 ) -> impl IntoElement {
     let mut panel = div()
         .flex()
@@ -522,7 +746,66 @@ fn inspector(
         }
     }
 
+    if let Some(waveform) = waveform {
+        panel = panel
+            .child(
+                Label::new(format!("results: {}", waveform.results().manifest().run_id))
+                    .id("inspector-waveform-run"),
+            )
+            .child(
+                Label::new(format!("signals: {}", waveform.signals().len()))
+                    .id("inspector-waveform-signals"),
+            );
+        match waveform
+            .selected()
+            .and_then(|name| waveform.stats(name).map(|stats| (name, stats)))
+        {
+            Some((name, stats)) => {
+                panel = panel
+                    .child(Label::new(format!("signal: {name}")).id("inspector-waveform-signal"))
+                    .child(
+                        Label::new(format!("min: {}", metric(stats.min)))
+                            .id("inspector-waveform-min"),
+                    )
+                    .child(
+                        Label::new(format!("max: {}", metric(stats.max)))
+                            .id("inspector-waveform-max"),
+                    )
+                    .child(
+                        Label::new(format!("mean: {}", metric(stats.mean)))
+                            .id("inspector-waveform-mean"),
+                    )
+                    .child(
+                        Label::new(format!("rms: {}", metric(stats.rms)))
+                            .id("inspector-waveform-rms"),
+                    )
+                    .child(
+                        Label::new(format!("samples: {}", stats.samples))
+                            .id("inspector-waveform-samples"),
+                    );
+            }
+            None => {
+                panel = panel.child(Label::new("signal: none").id("inspector-waveform-signal"));
+            }
+        }
+    }
+
     panel
+}
+
+/// Compact fixed-point metric text with trailing zeros removed.
+fn metric(value: f64) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let mut text = format!("{value:.6}");
+    while text.ends_with('0') {
+        text.pop();
+    }
+    if text.ends_with('.') {
+        text.pop();
+    }
+    if text == "-0" { "0".to_string() } else { text }
 }
 
 #[cfg(test)]
@@ -741,6 +1024,104 @@ mod tests {
             assert_eq!(
                 window.find("inspector-instance-parameters").value(),
                 Some("parameters: w=1u")
+            );
+        })
+        .unwrap();
+    }
+
+    fn fixture_results() -> icstudio_results::ResultSet {
+        let manifest = icstudio_results::RunManifest {
+            run_id: "run-wave".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 2,
+            analysis: "transient".to_string(),
+            input_hash: "wave".to_string(),
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        icstudio_results::ResultSet::new(
+            manifest,
+            [
+                icstudio_results::Signal {
+                    name: "v(in)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 1.0, 2.0, 3.0],
+                    values: vec![0.0, 1.0, 0.5, 2.0],
+                },
+                icstudio_results::Signal {
+                    name: "v(out)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 1.0, 2.0, 3.0],
+                    values: vec![1.0, 0.5, 0.25, 0.0],
+                },
+            ],
+        )
+        .expect("fixture results")
+    }
+
+    #[gpui_kit::test]
+    fn renders_waveforms_toggles_visibility_and_inspects_stats(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        // Wide enough for the plot and the signal list.
+                        size: size(px(1400.), px(900.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(None, None).with_results(fixture_results())),
+            )
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Both signals are listed, legended, and plotted.
+            assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
+            assert_eq!(
+                window.find("waveform-signal-v(out)").value(),
+                Some("v(out)")
+            );
+            assert!(window.find("waveform-legend-v(in)").visible());
+            assert!(window.try_find("waveform-segment-v(in)-0").is_some());
+            assert!(window.try_find("waveform-segment-v(out)-0").is_some());
+            assert_eq!(window.find("waveform-toggle-v(in)").checked(), Some(true));
+
+            // Toggle v(in) off: its legend and segments disappear, but its
+            // row stays so it can be enabled again.
+            window.click("waveform-toggle-v(in)", cx);
+            assert_eq!(window.find("waveform-toggle-v(in)").checked(), Some(false));
+            assert!(window.try_find("waveform-legend-v(in)").is_none());
+            assert!(window.try_find("waveform-segment-v(in)-0").is_none());
+            assert!(window.try_find("waveform-segment-v(out)-0").is_some());
+            assert!(window.find("waveform-signal-v(in)").visible());
+
+            // Selecting v(out) shows its statistics in the inspector.
+            window.click("waveform-select-v(out)", cx);
+            assert_eq!(
+                window.find("inspector-waveform-signal").value(),
+                Some("signal: v(out)")
+            );
+            assert_eq!(
+                window.find("inspector-waveform-min").value(),
+                Some("min: 0")
+            );
+            assert_eq!(
+                window.find("inspector-waveform-max").value(),
+                Some("max: 1")
+            );
+            assert_eq!(
+                window.find("inspector-waveform-rms").value(),
+                Some("rms: 0.572822")
+            );
+            assert_eq!(
+                window.find("inspector-waveform-samples").value(),
+                Some("samples: 4")
             );
         })
         .unwrap();

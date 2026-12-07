@@ -5,8 +5,10 @@
 
 pub mod project;
 pub mod schematic_scene;
+pub mod waveform_view;
 pub mod workbench;
 
 pub use project::{ProjectSnapshot, ProjectStore};
 pub use schematic_scene::SchematicScene;
+pub use waveform_view::{SignalStats, WaveformPoint, WaveformView};
 pub use workbench::Workbench;

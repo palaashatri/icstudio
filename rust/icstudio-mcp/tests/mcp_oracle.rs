@@ -1,8 +1,9 @@
 //! Replays the recorded JSON-RPC transcript and compares every response line
 //! with the M1 gateway. The scoped architecture claim is the only deliberate
 //! difference, exactly as in the M1 conformance suite. The M2 write surface
-//! appends tool definitions to `tools/list`; that response is compared as the
-//! recorded prefix plus a validated, documented extension.
+//! appends tool definitions to `tools/list` and result resources to
+//! `resources/list`; those responses are compared as the recorded prefix plus
+//! a validated, documented extension.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -54,8 +55,11 @@ fn project_copy(snapshot: &str, target: &Path) -> PathBuf {
 const RECORDED_CLAIM: &str =
     "Java 25 Swing migration in progress; Rust M1 retained as conformance oracle";
 
-/// The one recorded response the M2 surface deliberately extends: `tools/list`.
+/// The recorded `tools/list` response the M2 surface deliberately extends.
 const RECORDED_TOOLS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":13,";
+
+/// The recorded `resources/list` response the M2 surface deliberately extends.
+const RECORDED_RESOURCES_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":6,";
 
 /// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
 ///
@@ -86,6 +90,43 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     assert_eq!(names, ["schematic.inspect", "schematic.patch", "simulate"]);
 }
 
+/// Compares the recorded M1 `resources/list` response as a byte-exact prefix.
+///
+/// The deliberate M2 extension is the appended `icstudio://results` entry and
+/// one `icstudio://result/{runId}` entry per persisted run. Every appended
+/// entry is validated as JSON here; nothing else in the recorded response may
+/// change. The oracle project has no persisted runs, so only the index entry
+/// is appended during replay.
+fn assert_m2_resources_extension(recorded: &str, actual: &str) {
+    let prefix = recorded
+        .strip_suffix("]}}")
+        .expect("recorded resources/list result ends with the resources array");
+    assert!(
+        actual.starts_with(prefix),
+        "recorded M1 resources must stay byte-identical"
+    );
+    let extension = actual[prefix.len()..]
+        .strip_prefix(',')
+        .and_then(|rest| rest.strip_suffix("]}}"))
+        .expect("M2 resources are appended before the closing resources array");
+    let parsed = icstudio_platform::json::parse(&format!("[{extension}]"))
+        .expect("appended M2 resource entries are valid JSON");
+    for entry in parsed.as_array().expect("appended resources array") {
+        let uri = entry
+            .get("uri")
+            .and_then(|uri| uri.as_str())
+            .expect("appended resource has a uri");
+        assert!(
+            uri == "icstudio://results" || uri.starts_with("icstudio://result/"),
+            "unexpected appended resource '{uri}'"
+        );
+        assert_eq!(
+            entry.get("mimeType").and_then(|mime| mime.as_str()),
+            Some("application/json")
+        );
+    }
+}
+
 #[test]
 fn transcript_matches_the_m1_gateway_line_for_line() {
     let temporary = unique_temp("replay");
@@ -110,6 +151,10 @@ fn transcript_matches_the_m1_gateway_line_for_line() {
     for (index, (expected, actual)) in expected.iter().zip(actual.iter()).enumerate() {
         if expected.starts_with(RECORDED_TOOLS_LIST_PREFIX) {
             assert_m2_tools_extension(expected, actual);
+            continue;
+        }
+        if expected.starts_with(RECORDED_RESOURCES_LIST_PREFIX) {
+            assert_m2_resources_extension(expected, actual);
             continue;
         }
         let normalized = actual.replace(&escape(CLAIM), &escape(RECORDED_CLAIM));
