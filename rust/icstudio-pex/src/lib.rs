@@ -102,6 +102,10 @@
 //! the empirical HCI and BTI power laws to device stress points (with mission
 //! profile integration), and [`from_thermal_and_emir`] maps solved EM/IR
 //! branches to stress points at the local thermal temperature.
+//!
+//! Photonics closes the solver classes: [`slab_modes`] solves the TE/TM
+//! dispersion of a three-layer slab waveguide by bracketed bisection, and
+//! [`Microring`] / [`Mzi`] are the ring and Mach-Zehnder compact models.
 
 mod annotate;
 mod deck;
@@ -111,6 +115,7 @@ mod extract;
 mod linalg;
 mod mesh;
 mod mom;
+mod photonics;
 mod reduce;
 mod reliability;
 mod report;
@@ -130,6 +135,9 @@ pub use emir::{
 pub use extract::{FlatRect, extract, flatten_rectangles};
 pub use mesh::{MAX_CELLS, Mesh};
 pub use mom::{MomProblem, MomSolution, Panel, solve_mom};
+pub use photonics::{
+    MAX_SLAB_MODES, Microring, Mzi, Polarization, SLAB_BISECTION_ITERATIONS, SlabMode, slab_modes,
+};
 pub use reduce::{ReducedModel, reduce};
 pub use reliability::{
     BtiModel, DEFAULT_THRESHOLD_V, DeviceKind, DeviceReport, DeviceStress, HciModel,
