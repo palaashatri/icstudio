@@ -717,6 +717,37 @@ impl Circuit {
 
     /// Backward-Euler transient analysis from the DC operating point.
     pub fn transient(&self, time_step: f64, stop_time: f64) -> Result<TransientSolution, SimError> {
+        self.transient_waveforms(time_step, stop_time)
+    }
+
+    /// Runs a transient analysis and stores every node waveform as an exact
+    /// result set bound to `manifest` (the M2 waveform-storage contract).
+    pub fn transient_results(
+        &self,
+        manifest: icstudio_results::RunManifest,
+        time_step: f64,
+        stop_time: f64,
+    ) -> Result<icstudio_results::ResultSet, SimError> {
+        let waveforms = self.transient_waveforms(time_step, stop_time)?;
+        let signals = waveforms
+            .traces
+            .iter()
+            .filter(|(name, _)| name.as_str() != "0")
+            .map(|(name, values)| icstudio_results::Signal {
+                name: name.clone(),
+                unit: "V".to_string(),
+                axis: waveforms.times.clone(),
+                values: values.clone(),
+            });
+        icstudio_results::ResultSet::new(manifest, signals)
+            .map_err(|error| invalid(error.to_string()))
+    }
+
+    fn transient_waveforms(
+        &self,
+        time_step: f64,
+        stop_time: f64,
+    ) -> Result<TransientSolution, SimError> {
         if !time_step.is_finite() || time_step <= 0.0 || !stop_time.is_finite() || stop_time <= 0.0
         {
             return Err(invalid(

@@ -163,6 +163,38 @@ fn mosfet_inverter_switches() {
 }
 
 #[test]
+fn transient_waveforms_are_stored_with_provenance() {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_pulse("V1", input, ground, 0.0, 1.0, 0.0, 0.0, 10.0, 20.0);
+    circuit.resistor("R1", input, output, 1000.0);
+    circuit.capacitor("C1", output, ground, 1e-6);
+
+    let manifest = icstudio_results::RunManifest {
+        run_id: "run-rc".to_string(),
+        project_id: "0123456789abcdef0123456789abcdef".to_string(),
+        project_revision: 3,
+        analysis: "transient".to_string(),
+        input_hash: "rc-step".to_string(),
+        solver: "icstudio-reference".to_string(),
+        solver_version: "0.1.0".to_string(),
+    };
+    let results = circuit.transient_results(manifest, 1e-5, 1e-4).unwrap();
+    let text = icstudio_results::ResultCodec::serialize(&results).unwrap();
+    let decoded = icstudio_results::ResultCodec::deserialize(&text).unwrap();
+    assert_eq!(
+        results.summary_json().unwrap(),
+        decoded.summary_json().unwrap()
+    );
+    assert!(text.starts_with(
+        "ICSTUDIO_RESULTS\t1\nrun\trun-rc\t0123456789abcdef0123456789abcdef\t3\ttransient\trc-step\ticstudio-reference\t0.1.0\n"
+    ));
+    assert_eq!(2, decoded.signals().len());
+}
+
+#[test]
 fn current_mirror_copies_the_reference_current() {
     let mut circuit = Circuit::new();
     let vdd_node = circuit.node("vdd");

@@ -6,5 +6,8 @@ license = "MIT"
 description = "ICStudio native circuit simulator: MNA, Newton iteration, operating point, DC, AC, and transient analyses"
 publish = false
 
+[dependencies]
+icstudio-results = { path = "../icstudio-results" }
+
 [lints.rust]
 unsafe_code = "forbid"
