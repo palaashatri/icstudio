@@ -3606,6 +3606,14 @@ name = "icstudio-results"
 version = "0.1.0"
 
 [[package]]
+name = "icstudio-schematic"
+version = "0.1.0"
+dependencies = [
+ "icstudio-connectivity",
+ "icstudio-netlist",
+]
+
+[[package]]
 name = "icstudio-spice"
 version = "0.1.0"
 dependencies = [
@@ -3618,6 +3626,13 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "icstudio-project",
+]
+
+[[package]]
+name = "icstudio-waveform"
+version = "0.1.0"
+dependencies = [
+ "icstudio-results",
 ]
 
 [[package]]

@@ -155,7 +155,29 @@ clean; `cargo fmt` applied):
     diode. Analytic acceptance tests: resistive divider, open capacitor, RC/RL step response,
     series-RLC resonance (Q), diode clamp KCL, MOSFET inverter switching, current mirror.
 """
+m2_first_slices = """
+Verified on 2026-12-07 (local macOS; cross-platform CI still pending):
+  - `icstudio-schematic`: schematic IR (ports/parameters/instances, primitive + subcircuit
+    masters), deterministic union-find connectivity (`NetMerge` -> `icstudio_connectivity::Net`),
+    and a hierarchical netlister that flattens subcircuits, detects cycles/missing masters/
+    duplicate paths, percent-encodes net paths injectively, propagates parameters with
+    parent -> child -> instance precedence and exact-name substitution, and emits validated
+    structural SPICE through `SpiceParser` (14 integration tests).
+  - `icstudio-waveform`: waveform calculator over exact result signals -- derivative,
+    trapezoidal integral, time-weighted mean/RMS, min/max, interpolated `value_at`, level
+    crossings, delay, resample, and window (19 tests against analytic references).
+  - `icstudio-ui` (R1): project hierarchy tree (library -> cell -> view) driven by
+    `ProjectSnapshot`, row selection, inspector with kind/name/128-bit id, accessible tree
+    roles, and a headless gpui-kit test (3 tests; the existing status test is unchanged).
+127 tests pass across the Rust workspace (`cargo test --workspace`);
+`cargo clippy --workspace --all-targets` is clean.
+
+The M2 gates are NOT complete: there is no schematic editor canvas, no PDK device packages,
+no ngspice/Xyce oracle adapters, and no MCP semantic-patch/simulation/results workflow yet.
+"""
+
 truth_policy_if_accepted = """
+
 Per ADR-0001 migration.truth_policy spirit: on effective supersession + AGENTS/constitution amendment,
 reset live truth to 0/100; re-earn milestones with real Rust-side conformance evidence; keep prior Java 8/100
 as historical evidence. NOT applied: `migration_complete=false`, `.project/truth.json` untouched, java/** intact.

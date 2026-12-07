@@ -1,0 +1,13 @@
+[package]
+name = "icstudio-waveform"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio waveform calculator over exact result signals: derivatives, integrals, statistics, crossings, measurements (M2/M4)"
+publish = false
+
+[dependencies]
+icstudio-results = { path = "../icstudio-results" }
+
+[lints.rust]
+unsafe_code = "forbid"

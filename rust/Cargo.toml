@@ -12,7 +12,9 @@ members = [
     "icstudio-platform",
     "icstudio-project",
     "icstudio-results",
+    "icstudio-schematic",
     "icstudio-spice",
     "icstudio-ui",
+    "icstudio-waveform",
     "icstudio-worker",
 ]

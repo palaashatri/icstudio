@@ -1,0 +1,14 @@
+[package]
+name = "icstudio-schematic"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio schematic IR, connectivity validation, and hierarchical netlisting to structural SPICE (M2)"
+publish = false
+
+[dependencies]
+icstudio-connectivity = { path = "../icstudio-connectivity" }
+icstudio-netlist = { path = "../icstudio-netlist" }
+
+[lints.rust]
+unsafe_code = "forbid"
