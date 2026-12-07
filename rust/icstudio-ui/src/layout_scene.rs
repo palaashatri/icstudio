@@ -1,0 +1,1335 @@
+//! Pure layout canvas scene: hierarchical flattening, viewport mapping,
+//! clipping, and hit testing for the workbench layout canvas.
+//!
+//! This module deliberately contains no gpui types and never touches the
+//! filesystem, so the whole canvas model is unit-testable; the workbench only
+//! paints what the scene describes.
+//!
+//! [`LayoutScene::build`] walks the cell tree from a chosen top cell,
+//! composing the eight GDS `STRANS` transforms through a bounded depth. Every
+//! drawn element becomes one [`ShapeRef`] carrying its full identity (cell
+//! path, instance path, shape index, layer/datatype) plus its screen-space
+//! geometry clipped to the viewport. The walk order is the layout's own
+//! deterministic order (shapes in source order, then instances in source
+//! order, depth first), so the same layout always produces the same scene and
+//! the last shape drawn is the topmost for [`LayoutScene::hit_test`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use icstudio_project::{Geometry, Instance, Layout, LayoutShape, Rect as LayoutRect, Transform};
+
+/// Maximum cell nesting depth flattened by [`LayoutScene::build`].
+///
+/// The top cell is depth 0, so shapes from `MAX_DEPTH + 1` cell levels are
+/// drawn; instances below that are not followed.
+pub const MAX_DEPTH: usize = 8;
+
+/// Minimum clickable half-width of a zero-width polyline.
+const HIT_TOLERANCE: f32 = 2.0;
+
+/// A point in canvas coordinates (origin at the canvas top-left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Point {
+    /// Horizontal coordinate.
+    pub x: f32,
+    /// Vertical coordinate.
+    pub y: f32,
+}
+
+impl Point {
+    /// Creates a point.
+    pub const fn new(x: f32, y: f32) -> Self {
+        Point { x, y }
+    }
+}
+
+/// An axis-aligned rectangle in canvas coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    /// Left edge.
+    pub x: f32,
+    /// Top edge.
+    pub y: f32,
+    /// Width.
+    pub width: f32,
+    /// Height.
+    pub height: f32,
+}
+
+impl Rect {
+    /// The empty rectangle at the origin.
+    pub const ZERO: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    };
+
+    /// Creates a rectangle from its origin and size.
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Right edge.
+    pub fn right(&self) -> f32 {
+        self.x + self.width
+    }
+
+    /// Bottom edge.
+    pub fn bottom(&self) -> f32 {
+        self.y + self.height
+    }
+
+    /// Whether the point lies inside the half-open rectangle.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+
+    /// Smallest rectangle containing both.
+    pub fn union(&self, other: &Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        let right = self.right().max(other.right());
+        let bottom = self.bottom().max(other.bottom());
+        Rect::new(x, y, right - x, bottom - y)
+    }
+
+    /// Shared interior area, or `None` when the rectangles only touch.
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        if right > x && bottom > y {
+            Some(Rect::new(x, y, right - x, bottom - y))
+        } else {
+            None
+        }
+    }
+
+    /// Bounding box of a non-empty point list.
+    fn from_points(points: &[Point]) -> Option<Rect> {
+        let first = points.first()?;
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.x, first.y, first.x, first.y);
+        for point in &points[1..] {
+            min_x = min_x.min(point.x);
+            min_y = min_y.min(point.y);
+            max_x = max_x.max(point.x);
+            max_y = max_y.max(point.y);
+        }
+        Some(Rect::new(min_x, min_y, max_x - min_x, max_y - min_y))
+    }
+}
+
+/// Layout-to-canvas mapping: `screen = layout * scale + offset`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Viewport {
+    /// Canvas width in pixels.
+    pub width: f32,
+    /// Canvas height in pixels.
+    pub height: f32,
+    /// Canvas pixels per database unit.
+    pub scale: f32,
+    /// Canvas x of layout coordinate 0.
+    pub offset_x: f32,
+    /// Canvas y of layout coordinate 0.
+    pub offset_y: f32,
+}
+
+impl Viewport {
+    /// Explicit mapping.
+    pub fn new(width: f32, height: f32, scale: f32, offset_x: f32, offset_y: f32) -> Self {
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        Viewport {
+            width,
+            height,
+            scale,
+            offset_x,
+            offset_y,
+        }
+    }
+
+    /// One database unit per pixel, layout origin at the canvas origin.
+    pub fn identity(width: f32, height: f32) -> Self {
+        Viewport::new(width, height, 1.0, 0.0, 0.0)
+    }
+
+    /// Fits a layout-space bounding box into the canvas with `padding`.
+    pub fn fit(bounds: LayoutRect, width: f32, height: f32, padding: f32) -> Self {
+        let available_width = (width - 2.0 * padding).max(1.0);
+        let available_height = (height - 2.0 * padding).max(1.0);
+        let span_x = (i128::from(bounds.max_x) - i128::from(bounds.min_x)).max(1) as f64;
+        let span_y = (i128::from(bounds.max_y) - i128::from(bounds.min_y)).max(1) as f64;
+        let scale =
+            (f64::from(available_width) / span_x).min(f64::from(available_height) / span_y) as f32;
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        Viewport::new(
+            width,
+            height,
+            scale,
+            padding - bounds.min_x as f32 * scale,
+            padding - bounds.min_y as f32 * scale,
+        )
+    }
+
+    /// The canvas rectangle.
+    pub fn bounds(&self) -> Rect {
+        Rect::new(0.0, 0.0, self.width, self.height)
+    }
+
+    /// Maps exact layout coordinates to canvas coordinates.
+    fn screen(&self, x: i128, y: i128) -> Point {
+        Point::new(
+            (x as f64 * f64::from(self.scale) + f64::from(self.offset_x)) as f32,
+            (y as f64 * f64::from(self.scale) + f64::from(self.offset_y)) as f32,
+        )
+    }
+}
+
+/// Screen-space geometry of one drawn shape.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SceneGeometry {
+    /// Axis-aligned rectangle, already clipped to the viewport.
+    Rect(Rect),
+    /// Filled polygon, clipped to the viewport.
+    Polygon {
+        /// Clipped outline (closing point implied).
+        points: Vec<Point>,
+    },
+    /// Open polyline, clipped segment-wise to the viewport.
+    Polyline {
+        /// Clipped points.
+        points: Vec<Point>,
+        /// Stroke width in canvas pixels.
+        width: f32,
+    },
+}
+
+impl SceneGeometry {
+    /// Bounding box in canvas coordinates.
+    pub fn bbox(&self) -> Rect {
+        match self {
+            SceneGeometry::Rect(rect) => *rect,
+            SceneGeometry::Polygon { points } => Rect::from_points(points).unwrap_or(Rect::ZERO),
+            SceneGeometry::Polyline { points, width } => {
+                let mut rect = Rect::from_points(points).unwrap_or(Rect::ZERO);
+                let half = width / 2.0;
+                rect.x -= half;
+                rect.y -= half;
+                rect.width += width;
+                rect.height += width;
+                rect
+            }
+        }
+    }
+
+    /// Short kind name for labels.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            SceneGeometry::Rect(_) => "rectangle",
+            SceneGeometry::Polygon { .. } => "polygon",
+            SceneGeometry::Polyline { .. } => "polyline",
+        }
+    }
+
+    /// Whether a canvas point is inside the shape.
+    fn contains(&self, x: f32, y: f32) -> bool {
+        match self {
+            SceneGeometry::Rect(rect) => rect.contains(x, y),
+            SceneGeometry::Polygon { points } => point_in_polygon(points, x, y),
+            SceneGeometry::Polyline { points, width } => {
+                let reach = (width / 2.0).max(HIT_TOLERANCE);
+                points
+                    .windows(2)
+                    .any(|pair| distance_to_segment(Point::new(x, y), pair[0], pair[1]) <= reach)
+            }
+        }
+    }
+}
+
+/// Stable identity of one drawn shape: the instance path and the index of the
+/// shape inside the leaf cell.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ShapeKey {
+    instance_path: Vec<String>,
+    shape_index: usize,
+}
+
+impl ShapeKey {
+    /// Creates a key.
+    pub fn new(instance_path: Vec<String>, shape_index: usize) -> Self {
+        ShapeKey {
+            instance_path,
+            shape_index,
+        }
+    }
+
+    /// Instance names from the top cell to the leaf cell.
+    pub fn instance_path(&self) -> &[String] {
+        &self.instance_path
+    }
+
+    /// Shape index inside the leaf cell.
+    pub fn shape_index(&self) -> usize {
+        self.shape_index
+    }
+}
+
+/// One flattened, clipped shape with its full provenance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeRef {
+    cell_path: Vec<String>,
+    instance_path: Vec<String>,
+    shape_index: usize,
+    layer: u16,
+    datatype: u16,
+    depth: usize,
+    bbox: Rect,
+    geometry: SceneGeometry,
+}
+
+impl ShapeRef {
+    /// Cell names from the top cell to the leaf cell.
+    pub fn cell_path(&self) -> &[String] {
+        &self.cell_path
+    }
+
+    /// `TOP / MID / LEAF` form of the cell path.
+    pub fn cell_path_text(&self) -> String {
+        self.cell_path.join(" / ")
+    }
+
+    /// Instance names from the top cell to the leaf cell.
+    pub fn instance_path(&self) -> &[String] {
+        &self.instance_path
+    }
+
+    /// Shape index inside the leaf cell.
+    pub fn shape_index(&self) -> usize {
+        self.shape_index
+    }
+
+    /// GDS layer.
+    pub fn layer(&self) -> u16 {
+        self.layer
+    }
+
+    /// GDS datatype.
+    pub fn datatype(&self) -> u16 {
+        self.datatype
+    }
+
+    /// Cell nesting depth (top cell is 0).
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// Canvas bounding box.
+    pub fn bbox(&self) -> Rect {
+        self.bbox
+    }
+
+    /// Canvas geometry.
+    pub fn geometry(&self) -> &SceneGeometry {
+        &self.geometry
+    }
+
+    /// Selection key for this shape.
+    pub fn key(&self) -> ShapeKey {
+        ShapeKey::new(self.instance_path.clone(), self.shape_index)
+    }
+
+    /// Whether a canvas point is inside the shape.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.geometry.contains(x, y)
+    }
+
+    /// Human-readable geometry summary for the inspector.
+    pub fn geometry_text(&self) -> String {
+        match &self.geometry {
+            SceneGeometry::Rect(rect) => format!(
+                "rectangle x={:.1} y={:.1} w={:.1} h={:.1}",
+                rect.x, rect.y, rect.width, rect.height
+            ),
+            SceneGeometry::Polygon { points } => format!("polygon {} points", points.len()),
+            SceneGeometry::Polyline { points, width } => {
+                format!("polyline {} points width {:.1}", points.len(), width)
+            }
+        }
+    }
+
+    /// Accessible label: cell path, shape index, layer/datatype and depth.
+    pub fn describe(&self) -> String {
+        format!(
+            "{} shape {} layer {}/{} depth {}",
+            self.cell_path_text(),
+            self.shape_index,
+            self.layer,
+            self.datatype,
+            self.depth
+        )
+    }
+}
+
+/// One cell occurrence row of the flattened cell tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstanceRow {
+    depth: usize,
+    path: Vec<String>,
+    cell: String,
+    shape_count: usize,
+    layer_counts: BTreeMap<(u16, u16), usize>,
+}
+
+impl InstanceRow {
+    /// Cell nesting depth (top cell is 0).
+    pub fn depth(&self) -> usize {
+        self.depth
+    }
+
+    /// `TOP` or `TOP/mid/inst0`: top cell name plus instance names.
+    pub fn path(&self) -> &[String] {
+        &self.path
+    }
+
+    /// Slash-joined path, also the row identity.
+    pub fn path_text(&self) -> String {
+        self.path.join("/")
+    }
+
+    /// Instance name that placed this cell; `None` for the top row.
+    pub fn instance(&self) -> Option<&str> {
+        if self.path.len() > 1 {
+            self.path.last().map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    /// Cell name.
+    pub fn cell(&self) -> &str {
+        &self.cell
+    }
+
+    /// Shapes defined directly in this cell.
+    pub fn shape_count(&self) -> usize {
+        self.shape_count
+    }
+
+    /// Direct shape count per `(layer, datatype)`.
+    pub fn layer_counts(&self) -> &BTreeMap<(u16, u16), usize> {
+        &self.layer_counts
+    }
+}
+
+/// A fully flattened and clipped layout canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LayoutScene {
+    top: String,
+    viewport: Viewport,
+    shapes: Vec<ShapeRef>,
+    rows: Vec<InstanceRow>,
+    layers: Vec<(u16, u16)>,
+    bounds: Rect,
+    truncated: bool,
+}
+
+impl LayoutScene {
+    /// Flattens `layout` from `top_cell` through the eight transforms, bounded
+    /// by [`MAX_DEPTH`], and clips every element to `viewport`.
+    pub fn build(layout: &Layout, top_cell: &str, viewport: Viewport) -> Self {
+        let mut builder = Builder {
+            layout,
+            viewport,
+            shapes: Vec::new(),
+            rows: Vec::new(),
+            truncated: false,
+        };
+        if layout.cells.contains_key(top_cell) {
+            let mut path = vec![top_cell.to_string()];
+            builder.visit(top_cell, &mut path, &mut Vec::new(), Affine::IDENTITY, 0);
+        }
+
+        let layers: Vec<(u16, u16)> = builder
+            .shapes
+            .iter()
+            .map(|shape| (shape.layer, shape.datatype))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let bounds = builder
+            .shapes
+            .iter()
+            .map(ShapeRef::bbox)
+            .reduce(|a, b| a.union(&b))
+            .unwrap_or(Rect::ZERO);
+
+        LayoutScene {
+            top: top_cell.to_string(),
+            viewport,
+            shapes: builder.shapes,
+            rows: builder.rows,
+            layers,
+            bounds,
+            truncated: builder.truncated,
+        }
+    }
+
+    /// Top cell the scene was flattened from.
+    pub fn top(&self) -> &str {
+        &self.top
+    }
+
+    /// Layout-to-canvas mapping used for this scene.
+    pub fn viewport(&self) -> Viewport {
+        self.viewport
+    }
+
+    /// `true` when nothing was drawn.
+    pub fn is_empty(&self) -> bool {
+        self.shapes.is_empty()
+    }
+
+    /// Union of every drawn shape's canvas bounding box.
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    /// Drawn shapes in draw order (last is topmost).
+    pub fn shapes(&self) -> &[ShapeRef] {
+        &self.shapes
+    }
+
+    /// Cell tree rows in walk order (top cell first).
+    pub fn instances(&self) -> &[InstanceRow] {
+        &self.rows
+    }
+
+    /// Sorted `(layer, datatype)` pairs present in the clipped scene.
+    pub fn visible_layers(&self) -> &[(u16, u16)] {
+        &self.layers
+    }
+
+    /// Whether the depth cap cut off a cell subtree.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Topmost drawn shape containing the canvas point.
+    pub fn hit_test(&self, x: f32, y: f32) -> Option<&ShapeRef> {
+        self.shapes.iter().rev().find(|shape| shape.contains(x, y))
+    }
+
+    /// One drawn shape by identity.
+    pub fn shape(&self, key: &ShapeKey) -> Option<&ShapeRef> {
+        self.shapes.iter().find(|shape| {
+            shape.instance_path == key.instance_path && shape.shape_index == key.shape_index
+        })
+    }
+}
+
+struct Builder<'a> {
+    layout: &'a Layout,
+    viewport: Viewport,
+    shapes: Vec<ShapeRef>,
+    rows: Vec<InstanceRow>,
+    truncated: bool,
+}
+
+impl Builder<'_> {
+    fn visit(
+        &mut self,
+        cell_name: &str,
+        cell_path: &mut Vec<String>,
+        instance_path: &mut Vec<String>,
+        transform: Affine,
+        depth: usize,
+    ) {
+        let Some(cell) = self.layout.cells.get(cell_name) else {
+            return;
+        };
+
+        let mut layer_counts: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+        for shape in &cell.shapes {
+            *layer_counts
+                .entry((shape.layer, shape.datatype))
+                .or_insert(0) += 1;
+        }
+        let mut path = vec![cell_path[0].clone()];
+        path.extend(instance_path.iter().cloned());
+        self.rows.push(InstanceRow {
+            depth,
+            path,
+            cell: cell_name.to_string(),
+            shape_count: cell.shapes.len(),
+            layer_counts,
+        });
+
+        for (shape_index, shape) in cell.shapes.iter().enumerate() {
+            if let Some(geometry) = self.project(shape, &transform) {
+                let bbox = geometry.bbox();
+                self.shapes.push(ShapeRef {
+                    cell_path: cell_path.clone(),
+                    instance_path: instance_path.clone(),
+                    shape_index,
+                    layer: shape.layer,
+                    datatype: shape.datatype,
+                    depth,
+                    bbox,
+                    geometry,
+                });
+            }
+        }
+
+        if depth >= MAX_DEPTH {
+            self.truncated |= !cell.instances.is_empty();
+            return;
+        }
+        for instance in &cell.instances {
+            let child = transform.then(&Affine::from_instance(instance));
+            cell_path.push(instance.cell.clone());
+            instance_path.push(instance.name.clone());
+            self.visit(&instance.cell, cell_path, instance_path, child, depth + 1);
+            instance_path.pop();
+            cell_path.pop();
+        }
+    }
+
+    fn project(&self, shape: &LayoutShape, transform: &Affine) -> Option<SceneGeometry> {
+        let viewport = self.viewport.bounds();
+        match &shape.geometry {
+            Geometry::Rectangle(rect) => {
+                let corners = [
+                    (rect.min_x, rect.min_y),
+                    (rect.max_x, rect.min_y),
+                    (rect.max_x, rect.max_y),
+                    (rect.min_x, rect.max_y),
+                ];
+                let points = corners.map(|(x, y)| {
+                    let (x, y) = transform.apply(x, y);
+                    self.viewport.screen(x, y)
+                });
+                let bbox = Rect::from_points(&points)?;
+                let clipped = bbox.intersect(&viewport)?;
+                Some(SceneGeometry::Rect(clipped))
+            }
+            Geometry::Polygon(points) => {
+                let mapped: Vec<Point> = points
+                    .iter()
+                    .map(|(x, y)| {
+                        let (x, y) = transform.apply(*x, *y);
+                        self.viewport.screen(x, y)
+                    })
+                    .collect();
+                let clipped = clip_polygon(&mapped, viewport);
+                if clipped.len() < 3 {
+                    return None;
+                }
+                Some(SceneGeometry::Polygon { points: clipped })
+            }
+            Geometry::Path { points, width } => {
+                let mapped: Vec<Point> = points
+                    .iter()
+                    .map(|(x, y)| {
+                        let (x, y) = transform.apply(*x, *y);
+                        self.viewport.screen(x, y)
+                    })
+                    .collect();
+                let clipped = clip_polyline(&mapped, viewport);
+                if clipped.len() < 2 {
+                    return None;
+                }
+                let width = (*width as f64 * f64::from(self.viewport.scale)).max(1.0) as f32;
+                Some(SceneGeometry::Polyline {
+                    points: clipped,
+                    width,
+                })
+            }
+        }
+    }
+}
+
+/// Layout-space bounding box of every shape reachable from `top_cell`.
+///
+/// Uses the same depth cap and transform composition as [`LayoutScene::build`],
+/// but no viewport, so callers can fit a viewport to the content.
+pub fn layout_bounds(layout: &Layout, top_cell: &str) -> Option<LayoutRect> {
+    fn walk(
+        layout: &Layout,
+        cell_name: &str,
+        transform: Affine,
+        depth: usize,
+        bounds: &mut Option<(i128, i128, i128, i128)>,
+    ) {
+        let Some(cell) = layout.cells.get(cell_name) else {
+            return;
+        };
+        let mut include = |min_x: i128, min_y: i128, max_x: i128, max_y: i128| {
+            *bounds = Some(match *bounds {
+                Some((a, b, c, d)) => (a.min(min_x), b.min(min_y), c.max(max_x), d.max(max_y)),
+                None => (min_x, min_y, max_x, max_y),
+            });
+        };
+        for shape in &cell.shapes {
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    let corners = [
+                        (rect.min_x, rect.min_y),
+                        (rect.max_x, rect.min_y),
+                        (rect.max_x, rect.max_y),
+                        (rect.min_x, rect.max_y),
+                    ];
+                    for (x, y) in corners {
+                        let (x, y) = transform.apply(x, y);
+                        include(x, y, x, y);
+                    }
+                }
+                Geometry::Polygon(points) => {
+                    for (x, y) in points {
+                        let (x, y) = transform.apply(*x, *y);
+                        include(x, y, x, y);
+                    }
+                }
+                Geometry::Path { points, width } => {
+                    // A stroke extends half its width on each side.
+                    let half = i128::from(*width).div_euclid(2) + i128::from(*width).rem_euclid(2);
+                    for (x, y) in points {
+                        let (x, y) = transform.apply(*x, *y);
+                        include(x - half, y - half, x + half, y + half);
+                    }
+                }
+            }
+        }
+        if depth >= MAX_DEPTH {
+            return;
+        }
+        for instance in &cell.instances {
+            walk(
+                layout,
+                &instance.cell,
+                transform.then(&Affine::from_instance(instance)),
+                depth + 1,
+                bounds,
+            );
+        }
+    }
+
+    let mut bounds = None;
+    walk(layout, top_cell, Affine::IDENTITY, 0, &mut bounds);
+    bounds.map(|(min_x, min_y, max_x, max_y)| LayoutRect {
+        min_x: saturate_i64(min_x),
+        min_y: saturate_i64(min_y),
+        max_x: saturate_i64(max_x),
+        max_y: saturate_i64(max_y),
+    })
+}
+
+fn saturate_i64(value: i128) -> i64 {
+    value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// Exact signed-permutation affine map: `x' = xx*x + xy*y + tx`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Affine {
+    xx: i8,
+    xy: i8,
+    yx: i8,
+    yy: i8,
+    tx: i128,
+    ty: i128,
+}
+
+impl Affine {
+    const IDENTITY: Affine = Affine {
+        xx: 1,
+        xy: 0,
+        yx: 0,
+        yy: 1,
+        tx: 0,
+        ty: 0,
+    };
+
+    /// GDS transform: optional X mirror, then counterclockwise rotation.
+    fn from_instance(instance: &Instance) -> Affine {
+        let (xx, xy, yx, yy) = match instance.transform {
+            Transform::R0 => (1, 0, 0, 1),
+            Transform::R90 => (0, -1, 1, 0),
+            Transform::R180 => (-1, 0, 0, -1),
+            Transform::R270 => (0, 1, -1, 0),
+            Transform::MX => (1, 0, 0, -1),
+            Transform::MY => (-1, 0, 0, 1),
+            Transform::MXR90 => (0, 1, 1, 0),
+            Transform::MYR90 => (0, -1, -1, 0),
+        };
+        Affine {
+            xx,
+            xy,
+            yx,
+            yy,
+            tx: i128::from(instance.origin.0),
+            ty: i128::from(instance.origin.1),
+        }
+    }
+
+    /// `self(child(point))`: the parent transform applied after the child.
+    fn then(&self, child: &Affine) -> Affine {
+        let xx =
+            i16::from(self.xx) * i16::from(child.xx) + i16::from(self.xy) * i16::from(child.yx);
+        let xy =
+            i16::from(self.xx) * i16::from(child.xy) + i16::from(self.xy) * i16::from(child.yy);
+        let yx =
+            i16::from(self.yx) * i16::from(child.xx) + i16::from(self.yy) * i16::from(child.yx);
+        let yy =
+            i16::from(self.yx) * i16::from(child.xy) + i16::from(self.yy) * i16::from(child.yy);
+        Affine {
+            xx: xx as i8,
+            xy: xy as i8,
+            yx: yx as i8,
+            yy: yy as i8,
+            tx: i128::from(self.xx) * child.tx + i128::from(self.xy) * child.ty + self.tx,
+            ty: i128::from(self.yx) * child.tx + i128::from(self.yy) * child.ty + self.ty,
+        }
+    }
+
+    fn apply(&self, x: i64, y: i64) -> (i128, i128) {
+        let (x, y) = (i128::from(x), i128::from(y));
+        (
+            i128::from(self.xx) * x + i128::from(self.xy) * y + self.tx,
+            i128::from(self.yx) * x + i128::from(self.yy) * y + self.ty,
+        )
+    }
+}
+
+/// Sutherland-Hodgman clipping of a filled outline against an axis-aligned box.
+fn clip_polygon(points: &[Point], bounds: Rect) -> Vec<Point> {
+    #[derive(Clone, Copy)]
+    enum Edge {
+        Left,
+        Right,
+        Top,
+        Bottom,
+    }
+    fn inside(edge: Edge, point: Point, bounds: Rect) -> bool {
+        match edge {
+            Edge::Left => point.x >= bounds.x,
+            Edge::Right => point.x <= bounds.right(),
+            Edge::Top => point.y >= bounds.y,
+            Edge::Bottom => point.y <= bounds.bottom(),
+        }
+    }
+    fn intersection(edge: Edge, a: Point, b: Point, bounds: Rect) -> Point {
+        match edge {
+            Edge::Left | Edge::Right => {
+                let x = if matches!(edge, Edge::Left) {
+                    bounds.x
+                } else {
+                    bounds.right()
+                };
+                let t = (x - a.x) / (b.x - a.x);
+                Point::new(x, a.y + t * (b.y - a.y))
+            }
+            Edge::Top | Edge::Bottom => {
+                let y = if matches!(edge, Edge::Top) {
+                    bounds.y
+                } else {
+                    bounds.bottom()
+                };
+                let t = (y - a.y) / (b.y - a.y);
+                Point::new(a.x + t * (b.x - a.x), y)
+            }
+        }
+    }
+
+    let mut output = points.to_vec();
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        if output.is_empty() {
+            break;
+        }
+        let input = std::mem::take(&mut output);
+        let mut previous = *input.last().expect("non-empty");
+        for current in input {
+            let previous_inside = inside(edge, previous, bounds);
+            let current_inside = inside(edge, current, bounds);
+            if current_inside {
+                if !previous_inside {
+                    output.push(intersection(edge, previous, current, bounds));
+                }
+                output.push(current);
+            } else if previous_inside {
+                output.push(intersection(edge, previous, current, bounds));
+            }
+            previous = current;
+        }
+    }
+    output
+}
+
+/// Liang-Barsky clipping of one segment against the canvas rectangle.
+fn clip_segment(a: Point, b: Point, bounds: Rect) -> Option<(Point, Point)> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0f32;
+    let mut t1 = 1.0f32;
+    let constraints = [
+        (-dx, a.x - bounds.x),
+        (dx, bounds.right() - a.x),
+        (-dy, a.y - bounds.y),
+        (dy, bounds.bottom() - a.y),
+    ];
+    for (p, q) in constraints {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        Point::new(a.x + t0 * dx, a.y + t0 * dy),
+        Point::new(a.x + t1 * dx, a.y + t1 * dy),
+    ))
+}
+
+/// Clips a polyline segment-wise. Disjoint runs are joined in point order;
+/// every returned point lies inside the canvas.
+fn clip_polyline(points: &[Point], bounds: Rect) -> Vec<Point> {
+    fn push_unique(points: &mut Vec<Point>, point: Point) {
+        if points.last() != Some(&point) {
+            points.push(point);
+        }
+    }
+    let mut output = Vec::new();
+    for pair in points.windows(2) {
+        if let Some((a, b)) = clip_segment(pair[0], pair[1], bounds) {
+            push_unique(&mut output, a);
+            push_unique(&mut output, b);
+        }
+    }
+    if points.len() == 1 && bounds.contains(points[0].x, points[0].y) {
+        output.push(points[0]);
+    }
+    output
+}
+
+fn point_in_polygon(points: &[Point], x: f32, y: f32) -> bool {
+    if points.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut previous = points[points.len() - 1];
+    for current in points {
+        let (xi, yi) = (current.x, current.y);
+        let (xj, yj) = (previous.x, previous.y);
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        previous = *current;
+    }
+    inside
+}
+
+fn distance_to_segment(point: Point, a: Point, b: Point) -> f32 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let length_squared = dx * dx + dy * dy;
+    if length_squared == 0.0 {
+        return ((point.x - a.x).powi(2) + (point.y - a.y).powi(2)).sqrt();
+    }
+    let t = (((point.x - a.x) * dx + (point.y - a.y) * dy) / length_squared).clamp(0.0, 1.0);
+    let x = a.x + t * dx;
+    let y = a.y + t * dy;
+    ((point.x - x).powi(2) + (point.y - y).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use icstudio_project::{LayoutCell, Transform};
+    use std::collections::BTreeMap;
+
+    fn rectangle(
+        layer: u16,
+        datatype: u16,
+        min_x: i64,
+        min_y: i64,
+        max_x: i64,
+        max_y: i64,
+    ) -> LayoutShape {
+        LayoutShape {
+            layer,
+            datatype,
+            geometry: Geometry::Rectangle(LayoutRect::new(min_x, min_y, max_x, max_y).unwrap()),
+        }
+    }
+
+    fn cell(name: &str, shapes: Vec<LayoutShape>, instances: Vec<Instance>) -> LayoutCell {
+        LayoutCell {
+            name: name.to_string(),
+            shapes,
+            instances,
+        }
+    }
+
+    fn instance(name: &str, cell: &str, origin: (i64, i64), transform: Transform) -> Instance {
+        Instance {
+            name: name.to_string(),
+            cell: cell.to_string(),
+            origin,
+            transform,
+        }
+    }
+
+    fn layout(top: &str, cells: Vec<LayoutCell>) -> Layout {
+        let mut map = BTreeMap::new();
+        for cell in cells {
+            map.insert(cell.name.clone(), cell);
+        }
+        Layout {
+            name: "TEST".to_string(),
+            dbu_in_meters: 1e-9,
+            top: top.to_string(),
+            cells: map,
+        }
+    }
+
+    /// Integer viewport: one DBU per pixel with a margin so negatives fit.
+    fn centered() -> Viewport {
+        Viewport::new(500.0, 500.0, 1.0, 250.0, 250.0)
+    }
+
+    fn assert_bbox(bbox: Rect, min_x: f32, min_y: f32, max_x: f32, max_y: f32) {
+        let message = format!("{bbox:?}");
+        assert!((bbox.x - min_x).abs() < 1e-3, "{message}");
+        assert!((bbox.y - min_y).abs() < 1e-3, "{message}");
+        assert!((bbox.right() - max_x).abs() < 1e-3, "{message}");
+        assert!((bbox.bottom() - max_y).abs() < 1e-3, "{message}");
+    }
+
+    #[test]
+    fn all_eight_transforms_map_a_known_rectangle() {
+        let leaf = cell("LEAF", vec![rectangle(1, 0, 10, 20, 30, 50)], Vec::new());
+        let transforms = [
+            Transform::R0,
+            Transform::R90,
+            Transform::R180,
+            Transform::R270,
+            Transform::MX,
+            Transform::MY,
+            Transform::MXR90,
+            Transform::MYR90,
+        ];
+        let top = cell(
+            "TOP",
+            Vec::new(),
+            transforms
+                .iter()
+                .enumerate()
+                .map(|(index, transform)| {
+                    instance(&format!("inst{index}"), "LEAF", (0, 0), *transform)
+                })
+                .collect(),
+        );
+        let scene = LayoutScene::build(&layout("TOP", vec![leaf, top]), "TOP", centered());
+        assert_eq!(scene.shapes().len(), 8);
+
+        // Expected layout-space bboxes (before the +250 canvas offset).
+        let expected = [
+            (10.0, 20.0, 30.0, 50.0),     // R0
+            (-50.0, 10.0, -20.0, 30.0),   // R90: (x, y) -> (-y, x)
+            (-30.0, -50.0, -10.0, -20.0), // R180
+            (20.0, -30.0, 50.0, -10.0),   // R270: (x, y) -> (y, -x)
+            (10.0, -50.0, 30.0, -20.0),   // MX: (x, y) -> (x, -y)
+            (-30.0, 20.0, -10.0, 50.0),   // MY: (x, y) -> (-x, y)
+            (20.0, 10.0, 50.0, 30.0),     // MXR90: (x, y) -> (y, x)
+            (-50.0, -30.0, -20.0, -10.0), // MYR90: (x, y) -> (-y, -x)
+        ];
+        for (index, (min_x, min_y, max_x, max_y)) in expected.into_iter().enumerate() {
+            let shape = scene
+                .shapes()
+                .iter()
+                .find(|shape| shape.instance_path() == [format!("inst{index}")].as_slice())
+                .expect("shape for transform");
+            assert_bbox(
+                shape.bbox(),
+                min_x + 250.0,
+                min_y + 250.0,
+                max_x + 250.0,
+                max_y + 250.0,
+            );
+        }
+    }
+
+    #[test]
+    fn nested_instance_transforms_compose() {
+        let leaf = cell("LEAF", vec![rectangle(1, 0, 10, 20, 30, 50)], Vec::new());
+        let mid = cell(
+            "MID",
+            Vec::new(),
+            vec![instance("leaf", "LEAF", (5, 5), Transform::R0)],
+        );
+        let top = cell(
+            "TOP",
+            Vec::new(),
+            vec![instance("mid", "MID", (100, 0), Transform::R90)],
+        );
+        let scene = LayoutScene::build(&layout("TOP", vec![leaf, mid, top]), "TOP", centered());
+        let shape = &scene.shapes()[0];
+        // LEAF (10,20)-(30,50) +5 -> (15,25)-(35,55); R90 -> (-25,15)-(-55,35);
+        // +100 -> (75,15)-(45,35).
+        assert_bbox(
+            shape.bbox(),
+            45.0 + 250.0,
+            15.0 + 250.0,
+            75.0 + 250.0,
+            35.0 + 250.0,
+        );
+        assert_eq!(shape.cell_path_text(), "TOP / MID / LEAF");
+        assert_eq!(shape.instance_path(), ["mid", "leaf"]);
+        assert_eq!(shape.depth(), 2);
+    }
+
+    #[test]
+    fn depth_cap_stops_recursion() {
+        let mut cells = Vec::new();
+        for depth in 0..=MAX_DEPTH + 3 {
+            let instances = if depth < MAX_DEPTH + 3 {
+                vec![instance(
+                    "next",
+                    &format!("C{}", depth + 1),
+                    (10, 0),
+                    Transform::R0,
+                )]
+            } else {
+                Vec::new()
+            };
+            cells.push(cell(
+                &format!("C{depth}"),
+                vec![rectangle(1, 0, 0, 0, 5, 5)],
+                instances,
+            ));
+        }
+        let scene = LayoutScene::build(&layout("C0", cells), "C0", centered());
+        assert_eq!(scene.shapes().len(), MAX_DEPTH + 1);
+        assert_eq!(scene.shapes().last().unwrap().depth(), MAX_DEPTH);
+        assert_eq!(scene.instances().len(), MAX_DEPTH + 1);
+        assert!(scene.truncated());
+    }
+
+    #[test]
+    fn shapes_are_clipped_to_the_viewport() {
+        let shapes = vec![
+            rectangle(1, 0, -10, -10, 50, 50),
+            rectangle(2, 0, 200, 200, 300, 300),
+            rectangle(3, 0, 90, 90, 110, 110),
+        ];
+        let top = cell("TOP", shapes, Vec::new());
+        let scene = LayoutScene::build(
+            &layout("TOP", vec![top]),
+            "TOP",
+            Viewport::identity(100.0, 100.0),
+        );
+        assert_eq!(scene.shapes().len(), 2);
+        assert_bbox(scene.shapes()[0].bbox(), 0.0, 0.0, 50.0, 50.0);
+        assert_bbox(scene.shapes()[1].bbox(), 90.0, 90.0, 100.0, 100.0);
+        assert_eq!(scene.visible_layers().to_vec(), [(1, 0), (3, 0)]);
+    }
+
+    #[test]
+    fn polygons_and_polylines_are_clipped_to_the_viewport() {
+        let polygon = LayoutShape {
+            layer: 4,
+            datatype: 1,
+            geometry: Geometry::Polygon(vec![(-50, 50), (50, -50), (150, 50)]),
+        };
+        let path = LayoutShape {
+            layer: 5,
+            datatype: 2,
+            geometry: Geometry::Path {
+                points: vec![(-20, 50), (50, 50), (120, 50)],
+                width: 4,
+            },
+        };
+        let top = cell("TOP", vec![polygon, path], Vec::new());
+        let scene = LayoutScene::build(
+            &layout("TOP", vec![top]),
+            "TOP",
+            Viewport::identity(100.0, 100.0),
+        );
+        assert_eq!(scene.shapes().len(), 2);
+        for shape in scene.shapes() {
+            match shape.geometry() {
+                SceneGeometry::Polygon { points } => {
+                    assert!(points.len() >= 3);
+                    for point in points {
+                        assert!((0.0..=100.0).contains(&point.x), "{point:?}");
+                        assert!((0.0..=100.0).contains(&point.y), "{point:?}");
+                    }
+                }
+                SceneGeometry::Polyline { points, .. } => {
+                    assert!(points.len() >= 2);
+                    for point in points {
+                        assert!((0.0..=100.0).contains(&point.x), "{point:?}");
+                        assert!((0.0..=100.0).contains(&point.y), "{point:?}");
+                    }
+                }
+                other => panic!("unexpected geometry {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hit_test_returns_the_topmost_shape() {
+        let top = cell(
+            "TOP",
+            vec![
+                rectangle(1, 0, 0, 0, 100, 100),
+                rectangle(2, 0, 20, 20, 60, 60),
+            ],
+            Vec::new(),
+        );
+        let scene = LayoutScene::build(
+            &layout("TOP", vec![top]),
+            "TOP",
+            Viewport::identity(200.0, 200.0),
+        );
+        // Inside both: the later shape wins.
+        assert_eq!(scene.hit_test(40.0, 40.0).unwrap().shape_index(), 1);
+        assert_eq!(scene.hit_test(40.0, 40.0).unwrap().layer(), 2);
+        // Inside the larger shape only.
+        assert_eq!(scene.hit_test(10.0, 10.0).unwrap().shape_index(), 0);
+        // Outside every shape.
+        assert!(scene.hit_test(150.0, 150.0).is_none());
+        // Selection by identity.
+        let key = scene.shapes()[1].key();
+        assert_eq!(scene.shape(&key).unwrap().layer(), 2);
+        assert!(
+            scene
+                .shape(&ShapeKey::new(vec!["ghost".into()], 0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn instance_rows_report_the_cell_tree_and_layer_counts() {
+        let mid = cell(
+            "MID",
+            vec![rectangle(1, 0, 0, 0, 10, 10), rectangle(2, 5, 0, 0, 10, 10)],
+            Vec::new(),
+        );
+        let top = cell(
+            "TOP",
+            vec![rectangle(1, 0, 0, 0, 5, 5)],
+            vec![instance("mid", "MID", (0, 0), Transform::R0)],
+        );
+        let scene = LayoutScene::build(&layout("TOP", vec![mid, top]), "TOP", centered());
+        let rows = scene.instances();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].path_text(), "TOP");
+        assert_eq!(rows[0].cell(), "TOP");
+        assert_eq!(rows[0].instance(), None);
+        assert_eq!(rows[0].shape_count(), 1);
+        assert_eq!(rows[1].path_text(), "TOP/mid");
+        assert_eq!(rows[1].cell(), "MID");
+        assert_eq!(rows[1].depth(), 1);
+        assert_eq!(rows[1].instance(), Some("mid"));
+        assert_eq!(rows[1].layer_counts().get(&(2, 5)), Some(&1));
+        assert_eq!(scene.visible_layers().to_vec(), [(1, 0), (2, 5)]);
+    }
+
+    #[test]
+    fn flattening_is_deterministic() {
+        let leaf = cell("LEAF", vec![rectangle(1, 0, 0, 0, 10, 10)], Vec::new());
+        let top = cell(
+            "TOP",
+            vec![rectangle(2, 0, 5, 5, 15, 15)],
+            vec![
+                instance("a", "LEAF", (0, 0), Transform::R90),
+                instance("b", "LEAF", (30, 0), Transform::MY),
+            ],
+        );
+        let source = layout("TOP", vec![leaf, top]);
+        let first = LayoutScene::build(&source, "TOP", centered());
+        let second = LayoutScene::build(&source, "TOP", centered());
+        assert_eq!(first, second);
+        let keys: Vec<ShapeKey> = first.shapes().iter().map(ShapeRef::key).collect();
+        assert_eq!(
+            keys,
+            [
+                ShapeKey::new(vec![], 0),
+                ShapeKey::new(vec!["a".into()], 0),
+                ShapeKey::new(vec!["b".into()], 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_top_cell_yields_an_empty_scene() {
+        let scene = LayoutScene::build(&layout("TOP", Vec::new()), "GHOST", centered());
+        assert!(scene.is_empty());
+        assert!(scene.instances().is_empty());
+        assert!(scene.visible_layers().is_empty());
+        assert_eq!(scene.bounds(), Rect::ZERO);
+        assert!(!scene.truncated());
+    }
+
+    #[test]
+    fn layout_bounds_cover_every_transformed_shape() {
+        let leaf = cell("LEAF", vec![rectangle(1, 0, 10, 20, 30, 50)], Vec::new());
+        let top = cell(
+            "TOP",
+            Vec::new(),
+            vec![instance("leaf", "LEAF", (100, 0), Transform::R90)],
+        );
+        let bounds = layout_bounds(&layout("TOP", vec![leaf, top]), "TOP").unwrap();
+        // R90 maps (10,20)-(30,50) to (-50,10)-(-20,30), then +100 on x.
+        assert_eq!(
+            bounds,
+            LayoutRect {
+                min_x: 50,
+                min_y: 10,
+                max_x: 80,
+                max_y: 30
+            }
+        );
+        assert!(layout_bounds(&layout("TOP", Vec::new()), "GHOST").is_none());
+    }
+
+    #[test]
+    fn fit_keeps_content_inside_the_padded_viewport() {
+        let bounds = LayoutRect::new(100, 100, 500, 300).unwrap();
+        let viewport = Viewport::fit(bounds, 400.0, 300.0, 10.0);
+        let min = viewport.screen(100, 100);
+        let max = viewport.screen(500, 300);
+        assert!(min.x >= 9.9 && min.y >= 9.9, "{min:?}");
+        assert!(max.x <= 390.1 && max.y <= 290.1, "{max:?}");
+    }
+}

@@ -14,20 +14,46 @@ use gpui_kit::{
     Render, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
     Window, div,
 };
+use icstudio_project::{
+    Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
+};
 use icstudio_results::ResultSet;
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicError, SchematicPatch, SchematicStore,
 };
 
+use crate::layout_edit::{LayoutOperation, apply_layout_operation as edit_layout};
+use crate::layout_scene::{
+    LayoutScene, MAX_DEPTH, SceneGeometry, ShapeKey, ShapeRef, Viewport, layout_bounds,
+};
 use crate::project::{ObjectId, ProjectSnapshot};
 use crate::schematic_scene::{PIN_RADIUS, SceneInstance, ScenePin, SchematicScene, WireSegment};
 use crate::waveform_view::{PLOT_PADDING, WaveformPoint, WaveformView};
 
 /// Placeholder text shown in the empty engineering canvas.
 pub const CANVAS_PLACEHOLDER: &str =
-    "Engineering canvas \u{2014} no schematic/layout rendering in the Rust shell yet";
+    "Engineering canvas \u{2014} open a schematic, layout, or results to render here";
 /// Title of the application.
 pub const APP_TITLE: &str = "ICStudio";
+/// Fixed width of the layout canvas viewport, in pixels.
+pub const LAYOUT_CANVAS_WIDTH: f32 = 520.0;
+/// Fixed height of the layout canvas viewport, in pixels.
+pub const LAYOUT_CANVAS_HEIGHT: f32 = 360.0;
+/// Margin kept around fitted layout content.
+const LAYOUT_PADDING: f32 = 12.0;
+/// Deterministic palette cycled by `(layer, datatype)`.
+const LAYER_COLORS: [u32; 8] = [
+    0x2563eb, 0xdc2626, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2, 0xdb2777, 0x65a30d,
+];
+
+/// Deterministic colour of a layer/datatype pair.
+fn layer_color(layer: u16, datatype: u16) -> u32 {
+    let index = (usize::from(layer)
+        .wrapping_mul(31)
+        .wrapping_add(usize::from(datatype).wrapping_mul(17)))
+        % LAYER_COLORS.len();
+    LAYER_COLORS[index]
+}
 
 /// What a hierarchy row points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,9 +124,45 @@ pub struct Workbench {
     project_root: Option<PathBuf>,
     selection: Option<Selection>,
     schematic: Option<SchematicCanvas>,
+    layout: Option<LayoutCanvas>,
     waveform: Option<WaveformView>,
-    /// Last schematic edit failure, shown in the inspector.
+    /// Last schematic or layout edit failure, shown in the inspector.
     last_error: Option<String>,
+}
+
+/// Layout canvas state: the flattened scene plus the selected shape.
+struct LayoutCanvas {
+    scene: LayoutScene,
+    /// Kept across edits so the canvas does not jump after every save.
+    viewport: Viewport,
+    selected: Option<ShapeKey>,
+    /// Editable store binding; `None` for a read-only layout.
+    session: Option<LayoutSession>,
+}
+
+/// Live editing session over one durable layout.
+///
+/// The store is authoritative: `revision` is the revision last read or saved,
+/// and every edit is committed with it as the expected revision before the
+/// in-memory layout and scene change.
+struct LayoutSession {
+    root: PathBuf,
+    name: String,
+    revision: u64,
+    layout: Layout,
+    form: Option<LayoutForm>,
+}
+
+/// Text fields backing the layout editing forms.
+struct LayoutForm {
+    layer: Entity<InputState>,
+    datatype: Entity<InputState>,
+    x: Entity<InputState>,
+    y: Entity<InputState>,
+    width: Entity<InputState>,
+    height: Entity<InputState>,
+    dx: Entity<InputState>,
+    dy: Entity<InputState>,
 }
 
 impl Workbench {
@@ -111,6 +173,7 @@ impl Workbench {
             project_root,
             selection: None,
             schematic: None,
+            layout: None,
             waveform: None,
             last_error: None,
         }
@@ -150,6 +213,219 @@ impl Workbench {
             }),
         });
         self.last_error = None;
+    }
+
+    /// Opens a durable layout from a project root for editing.
+    ///
+    /// Reads through [`LayoutStore::open`] and remembers the root, name and
+    /// stored revision, so later edits are revision-checked saves.
+    pub fn open_layout(root: &Path, name: &str) -> Result<Self, LayoutStoreError> {
+        let (layout, revision) = LayoutStore::open(root, name)?;
+        let mut workbench = Self::new(None, Some(root.to_path_buf()));
+        workbench.install_layout(root, name, layout, revision);
+        Ok(workbench)
+    }
+
+    fn install_layout(&mut self, root: &Path, name: &str, layout: Layout, revision: u64) {
+        let viewport = fitted_layout_viewport(&layout);
+        self.layout = Some(LayoutCanvas {
+            scene: LayoutScene::build(&layout, &layout.top, viewport),
+            viewport,
+            selected: None,
+            session: Some(LayoutSession {
+                root: root.to_path_buf(),
+                name: name.to_string(),
+                revision,
+                layout,
+                form: None,
+            }),
+        });
+        self.last_error = None;
+    }
+
+    /// Commits one layout operation through the revision-checked store.
+    ///
+    /// The candidate layout is built purely, saved with the session revision as
+    /// the expected revision, and only adopted (memory, scene, selection) after
+    /// the store accepted it. A stale revision or invalid operation leaves both
+    /// memory and disk untouched and records the error for the inspector.
+    fn commit_layout_operation(&mut self, operation: LayoutOperation) -> Result<(), String> {
+        let Some(session) = self
+            .layout
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+        else {
+            let message = "no editable layout is open".to_string();
+            self.last_error = Some(message.clone());
+            return Err(message);
+        };
+        let outcome = edit_layout(&session.layout, &operation)
+            .map_err(|error| error.to_string())
+            .and_then(|next| {
+                LayoutStore::save_at(&session.root, session.revision, &next)
+                    .map(|revision| (next, revision))
+                    .map_err(|error| error.to_string())
+            });
+        match outcome {
+            Ok((next, revision)) => {
+                if let Some(canvas) = self.layout.as_mut() {
+                    let viewport = canvas.viewport;
+                    if let Some(session) = canvas.session.as_mut() {
+                        session.layout = next;
+                        session.revision = revision;
+                    }
+                    if let Some(session) = canvas.session.as_ref() {
+                        canvas.scene =
+                            LayoutScene::build(&session.layout, &session.layout.top, viewport);
+                    }
+                    // A removal shifts later shapes into the removed index, so
+                    // the old key would silently point at a different shape.
+                    if matches!(operation, LayoutOperation::RemoveShape { .. })
+                        || canvas
+                            .selected
+                            .as_ref()
+                            .is_some_and(|key| canvas.scene.shape(key).is_none())
+                    {
+                        canvas.selected = None;
+                    }
+                }
+                self.last_error = None;
+                Ok(())
+            }
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    fn selected_shape_key(&self) -> Option<ShapeKey> {
+        self.layout.as_ref()?.selected.clone()
+    }
+
+    /// Creates the layout editing form on first render.
+    fn ensure_layout_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .layout
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+        else {
+            return;
+        };
+        if session.form.is_none() {
+            session.form = Some(LayoutForm {
+                layer: cx.new(|cx| InputState::new(window, cx)),
+                datatype: cx.new(|cx| InputState::new(window, cx)),
+                x: cx.new(|cx| InputState::new(window, cx)),
+                y: cx.new(|cx| InputState::new(window, cx)),
+                width: cx.new(|cx| InputState::new(window, cx)),
+                height: cx.new(|cx| InputState::new(window, cx)),
+                dx: cx.new(|cx| InputState::new(window, cx)),
+                dy: cx.new(|cx| InputState::new(window, cx)),
+            });
+        }
+    }
+
+    fn layout_form(&self) -> Option<&LayoutForm> {
+        self.layout.as_ref()?.session.as_ref()?.form.as_ref()
+    }
+
+    /// Reads the add-rectangle form and applies it to the top cell.
+    fn apply_add_rect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((texts, states)) = self.layout_form().map(|form| {
+            (
+                [
+                    form.layer.read(cx).value().to_string(),
+                    form.datatype.read(cx).value().to_string(),
+                    form.x.read(cx).value().to_string(),
+                    form.y.read(cx).value().to_string(),
+                    form.width.read(cx).value().to_string(),
+                    form.height.read(cx).value().to_string(),
+                ],
+                [
+                    form.layer.clone(),
+                    form.datatype.clone(),
+                    form.x.clone(),
+                    form.y.clone(),
+                    form.width.clone(),
+                    form.height.clone(),
+                ],
+            )
+        }) else {
+            return;
+        };
+        let [layer, datatype, x, y, width, height] = texts;
+        let outcome = (|| -> Result<(), String> {
+            let layer = parse_u16("layer", &layer)?;
+            let datatype = parse_u16("datatype", &datatype)?;
+            let x = parse_i64("x", &x)?;
+            let y = parse_i64("y", &y)?;
+            let width = parse_i64("w", &width)?;
+            let height = parse_i64("h", &height)?;
+            let max_x = x.checked_add(width).ok_or("x + w overflows i64")?;
+            let max_y = y.checked_add(height).ok_or("y + h overflows i64")?;
+            let rect = LayoutRect::new(x, y, max_x, max_y).map_err(|error| error.to_string())?;
+            let cell = self
+                .layout
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .map(|session| session.layout.top.clone())
+                .ok_or("no editable layout is open")?;
+            self.commit_layout_operation(LayoutOperation::AddShape {
+                cell,
+                shape: LayoutShape {
+                    layer,
+                    datatype,
+                    geometry: Geometry::Rectangle(rect),
+                },
+            })
+        })();
+        if outcome.is_ok() {
+            for state in states {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+        }
+    }
+
+    /// Reads the move form and translates the selected shape.
+    fn apply_move_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.selected_shape_key() else {
+            self.last_error = Some("no shape selected".to_string());
+            return;
+        };
+        let Some((dx, dy)) = self.layout_form().map(|form| {
+            (
+                form.dx.read(cx).value().to_string(),
+                form.dy.read(cx).value().to_string(),
+            )
+        }) else {
+            return;
+        };
+        let outcome = (|| -> Result<(), String> {
+            let dx = parse_i64("dx", &dx)?;
+            let dy = parse_i64("dy", &dy)?;
+            self.commit_layout_operation(LayoutOperation::MoveShape {
+                instance_path: key.instance_path().to_vec(),
+                shape_index: key.shape_index(),
+                dx,
+                dy,
+            })
+        })();
+        if let Err(message) = outcome {
+            self.last_error = Some(message);
+        }
+    }
+
+    /// Removes the selected shape through the revision-checked store.
+    fn remove_selected_shape(&mut self) {
+        let Some(key) = self.selected_shape_key() else {
+            self.last_error = Some("no shape selected".to_string());
+            return;
+        };
+        let _ = self.commit_layout_operation(LayoutOperation::RemoveShape {
+            instance_path: key.instance_path().to_vec(),
+            shape_index: key.shape_index(),
+        });
     }
 
     /// Adds an instance through the semantic patch path and saves it.
@@ -384,8 +660,9 @@ impl Workbench {
 
     /// Attaches a result set to the centre canvas as a waveform panel.
     ///
-    /// A schematic takes precedence when both are attached: the canvas paints
-    /// the schematic and the waveform panel is not shown.
+    /// Layout and schematic take precedence when attached: the canvas paints
+    /// the layout first, then the schematic, and the waveform panel is not
+    /// shown.
     pub fn with_results(mut self, results: ResultSet) -> Self {
         self.waveform = Some(WaveformView::new(results));
         self
@@ -417,6 +694,31 @@ fn no_schematic() -> SchematicError {
     SchematicError("no editable schematic is open".to_string())
 }
 
+/// Fits the whole flattened layout into the fixed canvas viewport.
+fn fitted_layout_viewport(layout: &Layout) -> Viewport {
+    match layout_bounds(layout, &layout.top) {
+        Some(bounds) => Viewport::fit(
+            bounds,
+            LAYOUT_CANVAS_WIDTH,
+            LAYOUT_CANVAS_HEIGHT,
+            LAYOUT_PADDING,
+        ),
+        None => Viewport::identity(LAYOUT_CANVAS_WIDTH, LAYOUT_CANVAS_HEIGHT),
+    }
+}
+
+fn parse_u16(field: &str, text: &str) -> Result<u16, String> {
+    text.trim()
+        .parse::<u16>()
+        .map_err(|_| format!("{field} must be an unsigned 16-bit integer, found {text:?}"))
+}
+
+fn parse_i64(field: &str, text: &str) -> Result<i64, String> {
+    text.trim()
+        .parse::<i64>()
+        .map_err(|_| format!("{field} must be a 64-bit integer, found {text:?}"))
+}
+
 fn record_error(slot: &mut Option<String>, error: SchematicError) -> SchematicError {
     *slot = Some(error.to_string());
     error
@@ -425,6 +727,7 @@ fn record_error(slot: &mut Option<String>, error: SchematicError) -> SchematicEr
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_form(window, cx);
+        self.ensure_layout_form(window, cx);
         let status = self.status_text();
         let project_label: SharedString = match (&self.snapshot, &self.project_root) {
             (Some(s), _) => s.name.clone().into(),
@@ -456,12 +759,23 @@ impl Render for Workbench {
                     .flex()
                     .flex_row()
                     .flex_grow(1.0)
-                    .child(sidebar(self.snapshot.as_ref(), self.selection.as_ref(), cx))
-                    .child(canvas(self.schematic.as_mut(), self.waveform.as_ref(), cx))
+                    .child(sidebar(
+                        self.snapshot.as_ref(),
+                        self.selection.as_ref(),
+                        self.layout.as_ref(),
+                        cx,
+                    ))
+                    .child(canvas(
+                        self.schematic.as_mut(),
+                        self.layout.as_mut(),
+                        self.waveform.as_ref(),
+                        cx,
+                    ))
                     .child(inspector(
                         self.snapshot.as_ref(),
                         self.selection.as_ref(),
                         self.schematic.as_mut(),
+                        self.layout.as_mut(),
                         self.waveform.as_ref(),
                         self.last_error.as_deref(),
                         cx,
@@ -495,11 +809,12 @@ impl Render for Workbench {
     }
 }
 
-/// Project hierarchy: libraries -> cells -> views, in `BTreeMap` (lexicographic)
-/// order so the rows are deterministic.
+/// Project hierarchy (libraries -> cells -> views) plus the open layout's cell
+/// tree, in `BTreeMap` (lexicographic) then walk order so rows are deterministic.
 fn sidebar(
     snapshot: Option<&ProjectSnapshot>,
     selection: Option<&Selection>,
+    layout: Option<&LayoutCanvas>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut panel = div()
@@ -511,57 +826,118 @@ fn sidebar(
         .bg(gpui_kit::rgb(0xefeff1))
         .child(Label::new("Project"));
 
-    let Some(snapshot) = snapshot else {
-        return panel.child(Label::new("no project opened"));
-    };
+    match snapshot {
+        Some(snapshot) => {
+            let counts = snapshot.hierarchy_counts();
+            panel = panel.child(Label::new(format!(
+                "{} libraries \u{00b7} {} cells \u{00b7} {} views",
+                counts.libraries, counts.cells, counts.views
+            )));
 
-    let counts = snapshot.hierarchy_counts();
-    panel = panel.child(Label::new(format!(
-        "{} libraries \u{00b7} {} cells \u{00b7} {} views",
-        counts.libraries, counts.cells, counts.views
-    )));
+            let is_selected = |kind: SelectionKind, id: ObjectId| {
+                selection.is_some_and(|s| s.kind == kind && s.id == id)
+            };
 
-    let is_selected =
-        |kind: SelectionKind, id: ObjectId| selection.is_some_and(|s| s.kind == kind && s.id == id);
-
-    for library in snapshot.libraries.values() {
-        panel = panel.child(hierarchy_row(
-            cx,
-            Selection {
-                kind: SelectionKind::Library,
-                name: library.name.clone(),
-                id: library.id,
-            },
-            library.name.clone(),
-            0,
-            is_selected(SelectionKind::Library, library.id),
-        ));
-        for cell in library.cells.values() {
-            panel = panel.child(hierarchy_row(
-                cx,
-                Selection {
-                    kind: SelectionKind::Cell,
-                    name: cell.name.clone(),
-                    id: cell.id,
-                },
-                format!("{}/{}", library.name, cell.name),
-                1,
-                is_selected(SelectionKind::Cell, cell.id),
-            ));
-            for view in cell.views.values() {
+            for library in snapshot.libraries.values() {
                 panel = panel.child(hierarchy_row(
                     cx,
                     Selection {
-                        kind: SelectionKind::View,
-                        name: view.name.clone(),
-                        id: view.id,
+                        kind: SelectionKind::Library,
+                        name: library.name.clone(),
+                        id: library.id,
                     },
-                    format!("{}/{}/{}", library.name, cell.name, view.name),
-                    2,
-                    is_selected(SelectionKind::View, view.id),
+                    library.name.clone(),
+                    0,
+                    is_selected(SelectionKind::Library, library.id),
                 ));
+                for cell in library.cells.values() {
+                    panel = panel.child(hierarchy_row(
+                        cx,
+                        Selection {
+                            kind: SelectionKind::Cell,
+                            name: cell.name.clone(),
+                            id: cell.id,
+                        },
+                        format!("{}/{}", library.name, cell.name),
+                        1,
+                        is_selected(SelectionKind::Cell, cell.id),
+                    ));
+                    for view in cell.views.values() {
+                        panel = panel.child(hierarchy_row(
+                            cx,
+                            Selection {
+                                kind: SelectionKind::View,
+                                name: view.name.clone(),
+                                id: view.id,
+                            },
+                            format!("{}/{}/{}", library.name, cell.name, view.name),
+                            2,
+                            is_selected(SelectionKind::View, view.id),
+                        ));
+                    }
+                }
             }
         }
+        None => panel = panel.child(Label::new("no project opened")),
+    }
+
+    if let Some(layout) = layout {
+        panel = panel.child(layout_tree(layout));
+    }
+    panel
+}
+
+/// Cell tree of the open layout: one row per cell occurrence with the direct
+/// shape count per layer, then the visible layer legend.
+fn layout_tree(canvas: &LayoutCanvas) -> impl IntoElement {
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_2()
+        .child(Label::new("Layout"));
+
+    for row in canvas.scene.instances() {
+        let row_id = format!("layout-tree-{}", row.path_text());
+        let counts = if row.layer_counts().is_empty() {
+            "no shapes".to_string()
+        } else {
+            row.layer_counts()
+                .iter()
+                .map(|((layer, datatype), count)| format!("{layer}/{datatype}: {count}"))
+                .collect::<Vec<_>>()
+                .join(" \u{00b7} ")
+        };
+        let text = match row.instance() {
+            Some(instance) => format!("{instance} \u{2192} {} \u{00b7} {counts}", row.cell()),
+            None => format!("{} \u{00b7} {counts}", row.cell()),
+        };
+        panel = panel.child(
+            div()
+                .id(row_id.clone())
+                .test_support()
+                .role(Role::TreeItem)
+                .aria_label(text.clone())
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(gpui_kit::px(20.))
+                .pl(gpui_kit::px(4.0 + row.depth() as f32 * 12.0))
+                .child(Label::new(text).id(format!("{row_id}-label"))),
+        );
+    }
+
+    let layers = canvas
+        .scene
+        .visible_layers()
+        .iter()
+        .map(|(layer, datatype)| format!("{layer}/{datatype}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    panel = panel.child(Label::new(format!("layers: {layers}")).id("layout-layers"));
+    if canvas.scene.truncated() {
+        panel =
+            panel.child(Label::new(format!("depth limit: {MAX_DEPTH}")).id("layout-depth-limit"));
     }
     panel
 }
@@ -608,10 +984,12 @@ fn hierarchy_row(
     row
 }
 
-/// Centre canvas: the schematic scene when one is attached, then the waveform
-/// panel, then the placeholder. A schematic wins when both are attached.
+/// Centre canvas: the open layout, else the schematic scene, else the waveform
+/// panel, else the placeholder. Precedence is layout > schematic > waveform, so
+/// a layout wins over a schematic, which wins over a waveform.
 fn canvas(
     schematic: Option<&mut SchematicCanvas>,
+    layout: Option<&mut LayoutCanvas>,
     waveform: Option<&WaveformView>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
@@ -623,6 +1001,14 @@ fn canvas(
         .border_r_1()
         .border_color(gpui_kit::rgb(0xd4d4d8))
         .bg(gpui_kit::rgb(0xffffff));
+
+    if let Some(layout) = layout {
+        return area
+            .flex()
+            .items_start()
+            .justify_start()
+            .child(layout_canvas(layout, cx));
+    }
 
     if let Some(schematic) = schematic {
         // Wires first so instance boxes paint over them.
@@ -644,6 +1030,72 @@ fn canvas(
         .items_center()
         .justify_center()
         .child(Label::new(CANVAS_PLACEHOLDER))
+}
+
+/// Layout canvas: absolutely positioned, clickable shape boxes in draw order.
+fn layout_canvas(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut area = div()
+        .id("layout-canvas")
+        .test_support()
+        .relative()
+        .w(gpui_kit::px(LAYOUT_CANVAS_WIDTH))
+        .h(gpui_kit::px(LAYOUT_CANVAS_HEIGHT))
+        .bg(gpui_kit::rgb(0xffffff))
+        .border_1()
+        .border_color(gpui_kit::rgb(0xd4d4d8));
+
+    let selected = canvas.selected.clone();
+    for (index, shape) in canvas.scene.shapes().iter().enumerate() {
+        let is_selected = selected.as_ref() == Some(&shape.key());
+        area = area.child(layout_shape(shape, index, is_selected, cx));
+    }
+    area
+}
+
+/// One absolutely positioned shape box, coloured by layer/datatype and
+/// highlighted when selected.
+fn layout_shape(
+    shape: &ShapeRef,
+    index: usize,
+    selected: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let bbox = shape.bbox();
+    let color = layer_color(shape.layer(), shape.datatype());
+    let key = shape.key();
+    let on_click = cx.listener(
+        move |this: &mut Workbench, _: &ClickEvent, _: &mut Window, cx: &mut Context<Workbench>| {
+            if let Some(canvas) = this.layout.as_mut() {
+                canvas.selected = Some(key.clone());
+            }
+            cx.notify();
+        },
+    );
+
+    let fill = match shape.geometry() {
+        SceneGeometry::Rect(_) => gpui_kit::rgba((color << 8) | 0x66),
+        _ => gpui_kit::rgba((color << 8) | 0x22),
+    };
+    div()
+        .id(format!("layout-shape-{index}"))
+        .test_support()
+        .role(Role::ListItem)
+        .aria_label(shape.describe())
+        .aria_selected(selected)
+        .on_click(on_click)
+        .absolute()
+        .left(gpui_kit::px(bbox.x))
+        .top(gpui_kit::px(bbox.y))
+        .w(gpui_kit::px(bbox.width.max(1.0)))
+        .h(gpui_kit::px(bbox.height.max(1.0)))
+        .cursor_pointer()
+        .border_1()
+        .border_color(if selected {
+            gpui_kit::rgb(0xdc2626)
+        } else {
+            gpui_kit::rgb(color)
+        })
+        .bg(fill)
 }
 
 /// Plot size reserved by the waveform panel, in canvas units.
@@ -946,6 +1398,7 @@ fn inspector(
     snapshot: Option<&ProjectSnapshot>,
     selection: Option<&Selection>,
     schematic: Option<&mut SchematicCanvas>,
+    layout: Option<&mut LayoutCanvas>,
     waveform: Option<&WaveformView>,
     last_error: Option<&str>,
     cx: &mut Context<Workbench>,
@@ -1054,6 +1507,55 @@ fn inspector(
         }
         if schematic.session.is_some() {
             panel = panel.child(schematic_editor(schematic, cx));
+        }
+    }
+
+    if let Some(layout) = layout {
+        panel = panel.child(
+            Label::new(format!("layout: {}", layout.scene.top())).id("inspector-layout-name"),
+        );
+        if let Some(session) = layout.session.as_ref() {
+            panel = panel
+                .child(
+                    Label::new(format!("revision: {}", session.revision))
+                        .id("inspector-layout-revision"),
+                )
+                .child(Label::new(format!("store: {}", session.name)).id("inspector-layout-store"));
+        }
+        match layout
+            .selected
+            .as_ref()
+            .and_then(|key| layout.scene.shape(key))
+        {
+            Some(shape) => {
+                let bbox = shape.bbox();
+                panel = panel
+                    .child(
+                        Label::new(format!("cell: {}", shape.cell_path_text()))
+                            .id("inspector-shape-cell"),
+                    )
+                    .child(
+                        Label::new(format!("layer: {}/{}", shape.layer(), shape.datatype()))
+                            .id("inspector-shape-layer"),
+                    )
+                    .child(
+                        Label::new(format!("geometry: {}", shape.geometry_text()))
+                            .id("inspector-shape-geometry"),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
+                            bbox.x, bbox.y, bbox.width, bbox.height
+                        ))
+                        .id("inspector-shape-bbox"),
+                    );
+            }
+            None => {
+                panel = panel.child(Label::new("shape: none").id("inspector-shape-none"));
+            }
+        }
+        if layout.session.is_some() {
+            panel = panel.child(layout_editor(layout, cx));
         }
     }
 
@@ -1223,6 +1725,79 @@ fn schematic_editor(
             );
     }
     section
+}
+
+/// Editing controls for the opened layout: add rectangle, move, remove.
+///
+/// The forms are real gpui-kit [`Input`] fields bound to the session's
+/// [`InputState`]s; every button reads them and runs the corresponding
+/// revision-checked workbench action.
+fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let section = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_2()
+        .child(Label::new("Layout edit"));
+
+    let Some(session) = canvas.session.as_ref() else {
+        return section.child(Label::new("read-only").id("inspector-layout-readonly"));
+    };
+    let Some(form) = session.form.as_ref() else {
+        return section;
+    };
+    let top = session.layout.top.clone();
+
+    section
+        .child(Label::new(format!("Add rectangle to {top}")).id("add-rect-title"))
+        .child(text_field("add-rect-layer", "layer", &form.layer))
+        .child(text_field("add-rect-datatype", "datatype", &form.datatype))
+        .child(text_field("add-rect-x", "x", &form.x))
+        .child(text_field("add-rect-y", "y", &form.y))
+        .child(text_field("add-rect-w", "w", &form.width))
+        .child(text_field("add-rect-h", "h", &form.height))
+        .child(
+            Button::new("add-rect-apply")
+                .label("Add rectangle")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_add_rect_form(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(Label::new("Move selected").id("move-selected-label"))
+        .child(text_field("move-dx", "dx", &form.dx))
+        .child(text_field("move-dy", "dy", &form.dy))
+        .child(
+            Button::new("move-selected")
+                .label("Move selected")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_move_form(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("remove-selected-shape")
+                .label("Remove selected")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.remove_selected_shape();
+                        cx.notify();
+                    },
+                )),
+        )
 }
 
 /// One labelled text field bound to an input state.
@@ -1901,6 +2476,319 @@ mod tests {
             assert!(
                 !on_disk.instances()["M1"].parameters().contains_key("l"),
                 "the rejected edit must not reach the disk"
+            );
+        })
+        .unwrap();
+    }
+
+    // --- Editable layout through the revision-checked store ---
+
+    use icstudio_project::{Instance as LayoutInstance, LayoutCell, Transform};
+
+    fn rectangle(
+        layer: u16,
+        datatype: u16,
+        min_x: i64,
+        min_y: i64,
+        max_x: i64,
+        max_y: i64,
+    ) -> LayoutShape {
+        LayoutShape {
+            layer,
+            datatype,
+            geometry: Geometry::Rectangle(
+                LayoutRect::new(min_x, min_y, max_x, max_y).expect("fixture rectangle"),
+            ),
+        }
+    }
+
+    /// TOP holds a rectangle, a path, a polygon, and one LEAF instance whose
+    /// cell holds a rectangle: four flattened shapes in draw order.
+    fn fixture_layout() -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![rectangle(10, 2, 0, 0, 60, 40)],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                rectangle(1, 0, 100, 100, 300, 200),
+                LayoutShape {
+                    layer: 3,
+                    datatype: 1,
+                    geometry: Geometry::Path {
+                        points: vec![(100, 250), (200, 280), (300, 250)],
+                        width: 4,
+                    },
+                },
+                LayoutShape {
+                    layer: 5,
+                    datatype: 0,
+                    geometry: Geometry::Polygon(vec![(100, 320), (180, 320), (140, 380)]),
+                },
+            ],
+            instances: vec![LayoutInstance {
+                name: "leaf".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (400, 100),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "chip".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    /// Saves the fixture at revision 1 and returns its temp root.
+    fn root_with_layout_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let revision =
+            LayoutStore::save_at(root.path(), 0, &fixture_layout()).expect("save fixture");
+        assert_eq!(revision, 1);
+        root
+    }
+
+    fn stored_layout(root: &Path, expected_revision: u64) -> Layout {
+        let (layout, revision) = LayoutStore::open(root, "chip").expect("reopen layout");
+        assert_eq!(revision, expected_revision, "durable revision after reopen");
+        layout
+    }
+
+    #[gpui_kit::test]
+    fn opens_layout_from_the_store_and_selects_shapes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Cell tree: the top cell and its instance row with layer counts.
+            let top = window.find("layout-tree-TOP");
+            assert!(top.visible());
+            assert_eq!(top.role(), Some(Role::TreeItem));
+            let top_label = top.label().expect("top row label").to_string();
+            assert!(top_label.contains("1/0: 1"), "{top_label}");
+            assert!(top_label.contains("3/1: 1"), "{top_label}");
+            assert!(top_label.contains("5/0: 1"), "{top_label}");
+            let leaf = window.find("layout-tree-TOP/leaf");
+            let leaf_label = leaf.label().expect("leaf row label").to_string();
+            assert!(leaf_label.contains("leaf \u{2192} LEAF"), "{leaf_label}");
+            assert!(leaf_label.contains("10/2: 1"), "{leaf_label}");
+            assert_eq!(
+                window.find("layout-layers").value(),
+                Some("layers: 1/0, 3/1, 5/0, 10/2")
+            );
+
+            // Canvas: every flattened shape is an absolutely positioned box.
+            assert!(window.find("layout-shape-0").visible());
+            assert!(window.find("layout-shape-1").visible());
+            assert!(window.find("layout-shape-2").visible());
+            assert!(window.find("layout-shape-3").visible());
+
+            // Store identity in the inspector.
+            assert_eq!(
+                window.find("inspector-layout-name").value(),
+                Some("layout: TOP")
+            );
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-layout-store").value(),
+                Some("store: chip")
+            );
+            assert!(window.find("inspector-shape-none").visible());
+
+            // Click the TOP rectangle: it becomes selected and inspected.
+            window.click("layout-shape-0", cx);
+            assert_eq!(window.find("layout-shape-0").selected(), Some(true));
+            assert_eq!(
+                window.find("inspector-shape-cell").value(),
+                Some("cell: TOP")
+            );
+            assert_eq!(
+                window.find("inspector-shape-layer").value(),
+                Some("layer: 1/0")
+            );
+            let geometry = window
+                .find("inspector-shape-geometry")
+                .value()
+                .expect("geometry label")
+                .to_string();
+            assert!(geometry.starts_with("geometry: rectangle"), "{geometry}");
+            let bbox = window
+                .find("inspector-shape-bbox")
+                .value()
+                .expect("bbox label")
+                .to_string();
+            assert!(
+                bbox.starts_with("bbox: x=14.4 y=12.0 w=240.0 h=120.0"),
+                "{bbox}"
+            );
+
+            // Click the instance's shape: the inspector reports the cell path.
+            window.click("layout-shape-3", cx);
+            assert_eq!(
+                window.find("inspector-shape-cell").value(),
+                Some("cell: TOP / LEAF")
+            );
+            assert_eq!(
+                window.find("inspector-shape-layer").value(),
+                Some("layer: 10/2")
+            );
+        })
+        .unwrap();
+        // Opening does not change the stored revision.
+        stored_layout(root.path(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn adds_a_rectangle_through_the_form(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The first frame created the form states; the second paints them.
+            window.render_frame(cx);
+            type_into(window, cx, "add-rect-layer", "2");
+            type_into(window, cx, "add-rect-datatype", "3");
+            type_into(window, cx, "add-rect-x", "10");
+            type_into(window, cx, "add-rect-y", "20");
+            type_into(window, cx, "add-rect-w", "30");
+            type_into(window, cx, "add-rect-h", "40");
+            window.click("add-rect-apply", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 2);
+        let added = reopened.cells["TOP"].shapes.last().expect("added shape");
+        assert_eq!(added.layer, 2);
+        assert_eq!(added.datatype, 3);
+        assert_eq!(
+            added.geometry,
+            Geometry::Rectangle(LayoutRect::new(10, 20, 40, 60).unwrap())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn moves_and_removes_the_selected_shape(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Move the TOP rectangle by (+5, -5).
+            window.click("layout-shape-0", cx);
+            type_into(window, cx, "move-dx", "5");
+            type_into(window, cx, "move-dy", "-5");
+            window.click("move-selected", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            let moved = stored_layout(root.path(), 2);
+            assert_eq!(
+                moved.cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(105, 95, 305, 195).unwrap())
+            );
+
+            // Remove the same (still selected) shape.
+            window.click("remove-selected-shape", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 3")
+            );
+            assert!(window.find("inspector-shape-none").visible());
+            let removed = stored_layout(root.path(), 3);
+            assert_eq!(removed.cells["TOP"].shapes.len(), 2);
+            assert!(
+                !removed.cells["TOP"]
+                    .shapes
+                    .iter()
+                    .any(|shape| shape.layer == 1),
+                "the removed rectangle must not survive on disk"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_revision_is_rejected_without_overwriting_the_newer_layout(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+
+        // The workbench reads revision 1 first...
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+
+        // ...then another writer advances the file behind its back.
+        let (mut external, revision) = LayoutStore::open(root.path(), "chip").expect("open");
+        assert_eq!(revision, 1);
+        external
+            .cells
+            .get_mut("TOP")
+            .unwrap()
+            .shapes
+            .push(rectangle(7, 0, 500, 500, 520, 520));
+        assert_eq!(LayoutStore::save_at(root.path(), 1, &external).unwrap(), 2);
+
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("layout-shape-0", cx);
+            type_into(window, cx, "move-dx", "9");
+            type_into(window, cx, "move-dy", "9");
+            window.click("move-selected", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("revision conflict: expected 1, current 2"),
+                "unexpected error: {error}"
+            );
+            // In-memory state did not advance.
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+
+            // The newer file on disk was not overwritten.
+            let on_disk = stored_layout(root.path(), 2);
+            assert_eq!(on_disk.cells["TOP"].shapes.len(), 4);
+            assert_eq!(
+                on_disk.cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(100, 100, 300, 200).unwrap()),
+                "the rejected move must not reach the disk"
             );
         })
         .unwrap();
