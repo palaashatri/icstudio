@@ -39,16 +39,14 @@ const REQUIRED_CAPABILITIES: &[&str] = &[
 const REQUIRED_FILES: &[&str] = &[
     "AGENTS.md",
     "LICENSE",
-    "pom.xml",
-    "mvnw",
-    "mvnw.cmd",
-    ".mvn/wrapper/maven-wrapper.properties",
+    "rust/Cargo.toml",
+    "rust/Cargo.lock",
     CAPABILITIES_PATH,
     TRUTH_PATH,
     MCP_LOCK_PATH,
 ];
 
-/// Evidence/checkpoint error. Messages match the Java implementation.
+/// Evidence/checkpoint error with a stable message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EvidenceError(pub String);
 
@@ -152,19 +150,37 @@ impl ProgrammeEvidence {
         Self::static_licence_check(root)
     }
 
-    /// Verify the repository licence and that every reactor module inherits the MIT parent.
+    /// Verify the repository MIT licence and that every workspace crate declares it.
     pub fn static_licence_check(root: &Path) -> Result<(), EvidenceError> {
-        let root_pom = std::fs::read_to_string(root.join("pom.xml"))?;
-        if !root_pom.contains("<name>MIT License</name>") {
+        let licence = std::fs::read_to_string(root.join("LICENSE"))?;
+        if !licence.contains("MIT License") || !licence.contains("Permission is hereby granted") {
             return Err(invalid("workspace licence is not MIT"));
         }
-        for module in module_directories(&root_pom) {
-            let pom = std::fs::read_to_string(root.join(&module).join("pom.xml"))?;
-            if !pom.contains("<artifactId>icstudio-parent</artifactId>") {
+        let workspace = root.join("rust");
+        let entries = std::fs::read_dir(&workspace).map_err(|_| {
+            invalid(format!(
+                "Rust workspace is missing: {}",
+                workspace.display()
+            ))
+        })?;
+        let mut crates = 0usize;
+        for entry in entries {
+            let entry = entry?;
+            let manifest = entry.path().join("Cargo.toml");
+            if !entry.file_type()?.is_dir() || !manifest.is_file() {
+                continue;
+            }
+            let cargo_toml = std::fs::read_to_string(&manifest)?;
+            if !declares_mit(&cargo_toml) {
                 return Err(invalid(format!(
-                    "{module} does not inherit the workspace MIT parent"
+                    "{} does not declare license = \"MIT\"",
+                    entry.path().display()
                 )));
             }
+            crates += 1;
+        }
+        if crates == 0 {
+            return Err(invalid("Rust workspace contains no crate manifests"));
         }
         Ok(())
     }
@@ -311,18 +327,11 @@ fn current_git_commit(root: &Path) -> String {
     }
 }
 
-fn module_directories(root_pom: &str) -> Vec<String> {
-    let mut modules = Vec::new();
-    let mut rest = root_pom;
-    while let Some(start) = rest.find("<module>") {
-        let after = &rest[start + "<module>".len()..];
-        let Some(end) = after.find("</module>") else {
-            break;
-        };
-        modules.push(after[..end].to_string());
-        rest = &after[end + "</module>".len()..];
-    }
-    modules
+fn declares_mit(cargo_toml: &str) -> bool {
+    cargo_toml
+        .lines()
+        .map(str::trim)
+        .any(|line| line == "license = \"MIT\"" || line == "license = 'MIT'")
 }
 
 fn read_object(path: &Path) -> Result<crate::json::JsonObject, EvidenceError> {
@@ -380,11 +389,5 @@ mod tests {
         );
         assert!(validate_checkpoint_name("CP-ORACLE").is_ok());
         assert!(validate_checkpoint_name("CP-a/b").is_err());
-    }
-
-    #[test]
-    fn module_directories_are_extracted_in_order() {
-        let pom = "<modules><module>a</module><module>b</module></modules>";
-        assert_eq!(module_directories(pom), vec!["a", "b"]);
     }
 }

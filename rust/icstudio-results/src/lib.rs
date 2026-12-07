@@ -4,7 +4,7 @@
 //! Samples are stored by exact IEEE-754 bit pattern, so round trips preserve
 //! signed zeros, subnormals, and every finite value. Rust port of
 //! `dev.icstudio.results` per ADR-0002, conformance-first against the recorded
-//! `rust-oracle/results` corpus. No `unsafe`.
+//! `oracle/results` corpus. No `unsafe`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

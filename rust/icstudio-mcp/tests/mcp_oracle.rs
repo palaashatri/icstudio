@@ -13,8 +13,8 @@ use icstudio_platform::json::escape;
 
 fn oracle_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle")
+        .join("..")
+        .join("oracle")
 }
 
 fn read(relative: &str) -> String {

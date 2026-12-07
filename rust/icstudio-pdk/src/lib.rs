@@ -3,7 +3,7 @@
 //!
 //! This crate does not execute PCells, rule decks, or compact models. Rust port
 //! of `dev.icstudio.pdk` per ADR-0002, conformance-first against the recorded
-//! `rust-oracle/pdk` corpus. No `unsafe`.
+//! `oracle/pdk` corpus. No `unsafe`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

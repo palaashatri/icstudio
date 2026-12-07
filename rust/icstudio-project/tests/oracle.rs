@@ -1,4 +1,4 @@
-//! Differential conformance vs the `rust-oracle` corpus recorded from the Java
+//! Differential conformance vs the `oracle` corpus recorded from the Java
 //! M1 kernel (ADR-0001) and `schemas/project-v1.txt`. Clean-room: these fixtures
 //! are recorded format contracts, not proprietary content.
 
@@ -9,8 +9,7 @@ use icstudio_project::{ObjectId, ProjectCodec, ProjectIds};
 fn oracle(relative: &str) -> String {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
-        .join("..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle");
+        .join("oracle");
     std::fs::read_to_string(base.join(relative)).expect("read oracle fixture")
 }
 

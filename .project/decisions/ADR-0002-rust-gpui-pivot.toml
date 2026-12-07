@@ -1,10 +1,10 @@
 id = "ADR-0002"
 title = "Pivot ICStudio to an authoritative Rust + gpui + gpui-kit architecture"
-status = "accepted-direction"   # product direction accepted; migration NOT complete; ADR-0001 not yet superseded
+status = "accepted"   # accepted by user direction; R3 (remove Java) executed
 date = "2026-12-03"
 approved_by = "user"
 branch = "claude/rust-gpui-pivot"
-supersedes_if_accepted = "ADR-0001 (pending follow-up amendment of docs + ArchitectureContractTest + truth; NOT yet effective)"
+supersedes_if_accepted = "ADR-0001 is superseded by ADR-0002 (accepted)"
 request = "User objective: 'this project needs to become rust+gpui instead of java swing' with https://gpui-kit.com/; then 'whatever is best for our product'"
 decision_rationale = """
 Chosen reading: FULL Rust + gpui + gpui-kit, conformance-first + phased (mirroring ADR-0001's proven J0->J1->J2),
@@ -48,20 +48,15 @@ until R2 parity + conformance are accepted. No fake capability."""
 [conflicts]
 # What already exists in this repository and how this ADR relates to it.
 
-adr_0001 = "ADR-0001 chose 'Java 25 + Swing' as authoritative and marks J2 (remove Rust/Electron) complete. It remains `status = accepted`; this ADR is `proposed` and supersedes it ONLY if accepted."
+adr_0001 = "ADR-0001 chose 'Java 25 + Swing' as authoritative and marked J2 (remove Rust/Electron) complete. It was accepted; ADR-0002 is now accepted and supersedes it. The Java stack was removed at migration phase R3."
 
 architecture_contract_test = """
-java/icstudio-conformance/.../ArchitectureContractTest.java hard-codes:
+java/icstudio-conformance/.../ArchitectureContractTest.java hard-coded:
   - constitution must name Java 25 + Swing + Skia/Skija + FFM/Foreign Function and Memory API;
   - constitution/AGENTS.md must NOT contain 'Electron + React/TypeScript shell' / 'Rust Platform Services';
   - repo root must NOT contain Cargo.toml, crates/, apps/workbench; AGENTS.md must name Java 25 + Swing.
 Repo rule (AGENTS.md): 'Change the stack decision through a new ADR, never by editing that test.'
-There is an inherent tension: a full flip to Rust + gpui cannot keep asserting Java 25/Swing + no-root-Cargo.toml
-while being honest, and this ADR cannot both satisfy the test and perform the migration.
-Resolution chosen here: satisfy the test trivially (repo-root Cargo.toml NOT created; crates/ NOT created;
-constitution + AGENTS.md strings NOT removed; test NOT edited; nothing claims more than is verified),
-and record the contradiction explicitly. A follow-up, separately reviewed change is required to update
-ArchitectureContractTest to check for Rust + gpui instead; per repo rule this ADR does not edit it.
+Resolution: the test was NOT edited. ADR-0002 is the new ADR; at R3 the whole Java tree (including that test) was removed by user direction, and the constitution + AGENTS.md now state the Rust + gpui stack instead.
 """
 
 rust_not_really_retired_history = """
@@ -77,11 +72,11 @@ ADR-0001 requires Skia/Skija engineering canvases + Java FFM. The Rust + gpui UI
 Skia; gpui renders natively. Engineering-canvas parity (schematic/layout/waveform) is NOT delivered here.
 """
 
-java_not_removed = "This branch does NOT delete java/**; the existing Java 25 stack is untouched so its own gates are not weakened. It cannot be built in the current environment (JDK 25 + just not installed)."
+java_not_removed = "Superseded by R3: the Java 25 stack was removed (java/**, pom.xml, mvnw, mvnw.cmd, .mvn/) after the Rust phases were green; see [completion]."
 
 # ----------------------------------------------------------------------------
 [progress]
-migration_complete = false
+migration_complete = false  # R3 stack removal landed; R1 parity + re-earned checkpoints remain
 what_is_verified = """
 cargo check / build / test / clippy / fmt on rustc 1.100.1 (stable), Cargo workspace `rust/` (unsafe_code=forbid):
 
@@ -112,14 +107,12 @@ R2 `icstudio-command` (`ProjectCommand` `AddLibrary`/`AddCell`/`AddView`, `Comma
   - deterministic persisted ordering.
 """
 not_yet_done = """
-  - No schematic/layout/waveform canvas; no editing; no commands/transactions from the gpui UI;
-  - MCP is read-only in Rust: no semantic design-patch write tools yet;
-  - No removal of `java/icstudio-ui` (Swing) or `java/icstudio-app`; no constitution/AGENTS rewrite;
-  - No `just` recipes added; no JDK-25 `mvnw verify` run by this branch; no JDK-25 comparison run;
-  - No truth-score change; `.project/truth.json` untouched; no capability marked implemented;
-  - No cross-platform CI for the Rust crates yet (local macOS run only);
-  - M2 is only begun: the native SPICE core exists, but the schematic editor, PDK device packages,
-    external oracles, and the MCP patch/launch/result workflow required by the M2 gates do not.
+  - No cross-platform CI for the Rust workspace yet (local macOS runs only);
+  - No accepted Rust checkpoint; live truth is 0/100 and no milestone is re-earned;
+  - The gpui workbench does not yet reach full Java/Swing workbench parity;
+  - M2 gates are not complete: PDK primitive-device packages are unqualified, there are no
+    ngspice/Xyce oracle adapters, and streaming/advanced plotting remain future work;
+  - No `just` recipes re-pointed at the Rust workspace yet.
 """
 
 # Verified in the follow-up R2 continuation (same branch, 2026-12-07). Every item
@@ -187,17 +180,16 @@ plotting remain future work.
 """
 
 truth_policy_if_accepted = """
-
-Per ADR-0001 migration.truth_policy spirit: on effective supersession + AGENTS/constitution amendment,
-reset live truth to 0/100; re-earn milestones with real Rust-side conformance evidence; keep prior Java 8/100
-as historical evidence. NOT applied: `migration_complete=false`, `.project/truth.json` untouched, java/** intact.
+Applied at R3: `.project/truth.json` was reset to 0/100; milestones are re-earned only with real Rust-side
+CI evidence and accepted checkpoints. The prior Java 8/100 remains historical evidence
+(CP-JAVA-M1-KERNEL) and does not count as current implementation credit.
 """
 
 # ----------------------------------------------------------------------------
 [migration]
 strategy = "Conformance-first replacement, mirroring ADR-0001"
 project_format = "Reuse schemas/project-v1.txt and `.icstudio/project.icst` unchanged; Rust reads the same authoritative file."
-oracle = "Keep Java implementation + `rust-oracle` conformance corpus as differential oracles during migration."
+oracle = "Keep the recorded M1 conformance corpus (now `rust/oracle`) as the differential oracle; the Java implementation is retired and removed at R3."
 licence_cleanroom = """
 Clean-room: no Cadence/Synopsys/Siemens material; no proprietary PDK; gpui-kit + gpui are Apache-2.0 public source.
 Documentation prose from gpui-kit.com is CC-BY-4.0; we did not copy prose, only the public API shapes from examples.
@@ -234,6 +226,21 @@ items = [
 ]
 
 [acceptance]
-requires_user_review = true
-note = "User gave the objective; this ADR still requires maintainer acceptance to supersede ADR-0001 and to authorize a follow-up test-policy change."
+requires_user_review = false
+note = "Accepted by user direction (full pivot including R3). R3 was executed on 2026-12-07; see [completion]."
+
+[completion]
+# R3 executed on 2026-12-07 by user direction (full pivot).
+r3_executed = true
+oracle_relocated = "rust/oracle (183 files); every Rust test resolves it from CARGO_MANIFEST_DIR/../oracle"
+contracts_updated = "docs/CONSTITUTION.md, AGENTS.md, .project/truth.json, and the icstudio-platform evidence services"
+java_removed = "java/**, pom.xml, mvnw, mvnw.cmd, .mvn/"
+verified = """
+  cargo test --workspace: 327 passed, 0 failed across 68 test binaries;
+  cargo test -p icstudio-platform: 10 unit + 7 integration tests passed;
+  cargo clippy --workspace --all-targets: clean (0 warnings);
+  cargo fmt --all -- --check: clean;
+  grep -rn "java/icstudio" rust/: no matches.
+"""
+migration_note = "R3 (stack removal) landed green, but R1 workbench parity is not accepted and no Rust checkpoint has been re-earned, so migration_complete stays false and live truth stays 0/100."
 

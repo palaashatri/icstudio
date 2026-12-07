@@ -8,8 +8,8 @@ use icstudio_worker::{Request, exchange_with};
 
 fn oracle() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle/worker")
+        .join("..")
+        .join("oracle/worker")
 }
 
 fn read(name: &str, extension: &str) -> String {

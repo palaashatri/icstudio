@@ -1,4 +1,4 @@
-//! Replays each recorded CLI invocation from the `rust-oracle` corpus and
+//! Replays each recorded CLI invocation from the `oracle` corpus and
 //! compares status, stdout, and stderr with the recorded M1 behaviour.
 //!
 //! The Java-authoritative CLI replaced the Rust `sbom` command with
@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 fn oracle_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle")
+        .join("..")
+        .join("oracle")
 }
 
 fn read(relative: &str) -> String {

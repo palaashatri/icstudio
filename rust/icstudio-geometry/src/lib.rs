@@ -1,7 +1,7 @@
 //! Exact axis-aligned rectangle geometry in signed 64-bit database units.
 //!
 //! Rust port of `dev.icstudio.geometry` per ADR-0002, conformance-first against
-//! the recorded `rust-oracle/geometry` baseline. Integer-only authoritative
+//! the recorded `oracle/geometry` baseline. Integer-only authoritative
 //! geometry: no floating point ever enters persisted coordinates. No `unsafe`.
 
 use icstudio_project::ObjectId;

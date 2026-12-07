@@ -3,7 +3,7 @@
 //!
 //! Values remain strings; there are no units, device equations, or model
 //! semantics. Rust port of `dev.icstudio.netlist` per ADR-0002, conformance-first
-//! against the recorded `rust-oracle/netlist` corpus. No `unsafe`.
+//! against the recorded `oracle/netlist` corpus. No `unsafe`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

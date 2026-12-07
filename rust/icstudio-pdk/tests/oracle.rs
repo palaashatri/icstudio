@@ -7,8 +7,8 @@ use icstudio_pdk::PdkCodec;
 
 fn cases() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle/pdk/cases")
+        .join("..")
+        .join("oracle/pdk/cases")
 }
 
 fn case_names() -> Vec<String> {

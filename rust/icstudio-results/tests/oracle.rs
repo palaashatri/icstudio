@@ -7,8 +7,8 @@ use icstudio_results::ResultCodec;
 
 fn oracle() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle/results")
+        .join("..")
+        .join("oracle/results")
 }
 
 fn case_names() -> Vec<String> {

@@ -6,8 +6,8 @@ use icstudio_worker::{Request, Response};
 
 fn oracle() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle/rpc")
+        .join("..")
+        .join("oracle/rpc")
 }
 
 fn case_names(directory: &str) -> Vec<String> {

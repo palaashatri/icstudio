@@ -8,8 +8,8 @@ use icstudio_platform::{CAPABILITIES_PATH, ProgrammeEvidence, TRUTH_PATH};
 
 fn oracle_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle")
+        .join("..")
+        .join("oracle")
 }
 
 fn read(relative: &str) -> String {
@@ -43,18 +43,21 @@ fn minimal_programme_root(root: &Path) -> PathBuf {
     std::fs::create_dir_all(root).unwrap();
     copy_tree(&oracle_root().join("evidence/programme"), root);
     std::fs::write(root.join("AGENTS.md"), "agents\n").unwrap();
-    std::fs::write(root.join("LICENSE"), "MIT\n").unwrap();
-    std::fs::write(root.join("mvnw"), "#!/bin/sh\n").unwrap();
-    std::fs::write(root.join("mvnw.cmd"), "@echo off\n").unwrap();
-    std::fs::create_dir_all(root.join(".mvn/wrapper")).unwrap();
     std::fs::write(
-        root.join(".mvn/wrapper/maven-wrapper.properties"),
-        "distributionType=bin\n",
+        root.join("LICENSE"),
+        "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n",
     )
     .unwrap();
+    std::fs::create_dir_all(root.join("rust/icstudio-fixture")).unwrap();
     std::fs::write(
-        root.join("pom.xml"),
-        "<project><licenses><license><name>MIT License</name></license></licenses></project>\n",
+        root.join("rust/Cargo.toml"),
+        "[workspace]\nmembers = [\"icstudio-fixture\"]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("rust/Cargo.lock"), "# fixture lockfile\n").unwrap();
+    std::fs::write(
+        root.join("rust/icstudio-fixture/Cargo.toml"),
+        "[package]\nname = \"icstudio-fixture\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n",
     )
     .unwrap();
     root.to_path_buf()
@@ -125,5 +128,30 @@ fn checkpoint_names_are_immutable_and_scoped() {
     );
     let unscoped = ProgrammeEvidence::create_checkpoint(&root, "../escape").unwrap_err();
     assert_eq!(unscoped.0, "checkpoint names must start with CP-");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn programme_state_requires_the_rust_workspace_manifest() {
+    let root = minimal_programme_root(&unique_temp("missing-manifest"));
+    std::fs::remove_file(root.join("rust/Cargo.toml")).unwrap();
+    let error = ProgrammeEvidence::validate_project_state(&root).unwrap_err();
+    assert!(error.0.contains("rust/Cargo.toml"), "{error}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn every_workspace_crate_must_declare_mit() {
+    let root = minimal_programme_root(&unique_temp("licence"));
+    std::fs::write(
+        root.join("rust/icstudio-fixture/Cargo.toml"),
+        "[package]\nname = \"icstudio-fixture\"\n",
+    )
+    .unwrap();
+    let error = ProgrammeEvidence::validate_project_state(&root).unwrap_err();
+    assert!(
+        error.0.contains("does not declare license = \"MIT\""),
+        "{error}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }

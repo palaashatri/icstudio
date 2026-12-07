@@ -7,8 +7,8 @@ use icstudio_project::gds;
 
 fn oracle() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle/formats")
+        .join("..")
+        .join("oracle/formats")
 }
 
 fn hex_decode(text: &str) -> Vec<u8> {

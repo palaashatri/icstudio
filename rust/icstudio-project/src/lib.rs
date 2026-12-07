@@ -2,7 +2,7 @@
 //!
 //! Rust port of `dev.icstudio.project` (+ `dev.icstudio.core` `ObjectId`/`Revision`)
 //! per ADR-0002, conformance-first against the same `schemas/project-v1.txt`
-//! contract and the `rust-oracle` fixture corpus. No `unsafe`.
+//! contract and the `oracle` fixture corpus. No `unsafe`.
 //! `ProjectCodec` is pure `String <-> Project`; `ProjectStore` reads/writes the
 //! durable `.icstudio/project.icst` snapshot; the write-ahead **journal** lives
 //! in `icstudio-command::Journal` (mirroring the Java module split).

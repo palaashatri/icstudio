@@ -7,8 +7,8 @@ use icstudio_netlist::{SpiceParser, SpiceWriter};
 
 fn cases() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("java/icstudio-conformance/src/test/resources/rust-oracle/netlist/cases")
+        .join("..")
+        .join("oracle/netlist/cases")
 }
 
 fn case_names() -> Vec<String> {

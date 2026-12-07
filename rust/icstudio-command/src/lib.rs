@@ -3,7 +3,7 @@
 //! Rust port of `dev.icstudio.command` (`ProjectCommand`, `AddLibrary`, `AddCell`,
 //! `AddView`, `CommandBus`, `Journal`, `TransactionalProjectService`, `CommitFailpoint`)
 //! per ADR-0002, matching `schemas/project-v1.txt` persistence protocol.
-//! No `unsafe`. Conformance-first vs Java + `rust-oracle`.
+//! No `unsafe`. Conformance-first vs Java + `oracle`.
 
 use std::io;
 use std::path::{Path, PathBuf};

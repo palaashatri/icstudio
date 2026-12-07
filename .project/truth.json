@@ -2,35 +2,35 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 8.0,
-  "assessment": "ADR-0001 Java M1 parity (J1) accepted at CP-JAVA-M1-KERNEL; M1 credit restored to 8/100",
+  "reported_score": 0.0,
+  "assessment": "The authoritative stack is now Rust + gpui + gpui-kit (ADR-0002). The Java 25 + Swing score (8/100 at CP-JAVA-M1-KERNEL) was retired as historical evidence when the Java stack was removed at migration phase R3. No milestone is re-earned until cross-platform CI evidence and accepted Rust checkpoints exist.",
   "milestones": [
     {
       "id": "M0",
       "name": "Constitution and reproducible factory",
       "weight": 2.0,
-      "completion": 1.0,
-      "status": "accepted",
+      "completion": 0.0,
+      "status": "migration-required",
       "evidence": [
-        "Java J0 factory accepted at CP-JAVA-M0-FACTORY",
-        "GitHub Actions run 40180049285 (accepted commit f8db4ae0c0fecfc83b6744b9909c6a180224ab0e)",
-        "Ubuntu, macOS, and Windows Java reactor gates passed",
-        "Reproducible non-root Temurin 25 factory image passed",
-        "CycloneDX SBOM and dependency licence allowlist passed"
+        "Rust workspace builds and tests locally (cargo test --workspace)",
+        "Rust evidence services exist in icstudio-platform (truth score, capability report, checkpoint/resume, SBOM licence policy)",
+        "MCP stdio gateway and locked protocol baseline are present in Rust",
+        "Not yet: cross-platform CI evidence for the Rust workspace",
+        "Not yet: an accepted Rust checkpoint"
       ]
     },
     {
       "id": "M1",
       "name": "Design kernel and headless skeleton",
       "weight": 6.0,
-      "completion": 1.0,
-      "status": "accepted",
+      "completion": 0.0,
+      "status": "migration-required",
       "evidence": [
-        "Java J1 parity accepted at CP-JAVA-M1-KERNEL",
-        "GitHub Actions run 40180049285 (accepted commit f8db4ae0c0fecfc83b6744b9909c6a180224ab0e)",
-        "29 oracle and contract tests replay the recorded Rust M1 kernel",
-        "CLI, MCP, and Swing equivalence on the same snapshot and revision",
-        "One-million-shape geometry baseline, worker crash isolation, and project crash recovery passed"
+        "The recorded M1 kernel corpus replays locally in Rust: project codec/store, commands/journal/recovery, geometry, worker RPC, PDK/netlist/result, CLI and MCP",
+        "The conformance corpus now lives at rust/oracle (moved out of the retired Java tree)",
+        "gpui workbench reads the shared project model; CLI and MCP delegate to the same Rust services",
+        "Not yet: cross-platform CI evidence for the Rust workspace",
+        "Not yet: an accepted Rust checkpoint"
       ]
     },
     {
@@ -91,22 +91,22 @@
     }
   ],
   "known_risks": [
-    "Authoritative Java 25/Swing migration is in progress; historical Rust/Electron evidence does not count toward live truth",
+    "Java 25/Swing is retired; the Rust migration is in progress and no Rust milestone has CI-backed acceptance yet",
     "The MCP gateway uses a bounded bootstrap JSON parser rather than a complete schema-generated implementation",
     "The release-build workflow defines native targets but has not yet been exercised by a version tag",
     "The reference spatial index is not a production R-tree or hierarchical layout index",
     "Transactions remain add-only and do not provide undo redo or concurrent writer coordination",
-    "The M1 desktop shell is a read-only project snapshot and WebGPU scene prototype; packaging and design editors are not implemented",
+    "The gpui workbench has project, schematic, layout, and waveform views, but packaging and full editing parity are not complete",
     "The PDK implementation stores metadata only and does not execute PCells rule decks or compact models",
-    "SPICE and GDSII support is structural parser scaffolding rather than full interoperability",
+    "SPICE and GDSII support is partial: a native reference SPICE core and GDSII framing exist, but full interoperability and model coverage do not",
     "The result database stores bounded scalar vectors without streaming compression plotting or solver integration",
-    "No schematic editor layout editor simulator verification extraction EM thermal photonic optimization or tapeout capability exists"
+    "No qualified full design flow or tapeout evidence exists; EM, thermal, photonics, and optimization engines are not implemented"
   ],
   "historical_baseline": {
-    "checkpoint": "CP-M1-KERNEL",
+    "checkpoint": "CP-JAVA-M1-KERNEL",
     "score": 8.0,
-    "architecture": "Rust + Electron/React M1",
+    "architecture": "Java 25 + Swing (ADR-0001, retired by ADR-0002)",
     "credit": "historical-only"
   },
-  "active_architecture": "Java 25 + Swing migration (ADR-0001)"
+  "active_architecture": "Rust + gpui + gpui-kit (ADR-0002)"
 }
