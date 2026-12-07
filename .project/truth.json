@@ -2,8 +2,8 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 8.0,
-  "assessment": "The Rust + gpui + gpui-kit stack (ADR-0002) re-earned M0 and M1 with cross-platform CI run 47826700814 (Rust workspace on ubuntu-latest, macos-latest, and windows-latest plus the Linux container image) and local oracle/surface-equivalence evidence (the recorded M1 corpus replays in Rust, and the CLI, gpui workbench, and MCP gateway expose the same project summary and revision). The Java 25 + Swing 8/100 at CP-JAVA-M1-KERNEL remains historical-only. M2-M8 are not started.",
+  "reported_score": 21.0,
+  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 re-earned at CP-RUST-M0-M1 (8/100) with cross-platform CI run 47826700814. M2 accepted at CP-RUST-M2 after gate review (13/100): every mandatory M2 gate item is implemented and tested on the Rust stack -- schematic editing and hierarchical netlisting, native SPICE, PDK device packages, external oracle adapters, results/plotting, and the MCP patch/simulate/results workflow with a shared manifest. M3-M8 remain.",
   "milestones": [
     {
       "id": "M0",
@@ -38,9 +38,17 @@
       "id": "M2",
       "name": "Schematic to reference simulation",
       "weight": 13.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Rust M2 kernel: schematic IR + hierarchical parameter-propagating netlister, editable gpui schematic canvas through the revision-checked store",
+        "Native SPICE engine (MNA/Newton; op, DC, AC, transient; Level-1 MOSFET, diode, BSIM4-class subset) with analytic and canonical circuit regressions",
+        "Open-PDK device packages (structural, unqualified) and optional ngspice/Xyce oracle adapters (Docker ngspice differential passed)",
+        "Results persist through the exact result store with bounded MCP resources; waveform rendering in the workbench",
+        "MCP inverter flow: inspect, dry-run semantic patch, revision-checked commit, simulate, bounded result fetch, stale-revision rejection",
+        "One shared run manifest proven equivalent across CLI, MCP, and UI (manifest_equivalence tests)",
+        "389 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M3",

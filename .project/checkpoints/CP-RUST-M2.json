@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-M2",
+  "created_unix": 1796654565,
+  "git_commit": "701561a6de7eb0c432891a63952c36d80d815e51",
+  "capabilities_hash": "01f17cc93b19fce3",
+  "truth_hash": "e8daf6d8b2f59045",
+  "truth_score": 21.00
+}
