@@ -3,6 +3,8 @@
 //! `project` reads the shared on-disk project model read-only; `workbench` is a
 //! gpui-kit presentation layer. Neither owns authoritative engineering state.
 
+pub mod cross_probe;
+pub mod draw_list;
 pub mod layout_edit;
 pub mod layout_scene;
 pub mod project;
@@ -10,6 +12,8 @@ pub mod schematic_scene;
 pub mod waveform_view;
 pub mod workbench;
 
+pub use cross_probe::{instance_labels, matching_instances, matching_shapes, shape_labels};
+pub use draw_list::{DrawList, DrawPrimitive, check_golden, layout_draw_list, schematic_draw_list};
 pub use layout_edit::{LayoutOperation, apply_layout_operation};
 pub use layout_scene::{LayoutScene, ShapeKey, ShapeRef};
 pub use project::{ProjectSnapshot, ProjectStore};

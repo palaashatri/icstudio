@@ -38,6 +38,39 @@ pub enum LayoutOperation {
     },
 }
 
+impl LayoutOperation {
+    /// Short human-readable description recorded in the durable layout
+    /// history and shown by the inspector.
+    pub fn describe(&self) -> String {
+        fn path_text(instance_path: &[String]) -> String {
+            if instance_path.is_empty() {
+                "TOP".to_string()
+            } else {
+                instance_path.join("/")
+            }
+        }
+        match self {
+            LayoutOperation::AddShape { cell, shape } => format!(
+                "add shape layer {}/{} to {cell}",
+                shape.layer, shape.datatype
+            ),
+            LayoutOperation::RemoveShape {
+                instance_path,
+                shape_index,
+            } => format!("remove shape {shape_index} at {}", path_text(instance_path)),
+            LayoutOperation::MoveShape {
+                instance_path,
+                shape_index,
+                dx,
+                dy,
+            } => format!(
+                "move shape {shape_index} at {} by ({dx},{dy})",
+                path_text(instance_path)
+            ),
+        }
+    }
+}
+
 /// Applies one operation, returning the edited layout and leaving the input
 /// untouched. On error nothing is returned.
 pub fn apply_layout_operation(

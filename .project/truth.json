@@ -2,8 +2,8 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 21.0,
-  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 re-earned at CP-RUST-M0-M1 (8/100) with cross-platform CI run 47826700814. M2 accepted at CP-RUST-M2 after gate review (13/100): every mandatory M2 gate item is implemented and tested on the Rust stack -- schematic editing and hierarchical netlisting, native SPICE, PDK device packages, external oracle adapters, results/plotting, and the MCP patch/simulate/results workflow with a shared manifest. M3-M8 remain.",
+  "reported_score": 39.0,
+  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 re-earned at CP-RUST-M0-M1 (8/100) with cross-platform CI run 47826700814; M2 accepted at CP-RUST-M2 (21/100); M3 accepted at CP-RUST-M3 (39/100) -- layout and GDSII, native DRC/LVS/PEX, layout editor, marker browser, MCP layout/verification surfaces, crash-safe undo/redo, cross-probing, and visual QA are all evidenced. M4-M8 remain.",
   "milestones": [
     {
       "id": "M0",
@@ -54,9 +54,19 @@
       "id": "M3",
       "name": "Layout, transient, and verification loop",
       "weight": 18.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Hierarchical layout model with exact GDSII round trip and revision-checked, journaled layout store",
+        "Native DRC (min width/spacing/enclosure) with structured markers and bounded MCP job resource",
+        "Native LVS (net extraction, device recognition, graph matching, mutation diagnosis) with bounded MCP job resource",
+        "Native RC PEX with back-annotated netlist output and bounded MCP job resource",
+        "gpui layout editor with selection and revision-checked edits; DRC marker browser with canvas overlays",
+        "MCP layout.inspect/layout.patch dry-run and revision-checked commit flow",
+        "Undo/redo with write-ahead journal crash recovery proven by seeded randomized edit sequences",
+        "Cross-probing between schematic and layout; golden draw-list visual QA harness",
+        "421 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M4",

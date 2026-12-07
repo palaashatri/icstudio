@@ -3,7 +3,7 @@
 //! Presentation only. Authoritative engineering state is read-only here; it is
 //! not owned by the UI. See ADR-0002 for the migration boundary.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::Button;
@@ -24,6 +24,7 @@ use icstudio_schematic::{
 };
 use icstudio_spice::{SimulationRequest, SimulationSummary};
 
+use crate::draw_list::layer_color;
 use crate::layout_edit::{LayoutOperation, apply_layout_operation as edit_layout};
 use crate::layout_scene::{
     LayoutScene, MAX_DEPTH, Rect as CanvasRect, SceneGeometry, ShapeKey, ShapeRef, Viewport,
@@ -52,19 +53,6 @@ pub const MAX_DRC_MARKERS: usize = 200;
 const DRC_DIRECTORY: &str = ".icstudio/drc";
 /// File name of a persisted DRC report.
 const DRC_REPORT_FILE: &str = "report.json";
-/// Deterministic palette cycled by `(layer, datatype)`.
-const LAYER_COLORS: [u32; 8] = [
-    0x2563eb, 0xdc2626, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2, 0xdb2777, 0x65a30d,
-];
-
-/// Deterministic colour of a layer/datatype pair.
-fn layer_color(layer: u16, datatype: u16) -> u32 {
-    let index = (usize::from(layer)
-        .wrapping_mul(31)
-        .wrapping_add(usize::from(datatype).wrapping_mul(17)))
-        % LAYER_COLORS.len();
-    LAYER_COLORS[index]
-}
 
 /// What a hierarchy row points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +131,50 @@ pub struct Workbench {
     drc: Option<DrcMarkers>,
     /// Last schematic or layout edit failure, shown in the inspector.
     last_error: Option<String>,
+    /// Last cross-probe derived from a canvas selection.
+    cross_probe: Option<CrossProbe>,
+}
+
+/// Which canvas produced the current cross-probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeSource {
+    Schematic,
+    Layout,
+}
+
+/// One cross-probe: the labels of the selected object and everything they
+/// matched in the other view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrossProbe {
+    source: ProbeSource,
+    /// Names carried by the selection (instance name, terminal nets, or the
+    /// hierarchy labels of a layout shape).
+    labels: BTreeSet<String>,
+    /// Matching layout shape keys.
+    shapes: BTreeSet<ShapeKey>,
+    /// Matching schematic instance names.
+    instances: BTreeSet<String>,
+}
+
+impl CrossProbe {
+    /// Inspector text: the matched labels and objects in both views.
+    fn describe(&self) -> String {
+        let labels = self.labels.iter().cloned().collect::<Vec<_>>().join(", ");
+        let instances = if self.instances.is_empty() {
+            "none".to_string()
+        } else {
+            self.instances
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        format!(
+            "cross-probe [{}] \u{2192} {} layout shape(s), schematic: {instances}",
+            labels,
+            self.shapes.len()
+        )
+    }
 }
 
 /// Layout canvas state: the flattened scene plus the selected shape.
@@ -229,6 +261,7 @@ impl Workbench {
             waveform: None,
             drc: None,
             last_error: None,
+            cross_probe: None,
         }
     }
 
@@ -272,13 +305,25 @@ impl Workbench {
 
     /// Opens a durable layout from a project root for editing.
     ///
-    /// Reads through [`LayoutStore::open`] and remembers the root, name and
-    /// stored revision, so later edits are revision-checked saves.
+    /// Pending journal entries are replayed first ([`LayoutStore::recover`]),
+    /// then the layout is read through [`LayoutStore::open`] and the root, name
+    /// and stored revision are remembered, so later edits are
+    /// revision-checked saves.
     pub fn open_layout(root: &Path, name: &str) -> Result<Self, LayoutStoreError> {
+        LayoutStore::recover(root)?;
         let (layout, revision) = LayoutStore::open(root, name)?;
         let mut workbench = Self::new(None, Some(root.to_path_buf()));
         workbench.install_layout(root, name, layout, revision);
         Ok(workbench)
+    }
+
+    /// Attaches a durable layout to an existing workbench, keeping any open
+    /// schematic so the two canvases can cross-probe each other.
+    pub fn with_layout(mut self, root: &Path, name: &str) -> Result<Self, LayoutStoreError> {
+        LayoutStore::recover(root)?;
+        let (layout, revision) = LayoutStore::open(root, name)?;
+        self.install_layout(root, name, layout, revision);
+        Ok(self)
     }
 
     fn install_layout(&mut self, root: &Path, name: &str, layout: Layout, revision: u64) {
@@ -331,9 +376,10 @@ impl Workbench {
     /// Commits one layout operation through the revision-checked store.
     ///
     /// The candidate layout is built purely, saved with the session revision as
-    /// the expected revision, and only adopted (memory, scene, selection) after
-    /// the store accepted it. A stale revision or invalid operation leaves both
-    /// memory and disk untouched and records the error for the inspector.
+    /// the expected revision (recording the operation in the durable history),
+    /// and only adopted (memory, scene, selection) after the store accepted it.
+    /// A stale revision or invalid operation leaves both memory and disk
+    /// untouched and records the error for the inspector.
     fn commit_layout_operation(&mut self, operation: LayoutOperation) -> Result<(), String> {
         let Some(session) = self
             .layout
@@ -344,37 +390,18 @@ impl Workbench {
             self.last_error = Some(message.clone());
             return Err(message);
         };
+        let description = operation.describe();
         let outcome = edit_layout(&session.layout, &operation)
             .map_err(|error| error.to_string())
             .and_then(|next| {
-                LayoutStore::save_at(&session.root, session.revision, &next)
+                LayoutStore::save_at_described(&session.root, session.revision, &next, &description)
                     .map(|revision| (next, revision))
                     .map_err(|error| error.to_string())
             });
         match outcome {
             Ok((next, revision)) => {
-                if let Some(canvas) = self.layout.as_mut() {
-                    let viewport = canvas.viewport;
-                    if let Some(session) = canvas.session.as_mut() {
-                        session.layout = next;
-                        session.revision = revision;
-                    }
-                    if let Some(session) = canvas.session.as_ref() {
-                        canvas.scene =
-                            LayoutScene::build(&session.layout, &session.layout.top, viewport);
-                    }
-                    // A removal shifts later shapes into the removed index, so
-                    // the old key would silently point at a different shape.
-                    if matches!(operation, LayoutOperation::RemoveShape { .. })
-                        || canvas
-                            .selected
-                            .as_ref()
-                            .is_some_and(|key| canvas.scene.shape(key).is_none())
-                    {
-                        canvas.selected = None;
-                    }
-                }
-                self.last_error = None;
+                let removed = matches!(operation, LayoutOperation::RemoveShape { .. });
+                self.adopt_layout_state(next, revision, removed);
                 Ok(())
             }
             Err(message) => {
@@ -384,8 +411,132 @@ impl Workbench {
         }
     }
 
+    /// Adopts a layout the store accepted: memory, scene, selection, probe.
+    ///
+    /// `clear_selection` drops the selected shape key even when it still
+    /// resolves (a removal shifts later shapes into the removed index).
+    fn adopt_layout_state(&mut self, layout: Layout, revision: u64, clear_selection: bool) {
+        if let Some(canvas) = self.layout.as_mut() {
+            let viewport = canvas.viewport;
+            canvas.scene = LayoutScene::build(&layout, &layout.top, viewport);
+            if let Some(session) = canvas.session.as_mut() {
+                session.layout = layout;
+                session.revision = revision;
+            }
+            if clear_selection
+                || canvas
+                    .selected
+                    .as_ref()
+                    .is_some_and(|key| canvas.scene.shape(key).is_none())
+            {
+                canvas.selected = None;
+            }
+        }
+        self.refresh_cross_probe();
+        self.last_error = None;
+    }
+
+    /// Undoes the last committed layout state through the store.
+    fn undo_layout(&mut self) -> Result<(), String> {
+        self.step_layout_history(true)
+    }
+
+    /// Redoes the next layout state through the store.
+    fn redo_layout(&mut self) -> Result<(), String> {
+        self.step_layout_history(false)
+    }
+
+    fn step_layout_history(&mut self, undo: bool) -> Result<(), String> {
+        let Some(session) = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+        else {
+            let message = "no editable layout is open".to_string();
+            self.last_error = Some(message.clone());
+            return Err(message);
+        };
+        let outcome = if undo {
+            LayoutStore::undo_layout(&session.root, &session.name, session.revision)
+        } else {
+            LayoutStore::redo_layout(&session.root, &session.name, session.revision)
+        };
+        match outcome {
+            Ok((layout, revision)) => {
+                self.adopt_layout_state(layout, revision, false);
+                Ok(())
+            }
+            Err(error) => {
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
     fn selected_shape_key(&self) -> Option<ShapeKey> {
         self.layout.as_ref()?.selected.clone()
+    }
+
+    // --- Cross-probing ---
+
+    /// Recomputes the cross-probe matches after a scene or selection change.
+    fn refresh_cross_probe(&mut self) {
+        let Some((source, labels)) = self
+            .cross_probe
+            .as_ref()
+            .map(|probe| (probe.source, probe.labels.clone()))
+        else {
+            return;
+        };
+        self.set_cross_probe(source, labels);
+    }
+
+    /// Records a cross-probe for `labels` and resolves the matches in both views.
+    fn set_cross_probe(&mut self, source: ProbeSource, labels: BTreeSet<String>) {
+        let shapes = self
+            .layout
+            .as_ref()
+            .map(|canvas| crate::cross_probe::matching_shapes(&canvas.scene, &labels))
+            .unwrap_or_default();
+        let instances = self
+            .schematic
+            .as_ref()
+            .map(|canvas| crate::cross_probe::matching_instances(&canvas.scene, &labels))
+            .unwrap_or_default();
+        self.cross_probe = Some(CrossProbe {
+            source,
+            labels,
+            shapes,
+            instances,
+        });
+    }
+
+    /// Cross-probes a selected schematic instance (its name and terminal nets).
+    fn probe_schematic_instance(&mut self, instance: &str) {
+        let Some(scene) = self.schematic.as_ref().map(|canvas| &canvas.scene) else {
+            return;
+        };
+        let labels = crate::cross_probe::instance_labels(scene, instance);
+        self.set_cross_probe(ProbeSource::Schematic, labels);
+    }
+
+    /// Cross-probes a routed schematic net.
+    fn probe_schematic_net(&mut self, net: &str) {
+        self.set_cross_probe(ProbeSource::Schematic, crate::cross_probe::net_labels(net));
+    }
+
+    /// Cross-probes a selected layout shape (its hierarchy labels).
+    fn probe_layout_shape(&mut self, key: &ShapeKey) {
+        let Some(labels) = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.scene.shape(key))
+            .map(crate::cross_probe::shape_labels)
+        else {
+            return;
+        };
+        self.set_cross_probe(ProbeSource::Layout, labels);
     }
 
     /// Creates the layout editing form on first render.
@@ -941,6 +1092,7 @@ impl Render for Workbench {
                         self.layout.as_mut(),
                         self.waveform.as_ref(),
                         self.drc.as_ref(),
+                        self.cross_probe.as_ref(),
                         cx,
                     ))
                     .child(inspector(
@@ -951,6 +1103,7 @@ impl Render for Workbench {
                             layout: self.layout.as_mut(),
                             waveform: self.waveform.as_ref(),
                             drc: self.drc.as_ref(),
+                            cross_probe: self.cross_probe.as_ref(),
                             last_error: self.last_error.as_deref(),
                         },
                         cx,
@@ -1232,17 +1385,20 @@ fn hierarchy_row(
     row
 }
 
-/// Centre canvas: the open layout, else the DRC explanation, else the
-/// schematic scene, else the waveform panel, else the placeholder. Precedence
-/// is layout > DRC > schematic > waveform.
+/// Centre canvas: the open layout and/or schematic, else the DRC
+/// explanation, else the waveform panel, else the placeholder.
+///
+/// When both a schematic and a layout are open they render side by side, so a
+/// cross-probe can be seen in both views at once.
 fn canvas(
     schematic: Option<&mut SchematicCanvas>,
     layout: Option<&mut LayoutCanvas>,
     waveform: Option<&WaveformView>,
     drc: Option<&DrcMarkers>,
+    probe: Option<&CrossProbe>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
-    let mut area = div()
+    let area = div()
         .flex_grow(1.0)
         .relative()
         .overflow_hidden()
@@ -1251,45 +1407,60 @@ fn canvas(
         .border_color(gpui_kit::rgb(0xd4d4d8))
         .bg(gpui_kit::rgb(0xffffff));
 
-    if let Some(layout) = layout {
-        return area
-            .flex()
-            .items_start()
-            .justify_start()
-            .child(layout_canvas(layout, drc, cx));
-    }
-
-    if let Some(drc) = drc {
-        // The marker list is still usable without a canvas to overlay.
-        return area.flex().items_center().justify_center().child(
-            Label::new(format!(
-                "DRC report '{}' for layout '{}' \u{2014} no layout is open; open a layout to see markers",
-                drc.run_id, drc.report.layout
-            ))
-            .id("drc-canvas-empty"),
-        );
-    }
-
-    if let Some(schematic) = schematic {
-        // Wires first so instance boxes paint over them.
-        for (index, wire) in schematic.scene.wires().iter().enumerate() {
-            area = area.child(wire_segment(wire, index));
+    match (schematic, layout) {
+        (schematic, Some(layout)) => {
+            let mut row = div().flex().flex_row().items_start();
+            if let Some(schematic) = schematic {
+                let column = div()
+                    .relative()
+                    .flex_grow(1.0)
+                    .h(gpui_kit::px(LAYOUT_CANVAS_HEIGHT));
+                row = row.child(schematic_content(column, schematic, probe, cx));
+            }
+            row = row.child(layout_canvas(layout, drc, probe, cx));
+            area.child(row)
         }
-        for instance in schematic.scene.instances() {
-            let selected = schematic.selected.as_deref() == Some(instance.name());
-            area = area.child(instance_box(instance, selected, cx));
+        (Some(schematic), None) => schematic_content(area, schematic, probe, cx),
+        (None, None) => {
+            if let Some(drc) = drc {
+                // The marker list is still usable without a canvas to overlay.
+                area.flex().items_center().justify_center().child(
+                    Label::new(format!(
+                        "DRC report '{}' for layout '{}' \u{2014} no layout is open; open a layout to see markers",
+                        drc.run_id, drc.report.layout
+                    ))
+                    .id("drc-canvas-empty"),
+                )
+            } else if let Some(waveform) = waveform {
+                area.flex().flex_row().child(waveform_panel(waveform, cx))
+            } else {
+                area.flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Label::new(CANVAS_PLACEHOLDER))
+            }
         }
-        return area;
     }
+}
 
-    if let Some(waveform) = waveform {
-        return area.flex().flex_row().child(waveform_panel(waveform, cx));
+/// Paints the schematic into `area`: wires first so instance boxes paint over
+/// them, each clickable to cross-probe its net or instance.
+fn schematic_content(
+    mut area: gpui_kit::Div,
+    schematic: &mut SchematicCanvas,
+    probe: Option<&CrossProbe>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    for (index, wire) in schematic.scene.wires().iter().enumerate() {
+        let probed = probe.is_some_and(|probe| probe.labels.contains(wire.net()));
+        area = area.child(wire_segment(wire, index, probed, cx));
     }
-
-    area.flex()
-        .items_center()
-        .justify_center()
-        .child(Label::new(CANVAS_PLACEHOLDER))
+    for instance in schematic.scene.instances() {
+        let selected = schematic.selected.as_deref() == Some(instance.name());
+        let probed = probe.is_some_and(|probe| probe.instances.contains(instance.name()));
+        area = area.child(instance_box(instance, selected, probed, cx));
+    }
+    area
 }
 
 /// Layout canvas: absolutely positioned, clickable shape boxes in draw order,
@@ -1297,6 +1468,7 @@ fn canvas(
 fn layout_canvas(
     canvas: &mut LayoutCanvas,
     drc: Option<&DrcMarkers>,
+    probe: Option<&CrossProbe>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut area = div()
@@ -1312,7 +1484,8 @@ fn layout_canvas(
     let selected = canvas.selected.clone();
     for (index, shape) in canvas.scene.shapes().iter().enumerate() {
         let is_selected = selected.as_ref() == Some(&shape.key());
-        area = area.child(layout_shape(shape, index, is_selected, cx));
+        let probed = probe.is_some_and(|probe| probe.shapes.contains(&shape.key()));
+        area = area.child(layout_shape(shape, index, is_selected, probed, cx));
     }
 
     // Markers are absolute database-unit rectangles, so they map through the
@@ -1380,11 +1553,12 @@ fn drc_marker_overlay(
 }
 
 /// One absolutely positioned shape box, coloured by layer/datatype and
-/// highlighted when selected.
+/// highlighted when selected or cross-probed.
 fn layout_shape(
     shape: &ShapeRef,
     index: usize,
     selected: bool,
+    cross_probed: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let bbox = shape.bbox();
@@ -1395,6 +1569,7 @@ fn layout_shape(
             if let Some(canvas) = this.layout.as_mut() {
                 canvas.selected = Some(key.clone());
             }
+            this.probe_layout_shape(&key);
             cx.notify();
         },
     );
@@ -1403,11 +1578,16 @@ fn layout_shape(
         SceneGeometry::Rect(_) => gpui_kit::rgba((color << 8) | 0x66),
         _ => gpui_kit::rgba((color << 8) | 0x22),
     };
-    div()
+    let label = if cross_probed {
+        format!("{} \u{b7} cross-probe", shape.describe())
+    } else {
+        shape.describe()
+    };
+    let mut element = div()
         .id(format!("layout-shape-{index}"))
         .test_support()
         .role(Role::ListItem)
-        .aria_label(shape.describe())
+        .aria_label(label)
         .aria_selected(selected)
         .on_click(on_click)
         .absolute()
@@ -1422,7 +1602,15 @@ fn layout_shape(
         } else {
             gpui_kit::rgb(color)
         })
-        .bg(fill)
+        .bg(fill);
+    if cross_probed && !selected {
+        // Visible cross-probe highlight: amber border over an amber wash.
+        element = element
+            .border_2()
+            .border_color(gpui_kit::rgb(0xf59e0b))
+            .bg(gpui_kit::rgba((0xf59e0b << 8) | 0x33));
+    }
+    element
 }
 
 /// Plot size reserved by the waveform panel, in canvas units.
@@ -1626,24 +1814,49 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
     list
 }
 
-/// One thin div per orthogonal wire segment.
-fn wire_segment(wire: &WireSegment, index: usize) -> impl IntoElement {
+/// One thin div per orthogonal wire segment; clicking it cross-probes its net.
+fn wire_segment(
+    wire: &WireSegment,
+    index: usize,
+    cross_probed: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     let from = wire.from();
     let to = wire.to();
+    let net = wire.net().to_string();
     div()
         .id(format!("schematic-wire-{}-{index}", wire.net()))
+        .test_support()
+        .role(Role::ListItem)
+        .aria_label(format!("wire {}", wire.net()))
+        .aria_selected(cross_probed)
+        .cursor_pointer()
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.probe_schematic_net(&net);
+                cx.notify();
+            },
+        ))
         .absolute()
         .left(gpui_kit::px(from.x.min(to.x)))
         .top(gpui_kit::px(from.y.min(to.y)))
         .w(gpui_kit::px((to.x - from.x).abs().max(1.0)))
         .h(gpui_kit::px((to.y - from.y).abs().max(1.0)))
-        .bg(gpui_kit::rgb(0x71717a))
+        .bg(if cross_probed {
+            gpui_kit::rgb(0xf59e0b)
+        } else {
+            gpui_kit::rgb(0x71717a)
+        })
 }
 
 /// One absolutely positioned, clickable instance box with pin dots.
 fn instance_box(
     instance: &SceneInstance,
     selected: bool,
+    cross_probed: bool,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let name = instance.name().to_string();
@@ -1659,15 +1872,21 @@ fn instance_box(
             if let Some(schematic) = this.schematic.as_mut() {
                 schematic.selected = Some(click_name.clone());
             }
+            this.probe_schematic_instance(&click_name);
             cx.notify();
         },
     );
 
+    let label = if cross_probed {
+        format!("{name} \u{b7} cross-probe")
+    } else {
+        name.clone()
+    };
     let mut card = div()
         .id(format!("schematic-instance-{name}"))
         .test_support()
         .role(Role::ListItem)
-        .aria_label(name.clone())
+        .aria_label(label)
         .aria_selected(selected)
         .on_click(on_click)
         .absolute()
@@ -1680,11 +1899,15 @@ fn instance_box(
         .cursor_pointer()
         .bg(if selected {
             gpui_kit::rgb(0xdbeafe)
+        } else if cross_probed {
+            gpui_kit::rgb(0xfef3c7)
         } else {
             gpui_kit::rgb(0xffffff)
         })
         .border_color(if selected {
             gpui_kit::rgb(0x2563eb)
+        } else if cross_probed {
+            gpui_kit::rgb(0xf59e0b)
         } else {
             gpui_kit::rgb(0xa1a1aa)
         })
@@ -1750,6 +1973,7 @@ struct InspectorPanels<'a> {
     layout: Option<&'a mut LayoutCanvas>,
     waveform: Option<&'a WaveformView>,
     drc: Option<&'a DrcMarkers>,
+    cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
 }
 
@@ -1761,6 +1985,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         layout,
         waveform,
         drc,
+        cross_probe,
         last_error,
     } = panels;
     let mut panel = div()
@@ -1978,6 +2203,10 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         }
     }
 
+    if let Some(probe) = cross_probe {
+        panel = panel.child(Label::new(probe.describe()).id("inspector-cross-probe"));
+    }
+
     if let Some(error) = last_error {
         panel = panel.child(Label::new(format!("error: {error}")).id("inspector-error"));
     }
@@ -2183,6 +2412,38 @@ fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl
     let top = session.layout.top.clone();
 
     section
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .gap_1()
+                .child(
+                    Button::new("undo-layout")
+                        .label("Undo")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.undo_layout();
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("redo-layout")
+                        .label("Redo")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.redo_layout();
+                                cx.notify();
+                            },
+                        )),
+                ),
+        )
         .child(Label::new(format!("Add rectangle to {top}")).id("add-rect-title"))
         .child(text_field("add-rect-layer", "layer", &form.layer))
         .child(text_field("add-rect-datatype", "datatype", &form.datatype))
@@ -3486,6 +3747,226 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 window.find("drc-marker-cap").value(),
                 Some("showing first 200 of 205 markers")
             );
+        })
+        .unwrap();
+    }
+
+    // --- Undo/redo through the durable layout history ---
+
+    #[gpui_kit::test]
+    fn layout_edits_can_be_undone_and_redone(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Move the TOP rectangle: revision 2.
+            window.click("layout-shape-0", cx);
+            type_into(window, cx, "move-dx", "5");
+            type_into(window, cx, "move-dy", "-5");
+            window.click("move-selected", cx);
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+
+            // Undo restores the original geometry at revision 3.
+            window.click("undo-layout", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(
+                stored_layout(root.path(), 3).cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(100, 100, 300, 200).unwrap())
+            );
+
+            // Redo re-applies it at revision 4.
+            window.click("redo-layout", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 4")
+            );
+            assert_eq!(
+                stored_layout(root.path(), 4).cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(105, 95, 305, 195).unwrap())
+            );
+
+            // Undo back to the baseline (revision 5), then fail visibly: the
+            // stack is empty and the revision does not move.
+            window.click("undo-layout", cx);
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 5")
+            );
+            window.click("undo-layout", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(error.contains("nothing to undo"), "{error}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 5")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_layout_undo_is_rejected_without_overwriting_the_newer_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        // The workbench reads revision 1 first...
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        // ...then another writer advances the file behind its back.
+        let (mut external, revision) = LayoutStore::open(root.path(), "chip").expect("open");
+        assert_eq!(revision, 1);
+        external
+            .cells
+            .get_mut("TOP")
+            .unwrap()
+            .shapes
+            .push(rectangle(7, 0, 500, 500, 520, 520));
+        assert_eq!(LayoutStore::save_at(root.path(), 1, &external).unwrap(), 2);
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("undo-layout", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("revision conflict: expected 1, current 2"),
+                "unexpected error: {error}"
+            );
+            // In-memory state did not advance and the newer file survived.
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(LayoutStore::revision(root.path(), "chip").unwrap(), 2);
+        })
+        .unwrap();
+    }
+
+    // --- Cross-probing between the schematic and layout views ---
+
+    /// Layout whose LEAF instance is named after the net `out`.
+    fn cross_probe_layout() -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![rectangle(10, 0, 0, 0, 40, 40)],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![rectangle(1, 0, 100, 100, 140, 140)],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (300, 100),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "cross".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    /// Two resistors sharing the net `out` that the layout also names.
+    fn cross_probe_schematic() -> Schematic {
+        use icstudio_schematic::DeviceKind;
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "10k",
+        )
+        .expect("R1");
+        let r2 = Instance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "20k",
+        )
+        .expect("R2");
+        Schematic::new("probe")
+            .expect("schematic")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2")
+    }
+
+    #[gpui_kit::test]
+    fn cross_probing_highlights_matching_objects_in_both_views(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &cross_probe_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "cross").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Selecting schematic instance R1 highlights the layout shapes
+            // under the instance named after its net `out`.
+            window.click("schematic-instance-R1", cx);
+            let highlighted = window
+                .find("layout-shape-1")
+                .label()
+                .expect("shape label")
+                .to_string();
+            assert!(highlighted.contains("cross-probe"), "{highlighted}");
+            let plain = window
+                .find("layout-shape-0")
+                .label()
+                .expect("shape label")
+                .to_string();
+            assert!(!plain.contains("cross-probe"), "{plain}");
+            let text = window
+                .find("inspector-cross-probe")
+                .value()
+                .expect("cross-probe label")
+                .to_string();
+            assert!(text.contains("out"), "{text}");
+            assert!(text.contains("1 layout shape(s)"), "{text}");
+
+            // Selecting the layout shape highlights both schematic instances
+            // sharing the net `out`.
+            window.click("layout-shape-1", cx);
+            let r1 = window
+                .find("schematic-instance-R1")
+                .label()
+                .expect("R1 label")
+                .to_string();
+            let r2 = window
+                .find("schematic-instance-R2")
+                .label()
+                .expect("R2 label")
+                .to_string();
+            assert!(r1.contains("cross-probe"), "{r1}");
+            assert!(r2.contains("cross-probe"), "{r2}");
         })
         .unwrap();
     }

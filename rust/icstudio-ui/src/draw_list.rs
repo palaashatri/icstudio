@@ -1,0 +1,569 @@
+//! Deterministic draw-list snapshots of the schematic and layout scenes.
+//!
+//! A draw list is pure data: an ordered list of primitives (rectangles,
+//! polygons, polylines, dots, text) in canvas coordinates with an explicit
+//! colour. It is the visual QA contract: the same scene always serializes to
+//! the same JSON, which is compared against the golden files under
+//! `rust/icstudio-ui/tests/golden/`. Regenerate them deliberately with
+//! `ICSTUDIO_UPDATE_GOLDEN=1 cargo test -p icstudio-ui draw_list`.
+//!
+//! No gpui type is involved, so the harness runs headless and the golden
+//! files diff cleanly in review.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use crate::layout_scene::{LayoutScene, SceneGeometry};
+use crate::schematic_scene::{PIN_RADIUS, SchematicScene};
+
+/// Deterministic palette cycled by `(layer, datatype)`.
+pub const LAYER_COLORS: [u32; 8] = [
+    0x2563eb, 0xdc2626, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2, 0xdb2777, 0x65a30d,
+];
+
+/// Deterministic colour of a layer/datatype pair.
+pub fn layer_color(layer: u16, datatype: u16) -> u32 {
+    let index = (usize::from(layer)
+        .wrapping_mul(31)
+        .wrapping_add(usize::from(datatype).wrapping_mul(17)))
+        % LAYER_COLORS.len();
+    LAYER_COLORS[index]
+}
+
+/// Fill of a schematic instance box.
+pub const SCHEMATIC_BOX_COLOR: u32 = 0xffffff;
+/// Stroke of a schematic wire.
+pub const SCHEMATIC_WIRE_COLOR: u32 = 0x71717a;
+/// Fill of a schematic terminal pin.
+pub const SCHEMATIC_PIN_COLOR: u32 = 0x2563eb;
+/// Colour of plain text.
+pub const TEXT_COLOR: u32 = 0x1a1a1a;
+
+/// One primitive of a draw list, in canvas coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawPrimitive {
+    /// Axis-aligned filled rectangle.
+    Rect {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        color: u32,
+        label: String,
+    },
+    /// Filled polygon; the closing point is implied.
+    Polygon {
+        points: Vec<(f32, f32)>,
+        color: u32,
+        label: String,
+    },
+    /// Open stroked polyline.
+    Polyline {
+        points: Vec<(f32, f32)>,
+        width: f32,
+        color: u32,
+        label: String,
+    },
+    /// Filled circle.
+    Dot {
+        x: f32,
+        y: f32,
+        radius: f32,
+        color: u32,
+        label: String,
+    },
+    /// Text anchored at its top-left corner.
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        color: u32,
+    },
+}
+
+impl DrawPrimitive {
+    /// Stable one-line JSON object with keys in a fixed order.
+    fn to_json(&self) -> String {
+        match self {
+            DrawPrimitive::Rect {
+                x,
+                y,
+                width,
+                height,
+                color,
+                label,
+            } => format!(
+                "{{\"kind\":\"rect\",\"x\":{},\"y\":{},\"width\":{},\"height\":{},\"color\":\"{}\",\"label\":\"{}\"}}",
+                number(*x),
+                number(*y),
+                number(*width),
+                number(*height),
+                hex(*color),
+                escape(label)
+            ),
+            DrawPrimitive::Polygon {
+                points,
+                color,
+                label,
+            } => format!(
+                "{{\"kind\":\"polygon\",\"points\":{},\"color\":\"{}\",\"label\":\"{}\"}}",
+                points_json(points),
+                hex(*color),
+                escape(label)
+            ),
+            DrawPrimitive::Polyline {
+                points,
+                width,
+                color,
+                label,
+            } => format!(
+                "{{\"kind\":\"polyline\",\"points\":{},\"width\":{},\"color\":\"{}\",\"label\":\"{}\"}}",
+                points_json(points),
+                number(*width),
+                hex(*color),
+                escape(label)
+            ),
+            DrawPrimitive::Dot {
+                x,
+                y,
+                radius,
+                color,
+                label,
+            } => format!(
+                "{{\"kind\":\"dot\",\"x\":{},\"y\":{},\"radius\":{},\"color\":\"{}\",\"label\":\"{}\"}}",
+                number(*x),
+                number(*y),
+                number(*radius),
+                hex(*color),
+                escape(label)
+            ),
+            DrawPrimitive::Text { x, y, text, color } => format!(
+                "{{\"kind\":\"text\",\"x\":{},\"y\":{},\"text\":\"{}\",\"color\":\"{}\"}}",
+                number(*x),
+                number(*y),
+                escape(text),
+                hex(*color)
+            ),
+        }
+    }
+}
+
+/// Ordered primitives of one canvas snapshot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrawList {
+    width: f32,
+    height: f32,
+    primitives: Vec<DrawPrimitive>,
+}
+
+impl DrawList {
+    /// Empty draw list of the given canvas size.
+    pub fn new(width: f32, height: f32) -> Self {
+        DrawList {
+            width,
+            height,
+            primitives: Vec::new(),
+        }
+    }
+
+    /// Canvas width.
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// Canvas height.
+    pub fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// Primitives in paint order (last is topmost).
+    pub fn primitives(&self) -> &[DrawPrimitive] {
+        &self.primitives
+    }
+
+    /// Appends one primitive.
+    pub fn push(&mut self, primitive: DrawPrimitive) {
+        self.primitives.push(primitive);
+    }
+
+    /// Stable pretty JSON; floats use a fixed number of decimals so the same
+    /// scene always produces the same text.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        let _ = writeln!(out, "  \"width\": {},", number(self.width));
+        let _ = writeln!(out, "  \"height\": {},", number(self.height));
+        out.push_str("  \"primitives\": [");
+        for (index, primitive) in self.primitives.iter().enumerate() {
+            if index == 0 {
+                out.push('\n');
+            } else {
+                out.push_str(",\n");
+            }
+            out.push_str("    ");
+            out.push_str(&primitive.to_json());
+        }
+        if !self.primitives.is_empty() {
+            out.push('\n');
+            out.push_str("  ");
+        }
+        out.push_str("]\n}\n");
+        out
+    }
+}
+
+/// Draw list of a laid-out schematic: wires, instance boxes, pins, and text.
+pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
+    let bounds = scene.bounds();
+    let mut list = DrawList::new(bounds.right(), bounds.bottom());
+    list.push(DrawPrimitive::Text {
+        x: 0.0,
+        y: 0.0,
+        text: format!(
+            "schematic {} \u{b7} {} instances \u{b7} {} wires",
+            scene.name(),
+            scene.instances().len(),
+            scene.wires().len()
+        ),
+        color: TEXT_COLOR,
+    });
+    for wire in scene.wires() {
+        list.push(DrawPrimitive::Polyline {
+            points: vec![(wire.from().x, wire.from().y), (wire.to().x, wire.to().y)],
+            width: 1.0,
+            color: SCHEMATIC_WIRE_COLOR,
+            label: wire.net().to_string(),
+        });
+    }
+    for instance in scene.instances() {
+        let rect = instance.rect();
+        list.push(DrawPrimitive::Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            color: SCHEMATIC_BOX_COLOR,
+            label: instance.name().to_string(),
+        });
+        list.push(DrawPrimitive::Text {
+            x: rect.x + 8.0,
+            y: rect.y + 8.0,
+            text: instance.name().to_string(),
+            color: TEXT_COLOR,
+        });
+        let subtitle = if instance.model().is_empty() {
+            instance.master().to_string()
+        } else {
+            format!("{} {}", instance.master(), instance.model())
+        };
+        list.push(DrawPrimitive::Text {
+            x: rect.x + 8.0,
+            y: rect.y + 26.0,
+            text: subtitle,
+            color: TEXT_COLOR,
+        });
+        for pin in instance.pins() {
+            let position = pin.position();
+            list.push(DrawPrimitive::Dot {
+                x: position.x,
+                y: position.y,
+                radius: PIN_RADIUS,
+                color: SCHEMATIC_PIN_COLOR,
+                label: pin.terminal().to_string(),
+            });
+            if let Some(annotation) = pin.annotation() {
+                list.push(DrawPrimitive::Text {
+                    x: position.x + PIN_RADIUS + 2.0,
+                    y: position.y - 6.0,
+                    text: annotation.to_string(),
+                    color: TEXT_COLOR,
+                });
+            }
+        }
+    }
+    list
+}
+
+/// Draw list of a flattened layout: every clipped shape with its provenance.
+pub fn layout_draw_list(scene: &LayoutScene) -> DrawList {
+    let viewport = scene.viewport();
+    let mut list = DrawList::new(viewport.width, viewport.height);
+    list.push(DrawPrimitive::Text {
+        x: 0.0,
+        y: 0.0,
+        text: format!(
+            "layout {} \u{b7} {} shapes \u{b7} scale {}",
+            scene.top(),
+            scene.shapes().len(),
+            number(viewport.scale)
+        ),
+        color: TEXT_COLOR,
+    });
+    for shape in scene.shapes() {
+        let color = layer_color(shape.layer(), shape.datatype());
+        let label = format!(
+            "{}#{} {}/{}",
+            shape.cell_path_text(),
+            shape.shape_index(),
+            shape.layer(),
+            shape.datatype()
+        );
+        match shape.geometry() {
+            SceneGeometry::Rect(rect) => list.push(DrawPrimitive::Rect {
+                x: rect.x,
+                y: rect.y,
+                width: rect.width,
+                height: rect.height,
+                color,
+                label,
+            }),
+            SceneGeometry::Polygon { points } => list.push(DrawPrimitive::Polygon {
+                points: points.iter().map(|point| (point.x, point.y)).collect(),
+                color,
+                label,
+            }),
+            SceneGeometry::Polyline { points, width } => list.push(DrawPrimitive::Polyline {
+                points: points.iter().map(|point| (point.x, point.y)).collect(),
+                width: *width,
+                color,
+                label,
+            }),
+        }
+    }
+    list
+}
+
+/// Directory holding the golden draw lists.
+pub fn golden_directory() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+}
+
+/// Compares `actual` with the golden file `name`, or rewrites it when
+/// `ICSTUDIO_UPDATE_GOLDEN=1` is set (the opt-in regeneration path).
+pub fn check_golden(name: &str, actual: &str) -> Result<(), String> {
+    let path = golden_directory().join(name);
+    if std::env::var("ICSTUDIO_UPDATE_GOLDEN").ok().as_deref() == Some("1") {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot create '{}': {error}", parent.display()))?;
+        }
+        std::fs::write(&path, actual)
+            .map_err(|error| format!("cannot write golden '{}': {error}", path.display()))?;
+        return Ok(());
+    }
+    let expected = std::fs::read_to_string(&path)
+        .map_err(|error| format!("cannot read golden '{}': {error}", path.display()))?;
+    compare_golden_text(&path, &expected, actual)
+}
+
+/// Reports the first differing line of a golden comparison.
+fn compare_golden_text(path: &Path, expected: &str, actual: &str) -> Result<(), String> {
+    if expected == actual {
+        return Ok(());
+    }
+    let expected_lines: Vec<&str> = expected.lines().collect();
+    let actual_lines: Vec<&str> = actual.lines().collect();
+    match expected_lines
+        .iter()
+        .zip(actual_lines.iter())
+        .position(|(a, b)| a != b)
+    {
+        Some(index) => Err(format!(
+            "draw-list mismatch in '{}' at line {}: expected {:?}, actual {:?}; \
+             regenerate with ICSTUDIO_UPDATE_GOLDEN=1",
+            path.display(),
+            index + 1,
+            expected_lines[index],
+            actual_lines[index],
+        )),
+        None => Err(format!(
+            "draw-list mismatch in '{}': line counts differ (expected {}, actual {}); \
+             regenerate with ICSTUDIO_UPDATE_GOLDEN=1",
+            path.display(),
+            expected_lines.len(),
+            actual_lines.len(),
+        )),
+    }
+}
+
+/// Fixed-point number text: four decimals, no negative zero.
+fn number(value: f32) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
+    if !value.is_finite() {
+        return "null".to_string();
+    }
+    format!("{value:.4}")
+}
+
+fn hex(color: u32) -> String {
+    format!("#{:06x}", color & 0xff_ffff)
+}
+
+fn points_json(points: &[(f32, f32)]) -> String {
+    let points: Vec<String> = points
+        .iter()
+        .map(|(x, y)| format!("[{},{}]", number(*x), number(*y)))
+        .collect();
+    format!("[{}]", points.join(","))
+}
+
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout_scene::Viewport;
+    use icstudio_project::{
+        Geometry, Instance as LayoutInstance, Layout, LayoutCell, LayoutShape, Rect as LayoutRect,
+        Transform,
+    };
+    use icstudio_schematic::{DeviceKind, Instance, Schematic};
+    use std::collections::BTreeMap;
+
+    fn schematic_fixture() -> SchematicScene {
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["in".into(), "out".into()],
+            "1k",
+        )
+        .expect("R1");
+        let r2 = Instance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "2k",
+        )
+        .expect("R2");
+        let schematic = Schematic::new("divider")
+            .expect("schematic")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2");
+        SchematicScene::layout(&schematic)
+    }
+
+    fn layout_fixture() -> LayoutScene {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![LayoutShape {
+                layer: 10,
+                datatype: 2,
+                geometry: Geometry::Polygon(vec![(0, 0), (40, 0), (20, 30)]),
+            }],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                LayoutShape {
+                    layer: 1,
+                    datatype: 0,
+                    geometry: Geometry::Rectangle(LayoutRect::new(10, 10, 90, 70).unwrap()),
+                },
+                LayoutShape {
+                    layer: 3,
+                    datatype: 1,
+                    geometry: Geometry::Path {
+                        points: vec![(10, 90), (60, 110), (100, 90)],
+                        width: 4,
+                    },
+                },
+            ],
+            instances: vec![LayoutInstance {
+                name: "leaf".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (100, 20),
+                transform: Transform::R90,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        LayoutScene::build(
+            &Layout {
+                name: "chip".to_string(),
+                dbu_in_meters: 1e-9,
+                top: "TOP".to_string(),
+                cells,
+            },
+            "TOP",
+            Viewport::new(260.0, 200.0, 2.0, 20.0, 10.0),
+        )
+    }
+
+    #[test]
+    fn draw_lists_are_deterministic() {
+        assert_eq!(
+            schematic_draw_list(&schematic_fixture()),
+            schematic_draw_list(&schematic_fixture())
+        );
+        assert_eq!(
+            layout_draw_list(&layout_fixture()),
+            layout_draw_list(&layout_fixture())
+        );
+    }
+
+    #[test]
+    fn schematic_draw_list_matches_golden() {
+        let json = schematic_draw_list(&schematic_fixture()).to_json();
+        check_golden("schematic_scene.json", &json).expect("schematic golden");
+    }
+
+    #[test]
+    fn layout_draw_list_matches_golden() {
+        let json = layout_draw_list(&layout_fixture()).to_json();
+        check_golden("layout_scene.json", &json).expect("layout golden");
+    }
+
+    #[test]
+    fn golden_mismatch_is_reported_with_the_first_differing_line() {
+        let expected = "{\n  \"width\": 1.0000\n}\n";
+        let actual = "{\n  \"width\": 2.0000\n}\n";
+        let error = compare_golden_text(Path::new("golden.json"), expected, actual)
+            .expect_err("mismatch must fail");
+        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains("ICSTUDIO_UPDATE_GOLDEN=1"), "{error}");
+    }
+
+    #[test]
+    fn primitives_serialize_with_fixed_keys_and_escaped_text() {
+        let mut list = DrawList::new(10.0, 20.0);
+        list.push(DrawPrimitive::Rect {
+            x: 1.5,
+            y: -0.0,
+            width: 3.0,
+            height: 4.25,
+            color: 0x2563eb,
+            label: "a \"quoted\"\nlabel".to_string(),
+        });
+        list.push(DrawPrimitive::Text {
+            x: 0.0,
+            y: 0.0,
+            text: "plain".to_string(),
+            color: TEXT_COLOR,
+        });
+        let json = list.to_json();
+        assert!(json.contains("\"x\":1.5000"), "{json}");
+        assert!(json.contains("\"y\":0.0000"), "{json}");
+        assert!(json.contains("\"color\":\"#2563eb\""), "{json}");
+        assert!(json.contains("a \\\"quoted\\\"\\nlabel"), "{json}");
+        assert!(json.ends_with("]\n}\n"), "{json}");
+    }
+}
