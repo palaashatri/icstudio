@@ -3617,6 +3617,7 @@ dependencies = [
 name = "icstudio-spice"
 version = "0.1.0"
 dependencies = [
+ "icstudio-netlist",
  "icstudio-results",
 ]
 

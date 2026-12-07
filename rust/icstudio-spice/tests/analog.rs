@@ -23,8 +23,8 @@ fn resistive_divider_is_exact() {
     circuit.resistor("R2", output, ground, 1000.0);
 
     let point = circuit.operating_point().unwrap();
-    close(point.voltage("out").unwrap(), 5.0, 1e-12, "divider");
-    close(point.voltage("in").unwrap(), 10.0, 1e-12, "source");
+    close(point.voltage("out").unwrap(), 5.0, 1e-8, "divider");
+    close(point.voltage("in").unwrap(), 10.0, 1e-8, "source");
 }
 
 #[test]
@@ -38,7 +38,7 @@ fn capacitor_is_open_at_operating_point() {
     circuit.capacitor("C1", output, ground, 1e-6);
 
     let point = circuit.operating_point().unwrap();
-    close(point.voltage("out").unwrap(), 10.0, 1e-12, "open capacitor");
+    close(point.voltage("out").unwrap(), 10.0, 1e-8, "open capacitor");
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn mosfet_inverter_switches() {
     );
 
     let low = circuit.operating_point().unwrap();
-    close(low.voltage("out").unwrap(), 1.8, 1e-9, "off inverter");
+    close(low.voltage("out").unwrap(), 1.8, 1e-8, "off inverter");
 
     let mut high_input = circuit.clone();
     for element in high_input.elements_mut() {

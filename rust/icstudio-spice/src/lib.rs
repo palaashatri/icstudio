@@ -11,6 +11,9 @@
 
 pub mod complex;
 pub mod linalg;
+pub mod netlist;
+
+pub use netlist::{from_netlist, parse_spice_value};
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -35,6 +38,9 @@ impl From<String> for SimError {
         SimError(message)
     }
 }
+
+/// Minimum shunt conductance from every node to ground.
+const GMIN: f64 = 1e-12;
 
 fn invalid(message: impl Into<String>) -> SimError {
     SimError(message.into())
@@ -516,9 +522,21 @@ impl Circuit {
     }
 
     /// Solves the DC operating point with Newton iteration.
+    ///
+    /// A direct solve is attempted first. If it fails (typical for CMOS flip
+    /// points), the sources are ramped from zero with source stepping, using
+    /// each accepted solution as the next initial guess.
     pub fn operating_point(&self) -> Result<Solution, SimError> {
         let initial = vec![0.0; self.unknowns()];
-        self.newton(initial, None, |_, _| Ok(()))
+        if let Ok(solution) = self.newton(initial.clone(), None, 1.0, |_, _| Ok(())) {
+            return Ok(solution);
+        }
+        let mut x = initial;
+        for step in 1..=20 {
+            let scale = step as f64 / 20.0;
+            x = self.newton(x, None, scale, |_, _| Ok(()))?.x();
+        }
+        Ok(self.solution(x))
     }
 
     /// Sweeps one independent source's DC value and returns each operating point.
@@ -539,7 +557,7 @@ impl Circuit {
         loop {
             let scaled = value;
             let circuit = self.with_source_value(source, scaled)?;
-            let solution = circuit.newton(guess.clone(), None, |_, _| Ok(()))?;
+            let solution = circuit.newton(guess.clone(), None, 1.0, |_, _| Ok(()))?;
             guess = solution.x();
             results.push((scaled, solution));
             iterations += 1;
@@ -771,7 +789,7 @@ impl Circuit {
 
         for step in 1..=steps {
             let time = step as f64 * time_step;
-            let solution = self.newton(x_prev.clone(), Some(time), |system, iter| {
+            let solution = self.newton(x_prev.clone(), Some(time), 1.0, |system, iter| {
                 self.stamp_transient_companions(system, &x_prev, time_step, iter)
             })?;
             x_prev = solution.x();
@@ -835,6 +853,7 @@ impl Circuit {
         &self,
         initial: Vec<f64>,
         source_time: Option<f64>,
+        source_scale: f64,
         extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
     ) -> Result<Solution, SimError> {
         let size = self.unknowns();
@@ -844,9 +863,13 @@ impl Circuit {
         let mut x = initial;
         for iteration in 0..200 {
             let mut system = RealSystem::new(size, self.node_names.len());
-            self.stamp_linear(&mut system, source_time);
+            self.stamp_linear(&mut system, source_time, source_scale);
             self.stamp_nonlinear(&mut system, &x);
             extra(&mut system, iteration)?;
+            // gmin: a tiny shunt keeps floating nodes solvable, as in SPICE.
+            for node in 1..self.node_names.len() {
+                system.add_g(node, 0, GMIN);
+            }
             let next = solve_real(&system.matrix, &system.rhs)?;
             let mut max_delta: f64 = 0.0;
             let mut max_value: f64 = 0.0;
@@ -876,7 +899,7 @@ impl Circuit {
         }
     }
 
-    fn stamp_linear(&self, system: &mut RealSystem, source_time: Option<f64>) {
+    fn stamp_linear(&self, system: &mut RealSystem, source_time: Option<f64>, source_scale: f64) {
         let nodes = self.node_names.len();
         let mut branch = 0usize;
         for element in &self.elements {
@@ -907,7 +930,7 @@ impl Circuit {
                         (Some(time), Some(waveform)) => waveform.value(time),
                         _ => *dc,
                     };
-                    system.voltage_branch(nodes, *positive, *negative, row, value);
+                    system.voltage_branch(nodes, *positive, *negative, row, value * source_scale);
                     branch += 1;
                 }
                 Element::CurrentSource {
@@ -920,7 +943,7 @@ impl Circuit {
                     let value = match (source_time, waveform) {
                         (Some(time), Some(waveform)) => waveform.value(time),
                         _ => *dc,
-                    };
+                    } * source_scale;
                     system.add_i(*positive, value);
                     system.add_i(*negative, -value);
                 }
@@ -1125,6 +1148,33 @@ fn mosfet_operating_point(
         MosfetKind::Nmos => (gate - source, drain - source, bulk - source, 1.0),
         MosfetKind::Pmos => (source - gate, source - drain, source - bulk, -1.0),
     };
+    let (id, gm, gds, gmb) = primitive_with_swap(vgs, vds, vbs, model, beta);
+    MosfetPoint {
+        current: polarity * id,
+        gm,
+        gds,
+        gmb,
+    }
+}
+
+/// The symmetric Level-1 primitive: for `vds < 0` the drain and source roles are
+/// exchanged so the device stays physical and Newton stays stable.
+fn primitive_with_swap(
+    vgs: f64,
+    vds: f64,
+    vbs: f64,
+    model: &MosfetModel,
+    beta: f64,
+) -> (f64, f64, f64, f64) {
+    if vds >= 0.0 {
+        return primitive(vgs, vds, vbs, model, beta);
+    }
+    let (id, gm, gds, gmb) = primitive(vgs - vds, -vds, vbs - vds, model, beta);
+    (-id, -gm, gm + gds + gmb, -gmb)
+}
+
+/// Drain current and its derivatives with respect to `vgs`, `vds`, and `vbs`.
+fn primitive(vgs: f64, vds: f64, vbs: f64, model: &MosfetModel, beta: f64) -> (f64, f64, f64, f64) {
     let body_argument = match model.kind {
         MosfetKind::Nmos => model.phi - vbs,
         MosfetKind::Pmos => model.phi + vbs,
@@ -1138,12 +1188,7 @@ fn mosfet_operating_point(
         };
     let overdrive = vgs - threshold;
     if overdrive <= 0.0 {
-        return MosfetPoint {
-            current: 0.0,
-            gm: 0.0,
-            gds: 0.0,
-            gmb: 0.0,
-        };
+        return (0.0, 0.0, 0.0, 0.0);
     }
     let (id, gm, gds) = if vds < overdrive {
         (
@@ -1168,12 +1213,7 @@ fn mosfet_operating_point(
         };
         gm * model.gamma * sign / (2.0 * body_argument.sqrt())
     };
-    MosfetPoint {
-        current: polarity * id,
-        gm,
-        gds,
-        gmb,
-    }
+    (id, gm, gds, gmb)
 }
 
 #[allow(clippy::too_many_arguments)]

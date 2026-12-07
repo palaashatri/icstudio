@@ -7,6 +7,7 @@ description = "ICStudio native circuit simulator: MNA, Newton iteration, operati
 publish = false
 
 [dependencies]
+icstudio-netlist = { path = "../icstudio-netlist" }
 icstudio-results = { path = "../icstudio-results" }
 
 [lints.rust]
