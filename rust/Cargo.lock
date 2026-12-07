@@ -3658,6 +3658,8 @@ name = "icstudio-ui"
 version = "0.1.0"
 dependencies = [
  "gpui-kit",
+ "icstudio-cli",
+ "icstudio-mcp",
  "icstudio-project",
  "icstudio-results",
  "icstudio-schematic",

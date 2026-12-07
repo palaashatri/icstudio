@@ -2,35 +2,36 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 0.0,
-  "assessment": "The authoritative stack is now Rust + gpui + gpui-kit (ADR-0002). The Java 25 + Swing score (8/100 at CP-JAVA-M1-KERNEL) was retired as historical evidence when the Java stack was removed at migration phase R3. No milestone is re-earned until cross-platform CI evidence and accepted Rust checkpoints exist.",
+  "reported_score": 8.0,
+  "assessment": "The Rust + gpui + gpui-kit stack (ADR-0002) re-earned M0 and M1 with cross-platform CI run 47826700814 (Rust workspace on ubuntu-latest, macos-latest, and windows-latest plus the Linux container image) and local oracle/surface-equivalence evidence (the recorded M1 corpus replays in Rust, and the CLI, gpui workbench, and MCP gateway expose the same project summary and revision). The Java 25 + Swing 8/100 at CP-JAVA-M1-KERNEL remains historical-only. M2-M8 are not started.",
   "milestones": [
     {
       "id": "M0",
       "name": "Constitution and reproducible factory",
       "weight": 2.0,
-      "completion": 0.0,
-      "status": "migration-required",
+      "completion": 1.0,
+      "status": "accepted",
       "evidence": [
         "Rust workspace builds and tests locally (cargo test --workspace)",
         "Rust evidence services exist in icstudio-platform (truth score, capability report, checkpoint/resume, SBOM licence policy)",
         "MCP stdio gateway and locked protocol baseline are present in Rust",
-        "Not yet: cross-platform CI evidence for the Rust workspace",
-        "Not yet: an accepted Rust checkpoint"
+        "GitHub Actions run 47826700814 passed the Rust workspace on ubuntu-latest, macos-latest, and windows-latest plus the Linux container image",
+        "Accepted Rust checkpoint CP-RUST-M0-M1"
       ]
     },
     {
       "id": "M1",
       "name": "Design kernel and headless skeleton",
       "weight": 6.0,
-      "completion": 0.0,
-      "status": "migration-required",
+      "completion": 1.0,
+      "status": "accepted",
       "evidence": [
         "The recorded M1 kernel corpus replays locally in Rust: project codec/store, commands/journal/recovery, geometry, worker RPC, PDK/netlist/result, CLI and MCP",
         "The conformance corpus now lives at rust/oracle (moved out of the retired Java tree)",
         "gpui workbench reads the shared project model; CLI and MCP delegate to the same Rust services",
-        "Not yet: cross-platform CI evidence for the Rust workspace",
-        "Not yet: an accepted Rust checkpoint"
+        "SurfaceEquivalenceTest: CLI, workbench, and MCP expose the same summary and revision for the recorded M1 final snapshot",
+        "GitHub Actions run 47826700814 passed the Rust workspace on ubuntu-latest, macos-latest, and windows-latest plus the Linux container image",
+        "Accepted Rust checkpoint CP-RUST-M0-M1"
       ]
     },
     {
@@ -91,7 +92,7 @@
     }
   ],
   "known_risks": [
-    "Java 25/Swing is retired; the Rust migration is in progress and no Rust milestone has CI-backed acceptance yet",
+    "Java 25/Swing is retired; the Rust stack re-earned M0/M1, but M2-M8 have no CI-backed acceptance yet",
     "The MCP gateway uses a bounded bootstrap JSON parser rather than a complete schema-generated implementation",
     "The release-build workflow defines native targets but has not yet been exercised by a version tag",
     "The reference spatial index is not a production R-tree or hierarchical layout index",

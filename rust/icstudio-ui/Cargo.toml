@@ -20,6 +20,9 @@ icstudio-results = { path = "../icstudio-results" }
 [dev-dependencies]
 # Headless UI integration testing; feature unifies with the normal dependency in tests.
 gpui-kit = { version = "=0.12.0", features = ["test-support"] }
+# M1 surface-equivalence proof: the CLI and MCP gateway are exercised beside the UI.
+icstudio-cli = { path = "../icstudio-cli" }
+icstudio-mcp = { path = "../icstudio-mcp" }
 
 [lints.rust]
 unsafe_code = "forbid"
