@@ -3546,6 +3546,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "icstudio-cli"
+version = "0.1.0"
+dependencies = [
+ "icstudio-command",
+ "icstudio-platform",
+ "icstudio-project",
+]
+
+[[package]]
 name = "icstudio-command"
 version = "0.1.0"
 dependencies = [
@@ -3553,7 +3562,51 @@ dependencies = [
 ]
 
 [[package]]
+name = "icstudio-connectivity"
+version = "0.1.0"
+
+[[package]]
+name = "icstudio-experiment"
+version = "0.1.0"
+
+[[package]]
+name = "icstudio-geometry"
+version = "0.1.0"
+dependencies = [
+ "icstudio-project",
+]
+
+[[package]]
+name = "icstudio-mcp"
+version = "0.1.0"
+dependencies = [
+ "icstudio-command",
+ "icstudio-platform",
+ "icstudio-project",
+]
+
+[[package]]
+name = "icstudio-netlist"
+version = "0.1.0"
+
+[[package]]
+name = "icstudio-pdk"
+version = "0.1.0"
+
+[[package]]
+name = "icstudio-platform"
+version = "0.1.0"
+
+[[package]]
 name = "icstudio-project"
+version = "0.1.0"
+
+[[package]]
+name = "icstudio-results"
+version = "0.1.0"
+
+[[package]]
+name = "icstudio-spice"
 version = "0.1.0"
 
 [[package]]
@@ -3563,6 +3616,10 @@ dependencies = [
  "gpui-kit",
  "icstudio-project",
 ]
+
+[[package]]
+name = "icstudio-worker"
+version = "0.1.0"
 
 [[package]]
 name = "icu_collections"

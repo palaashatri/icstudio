@@ -1,0 +1,10 @@
+[package]
+name = "icstudio-pdk"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio deterministic PDK metadata: technology, layer-purpose GDS mapping, model references (Rust port of icstudio-pdk, ADR-0002)"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"

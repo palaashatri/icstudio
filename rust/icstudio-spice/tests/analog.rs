@@ -1,0 +1,200 @@
+//! Analytic acceptance tests for the native SPICE engine: a resistive divider,
+//! an RC step response, an RL step, a series-RLC AC resonance, a diode clamp,
+//! a MOSFET inverter, and a current mirror.
+
+use icstudio_spice::{Circuit, Complex, DiodeModel, MosfetModel};
+
+fn close(actual: f64, expected: f64, relative: f64, label: &str) {
+    let tolerance = relative * expected.abs().max(1e-12);
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{label}: expected {expected}, got {actual}"
+    );
+}
+
+#[test]
+fn resistive_divider_is_exact() {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("V1", input, ground, 10.0);
+    circuit.resistor("R1", input, output, 1000.0);
+    circuit.resistor("R2", output, ground, 1000.0);
+
+    let point = circuit.operating_point().unwrap();
+    close(point.voltage("out").unwrap(), 5.0, 1e-12, "divider");
+    close(point.voltage("in").unwrap(), 10.0, 1e-12, "source");
+}
+
+#[test]
+fn capacitor_is_open_at_operating_point() {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("V1", input, ground, 10.0);
+    circuit.resistor("R1", input, output, 1000.0);
+    circuit.capacitor("C1", output, ground, 1e-6);
+
+    let point = circuit.operating_point().unwrap();
+    close(point.voltage("out").unwrap(), 10.0, 1e-12, "open capacitor");
+}
+
+#[test]
+fn rc_step_matches_the_analytic_exponential() {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_pulse("V1", input, ground, 0.0, 1.0, 0.0, 0.0, 10.0, 20.0);
+    circuit.resistor("R1", input, output, 1000.0);
+    circuit.capacitor("C1", output, ground, 1e-6);
+
+    let tau = 1e-3;
+    let step = tau / 100.0;
+    let result = circuit.transient(step, 1.5 * tau).unwrap();
+    let trace = result.trace("out").unwrap();
+    let at_tau = trace[101]; // t = 1.01 ms, one step past tau
+    let expected = 1.0 - (-1.01f64).exp();
+    close(at_tau, expected, 0.02, "RC step");
+}
+
+#[test]
+fn rl_step_matches_the_analytic_exponential() {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let middle = circuit.node("mid");
+    let ground = circuit.ground();
+    circuit.voltage_pulse("V1", input, ground, 0.0, 1.0, 0.0, 0.0, 10.0, 20.0);
+    circuit.resistor("R1", input, middle, 1000.0);
+    circuit.inductor("L1", middle, ground, 1e-3);
+
+    let tau = 1e-6;
+    let step = tau / 100.0;
+    let result = circuit.transient(step, 1.5 * tau).unwrap();
+    let trace = result.trace("mid").unwrap();
+    // v(mid) = V e^{-t/tau} for the series RL step.
+    let expected = (-1.01f64).exp();
+    close(trace[101], expected, 0.02, "RL step");
+}
+
+#[test]
+fn series_rlc_resonance_matches_the_analytic_quality_factor() {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let middle = circuit.node("mid");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source_ac("V1", input, ground, 0.0, Complex::real(1.0));
+    circuit.resistor("R1", input, middle, 10.0);
+    circuit.inductor("L1", middle, output, 1e-3);
+    circuit.capacitor("C1", output, ground, 1e-6);
+
+    let resonance = 1.0 / (2.0 * std::f64::consts::PI * (1e-3f64 * 1e-6).sqrt());
+    let quality = (1e-3f64 / 1e-6).sqrt() / 10.0;
+    let solution = circuit.ac(resonance).unwrap();
+    close(
+        solution.voltage("out").unwrap().magnitude(),
+        quality,
+        0.01,
+        "RLC Q",
+    );
+}
+
+#[test]
+fn diode_clamp_satisfies_kcl_at_the_junction() {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    let model = DiodeModel::default();
+    circuit.voltage_source("V1", input, ground, 5.0);
+    circuit.resistor("R1", input, output, 1000.0);
+    circuit.diode("D1", output, ground, model);
+
+    let point = circuit.operating_point().unwrap();
+    let voltage = point.voltage("out").unwrap();
+    let vt = model.emission * model.thermal_voltage;
+    let diode = model.saturation_current * ((voltage / vt).exp() - 1.0);
+    let resistor = (5.0 - voltage) / 1000.0;
+    close(diode, resistor, 0.01, "diode KCL");
+    assert!(voltage > 0.5 && voltage < 0.8, "diode voltage {voltage}");
+}
+
+#[test]
+fn mosfet_inverter_switches() {
+    let mut circuit = Circuit::new();
+    let vdd_node = circuit.node("vdd");
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd_node, ground, 1.8);
+    circuit.voltage_source("VIN", input, ground, 0.0);
+    circuit.resistor("RD", vdd_node, output, 10_000.0);
+    circuit.mosfet(
+        "M1",
+        output,
+        input,
+        ground,
+        ground,
+        1.0,
+        1.0,
+        MosfetModel::nmos(0.4, 1e-3),
+    );
+
+    let low = circuit.operating_point().unwrap();
+    close(low.voltage("out").unwrap(), 1.8, 1e-9, "off inverter");
+
+    let mut high_input = circuit.clone();
+    for element in high_input.elements_mut() {
+        if let icstudio_spice::Element::VoltageSource { name, dc, .. } = element
+            && name == "VIN"
+        {
+            *dc = 1.8;
+        }
+    }
+    let high = high_input.operating_point().unwrap();
+    assert!(
+        high.voltage("out").unwrap() < 0.2,
+        "on inverter output {}",
+        high.voltage("out").unwrap()
+    );
+}
+
+#[test]
+fn current_mirror_copies_the_reference_current() {
+    let mut circuit = Circuit::new();
+    let vdd_node = circuit.node("vdd");
+    let gate = circuit.node("gate");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("VDD", vdd_node, ground, 1.8);
+    circuit.resistor("RREF", vdd_node, gate, 10_000.0);
+    circuit.mosfet(
+        "M1",
+        gate,
+        gate,
+        ground,
+        ground,
+        1.0,
+        1.0,
+        MosfetModel::nmos(0.4, 1e-3),
+    );
+    circuit.resistor("RLOAD", vdd_node, output, 10_000.0);
+    circuit.mosfet(
+        "M2",
+        output,
+        gate,
+        ground,
+        ground,
+        1.0,
+        1.0,
+        MosfetModel::nmos(0.4, 1e-3),
+    );
+
+    let point = circuit.operating_point().unwrap();
+    let reference = (1.8 - point.voltage("gate").unwrap()) / 10_000.0;
+    let copied = (1.8 - point.voltage("out").unwrap()) / 10_000.0;
+    close(copied, reference, 0.02, "current mirror");
+}

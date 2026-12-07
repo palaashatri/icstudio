@@ -17,6 +17,8 @@ pub use codec::ProjectCodec;
 pub use ids::{PROJECT_FORMAT_VERSION, ProjectIds};
 pub use names::{ProjectNames, ProjectNamesError};
 
+pub mod gds;
+
 mod store;
 pub use store::{
     ProjectStore, ProjectStoreError, SNAPSHOT_FILE, SNAPSHOT_TEMP_FILE, STATE_DIRECTORY,

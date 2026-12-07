@@ -1,0 +1,10 @@
+[package]
+name = "icstudio-experiment"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio experiment skeleton: revision-bound run plans (Rust port of icstudio-experiment, ADR-0002)"
+publish = false
+
+[lints.rust]
+unsafe_code = "forbid"

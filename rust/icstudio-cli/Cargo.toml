@@ -1,0 +1,15 @@
+[package]
+name = "icstudio-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio headless command-line surface over the shared project services (Rust port of icstudio-cli, ADR-0002)"
+publish = false
+
+[dependencies]
+icstudio-command = { path = "../icstudio-command" }
+icstudio-platform = { path = "../icstudio-platform" }
+icstudio-project = { path = "../icstudio-project" }
+
+[lints.rust]
+unsafe_code = "forbid"

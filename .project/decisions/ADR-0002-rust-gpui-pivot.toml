@@ -112,13 +112,48 @@ R2 `icstudio-command` (`ProjectCommand` `AddLibrary`/`AddCell`/`AddView`, `Comma
   - deterministic persisted ordering.
 """
 not_yet_done = """
-  - No schematic/layout/waveform canvas; no editing; no commands/transactions from the Rust UI;
-  - No CLI/MCP calls from Rust; no geometry port; no `Project::create` random-id (explicit id); no GDSII; 
-  - `TransactionalProjectService.commit` is not yet exposed by the gpui UI/CLI/MCP; Java remains the live authority;
+  - No schematic/layout/waveform canvas; no editing; no commands/transactions from the gpui UI;
+  - MCP is read-only in Rust: no semantic design-patch write tools yet;
   - No removal of `java/icstudio-ui` (Swing) or `java/icstudio-app`; no constitution/AGENTS rewrite;
-  - No `just` recipes added; no JDK-25 `mvnw verify` run (toolchain absent); no JDK-25 comparison run;
+  - No `just` recipes added; no JDK-25 `mvnw verify` run by this branch; no JDK-25 comparison run;
   - No truth-score change; `.project/truth.json` untouched; no capability marked implemented;
-  - No cross-platform CI for the Rust crates yet.
+  - No cross-platform CI for the Rust crates yet (local macOS run only);
+  - M2 is only begun: the native SPICE core exists, but the schematic editor, PDK device packages,
+    external oracles, and the MCP patch/launch/result workflow required by the M2 gates do not.
+"""
+
+# Verified in the follow-up R2 continuation (same branch, 2026-12-07). Every item
+# below is backed by a test that replays the recorded `rust-oracle` corpus or an
+# analytic reference; nothing raises the truth score.
+r2_kernel_parity = """
+The whole recorded M1 kernel corpus now has a Rust implementation that passes locally
+(`cargo test --workspace`: 92 passed, 0 failed; `cargo clippy --workspace --all-targets`
+clean; `cargo fmt` applied):
+
+  - `icstudio-geometry`: exact i64 `Rect` (overflow-checked translation), `Shape`/`ShapeId`,
+    deterministic `ReferenceSpatialIndex`, one-million-shape baseline (10 matches, ids 100..=109).
+  - `icstudio-project::gds`: bounded GDSII record framing + HEADER prefix validation
+    (`formats/*` oracle cases).
+  - `icstudio-pdk`: `Technology`/`Layer`/`ModelReference`/`PdkCodec` (`pdk/cases/*` + `open-demo.pdk`).
+  - `icstudio-netlist`: structural SPICE IR, bounded parser, canonical writer
+    (`netlist/cases/*`).
+  - `icstudio-results`: exact IEEE-754 result codec/store/summary (`results/cases/*`,
+    `fixture.icres`, `special-values.icres`).
+  - `icstudio-connectivity`, `icstudio-experiment`: contract types.
+  - `icstudio-worker`: `RpcEnvelope` request/response codec, worker loop, process exchange,
+    crash containment (`rpc/encode|decode/*`, `worker/*`).
+  - `icstudio-platform`: strict JSON reader, programme evidence (truth score, capability report,
+    FNV-1a-64 state hashes, checkpoint/resume), CycloneDX licence policy
+    (`evidence/*` oracle snapshot).
+  - `icstudio-cli`: the headless CLI over the Rust services; every recorded CLI invocation
+    replays with identical exit status, stdout, and stderr (`cli/*`).
+  - `icstudio-mcp`: the stdio gateway over the same Rust services; the recorded JSON-RPC
+    transcript replays line for line, except the scoped architecture claim
+    (`mcp/requests.jsonl` vs `responses.jsonl`).
+  - `icstudio-spice` (M2 core, new): native MNA engine with Newton iteration, dense LU,
+    operating point, DC sweep, AC, and backward-Euler transient; Level-1 MOSFET and Shockley
+    diode. Analytic acceptance tests: resistive divider, open capacitor, RC/RL step response,
+    series-RLC resonance (Q), diode clamp KCL, MOSFET inverter switching, current mirror.
 """
 truth_policy_if_accepted = """
 Per ADR-0001 migration.truth_policy spirit: on effective supersession + AGENTS/constitution amendment,

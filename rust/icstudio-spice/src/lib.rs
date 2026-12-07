@@ -1,0 +1,1248 @@
+//! Native circuit simulator: modified nodal analysis, Newton iteration, and
+//! operating-point, DC, AC, and transient analyses.
+//!
+//! This is the independent M2 reference engine (not an adapter): it solves the
+//! circuit itself with exact IEEE-754 arithmetic, a dense LU factorisation, and
+//! companion models for reactive elements. Device models are intentionally
+//! bounded: a Shockley diode and a Level-1 (Shichman-Hodges) MOSFET.
+//!
+//! The engine is a reference implementation. Sparse/iterative solvers,
+//! production device models, and Verilog-A arrive in later milestones.
+
+pub mod complex;
+pub mod linalg;
+
+use std::collections::{BTreeMap, HashMap};
+
+pub use complex::Complex;
+
+use linalg::{Matrix, solve_complex, solve_real};
+
+/// Simulator error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimError(pub String);
+
+impl std::fmt::Display for SimError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SimError {}
+
+impl From<String> for SimError {
+    fn from(message: String) -> Self {
+        SimError(message)
+    }
+}
+
+fn invalid(message: impl Into<String>) -> SimError {
+    SimError(message.into())
+}
+
+/// MOSFET polarity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MosfetKind {
+    Nmos,
+    Pmos,
+}
+
+/// Level-1 (Shichman-Hodges) MOSFET model card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MosfetModel {
+    pub kind: MosfetKind,
+    /// Zero-bias threshold magnitude (positive for both polarities).
+    pub vto: f64,
+    /// Transconductance parameter `KP` in A/V^2.
+    pub kp: f64,
+    /// Channel-length modulation.
+    pub lambda: f64,
+    /// Body-effect coefficient.
+    pub gamma: f64,
+    /// Surface potential.
+    pub phi: f64,
+}
+
+impl MosfetModel {
+    pub fn nmos(vto: f64, kp: f64) -> Self {
+        MosfetModel {
+            kind: MosfetKind::Nmos,
+            vto,
+            kp,
+            lambda: 0.0,
+            gamma: 0.0,
+            phi: 0.6,
+        }
+    }
+
+    pub fn pmos(vto: f64, kp: f64) -> Self {
+        MosfetModel {
+            kind: MosfetKind::Pmos,
+            vto,
+            kp,
+            lambda: 0.0,
+            gamma: 0.0,
+            phi: 0.6,
+        }
+    }
+}
+
+/// Shockley diode model card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DiodeModel {
+    pub saturation_current: f64,
+    pub emission: f64,
+    pub thermal_voltage: f64,
+}
+
+impl Default for DiodeModel {
+    fn default() -> Self {
+        DiodeModel {
+            saturation_current: 1e-14,
+            emission: 1.0,
+            thermal_voltage: 0.025_852,
+        }
+    }
+}
+
+/// Time-domain source waveform for transient analysis.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Waveform {
+    /// Trapezoidal pulse: initial value, then pulsed value, with rise/fall and a period.
+    Pulse {
+        initial: f64,
+        pulsed: f64,
+        delay: f64,
+        rise: f64,
+        fall: f64,
+        width: f64,
+        period: f64,
+    },
+    /// Damped sine: `offset + amplitude * exp(-damping t) * sin(2 pi f t)` after `delay`.
+    Sine {
+        offset: f64,
+        amplitude: f64,
+        frequency: f64,
+        delay: f64,
+        damping: f64,
+    },
+}
+
+impl Waveform {
+    /// Source value at `time` (seconds).
+    pub fn value(&self, time: f64) -> f64 {
+        match *self {
+            Waveform::Pulse {
+                initial,
+                pulsed,
+                delay,
+                rise,
+                fall,
+                width,
+                period,
+            } => {
+                let mut t = time - delay;
+                if t < 0.0 {
+                    return initial;
+                }
+                if period > 0.0 {
+                    t %= period;
+                }
+                if rise > 0.0 && t < rise {
+                    return initial + (pulsed - initial) * t / rise;
+                }
+                let after_rise = t - rise;
+                if after_rise < width {
+                    return pulsed;
+                }
+                let after_width = after_rise - width;
+                if fall > 0.0 && after_width < fall {
+                    return pulsed + (initial - pulsed) * after_width / fall;
+                }
+                initial
+            }
+            Waveform::Sine {
+                offset,
+                amplitude,
+                frequency,
+                delay,
+                damping,
+            } => {
+                let t = time - delay;
+                if t < 0.0 {
+                    return offset;
+                }
+                offset
+                    + amplitude
+                        * (-damping * t).exp()
+                        * (2.0 * std::f64::consts::PI * frequency * t).sin()
+            }
+        }
+    }
+}
+
+/// One circuit element. Nodes are indices into [`Circuit`]'s node table; index
+/// zero is always ground.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Element {
+    Resistor {
+        name: String,
+        a: usize,
+        b: usize,
+        resistance: f64,
+    },
+    Capacitor {
+        name: String,
+        a: usize,
+        b: usize,
+        capacitance: f64,
+    },
+    Inductor {
+        name: String,
+        a: usize,
+        b: usize,
+        inductance: f64,
+    },
+    VoltageSource {
+        name: String,
+        positive: usize,
+        negative: usize,
+        dc: f64,
+        ac: Complex,
+        waveform: Option<Waveform>,
+    },
+    CurrentSource {
+        name: String,
+        positive: usize,
+        negative: usize,
+        dc: f64,
+        ac: Complex,
+        waveform: Option<Waveform>,
+    },
+    Diode {
+        name: String,
+        anode: usize,
+        cathode: usize,
+        model: DiodeModel,
+    },
+    Mosfet {
+        name: String,
+        drain: usize,
+        gate: usize,
+        source: usize,
+        bulk: usize,
+        width: f64,
+        length: f64,
+        model: MosfetModel,
+    },
+}
+
+impl Element {
+    pub fn name(&self) -> &str {
+        match self {
+            Element::Resistor { name, .. }
+            | Element::Capacitor { name, .. }
+            | Element::Inductor { name, .. }
+            | Element::VoltageSource { name, .. }
+            | Element::CurrentSource { name, .. }
+            | Element::Diode { name, .. }
+            | Element::Mosfet { name, .. } => name,
+        }
+    }
+
+    fn is_branch(&self) -> bool {
+        matches!(
+            self,
+            Element::VoltageSource { .. } | Element::Inductor { .. }
+        )
+    }
+}
+
+/// A circuit under analysis.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Circuit {
+    node_names: Vec<String>,
+    node_index: HashMap<String, usize>,
+    elements: Vec<Element>,
+}
+
+impl Default for Circuit {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Circuit {
+    /// An empty circuit with only the ground node (`"0"`).
+    pub fn new() -> Self {
+        let mut node_index = HashMap::new();
+        node_index.insert("0".to_string(), 0);
+        Circuit {
+            node_names: vec!["0".to_string()],
+            node_index,
+            elements: Vec::new(),
+        }
+    }
+
+    /// Registers (or looks up) a node by name. `"0"` is always ground.
+    pub fn node(&mut self, name: &str) -> usize {
+        if let Some(index) = self.node_index.get(name) {
+            return *index;
+        }
+        let index = self.node_names.len();
+        self.node_names.push(name.to_string());
+        self.node_index.insert(name.to_string(), index);
+        index
+    }
+
+    /// Ground node index (always zero).
+    pub fn ground(&self) -> usize {
+        0
+    }
+
+    pub fn elements(&self) -> &[Element] {
+        &self.elements
+    }
+
+    /// Mutable element access for experiment setup (source values, models).
+    pub fn elements_mut(&mut self) -> &mut [Element] {
+        &mut self.elements
+    }
+
+    pub fn node_names(&self) -> &[String] {
+        &self.node_names
+    }
+
+    pub fn resistor(&mut self, name: &str, a: usize, b: usize, resistance: f64) -> &mut Self {
+        assert!(resistance > 0.0, "resistance must be positive");
+        self.push(Element::Resistor {
+            name: name.to_string(),
+            a,
+            b,
+            resistance,
+        })
+    }
+
+    pub fn capacitor(&mut self, name: &str, a: usize, b: usize, capacitance: f64) -> &mut Self {
+        assert!(capacitance > 0.0, "capacitance must be positive");
+        self.push(Element::Capacitor {
+            name: name.to_string(),
+            a,
+            b,
+            capacitance,
+        })
+    }
+
+    pub fn inductor(&mut self, name: &str, a: usize, b: usize, inductance: f64) -> &mut Self {
+        assert!(inductance > 0.0, "inductance must be positive");
+        self.push(Element::Inductor {
+            name: name.to_string(),
+            a,
+            b,
+            inductance,
+        })
+    }
+
+    pub fn voltage_source(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        dc: f64,
+    ) -> &mut Self {
+        self.push(Element::VoltageSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc,
+            ac: Complex::ZERO,
+            waveform: None,
+        })
+    }
+
+    /// Voltage source driven by a time-domain waveform during transient analysis.
+    #[allow(clippy::too_many_arguments)]
+    pub fn voltage_pulse(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        initial: f64,
+        pulsed: f64,
+        delay: f64,
+        rise: f64,
+        width: f64,
+        period: f64,
+    ) -> &mut Self {
+        self.push(Element::VoltageSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc: initial,
+            ac: Complex::ZERO,
+            waveform: Some(Waveform::Pulse {
+                initial,
+                pulsed,
+                delay,
+                rise,
+                fall: rise,
+                width,
+                period,
+            }),
+        })
+    }
+
+    /// Voltage source with both a DC value and an AC phasor.
+    pub fn voltage_source_ac(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        dc: f64,
+        ac: Complex,
+    ) -> &mut Self {
+        self.push(Element::VoltageSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc,
+            ac,
+            waveform: None,
+        })
+    }
+
+    pub fn current_source(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        dc: f64,
+    ) -> &mut Self {
+        self.push(Element::CurrentSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc,
+            ac: Complex::ZERO,
+            waveform: None,
+        })
+    }
+
+    pub fn current_source_ac(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        dc: f64,
+        ac: Complex,
+    ) -> &mut Self {
+        self.push(Element::CurrentSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc,
+            ac,
+            waveform: None,
+        })
+    }
+
+    pub fn diode(
+        &mut self,
+        name: &str,
+        anode: usize,
+        cathode: usize,
+        model: DiodeModel,
+    ) -> &mut Self {
+        self.push(Element::Diode {
+            name: name.to_string(),
+            anode,
+            cathode,
+            model,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mosfet(
+        &mut self,
+        name: &str,
+        drain: usize,
+        gate: usize,
+        source: usize,
+        bulk: usize,
+        width: f64,
+        length: f64,
+        model: MosfetModel,
+    ) -> &mut Self {
+        assert!(
+            width > 0.0 && length > 0.0,
+            "MOSFET dimensions must be positive"
+        );
+        self.push(Element::Mosfet {
+            name: name.to_string(),
+            drain,
+            gate,
+            source,
+            bulk,
+            width,
+            length,
+            model,
+        })
+    }
+
+    fn push(&mut self, element: Element) -> &mut Self {
+        self.elements.push(element);
+        self
+    }
+
+    fn branch_count(&self) -> usize {
+        self.elements.iter().filter(|e| e.is_branch()).count()
+    }
+
+    fn branch_index(&self, element_index: usize) -> Option<usize> {
+        let mut branch = 0;
+        for (index, element) in self.elements.iter().enumerate() {
+            if element.is_branch() {
+                if index == element_index {
+                    return Some(branch);
+                }
+                branch += 1;
+            }
+        }
+        None
+    }
+
+    fn unknowns(&self) -> usize {
+        self.node_names.len() - 1 + self.branch_count()
+    }
+
+    /// Solves the DC operating point with Newton iteration.
+    pub fn operating_point(&self) -> Result<Solution, SimError> {
+        let initial = vec![0.0; self.unknowns()];
+        self.newton(initial, None, |_, _| Ok(()))
+    }
+
+    /// Sweeps one independent source's DC value and returns each operating point.
+    pub fn dc_sweep(
+        &self,
+        source: &str,
+        start: f64,
+        stop: f64,
+        step: f64,
+    ) -> Result<Vec<(f64, Solution)>, SimError> {
+        if step == 0.0 || (stop - start) / step < 0.0 {
+            return Err(invalid("DC sweep step must progress from start to stop"));
+        }
+        let mut results = Vec::new();
+        let mut guess = vec![0.0; self.unknowns()];
+        let mut value = start;
+        let mut iterations = 0usize;
+        loop {
+            let scaled = value;
+            let circuit = self.with_source_value(source, scaled)?;
+            let solution = circuit.newton(guess.clone(), None, |_, _| Ok(()))?;
+            guess = solution.x();
+            results.push((scaled, solution));
+            iterations += 1;
+            if iterations > 10_000 {
+                return Err(invalid("DC sweep exceeded the safety iteration limit"));
+            }
+            if (step > 0.0 && value >= stop) || (step < 0.0 && value <= stop) {
+                break;
+            }
+            value += step;
+            if (step > 0.0 && value > stop) || (step < 0.0 && value < stop) {
+                value = stop;
+            }
+        }
+        Ok(results)
+    }
+
+    fn with_source_value(&self, source: &str, value: f64) -> Result<Circuit, SimError> {
+        let mut circuit = self.clone();
+        let mut found = false;
+        for element in &mut circuit.elements {
+            match element {
+                Element::VoltageSource { name, dc, .. } if name == source => {
+                    *dc = value;
+                    found = true;
+                }
+                Element::CurrentSource { name, dc, .. } if name == source => {
+                    *dc = value;
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            return Err(invalid(format!("unknown independent source '{source}'")));
+        }
+        Ok(circuit)
+    }
+
+    /// Small-signal AC analysis at `frequency` (Hz), linearised at the operating point.
+    pub fn ac(&self, frequency: f64) -> Result<AcSolution, SimError> {
+        if !frequency.is_finite() || frequency <= 0.0 {
+            return Err(invalid("AC frequency must be positive"));
+        }
+        let operating_point = self.operating_point()?;
+        let omega = 2.0 * std::f64::consts::PI * frequency;
+        let size = self.unknowns();
+        let mut matrix: Matrix<Complex> = Matrix::zeros(size);
+        let mut rhs = vec![Complex::ZERO; size];
+
+        for (index, element) in self.elements.iter().enumerate() {
+            match element {
+                Element::Resistor {
+                    a, b, resistance, ..
+                } => {
+                    complex_g(
+                        &mut matrix,
+                        *a,
+                        *b,
+                        self.node_names.len(),
+                        Complex::real(1.0 / resistance),
+                    );
+                }
+                Element::Capacitor {
+                    a, b, capacitance, ..
+                } => {
+                    complex_g(
+                        &mut matrix,
+                        *a,
+                        *b,
+                        self.node_names.len(),
+                        Complex::new(0.0, omega * capacitance),
+                    );
+                }
+                Element::Inductor {
+                    a, b, inductance, ..
+                } => {
+                    let branch_index = self.branch_index(index).expect("inductor is a branch");
+                    let row = self.node_names.len() - 1 + branch_index;
+                    complex_branch(&mut matrix, self.node_names.len(), *a, *b, row);
+                    matrix.set(row, row, Complex::new(0.0, -omega * inductance));
+                }
+                Element::VoltageSource {
+                    positive,
+                    negative,
+                    ac,
+                    ..
+                } => {
+                    let branch_index = self.branch_index(index).expect("source is a branch");
+                    let row = self.node_names.len() - 1 + branch_index;
+                    complex_branch(
+                        &mut matrix,
+                        self.node_names.len(),
+                        *positive,
+                        *negative,
+                        row,
+                    );
+                    rhs[row] = *ac;
+                }
+                Element::CurrentSource {
+                    positive,
+                    negative,
+                    ac,
+                    ..
+                } => {
+                    if *positive > 0 {
+                        rhs[*positive - 1] = rhs[*positive - 1] + *ac;
+                    }
+                    if *negative > 0 {
+                        rhs[*negative - 1] = rhs[*negative - 1] - *ac;
+                    }
+                }
+                Element::Diode {
+                    anode,
+                    cathode,
+                    model,
+                    ..
+                } => {
+                    let v =
+                        operating_point.voltage_at(*anode) - operating_point.voltage_at(*cathode);
+                    let (_, g) = diode_current(v, model);
+                    complex_g(
+                        &mut matrix,
+                        *anode,
+                        *cathode,
+                        self.node_names.len(),
+                        Complex::real(g),
+                    );
+                }
+                Element::Mosfet {
+                    drain,
+                    gate,
+                    source,
+                    bulk,
+                    width,
+                    length,
+                    model,
+                    ..
+                } => {
+                    let voltages = (
+                        operating_point.voltage_at(*drain),
+                        operating_point.voltage_at(*gate),
+                        operating_point.voltage_at(*source),
+                        operating_point.voltage_at(*bulk),
+                    );
+                    let point = mosfet_operating_point(
+                        voltages.0, voltages.1, voltages.2, voltages.3, *width, *length, model,
+                    );
+                    let (gm, gds, gmb) = (point.gm, point.gds, point.gmb);
+                    complex_mosfet(
+                        &mut matrix,
+                        self.node_names.len(),
+                        *drain,
+                        *gate,
+                        *source,
+                        *bulk,
+                        gm,
+                        gds,
+                        gmb,
+                    );
+                }
+            }
+        }
+        let x = solve_complex(&matrix, &rhs)?;
+        let mut node_voltages = BTreeMap::new();
+        node_voltages.insert("0".to_string(), Complex::ZERO);
+        for (index, name) in self.node_names.iter().enumerate().skip(1) {
+            node_voltages.insert(name.clone(), x[index - 1]);
+        }
+        Ok(AcSolution {
+            frequency,
+            node_voltages,
+        })
+    }
+
+    /// Backward-Euler transient analysis from the DC operating point.
+    pub fn transient(&self, time_step: f64, stop_time: f64) -> Result<TransientSolution, SimError> {
+        if !time_step.is_finite() || time_step <= 0.0 || !stop_time.is_finite() || stop_time <= 0.0
+        {
+            return Err(invalid(
+                "transient time step and stop time must be positive",
+            ));
+        }
+        let steps = (stop_time / time_step).round() as usize;
+        if steps == 0 || steps > 10_000_000 {
+            return Err(invalid("transient step count is out of range"));
+        }
+        let mut x_prev = self.operating_point()?.x();
+        let mut times = vec![0.0];
+        let mut traces: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for name in &self.node_names {
+            traces.insert(name.clone(), vec![0.0]);
+        }
+        // Re-insert the operating point at t = 0.
+        for (index, name) in self.node_names.iter().enumerate() {
+            traces.get_mut(name).unwrap()[0] = if index == 0 { 0.0 } else { x_prev[index - 1] };
+        }
+
+        for step in 1..=steps {
+            let time = step as f64 * time_step;
+            let solution = self.newton(x_prev.clone(), Some(time), |system, iter| {
+                self.stamp_transient_companions(system, &x_prev, time_step, iter)
+            })?;
+            x_prev = solution.x();
+            times.push(time);
+            for (index, name) in self.node_names.iter().enumerate() {
+                let value = if index == 0 { 0.0 } else { x_prev[index - 1] };
+                traces.get_mut(name).unwrap().push(value);
+            }
+        }
+        Ok(TransientSolution { times, traces })
+    }
+
+    fn stamp_transient_companions(
+        &self,
+        system: &mut RealSystem,
+        previous: &[f64],
+        time_step: f64,
+        _iteration: usize,
+    ) -> Result<(), SimError> {
+        let nodes = self.node_names.len();
+        let mut branch = 0usize;
+        for element in &self.elements {
+            match element {
+                Element::Capacitor {
+                    a, b, capacitance, ..
+                } => {
+                    let v_prev =
+                        node_voltage(previous, nodes, *a) - node_voltage(previous, nodes, *b);
+                    let conductance = capacitance / time_step;
+                    let equivalent = conductance * v_prev;
+                    system.add_g(*a, *b, conductance);
+                    system.add_i(*a, equivalent);
+                    system.add_i(*b, -equivalent);
+                }
+                Element::Inductor {
+                    a, b, inductance, ..
+                } => {
+                    let branch_index = branch;
+                    let row = nodes - 1 + branch_index;
+                    let i_prev = previous[row];
+                    system.voltage_branch(nodes, *a, *b, row, 0.0);
+                    let d = -inductance / time_step;
+                    system.matrix.add(row, row, d);
+                    system.rhs[row] += d * i_prev;
+                    branch += 1;
+                }
+                Element::VoltageSource { .. } => {
+                    branch += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Newton iteration over a real MNA system.
+    ///
+    /// `extra` stamps iteration-dependent companion models; `initial` is the
+    /// starting point.
+    fn newton(
+        &self,
+        initial: Vec<f64>,
+        source_time: Option<f64>,
+        extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
+    ) -> Result<Solution, SimError> {
+        let size = self.unknowns();
+        if initial.len() != size {
+            return Err(invalid("initial solution has the wrong size"));
+        }
+        let mut x = initial;
+        for iteration in 0..200 {
+            let mut system = RealSystem::new(size, self.node_names.len());
+            self.stamp_linear(&mut system, source_time);
+            self.stamp_nonlinear(&mut system, &x);
+            extra(&mut system, iteration)?;
+            let next = solve_real(&system.matrix, &system.rhs)?;
+            let mut max_delta: f64 = 0.0;
+            let mut max_value: f64 = 0.0;
+            for (old, new) in x.iter().zip(next.iter()) {
+                max_delta = max_delta.max((new - old).abs());
+                max_value = max_value.max(new.abs());
+            }
+            x = next;
+            if max_delta <= 1e-9 + 1e-6 * max_value {
+                return Ok(self.solution(x));
+            }
+        }
+        Err(invalid("Newton iteration did not converge"))
+    }
+
+    fn solution(&self, x: Vec<f64>) -> Solution {
+        let nodes = self.node_names.len();
+        let mut node_voltages = Vec::with_capacity(nodes);
+        node_voltages.push(0.0);
+        node_voltages.extend_from_slice(&x[..nodes - 1]);
+        let mut branch_currents = Vec::new();
+        branch_currents.extend_from_slice(&x[nodes - 1..]);
+        Solution {
+            node_names: self.node_names.clone(),
+            node_voltages,
+            branch_currents,
+        }
+    }
+
+    fn stamp_linear(&self, system: &mut RealSystem, source_time: Option<f64>) {
+        let nodes = self.node_names.len();
+        let mut branch = 0usize;
+        for element in &self.elements {
+            match element {
+                Element::Resistor {
+                    a, b, resistance, ..
+                } => {
+                    system.add_g(*a, *b, 1.0 / resistance);
+                }
+                Element::Capacitor { .. } => {}
+                Element::Inductor { a, b, .. } => {
+                    let row = nodes - 1 + branch;
+                    // In transient analysis the companion model replaces the DC short.
+                    if source_time.is_none() {
+                        system.voltage_branch(nodes, *a, *b, row, 0.0);
+                    }
+                    branch += 1;
+                }
+                Element::VoltageSource {
+                    positive,
+                    negative,
+                    dc,
+                    waveform,
+                    ..
+                } => {
+                    let row = nodes - 1 + branch;
+                    let value = match (source_time, waveform) {
+                        (Some(time), Some(waveform)) => waveform.value(time),
+                        _ => *dc,
+                    };
+                    system.voltage_branch(nodes, *positive, *negative, row, value);
+                    branch += 1;
+                }
+                Element::CurrentSource {
+                    positive,
+                    negative,
+                    dc,
+                    waveform,
+                    ..
+                } => {
+                    let value = match (source_time, waveform) {
+                        (Some(time), Some(waveform)) => waveform.value(time),
+                        _ => *dc,
+                    };
+                    system.add_i(*positive, value);
+                    system.add_i(*negative, -value);
+                }
+                Element::Diode { .. } | Element::Mosfet { .. } => {}
+            }
+        }
+    }
+
+    fn stamp_nonlinear(&self, system: &mut RealSystem, x: &[f64]) {
+        let nodes = self.node_names.len();
+        for element in &self.elements {
+            match element {
+                Element::Diode {
+                    anode,
+                    cathode,
+                    model,
+                    ..
+                } => {
+                    let v = node_voltage(x, nodes, *anode) - node_voltage(x, nodes, *cathode);
+                    let (current, conductance) = diode_current(v, model);
+                    let equivalent = current - conductance * v;
+                    system.add_g(*anode, *cathode, conductance);
+                    system.add_i(*anode, -equivalent);
+                    system.add_i(*cathode, equivalent);
+                }
+                Element::Mosfet {
+                    drain,
+                    gate,
+                    source,
+                    bulk,
+                    width,
+                    length,
+                    model,
+                    ..
+                } => {
+                    let voltages = (
+                        node_voltage(x, nodes, *drain),
+                        node_voltage(x, nodes, *gate),
+                        node_voltage(x, nodes, *source),
+                        node_voltage(x, nodes, *bulk),
+                    );
+                    let point = mosfet_operating_point(
+                        voltages.0, voltages.1, voltages.2, voltages.3, *width, *length, model,
+                    );
+                    stamp_mosfet(
+                        system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn node_voltage(x: &[f64], nodes: usize, node: usize) -> f64 {
+    if node == 0 || node >= nodes {
+        0.0
+    } else {
+        x[node - 1]
+    }
+}
+
+/// Real MNA system being stamped.
+struct RealSystem {
+    matrix: Matrix<f64>,
+    rhs: Vec<f64>,
+    nodes: usize,
+}
+
+impl RealSystem {
+    fn new(size: usize, nodes: usize) -> Self {
+        RealSystem {
+            matrix: Matrix::zeros(size),
+            rhs: vec![0.0; size],
+            nodes,
+        }
+    }
+
+    /// Stamps a conductance between two nodes (ground is node 0).
+    fn add_g(&mut self, a: usize, b: usize, value: f64) {
+        let n = self.nodes;
+        if a > 0 && a < n {
+            self.matrix.add(a - 1, a - 1, value);
+        }
+        if b > 0 && b < n {
+            self.matrix.add(b - 1, b - 1, value);
+        }
+        if a > 0 && b > 0 && a < n && b < n {
+            self.matrix.add(a - 1, b - 1, -value);
+            self.matrix.add(b - 1, a - 1, -value);
+        }
+    }
+
+    /// Stamps a current injected into `node` (positive flows into the node).
+    fn add_i(&mut self, node: usize, value: f64) {
+        if node > 0 && node < self.nodes {
+            self.rhs[node - 1] += value;
+        }
+    }
+
+    /// Stamps a voltage-source-style branch: `v(a) - v(b) = value`.
+    fn voltage_branch(&mut self, nodes: usize, a: usize, b: usize, row: usize, value: f64) {
+        if a > 0 && a < nodes {
+            self.matrix.add(a - 1, row, 1.0);
+            self.matrix.add(row, a - 1, 1.0);
+        }
+        if b > 0 && b < nodes {
+            self.matrix.add(b - 1, row, -1.0);
+            self.matrix.add(row, b - 1, -1.0);
+        }
+        self.rhs[row] += value;
+    }
+}
+
+fn complex_g(matrix: &mut Matrix<Complex>, a: usize, b: usize, nodes: usize, value: Complex) {
+    if a > 0 && a < nodes {
+        matrix.add(a - 1, a - 1, value);
+    }
+    if b > 0 && b < nodes {
+        matrix.add(b - 1, b - 1, value);
+    }
+    if a > 0 && b > 0 && a < nodes && b < nodes {
+        matrix.add(a - 1, b - 1, -value);
+        matrix.add(b - 1, a - 1, -value);
+    }
+}
+
+fn complex_branch(matrix: &mut Matrix<Complex>, nodes: usize, a: usize, b: usize, row: usize) {
+    let one = Complex::real(1.0);
+    let minus_one = Complex::real(-1.0);
+    if a > 0 && a < nodes {
+        matrix.add(a - 1, row, one);
+        matrix.add(row, a - 1, one);
+    }
+    if b > 0 && b < nodes {
+        matrix.add(b - 1, row, minus_one);
+        matrix.add(row, b - 1, minus_one);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complex_mosfet(
+    matrix: &mut Matrix<Complex>,
+    nodes: usize,
+    drain: usize,
+    gate: usize,
+    source: usize,
+    bulk: usize,
+    gm: f64,
+    gds: f64,
+    gmb: f64,
+) {
+    let gd = Complex::real(gds);
+    let gg = Complex::real(gm);
+    let gs = Complex::real(-(gm + gds + gmb));
+    let gb = Complex::real(gmb);
+    for (row, sign) in [(drain, 1.0), (source, -1.0)] {
+        if row == 0 || row >= nodes {
+            continue;
+        }
+        for (column, value) in [(drain, gd), (gate, gg), (source, gs), (bulk, gb)] {
+            if column == 0 || column >= nodes {
+                continue;
+            }
+            matrix.add(row - 1, column - 1, value * Complex::real(sign));
+        }
+    }
+}
+
+/// Diode current and conductance with a junction-voltage-limited exponential.
+fn diode_current(v: f64, model: &DiodeModel) -> (f64, f64) {
+    let vt = model.emission * model.thermal_voltage;
+    // The critical voltage bounds the exponential so Newton stays finite.
+    let vcrit = vt * (vt / (2.0_f64.sqrt() * model.saturation_current)).ln();
+    let effective = v.min(vcrit);
+    let x = (effective / vt).clamp(-100.0, vcrit / vt);
+    let exponential = x.exp();
+    let current = model.saturation_current * (exponential - 1.0);
+    let conductance = model.saturation_current / vt * exponential;
+    (current, conductance)
+}
+
+/// Linearised MOSFET drain current and its derivatives.
+struct MosfetPoint {
+    current: f64,
+    gm: f64,
+    gds: f64,
+    gmb: f64,
+}
+
+fn mosfet_operating_point(
+    drain: f64,
+    gate: f64,
+    source: f64,
+    bulk: f64,
+    width: f64,
+    length: f64,
+    model: &MosfetModel,
+) -> MosfetPoint {
+    let beta = model.kp * width / length;
+    let (vgs, vds, vbs, polarity) = match model.kind {
+        MosfetKind::Nmos => (gate - source, drain - source, bulk - source, 1.0),
+        MosfetKind::Pmos => (source - gate, source - drain, source - bulk, -1.0),
+    };
+    let body_argument = match model.kind {
+        MosfetKind::Nmos => model.phi - vbs,
+        MosfetKind::Pmos => model.phi + vbs,
+    }
+    .max(0.0);
+    let threshold = model.vto
+        + if model.gamma == 0.0 {
+            0.0
+        } else {
+            model.gamma * (body_argument.sqrt() - model.phi.sqrt())
+        };
+    let overdrive = vgs - threshold;
+    if overdrive <= 0.0 {
+        return MosfetPoint {
+            current: 0.0,
+            gm: 0.0,
+            gds: 0.0,
+            gmb: 0.0,
+        };
+    }
+    let (id, gm, gds) = if vds < overdrive {
+        (
+            beta * (overdrive * vds - vds * vds / 2.0) * (1.0 + model.lambda * vds),
+            beta * vds * (1.0 + model.lambda * vds),
+            beta * (overdrive - vds) * (1.0 + model.lambda * vds)
+                + model.lambda * beta * (overdrive * vds - vds * vds / 2.0),
+        )
+    } else {
+        (
+            0.5 * beta * overdrive * overdrive * (1.0 + model.lambda * vds),
+            beta * overdrive * (1.0 + model.lambda * vds),
+            0.5 * beta * overdrive * overdrive * model.lambda,
+        )
+    };
+    let gmb = if model.gamma == 0.0 || body_argument <= 0.0 {
+        0.0
+    } else {
+        let sign = match model.kind {
+            MosfetKind::Nmos => -1.0,
+            MosfetKind::Pmos => 1.0,
+        };
+        gm * model.gamma * sign / (2.0 * body_argument.sqrt())
+    };
+    MosfetPoint {
+        current: polarity * id,
+        gm,
+        gds,
+        gmb,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_mosfet(
+    system: &mut RealSystem,
+    nodes: usize,
+    drain: usize,
+    gate: usize,
+    source: usize,
+    bulk: usize,
+    point: &MosfetPoint,
+    voltages: (f64, f64, f64, f64),
+) {
+    let gd = point.gds;
+    let gg = point.gm;
+    let gs = -(point.gm + point.gds + point.gmb);
+    let gb = point.gmb;
+    let (vd, vg, vs, vb) = voltages;
+    let equivalent = point.current - (gd * vd + gg * vg + gs * vs + gb * vb);
+    for (row, sign) in [(drain, 1.0), (source, -1.0)] {
+        if row == 0 || row >= nodes {
+            continue;
+        }
+        for (column, value) in [(drain, gd), (gate, gg), (source, gs), (bulk, gb)] {
+            if column == 0 || column >= nodes {
+                continue;
+            }
+            system.matrix.add(row - 1, column - 1, sign * value);
+        }
+    }
+    system.add_i(drain, -equivalent);
+    system.add_i(source, equivalent);
+}
+
+/// A DC solution: node voltages (index 0 is ground) and branch currents.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Solution {
+    node_names: Vec<String>,
+    node_voltages: Vec<f64>,
+    branch_currents: Vec<f64>,
+}
+
+impl Solution {
+    pub fn voltage(&self, node: &str) -> Result<f64, SimError> {
+        let index = self
+            .node_names
+            .iter()
+            .position(|name| name == node)
+            .ok_or_else(|| invalid(format!("unknown node '{node}'")))?;
+        Ok(self.node_voltages[index])
+    }
+
+    pub fn voltage_at(&self, node: usize) -> f64 {
+        self.node_voltages.get(node).copied().unwrap_or(0.0)
+    }
+
+    pub fn branch_current(&self, index: usize) -> f64 {
+        self.branch_currents.get(index).copied().unwrap_or(0.0)
+    }
+
+    pub fn node_voltages(&self) -> &[f64] {
+        &self.node_voltages
+    }
+
+    /// Internal unknown vector (node voltages then branch currents).
+    fn x(&self) -> Vec<f64> {
+        let mut x = self.node_voltages[1..].to_vec();
+        x.extend_from_slice(&self.branch_currents);
+        x
+    }
+}
+
+/// AC solution at one frequency.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcSolution {
+    pub frequency: f64,
+    pub node_voltages: BTreeMap<String, Complex>,
+}
+
+impl AcSolution {
+    pub fn voltage(&self, node: &str) -> Result<Complex, SimError> {
+        self.node_voltages
+            .get(node)
+            .copied()
+            .ok_or_else(|| invalid(format!("unknown node '{node}'")))
+    }
+}
+
+/// Transient waveform data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransientSolution {
+    pub times: Vec<f64>,
+    pub traces: BTreeMap<String, Vec<f64>>,
+}
+
+impl TransientSolution {
+    pub fn trace(&self, node: &str) -> Result<&[f64], SimError> {
+        self.traces
+            .get(node)
+            .map(Vec::as_slice)
+            .ok_or_else(|| invalid(format!("unknown node '{node}'")))
+    }
+}

@@ -1,3 +1,18 @@
 [workspace]
 resolver = "2"
-members = ["icstudio-command", "icstudio-project", "icstudio-ui"]
+members = [
+    "icstudio-cli",
+    "icstudio-command",
+    "icstudio-connectivity",
+    "icstudio-experiment",
+    "icstudio-geometry",
+    "icstudio-mcp",
+    "icstudio-netlist",
+    "icstudio-pdk",
+    "icstudio-platform",
+    "icstudio-project",
+    "icstudio-results",
+    "icstudio-spice",
+    "icstudio-ui",
+    "icstudio-worker",
+]

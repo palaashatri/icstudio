@@ -1,0 +1,339 @@
+//! Model Context Protocol stdio gateway over the same project services as the
+//! CLI and desktop.
+//!
+//! The gateway is read-only for M1. It never parses project files itself: every
+//! project read goes through [`TransactionalProjectService`], the same path the
+//! CLI uses. Rust port of `dev.icstudio.mcp.McpServer`.
+
+pub mod request;
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+
+use icstudio_command::TransactionalProjectService;
+use icstudio_platform::ProgrammeEvidence;
+use icstudio_platform::json::escape;
+use icstudio_platform::text::trim;
+
+pub use request::JsonRpcRequest;
+
+/// Scoped claim reported to clients; it deliberately does not assert solver or
+/// editor capability.
+pub const CLAIM: &str =
+    "Rust + gpui migration in progress; Java 25 Swing M1 stack retained as conformance oracle";
+
+const TOOLS: &str = "{\"tools\":[\
+{\"name\":\"capability.report\",\"title\":\"Report ICStudio capabilities\",\
+\"description\":\"Return the evidence-backed capability matrix and conservative truth score.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"project.inspect\",\"title\":\"Inspect active ICStudio project\",\
+\"description\":\"Return the same authoritative project and revision summary exposed by the CLI.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+]}";
+
+const PROMPTS: &str = "{\"prompts\":[\
+{\"name\":\"icstudio.m0.status\",\"title\":\"Review ICStudio programme status\",\
+\"description\":\"Evaluate capability evidence without overstating implementation.\",\"arguments\":[]},\
+{\"name\":\"icstudio.project.review\",\"title\":\"Review active project hierarchy\",\
+\"description\":\"Inspect the bounded revision-addressed project summary.\",\"arguments\":[]}\
+]}";
+
+const PROMPT_STATUS: &str = "{\"description\":\"Evidence-first milestone review\",\
+\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Read icstudio://status, call \
+capability.report, identify unverified claims, and report the truth score. Do not infer solver or \
+editor functionality that is not supported by evidence.\"}}]}";
+
+const PROMPT_PROJECT: &str = "{\"description\":\"Revision-safe project review\",\
+\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Call project.inspect and report the \
+active project ID, revision, and hierarchy counts. Treat the returned revision as immutable context \
+and do not request mutations.\"}}]}";
+
+/// MCP stdio gateway.
+pub struct McpServer {
+    root: PathBuf,
+    active_project: Option<PathBuf>,
+}
+
+impl McpServer {
+    pub fn new(root: PathBuf, active_project: Option<PathBuf>) -> Self {
+        McpServer {
+            root,
+            active_project,
+        }
+    }
+
+    /// `ICSTUDIO_PROJECT_ROOT`, defaulting to the current directory.
+    pub fn project_root_from_environment() -> PathBuf {
+        std::env::var_os("ICSTUDIO_PROJECT_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// `ICSTUDIO_ACTIVE_PROJECT`, absent when unset.
+    pub fn active_project_from_environment() -> Option<PathBuf> {
+        std::env::var_os("ICSTUDIO_ACTIVE_PROJECT").map(PathBuf::from)
+    }
+
+    /// Serves requests until the input ends. Notifications produce no response.
+    pub fn serve(&self, input: &mut dyn BufRead, output: &mut dyn Write) -> std::io::Result<()> {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                return Ok(());
+            }
+            if trim(&line).is_empty() {
+                continue;
+            }
+            let request = match JsonRpcRequest::parse(&line) {
+                Ok(request) => request,
+                Err(message) => {
+                    emit(output, &error_response("null", -32600, &message))?;
+                    continue;
+                }
+            };
+            let Some(id) = request.id.clone() else {
+                continue;
+            };
+            emit(output, &self.respond(&id, &request))?;
+        }
+    }
+
+    fn respond(&self, id: &str, request: &JsonRpcRequest) -> String {
+        match request.method.as_str() {
+            "initialize" => self.initialize(id, &request.params),
+            "ping" => success(id, "{}"),
+            "resources/list" => self.resources_list(id),
+            "resources/read" => self.resources_read(id, &request.params),
+            "tools/list" => success(id, TOOLS),
+            "tools/call" => self.tools_call(id, &request.params),
+            "prompts/list" => success(id, PROMPTS),
+            "prompts/get" => self.prompts_get(id, &request.params),
+            other => error_response(id, -32601, &format!("method not found: {other}")),
+        }
+    }
+
+    fn initialize(&self, id: &str, params: &icstudio_platform::Members) -> String {
+        let requested = match request::required_string(params, "protocolVersion") {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if requested != icstudio_platform::MCP_PROTOCOL_VERSION {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unsupported MCP protocol revision {requested}; locked revision is {}",
+                    icstudio_platform::MCP_PROTOCOL_VERSION
+                ),
+            );
+        }
+        success(
+            id,
+            &format!(
+                "{{\"protocolVersion\":\"{}\",\
+\"capabilities\":{{\"resources\":{{\"subscribe\":false,\"listChanged\":false}},\
+\"tools\":{{\"listChanged\":false}},\"prompts\":{{\"listChanged\":false}},\"logging\":{{}}}},\
+\"serverInfo\":{{\"name\":\"icstudio-mcp\",\"version\":\"0.1.0\"}},\
+\"instructions\":\"M1 read-only project gateway. Project mutations and solver execution are not exposed.\"}}",
+                icstudio_platform::MCP_PROTOCOL_VERSION
+            ),
+        )
+    }
+
+    fn resources_list(&self, id: &str) -> String {
+        let mut project_resource = String::new();
+        if let Some(active) = &self.active_project
+            && let Ok(service) = TransactionalProjectService::open(active)
+        {
+            let revision = service.snapshot().revision.0;
+            project_resource = format!(
+                ",{{\"uri\":\"icstudio://project/revision/{revision}\",\"name\":\"Active ICStudio project\",\
+\"description\":\"Authoritative project hierarchy summary at revision {revision}\",\"mimeType\":\"application/json\"}}"
+            );
+        }
+        success(
+            id,
+            &format!(
+                "{{\"resources\":[{{\"uri\":\"icstudio://status\",\"name\":\"ICStudio programme status\",\
+\"description\":\"Evidence-backed capability and truth state\",\"mimeType\":\"application/json\"}}{project_resource}]}}"
+            ),
+        )
+    }
+
+    fn resources_read(&self, id: &str, params: &icstudio_platform::Members) -> String {
+        let uri = match request::required_string(params, "uri") {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if uri == "icstudio://status" {
+            return self.programme_status(id);
+        }
+        if uri == "icstudio://project" || uri.starts_with("icstudio://project/revision/") {
+            return self.project_resource(id, &uri);
+        }
+        error_response(id, -32002, &format!("unknown resource: {uri}"))
+    }
+
+    fn programme_status(&self, id: &str) -> String {
+        let capabilities =
+            std::fs::read_to_string(self.root.join(icstudio_platform::CAPABILITIES_PATH));
+        let truth = std::fs::read_to_string(self.root.join(icstudio_platform::TRUTH_PATH));
+        match (capabilities, truth) {
+            (Ok(capabilities), Ok(truth)) => {
+                let body = format!(
+                    "{{\"capabilities\":{},\"truth\":{}}}",
+                    capabilities.trim(),
+                    truth.trim()
+                );
+                text_resource(id, "icstudio://status", &body)
+            }
+            (Err(error), _) | (_, Err(error)) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    fn project_resource(&self, id: &str, uri: &str) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let service = match TransactionalProjectService::open(active) {
+            Ok(service) => service,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let revision = service.snapshot().revision.0;
+        let prefix = "icstudio://project/revision/";
+        if let Some(requested) = uri.strip_prefix(prefix) {
+            let requested_revision = match requested.parse::<u64>() {
+                Ok(value) => value,
+                Err(_) => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "invalid project revision '{requested}': For input string: \"{requested}\""
+                        ),
+                    );
+                }
+            };
+            if requested_revision != revision {
+                return error_response(
+                    id,
+                    -32004,
+                    &format!(
+                        "project revision conflict: requested {requested_revision}, current {revision}"
+                    ),
+                );
+            }
+        }
+        text_resource(
+            id,
+            &format!("{prefix}{revision}"),
+            &service.snapshot().summary_json(),
+        )
+    }
+
+    fn tools_call(&self, id: &str, params: &icstudio_platform::Members) -> String {
+        let name = match request::required_string(params, "name") {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        match name.as_str() {
+            "capability.report" => self.capability_tool(id),
+            "project.inspect" => self.project_inspect_tool(id),
+            other => error_response(id, -32602, &format!("unknown tool: {other}")),
+        }
+    }
+
+    fn capability_tool(&self, id: &str) -> String {
+        let report = match ProgrammeEvidence::capability_report_markdown(&self.root) {
+            Ok(report) => report,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let score = match ProgrammeEvidence::truth_score(&self.root) {
+            Ok(score) => score,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        success(
+            id,
+            &format!(
+                "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\
+\"structuredContent\":{{\"truthScore\":{score:.2},\"maximumScore\":100,\"milestone\":\"M1\",\"claim\":\"{}\"}},\
+\"isError\":false}}",
+                escape(&report),
+                escape(CLAIM)
+            ),
+        )
+    }
+
+    fn project_inspect_tool(&self, id: &str) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let service = match TransactionalProjectService::open(active) {
+            Ok(service) => service,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let summary = service.snapshot().summary_json();
+        success(
+            id,
+            &format!(
+                "{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}],\"structuredContent\":{summary},\"isError\":false}}",
+                escape(&summary)
+            ),
+        )
+    }
+
+    fn prompts_get(&self, id: &str, params: &icstudio_platform::Members) -> String {
+        let name = match request::required_string(params, "name") {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        match name.as_str() {
+            "icstudio.m0.status" => success(id, PROMPT_STATUS),
+            "icstudio.project.review" => success(id, PROMPT_PROJECT),
+            other => error_response(id, -32602, &format!("unknown prompt: {other}")),
+        }
+    }
+}
+
+fn text_resource(id: &str, uri: &str, body: &str) -> String {
+    success(
+        id,
+        &format!(
+            "{{\"contents\":[{{\"uri\":\"{}\",\"mimeType\":\"application/json\",\"text\":\"{}\"}}]}}",
+            escape(uri),
+            escape(body)
+        ),
+    )
+}
+
+fn success(id: &str, result: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result}}}")
+}
+
+fn error_response(id: &str, code: i32, message: &str) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":\"{}\"}}}}",
+        escape(message)
+    )
+}
+
+fn emit(output: &mut dyn Write, response: &str) -> std::io::Result<()> {
+    writeln!(output, "{response}")?;
+    output.flush()
+}
+
+/// Stdio entry point; configured by the `ICSTUDIO_*` environment variables.
+pub fn main_entry() -> std::io::Result<()> {
+    let server = McpServer::new(
+        McpServer::project_root_from_environment(),
+        McpServer::active_project_from_environment(),
+    );
+    let stdin = std::io::stdin();
+    let mut input = stdin.lock();
+    let stdout = std::io::stdout();
+    let mut output = stdout.lock();
+    server.serve(&mut input, &mut output)
+}

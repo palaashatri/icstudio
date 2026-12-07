@@ -1,0 +1,54 @@
+//! Immutable description of one planned analysis run, bound to a project revision.
+//!
+//! This is the experiment-domain skeleton. No solver is attached and no run is
+//! executed. Rust port of `dev.icstudio.experiment`.
+
+/// One planned analysis run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunPlan {
+    pub run_id: String,
+    pub project_id: String,
+    pub project_revision: u64,
+    pub analysis: String,
+}
+
+impl RunPlan {
+    pub fn new(
+        run_id: impl Into<String>,
+        project_id: impl Into<String>,
+        project_revision: u64,
+        analysis: impl Into<String>,
+    ) -> Result<Self, String> {
+        let plan = RunPlan {
+            run_id: run_id.into(),
+            project_id: project_id.into(),
+            project_revision,
+            analysis: analysis.into(),
+        };
+        require_token("runId", &plan.run_id)?;
+        require_token("projectId", &plan.project_id)?;
+        require_token("analysis", &plan.analysis)?;
+        Ok(plan)
+    }
+}
+
+fn require_token(field: &str, value: &str) -> Result<(), String> {
+    // Java uses `String.length()` (UTF-16 code units) and ISO controls.
+    if value.is_empty() || value.encode_utf16().count() > 256 || value.chars().any(char::is_control)
+    {
+        return Err(format!("{field} must be 1 to 256 printable characters"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_binds_to_the_project_revision_and_rejects_control_characters() {
+        let plan = RunPlan::new("run-1", "project-1", 4, "transient").unwrap();
+        assert_eq!(4, plan.project_revision);
+        assert!(RunPlan::new("bad\tid", "project-1", 4, "transient").is_err());
+    }
+}
