@@ -11,6 +11,7 @@ mod collaboration;
 mod drc;
 mod em;
 mod emir;
+mod fieldpex;
 pub mod jobs;
 mod layout;
 mod lvs;
@@ -137,6 +138,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"photonics.solve\",\"title\":\"Solve photonic models\",\
 \"description\":\"Solve a slab waveguide eigenmode, a microring, or a Mach-Zehnder compact model and return a bounded summary: at most 16 slab modes, 16 resonances, and 32 transmission samples with six significant digits; persist stores the full JSON under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"model\":{\"type\":\"string\",\"enum\":[\"slab\",\"ring\",\"mzi\"],\"description\":\"Photonic model class\"},\"parameters\":{\"type\":\"object\",\"description\":\"slab: nCore, nClad, optional nCladLower/nCladUpper, thicknessUm, wavelengthUm, polarization (te|tm); ring: radiusUm, groupIndex, optional lossDbPerCm, couplingKappa, centerWavelengthUm, spanNm; mzi: deltaLUm, groupIndex, optional centerWavelengthUm, spanNm\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full JSON under <activeProject>/.icstudio/photonics and return persistedRun\"}},\"required\":[\"model\",\"parameters\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"pex.field\",\"title\":\"Extract 3D field capacitance\",\
+\"description\":\"Build a 3D tensor mesh over a stored layout's flattened shapes with a dielectric stack derived from the layer heights (uniform vacuum default), solve the finite-difference electrostatic field, reduce it passivity-aware, and return a bounded summary: at most 16 conductors, a 16x16 capacitance matrix with six significant digits, at most 8 dominant eigenvalues, passivity, and the worst PCG iterations/residual; persist stores the full JSON under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"refinement\":{\"type\":\"integer\",\"default\":1,\"description\":\"Mesh density factor: 1 to 4\"},\"maxOrder\":{\"type\":\"integer\",\"default\":8,\"description\":\"Retained modal order: 1 to 16\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full JSON under <activeProject>/.icstudio/fieldpex and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -498,7 +503,7 @@ impl McpServer {
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
             | "digital.simulate" | "em.extract" | "thermal.solve" | "emir.solve"
-            | "reliability.solve" | "photonics.solve" => {
+            | "reliability.solve" | "photonics.solve" | "pex.field" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -519,6 +524,7 @@ impl McpServer {
                     "emir.solve" => self.emir_solve_tool(id, &arguments),
                     "reliability.solve" => self.reliability_solve_tool(id, &arguments),
                     "photonics.solve" => self.photonics_solve_tool(id, &arguments),
+                    "pex.field" => self.pex_field_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

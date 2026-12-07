@@ -120,7 +120,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "thermal.solve",
             "emir.solve",
             "reliability.solve",
-            "photonics.solve"
+            "photonics.solve",
+            "pex.field"
         ]
     );
 }

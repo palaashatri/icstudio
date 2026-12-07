@@ -225,7 +225,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "thermal.solve",
             "emir.solve",
             "reliability.solve",
-            "photonics.solve"
+            "photonics.solve",
+            "pex.field"
         ]
     );
 

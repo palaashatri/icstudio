@@ -80,10 +80,12 @@
 //! Beyond the deck-based RC extraction the crate carries bounded EM solvers:
 //! [`Mesh`] (a capped tensor mesher), [`extract_electrostatic`] (2.5D
 //! finite-volume capacitance extraction over a layered dielectric, returning a
-//! [`CapacitanceMatrix`]), [`solve_mom`] (a planar method-of-moments
-//! prototype), and [`reduce`] (passivity-aware modal reduction). Every solver
-//! is a documented reference implementation with explicit caps and
-//! first-order numerics; see each module for its bounded approximations.
+//! [`CapacitanceMatrix`]), [`extract_field`] (3D finite-volume capacitance
+//! extraction with layered dielectrics and a grounded far boundary),
+//! [`solve_mom`] (a planar method-of-moments prototype), and [`reduce`]
+//! (passivity-aware modal reduction). Every solver is a documented reference
+//! implementation with explicit caps and first-order numerics; see each module
+//! for its bounded approximations.
 //!
 //! Thermal conduction is the same finite-volume construction on a tensor
 //! grid: [`ThermalSolver::steady`] solves `div(k grad T) = -q` over a
@@ -112,6 +114,7 @@ mod deck;
 mod electrostatic;
 mod emir;
 mod extract;
+mod field_pex;
 mod linalg;
 mod mesh;
 mod mom;
@@ -133,6 +136,7 @@ pub use emir::{
     extract_emir_network, solve_emir,
 };
 pub use extract::{FlatRect, extract, flatten_rectangles};
+pub use field_pex::{FieldExtraction, FieldOptions, MAX_FIELD_CELLS, extract_field};
 pub use mesh::{MAX_CELLS, Mesh};
 pub use mom::{MomProblem, MomSolution, Panel, solve_mom};
 pub use photonics::{

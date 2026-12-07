@@ -415,7 +415,7 @@ fn checked_layers(
 
 /// Relative permittivity at a height: the layer containing `z`, where an
 /// interface belongs to the layer above it.
-fn permittivity_at(layers: &[DielectricLayer], z: f64) -> f64 {
+pub(crate) fn permittivity_at(layers: &[DielectricLayer], z: f64) -> f64 {
     for layer in layers {
         if z >= layer.z_bottom as f64 && z < layer.z_top as f64 {
             return layer.relative_permittivity;
