@@ -575,7 +575,11 @@ fn optional_number(object: &JsonValue, key: &str, default: f64) -> Result<f64, S
 }
 
 /// Reads an optional non-negative integer member, falling back to `default`.
-fn optional_usize(object: &JsonValue, key: &str, default: usize) -> Result<usize, String> {
+pub(crate) fn optional_usize(
+    object: &JsonValue,
+    key: &str,
+    default: usize,
+) -> Result<usize, String> {
     match object.get(key) {
         Some(value) => match value.as_i64() {
             Some(number) if number >= 0 => Ok(number as usize),

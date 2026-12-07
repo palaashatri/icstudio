@@ -47,6 +47,57 @@ fn flatten(layout: &Layout, deck: &PexRuleDeck) -> Result<Vec<FlatShape>, PexErr
     Ok(shapes)
 }
 
+/// One flattened layout shape reduced to its bounding rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlatRect {
+    /// GDSII layer.
+    pub layer: u16,
+    /// GDSII datatype.
+    pub datatype: u16,
+    /// Bounding rectangle in top-cell coordinates.
+    pub rect: Rect,
+}
+
+/// Flattens every shape of `layout` from the top cell to its bounding
+/// rectangle in top-cell coordinates, without binding shapes to a deck.
+///
+/// This is the same hierarchical walk (and the same bounding-rectangle
+/// convention for paths and polygons) as [`extract`], shared with the EM
+/// surface.
+pub fn flatten_rectangles(layout: &Layout) -> Result<Vec<FlatRect>, PexError> {
+    layout.validate()?;
+    let mut rectangles = Vec::new();
+    let mut chain = Vec::new();
+    collect_rectangles(layout, &layout.top, &mut chain, &mut rectangles)?;
+    Ok(rectangles)
+}
+
+fn collect_rectangles(
+    layout: &Layout,
+    cell_name: &str,
+    chain: &mut Vec<(Transform, (i64, i64))>,
+    out: &mut Vec<FlatRect>,
+) -> Result<(), PexError> {
+    let cell = layout.cells.get(cell_name).ok_or_else(|| {
+        PexError(format!(
+            "layout hierarchy references missing cell '{cell_name}'"
+        ))
+    })?;
+    for shape in &cell.shapes {
+        out.push(FlatRect {
+            layer: shape.layer,
+            datatype: shape.datatype,
+            rect: map_rect(bounding_rect(&shape.geometry), chain)?,
+        });
+    }
+    for instance in &cell.instances {
+        chain.push((instance.transform, instance.origin));
+        collect_rectangles(layout, &instance.cell, chain, out)?;
+        chain.pop();
+    }
+    Ok(())
+}
+
 fn visit(
     layout: &Layout,
     deck: &PexRuleDeck,

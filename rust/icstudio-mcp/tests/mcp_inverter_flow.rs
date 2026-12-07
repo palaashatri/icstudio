@@ -214,7 +214,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "agent.recipe",
             "rf.sparams",
             "fastspice.report",
-            "digital.simulate"
+            "digital.simulate",
+            "em.extract"
         ]
     );
 

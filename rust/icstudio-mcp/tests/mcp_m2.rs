@@ -136,7 +136,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "agent.recipe",
             "rf.sparams",
             "fastspice.report",
-            "digital.simulate"
+            "digital.simulate",
+            "em.extract"
         ]
     );
     for tool in &tools[2..] {

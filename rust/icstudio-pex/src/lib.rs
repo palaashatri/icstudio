@@ -74,15 +74,37 @@
 //! No proprietary rule decks or foundry material are used; the deck and the
 //! extraction are generic geometric and electrical operations over public
 //! GDSII concepts.
+//!
+//! # Electromagnetic extraction
+//!
+//! Beyond the deck-based RC extraction the crate carries bounded EM solvers:
+//! [`Mesh`] (a capped tensor mesher), [`extract_electrostatic`] (2.5D
+//! finite-volume capacitance extraction over a layered dielectric, returning a
+//! [`CapacitanceMatrix`]), [`solve_mom`] (a planar method-of-moments
+//! prototype), and [`reduce`] (passivity-aware modal reduction). Every solver
+//! is a documented reference implementation with explicit caps and
+//! first-order numerics; see each module for its bounded approximations.
 
 mod annotate;
 mod deck;
+mod electrostatic;
 mod extract;
+mod linalg;
+mod mesh;
+mod mom;
+mod reduce;
 mod report;
 
 pub use annotate::back_annotate;
 pub use deck::{ConductorProperties, CouplingSpec, HEADER, LayerSpec, PexRuleDeck, Role, VERSION};
-pub use extract::extract;
+pub use electrostatic::{
+    CapacitanceMatrix, Conductor, DEFAULT_MAX_ITERATIONS, DEFAULT_TOLERANCE, DielectricLayer, EPS0,
+    ElectrostaticExtraction, ElectrostaticOptions, extract_electrostatic,
+};
+pub use extract::{FlatRect, extract, flatten_rectangles};
+pub use mesh::{MAX_CELLS, Mesh};
+pub use mom::{MomProblem, MomSolution, Panel, solve_mom};
+pub use reduce::{ReducedModel, reduce};
 pub use report::{MAX_SUMMARY_NETS, NetParasitic, PexResult};
 
 use icstudio_project::LayoutError;

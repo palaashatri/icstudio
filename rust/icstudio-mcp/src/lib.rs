@@ -8,6 +8,7 @@
 //! `dev.icstudio.mcp.McpServer`.
 
 mod drc;
+mod em;
 mod layout;
 mod lvs;
 mod pex;
@@ -88,6 +89,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"digital.simulate\",\"title\":\"Simulate a digital gate netlist\",\
 \"description\":\"Parse an inline four-state gate netlist, run the event-driven simulator (inertial delay, DFF), and return a bounded transition summary: at most 16 nets with at most 32 transitions each, plus truncation flags.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"circuit\":{\"type\":\"string\",\"description\":\"Inline gate netlist text: circuit/input/output/gate/dff lines\"},\"inputs\":{\"type\":\"object\",\"description\":\"Per-input waveform: a logic string or an array of [time, logic] pairs\"},\"stopTime\":{\"type\":\"number\",\"description\":\"Last simulated time in seconds (default: the last input event)\"},\"maxEvents\":{\"type\":\"integer\",\"default\":100000,\"description\":\"Event cap (1 to 1000000)\"}},\"required\":[\"circuit\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"em.extract\",\"title\":\"Extract EM capacitance\",\
+\"description\":\"Extract a bounded capacitance matrix from a stored layout with either the 2.5D electrostatic finite-difference solver or the planar method of moments, and return at most 16 conductors, a 16x16 matrix with six significant digits, the smallest eigenvalue, and a passivity flag.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"mode\":{\"type\":\"string\",\"enum\":[\"electrostatic\",\"mom\"],\"description\":\"Extraction engine\"},\"refinement\":{\"type\":\"integer\",\"default\":1,\"description\":\"Mesh density factor: 1 to 8 (electrostatic) or 1 to 4 (mom)\"}},\"required\":[\"layout\",\"mode\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -432,7 +437,7 @@ impl McpServer {
             }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
-            | "digital.simulate" => {
+            | "digital.simulate" | "em.extract" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -448,6 +453,7 @@ impl McpServer {
                     "rf.sparams" => self.rf_sparams_tool(id, &arguments),
                     "fastspice.report" => self.fastspice_report_tool(id, &arguments),
                     "digital.simulate" => self.digital_simulate_tool(id, &arguments),
+                    "em.extract" => self.em_extract_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }
