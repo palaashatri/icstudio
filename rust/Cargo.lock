@@ -3566,6 +3566,13 @@ name = "icstudio-connectivity"
 version = "0.1.0"
 
 [[package]]
+name = "icstudio-drc"
+version = "0.1.0"
+dependencies = [
+ "icstudio-project",
+]
+
+[[package]]
 name = "icstudio-experiment"
 version = "0.1.0"
 
@@ -3581,6 +3588,7 @@ name = "icstudio-mcp"
 version = "0.1.0"
 dependencies = [
  "icstudio-command",
+ "icstudio-drc",
  "icstudio-netlist",
  "icstudio-pdk",
  "icstudio-platform",

@@ -4,6 +4,7 @@ members = [
     "icstudio-cli",
     "icstudio-command",
     "icstudio-connectivity",
+    "icstudio-drc",
     "icstudio-experiment",
     "icstudio-geometry",
     "icstudio-mcp",

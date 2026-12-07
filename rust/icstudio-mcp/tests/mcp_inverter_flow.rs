@@ -205,7 +205,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "project.inspect",
             "schematic.inspect",
             "schematic.patch",
-            "simulate"
+            "simulate",
+            "drc.run"
         ]
     );
 

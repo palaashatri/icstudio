@@ -1,0 +1,13 @@
+[package]
+name = "icstudio-drc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio native design-rule checking: text rule decks and a bounded geometric engine over the layout model"
+publish = false
+
+[dependencies]
+icstudio-project = { path = "../icstudio-project" }
+
+[lints.rust]
+unsafe_code = "forbid"

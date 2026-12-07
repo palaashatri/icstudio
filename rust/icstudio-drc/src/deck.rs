@@ -1,0 +1,353 @@
+//! Text rule-deck compiler.
+//!
+//! Directives are tab-separated; every error names the 1-based line:
+//!
+//! - `ICSTUDIO_DRC<TAB>1` header (exactly once, first non-blank line)
+//! - `layer<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
+//! - `rule<TAB>NAME<TAB>min_width<TAB>LAYER<TAB>DBU`
+//! - `rule<TAB>NAME<TAB>min_spacing<TAB>LAYER_A<TAB>LAYER_B<TAB>DBU`
+//! - `rule<TAB>NAME<TAB>enclosure<TAB>ENCLOSING<TAB>ENCLOSED<TAB>DBU`
+//!
+//! Blank lines are ignored. Layer and rule names must be unique, every layer
+//! reference must name a declared layer, and DBU values are non-negative.
+
+use std::collections::BTreeMap;
+
+use crate::DrcError;
+
+/// Deck header keyword.
+pub const HEADER: &str = "ICSTUDIO_DRC";
+/// Supported deck version.
+pub const VERSION: u32 = 1;
+
+/// One named layer/datatype pair.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerSpec {
+    pub name: String,
+    pub layer: u16,
+    pub datatype: u16,
+}
+
+/// The geometric check a rule performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RuleKind {
+    MinWidth,
+    MinSpacing,
+    Enclosure,
+}
+
+impl RuleKind {
+    /// Canonical deck/report spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RuleKind::MinWidth => "min_width",
+            RuleKind::MinSpacing => "min_spacing",
+            RuleKind::Enclosure => "enclosure",
+        }
+    }
+}
+
+/// One compiled rule.
+///
+/// `layers` holds the referenced layers in deck order: one for `min_width`,
+/// two for `min_spacing` (A, B) and `enclosure` (enclosing, enclosed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub name: String,
+    pub kind: RuleKind,
+    pub layers: Vec<LayerSpec>,
+    pub value: i64,
+}
+
+/// Compiled deck: named layers plus rules in source order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuleDeck {
+    pub layers: BTreeMap<String, LayerSpec>,
+    pub rules: Vec<Rule>,
+}
+
+impl RuleDeck {
+    /// Compiles a tab-separated deck, validating the header, field counts,
+    /// name uniqueness, layer references, and non-negative DBU values.
+    pub fn compile(text: &str) -> Result<Self, DrcError> {
+        let mut deck = RuleDeck::default();
+        let mut header_seen = false;
+        for (index, line) in text.lines().enumerate() {
+            let line_number = index + 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            if !header_seen {
+                if fields[0] != HEADER {
+                    return Err(DrcError::line(
+                        line_number,
+                        format!("missing {HEADER} header"),
+                    ));
+                }
+                if fields.len() != 2 {
+                    return Err(DrcError::line(
+                        line_number,
+                        format!("{HEADER} header must have 2 fields, found {}", fields.len()),
+                    ));
+                }
+                let version: u32 = fields[1].parse().map_err(|_| {
+                    DrcError::line(
+                        line_number,
+                        format!("invalid deck version '{}'; expected {VERSION}", fields[1]),
+                    )
+                })?;
+                if version != VERSION {
+                    return Err(DrcError::line(
+                        line_number,
+                        format!("unsupported deck version {version}; expected {VERSION}"),
+                    ));
+                }
+                header_seen = true;
+                continue;
+            }
+            match fields[0] {
+                "layer" => deck.compile_layer(&fields, line_number)?,
+                "rule" => deck.compile_rule(&fields, line_number)?,
+                other => {
+                    return Err(DrcError::line(
+                        line_number,
+                        format!("unknown directive '{other}'; expected 'layer' or 'rule'"),
+                    ));
+                }
+            }
+        }
+        if !header_seen {
+            return Err(DrcError::line(1, format!("missing {HEADER} header")));
+        }
+        Ok(deck)
+    }
+
+    fn compile_layer(&mut self, fields: &[&str], line: usize) -> Result<(), DrcError> {
+        if fields.len() != 4 {
+            return Err(DrcError::line(
+                line,
+                format!("layer directive must have 4 fields, found {}", fields.len()),
+            ));
+        }
+        let name = fields[1];
+        validate_name(name, "layer", line)?;
+        if self.layers.contains_key(name) {
+            return Err(DrcError::line(
+                line,
+                format!("duplicate layer name '{name}'"),
+            ));
+        }
+        let layer = parse_u16(fields[2], "layer number", line)?;
+        let datatype = parse_u16(fields[3], "datatype", line)?;
+        self.layers.insert(
+            name.to_string(),
+            LayerSpec {
+                name: name.to_string(),
+                layer,
+                datatype,
+            },
+        );
+        Ok(())
+    }
+
+    fn compile_rule(&mut self, fields: &[&str], line: usize) -> Result<(), DrcError> {
+        if fields.len() < 3 {
+            return Err(DrcError::line(
+                line,
+                "rule directive needs a name and a kind",
+            ));
+        }
+        let name = fields[1];
+        validate_name(name, "rule", line)?;
+        if self.rules.iter().any(|rule| rule.name == name) {
+            return Err(DrcError::line(
+                line,
+                format!("duplicate rule name '{name}'"),
+            ));
+        }
+        let kind = match fields[2] {
+            "min_width" => RuleKind::MinWidth,
+            "min_spacing" => RuleKind::MinSpacing,
+            "enclosure" => RuleKind::Enclosure,
+            other => {
+                return Err(DrcError::line(
+                    line,
+                    format!(
+                        "unknown rule kind '{other}'; expected min_width, min_spacing, or enclosure"
+                    ),
+                ));
+            }
+        };
+        let expected = match kind {
+            RuleKind::MinWidth => 5,
+            RuleKind::MinSpacing | RuleKind::Enclosure => 6,
+        };
+        if fields.len() != expected {
+            return Err(DrcError::line(
+                line,
+                format!(
+                    "{} rule must have {expected} fields, found {}",
+                    kind.as_str(),
+                    fields.len()
+                ),
+            ));
+        }
+        let layers = match kind {
+            RuleKind::MinWidth => vec![self.reference(fields[3], line)?],
+            RuleKind::MinSpacing | RuleKind::Enclosure => {
+                vec![
+                    self.reference(fields[3], line)?,
+                    self.reference(fields[4], line)?,
+                ]
+            }
+        };
+        let value = parse_dbu(fields[expected - 1], line)?;
+        self.rules.push(Rule {
+            name: name.to_string(),
+            kind,
+            layers,
+            value,
+        });
+        Ok(())
+    }
+
+    fn reference(&self, name: &str, line: usize) -> Result<LayerSpec, DrcError> {
+        self.layers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| DrcError::line(line, format!("unknown layer '{name}'")))
+    }
+}
+
+fn validate_name(name: &str, kind: &str, line: usize) -> Result<(), DrcError> {
+    if name.is_empty() {
+        return Err(DrcError::line(
+            line,
+            format!("{kind} name must not be empty"),
+        ));
+    }
+    if !name.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(DrcError::line(
+            line,
+            format!("{kind} name '{name}' must be printable ASCII without whitespace"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_u16(text: &str, field: &str, line: usize) -> Result<u16, DrcError> {
+    text.parse().map_err(|_| {
+        DrcError::line(
+            line,
+            format!("invalid {field} '{text}'; expected 0..=65535"),
+        )
+    })
+}
+
+fn parse_dbu(text: &str, line: usize) -> Result<i64, DrcError> {
+    let value: i64 = text
+        .parse()
+        .map_err(|_| DrcError::line(line, format!("invalid DBU value '{text}'")))?;
+    if value < 0 {
+        return Err(DrcError::line(
+            line,
+            format!("DBU value must be non-negative, found {value}"),
+        ));
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER_LINE: &str = "ICSTUDIO_DRC\t1";
+
+    #[test]
+    fn compiles_layers_and_rules_in_source_order() {
+        let text = format!(
+            "{HEADER_LINE}\nlayer\tM1\t1\t0\nlayer\tM2\t2\t5\n\
+rule\tWIDTH\tmin_width\tM1\t10\nrule\tSPACE\tmin_spacing\tM1\tM2\t20\n\
+rule\tENC\tenclosure\tM2\tM1\t5\n"
+        );
+        let deck = RuleDeck::compile(&text).unwrap();
+        assert_eq!(deck.layers.len(), 2);
+        assert_eq!(deck.layers["M2"].layer, 2);
+        assert_eq!(deck.rules.len(), 3);
+        assert_eq!(deck.rules[0].kind, RuleKind::MinWidth);
+        assert_eq!(deck.rules[0].layers.len(), 1);
+        assert_eq!(deck.rules[1].layers.len(), 2);
+        assert_eq!(deck.rules[2].value, 5);
+    }
+
+    #[test]
+    fn blank_lines_are_ignored() {
+        let text = format!("\n{HEADER_LINE}\n\nlayer\tM1\t1\t0\n\n");
+        let deck = RuleDeck::compile(&text).unwrap();
+        assert_eq!(deck.layers.len(), 1);
+    }
+
+    #[test]
+    fn header_errors_name_the_line() {
+        let error = RuleDeck::compile("").unwrap_err();
+        assert_eq!(error.0, "line 1: missing ICSTUDIO_DRC header");
+        let error = RuleDeck::compile("layer\tM1\t1\t0\n").unwrap_err();
+        assert_eq!(error.0, "line 1: missing ICSTUDIO_DRC header");
+        let error = RuleDeck::compile("ICSTUDIO_DRC\t2\n").unwrap_err();
+        assert_eq!(error.0, "line 1: unsupported deck version 2; expected 1");
+        let error = RuleDeck::compile("ICSTUDIO_DRC\n").unwrap_err();
+        assert_eq!(
+            error.0,
+            "line 1: ICSTUDIO_DRC header must have 2 fields, found 1"
+        );
+
+        let text = format!("{HEADER_LINE}\nlayer\tM1\t1\t0\nrule\tR\tmin_width\tM1\n");
+        let error = RuleDeck::compile(&text).unwrap_err();
+        assert_eq!(
+            error.0,
+            "line 3: min_width rule must have 5 fields, found 4"
+        );
+    }
+
+    #[test]
+    fn unknown_layer_references_are_rejected() {
+        let text = format!("{HEADER_LINE}\nlayer\tM1\t1\t0\nrule\tR\tmin_width\tM9\t10\n");
+        let error = RuleDeck::compile(&text).unwrap_err();
+        assert_eq!(error.0, "line 3: unknown layer 'M9'");
+    }
+
+    #[test]
+    fn duplicate_names_are_rejected() {
+        let text = format!("{HEADER_LINE}\nlayer\tM1\t1\t0\nlayer\tM1\t2\t0\n");
+        let error = RuleDeck::compile(&text).unwrap_err();
+        assert_eq!(error.0, "line 3: duplicate layer name 'M1'");
+
+        let text = format!(
+            "{HEADER_LINE}\nlayer\tM1\t1\t0\nrule\tR\tmin_width\tM1\t10\nrule\tR\tmin_width\tM1\t20\n"
+        );
+        let error = RuleDeck::compile(&text).unwrap_err();
+        assert_eq!(error.0, "line 4: duplicate rule name 'R'");
+    }
+
+    #[test]
+    fn negative_values_are_rejected() {
+        let text = format!("{HEADER_LINE}\nlayer\tM1\t1\t0\nrule\tR\tmin_width\tM1\t-5\n");
+        let error = RuleDeck::compile(&text).unwrap_err();
+        assert_eq!(error.0, "line 3: DBU value must be non-negative, found -5");
+    }
+
+    #[test]
+    fn malformed_numbers_are_rejected() {
+        let text = format!("{HEADER_LINE}\nlayer\tM1\tx\t0\n");
+        let error = RuleDeck::compile(&text).unwrap_err();
+        assert_eq!(
+            error.0,
+            "line 2: invalid layer number 'x'; expected 0..=65535"
+        );
+
+        let text = format!("{HEADER_LINE}\nlayer\tM1\t1\t0\nrule\tR\tmin_width\tM1\tnope\n");
+        let error = RuleDeck::compile(&text).unwrap_err();
+        assert_eq!(error.0, "line 3: invalid DBU value 'nope'");
+    }
+}

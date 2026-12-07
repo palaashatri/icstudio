@@ -531,7 +531,7 @@ fn persisted_field(run: Option<String>) -> String {
     }
 }
 
-fn tool_result(id: &str, structured: &str) -> String {
+pub(crate) fn tool_result(id: &str, structured: &str) -> String {
     success(
         id,
         &format!(
@@ -560,7 +560,7 @@ pub(crate) fn tool_arguments(params: &Members) -> Result<JsonValue, String> {
     }
 }
 
-fn required_string(object: &JsonValue, key: &str) -> Result<String, String> {
+pub(crate) fn required_string(object: &JsonValue, key: &str) -> Result<String, String> {
     match object.get(key) {
         Some(value) => value
             .as_str()
@@ -600,7 +600,7 @@ fn required_number(object: &JsonValue, key: &str) -> Result<f64, String> {
     }
 }
 
-fn optional_bool(object: &JsonValue, key: &str) -> Result<bool, String> {
+pub(crate) fn optional_bool(object: &JsonValue, key: &str) -> Result<bool, String> {
     match object.get(key) {
         Some(JsonValue::Bool(value)) => Ok(*value),
         Some(_) => Err("JSON value is not a boolean".to_string()),

@@ -7,6 +7,7 @@
 //! [`TransactionalProjectService`], the same path the CLI uses. Rust port of
 //! `dev.icstudio.mcp.McpServer`.
 
+mod drc;
 pub mod request;
 mod results;
 mod tools;
@@ -47,6 +48,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"simulate\",\"title\":\"Simulate stored schematic\",\
 \"description\":\"Netlist against all stored schematics and run the native SPICE engine (op or dc), returning a bounded summary; persist stores the exact result set under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"package\":{\"type\":\"string\",\"enum\":[\"sky130_style\",\"gf180_style\"],\"default\":\"sky130_style\",\"description\":\"Primitive-device package used to resolve MOSFET models\"},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results and return persistedRun\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"drc.run\",\"title\":\"Run design-rule checks\",\
+\"description\":\"Compile a text rule deck and check a stored layout, returning a bounded violation summary; persist stores the full report under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_DRC tab-separated deck text\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/drc and return persistedRun\"}},\"required\":[\"layout\",\"rules\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -191,6 +196,20 @@ impl McpServer {
                     ));
                 }
             }
+            resources.push(resource_entry(
+                "icstudio://drc",
+                "Design-rule reports",
+                "Run ids stored under the active project's DRC report directory",
+            ));
+            if let Ok(runs) = drc::list_runs(active) {
+                for run in runs.iter().take(drc::MAX_LISTED_RUNS) {
+                    resources.push(resource_entry(
+                        &format!("icstudio://drc/{run}"),
+                        &format!("DRC report {run}"),
+                        "Bounded violation summary and first 32 markers",
+                    ));
+                }
+            }
         }
         success(id, &format!("{{\"resources\":[{}]}}", resources.join(",")))
     }
@@ -211,6 +230,12 @@ impl McpServer {
         }
         if let Some(run_id) = uri.strip_prefix("icstudio://result/") {
             return self.result_resource(id, run_id);
+        }
+        if uri == "icstudio://drc" {
+            return self.drc_index(id);
+        }
+        if let Some(run_id) = uri.strip_prefix("icstudio://drc/") {
+            return self.drc_resource(id, run_id);
         }
         error_response(id, -32002, &format!("unknown resource: {uri}"))
     }
@@ -313,7 +338,7 @@ impl McpServer {
         match name.as_str() {
             "capability.report" => self.capability_tool(id),
             "project.inspect" => self.project_inspect_tool(id),
-            "schematic.inspect" | "schematic.patch" | "simulate" => {
+            "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -321,6 +346,7 @@ impl McpServer {
                 match name.as_str() {
                     "schematic.inspect" => self.schematic_inspect_tool(id, &arguments),
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
+                    "drc.run" => self.drc_run_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

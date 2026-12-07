@@ -24,6 +24,9 @@ pub use layout::{
     write_gds,
 };
 
+mod layout_store;
+pub use layout_store::{GDS_EXTENSION, LAYOUTS_DIRECTORY, LayoutStore, LayoutStoreError};
+
 mod store;
 pub use store::{
     ProjectStore, ProjectStoreError, SNAPSHOT_FILE, SNAPSHOT_TEMP_FILE, STATE_DIRECTORY,

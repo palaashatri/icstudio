@@ -124,7 +124,12 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
     assert_eq!(names[1], "project.inspect");
     assert_eq!(
         &names[2..],
-        ["schematic.inspect", "schematic.patch", "simulate"]
+        [
+            "schematic.inspect",
+            "schematic.patch",
+            "simulate",
+            "drc.run"
+        ]
     );
     for tool in &tools[2..] {
         assert!(matches!(

@@ -63,9 +63,9 @@ const RECORDED_RESOURCES_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":6,";
 
 /// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
 ///
-/// The deliberate M2 extension is the three appended tool definitions
-/// (`schematic.inspect`, `schematic.patch`, `simulate`). They are validated as
-/// JSON here; nothing else in the recorded response may change.
+/// The deliberate M2 extension is the appended tool definitions
+/// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`). They are
+/// validated as JSON here; nothing else in the recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -87,16 +87,25 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
         .filter_map(|tool| tool.get("name"))
         .filter_map(|name| name.as_str())
         .collect();
-    assert_eq!(names, ["schematic.inspect", "schematic.patch", "simulate"]);
+    assert_eq!(
+        names,
+        [
+            "schematic.inspect",
+            "schematic.patch",
+            "simulate",
+            "drc.run"
+        ]
+    );
 }
 
 /// Compares the recorded M1 `resources/list` response as a byte-exact prefix.
 ///
-/// The deliberate M2 extension is the appended `icstudio://results` entry and
-/// one `icstudio://result/{runId}` entry per persisted run. Every appended
-/// entry is validated as JSON here; nothing else in the recorded response may
-/// change. The oracle project has no persisted runs, so only the index entry
-/// is appended during replay.
+/// The deliberate M2 extension is the appended `icstudio://results` and
+/// `icstudio://drc` entries plus one `icstudio://result/{runId}` or
+/// `icstudio://drc/{runId}` entry per persisted run. Every appended entry is
+/// validated as JSON here; nothing else in the recorded response may change.
+/// The oracle project has no persisted runs, so only the two index entries are
+/// appended during replay.
 fn assert_m2_resources_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -117,7 +126,10 @@ fn assert_m2_resources_extension(recorded: &str, actual: &str) {
             .and_then(|uri| uri.as_str())
             .expect("appended resource has a uri");
         assert!(
-            uri == "icstudio://results" || uri.starts_with("icstudio://result/"),
+            uri == "icstudio://results"
+                || uri == "icstudio://drc"
+                || uri.starts_with("icstudio://result/")
+                || uri.starts_with("icstudio://drc/"),
             "unexpected appended resource '{uri}'"
         );
         assert_eq!(
