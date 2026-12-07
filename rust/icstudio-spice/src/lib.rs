@@ -8,12 +8,21 @@
 //!
 //! The engine is a reference implementation. Sparse/iterative solvers,
 //! production device models, and Verilog-A arrive in later milestones.
+//!
+//! External ngspice/Xyce engines are available through [`oracle`] as optional,
+//! process-isolated corroboration only: the native engine here is authoritative
+//! (constitution §15.3 and §26), and an oracle is skipped when its binary is
+//! absent.
 
 pub mod complex;
 pub mod linalg;
 pub mod netlist;
+pub mod oracle;
 
 pub use netlist::{from_netlist, parse_spice_value};
+pub use oracle::{
+    OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
+};
 
 use std::collections::{BTreeMap, HashMap};
 
