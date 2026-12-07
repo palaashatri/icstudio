@@ -1,4 +1,4 @@
-name: Cross-platform release builds
+name: Release builds
 
 on:
   workflow_dispatch:
@@ -9,9 +9,12 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  build-reactor:
-    name: Reactor artifacts (${{ matrix.os }})
+  release-binaries:
+    name: Release binaries (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -28,34 +31,43 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Temurin JDK 25
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961
-        with:
-          distribution: temurin
-          java-version: '25.0.4+7.0.LTS'
-          cache: maven
-
-      - name: Install Skia runtime libraries (Linux)
+      - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libegl1 libgl1
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev mesa-vulkan-drivers pkg-config
 
-      - name: Build and verify reactor (Unix)
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build release binaries
+        working-directory: rust
+        run: cargo build --release --locked -p icstudio-cli -p icstudio-mcp -p icstudio-worker -p icstudio-ui
+
+      - name: Stage binaries (Unix)
         if: runner.os != 'Windows'
-        run: ./mvnw -B -ntp verify
+        run: |
+          mkdir -p dist
+          cp rust/target/release/icstudio-cli rust/target/release/icstudio-mcp rust/target/release/icstudio-worker rust/target/release/icstudio-ui dist/
 
-      - name: Build and verify reactor (Windows)
+      - name: Stage binaries (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: .\mvnw.cmd -B -ntp verify
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item rust/target/release/icstudio-cli.exe, rust/target/release/icstudio-mcp.exe, rust/target/release/icstudio-worker.exe, rust/target/release/icstudio-ui.exe dist/
 
-      - name: Upload module jars and SBOM
+      - name: Upload release binaries
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: icstudio-reactor-${{ matrix.os }}
-          path: |
-            java/*/target/*.jar
-            target/icstudio.cdx.json
+          name: icstudio-binaries-${{ matrix.os }}
+          path: dist/*
           if-no-files-found: error
           retention-days: 30

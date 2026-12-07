@@ -1,111 +1,85 @@
 # ICStudio
 
-ICStudio is an MIT-licensed, local-first custom-IC design and signoff platform under active clean-room development.
+ICStudio is an MIT-licensed, local-first custom-IC design and signoff platform under active clean-room development, aiming at a Virtuoso-class flow built only from public material. The authoritative stack is **Rust + gpui + gpui-kit** (ADR-0002): one Cargo workspace rooted at `rust/`, one shared project model, and a native desktop workbench.
 
-The authoritative product, solver, architecture, validation, and milestone contract is [`docs/CONSTITUTION.md`](docs/CONSTITUTION.md). Instructions for coding agents (commands, rules, workflow) are in [`AGENTS.md`](AGENTS.md).
+Authoritative documents:
+
+- [`docs/CONSTITUTION.md`](docs/CONSTITUTION.md) - the product, solver, architecture, legal and milestone contract;
+- [`AGENTS.md`](AGENTS.md) - commands, rules and workflow for coding agents;
+- [`.project/decisions/ADR-0002-rust-gpui-pivot.toml`](.project/decisions/ADR-0002-rust-gpui-pivot.toml) - the Rust + gpui + gpui-kit stack decision.
 
 ## Current implementation state
 
-**Live truth score: 8/100** (`.project/truth.json`). The authoritative stack is **Java 25 + Swing** (ADR-0001). M0 and M1 are accepted at checkpoints `CP-JAVA-M0-FACTORY` (2/100) and `CP-JAVA-M1-KERNEL` (8/100). The earlier Rust/Electron implementation reached the same M1 contract at `CP-M1-KERNEL`; it has been retired, and its behaviour is preserved as a conformance corpus under `java/icstudio-conformance/src/test/resources/rust-oracle/`.
+ICStudio is **pre-alpha**. Live truth is **0/100** (`.project/truth.json`) and **no milestone has been re-earned**: milestone credit requires cross-platform CI evidence and accepted Rust checkpoints.
 
-The Java implementation contains:
+- **M0 (constitution and factory) and M1 (design kernel)**: migration-required. The M1 kernel contract is implemented in Rust and replays the recorded oracle corpus under `rust/oracle/` - project codec/store, revision-checked commands with a write-ahead journal and crash recovery, exact integer geometry, worker RPC, PDK/netlist/result formats, the CLI and the MCP gateway.
+- **M2 (schematic to reference simulation)**: first slices only - schematic IR and hierarchical netlisting, a native SPICE engine (operating point, DC, AC, transient), a waveform calculator, the exact result store, and MCP inspection, semantic-patch and simulation tools. The mandatory M2 gates are not complete.
+- **M3 (layout, transient and verification loop)**: first slices only - native DRC, LVS and PEX engines over the layout model, and layout editing/viewing in the workbench. The mandatory M3 gates are not complete.
+- **M4-M8**: not started.
 
-- a reproducible JDK 25 factory: Maven Wrapper pinned to 3.9.16, a Temurin 25 non-root image, CycloneDX SBOM, and a dependency licence allowlist enforced in CI on Ubuntu, macOS and Windows;
-- an authoritative library/cell/view project hierarchy with stable 128-bit IDs and deterministic serialization;
-- revision-checked transactions with a write-ahead journal and crash recovery;
-- exact signed 64-bit rectangle geometry, a reference spatial index, and the accepted one-million-shape baseline;
-- a versioned worker protocol with an isolated worker JVM, and proof that a worker crash cannot corrupt project state;
-- a headless CLI and a read-only MCP gateway that share the same project services, with identical state and revision;
-- a Swing workbench with an ICStudio design system and a Skia-rendered engineering canvas;
-- deterministic PDK metadata with layer-purpose and GDS mapping checks, a structural SPICE netlist IR, a result store with exact IEEE-754 samples, and GDSII record framing;
-- a conformance suite that replays the recorded Rust M1 behaviour byte-for-byte or message-for-message.
+The workbench has project, schematic, layout and waveform views, but packaging, full editing parity, qualified PDK support and tapeout evidence do not exist yet.
 
-M1 does **not** include a schematic editor, layout editor, circuit simulator, DRC, LVS, extraction, EM, thermal, reliability, photonics, optimization, or qualified tapeout flow. The workbench is a read-only project-state view. Production hierarchical geometry, undo/redo, concurrent-writer coordination, PCell and rule-deck execution, complete GDSII/SPICE interoperability, result streaming, native material effects, signed release packaging and installers remain future work.
+History: the earlier Java 25 + Swing stack (ADR-0001) was retired and removed at migration phase R3; its record remains in git and in ADR-0002.
 
-## Roadmap
+## Workspace
 
-1. **Open a real PDK project:** load SkyWater SKY130 or GF180MCU layers and devices into the PDK model, so the workbench shows real technology data.
-2. **Schematic capture and simulation through ngspice:** draw a small circuit, netlist it, run DC and transient analysis in ngspice as an external engine, and plot waveforms. Driving mature open engines (ngspice or Xyce, KLayout or Magic for DRC, Netgen for LVS) through the process boundary gets designers useful results before in-house solvers exist.
-3. **Layout view with KLayout-backed DRC** for the same PDK.
-4. **MCP write tools** (semantic design patches) so an AI agent can make reviewed, revision-safe edits.
+| Crate | What it does |
+|---|---|
+| `icstudio-project` | Project model, deterministic codec and store, GDSII record framing |
+| `icstudio-command` | Revision-checked transactions, write-ahead journal, crash recovery |
+| `icstudio-geometry` | Exact signed 64-bit rectangles and the reference spatial index |
+| `icstudio-connectivity` | Connectivity contract types (net merging) |
+| `icstudio-experiment` | Experiment contract types |
+| `icstudio-pdk` | PDK metadata, layers, model references, primitive-device packages |
+| `icstudio-netlist` | Structural SPICE netlist IR, bounded parser and canonical writer |
+| `icstudio-results` | Exact IEEE-754 result codec and store |
+| `icstudio-platform` | Strict JSON, programme evidence services, licence policy |
+| `icstudio-worker` | Versioned RPC envelopes and the isolated worker process |
+| `icstudio-cli` | Headless command-line surface over the shared services |
+| `icstudio-mcp` | Model Context Protocol stdio gateway over the shared services |
+| `icstudio-schematic` | Schematic IR, connectivity and hierarchical netlisting |
+| `icstudio-spice` | Native SPICE engine (MNA, Newton iteration, DC/AC/transient) |
+| `icstudio-waveform` | Waveform calculator over exact result signals |
+| `icstudio-drc` | Native design-rule checking over the layout model |
+| `icstudio-lvs` | Native layout-versus-schematic extraction and matching |
+| `icstudio-pex` | Parasitic extraction and back-annotation |
+| `icstudio-ui` | gpui + gpui-kit workbench (project, schematic, layout, waveform) |
 
 ## Developer commands
 
-Install JDK 25 and [`just`](https://github.com/casey/just). On Linux, also install `libegl1` and `libgl1` (Skia links against them). Then:
+The toolchain is stable Rust 1.100 (`rustc 1.100.1` verified locally). The Cargo workspace lives in `rust/`, so either run commands from there or pass `--manifest-path rust/Cargo.toml`:
 
 ```bash
-just bootstrap
-just test-fast
-just verify
-just validate
-just truth
-just license-check
+cd rust
+cargo test --workspace
+cargo clippy --workspace --all-targets
+cargo fmt --all -- --check
 ```
 
-Run the explicit M1 geometry baseline and the MCP and surface-equivalence gates:
+The [`justfile`](justfile) wraps the same tasks: `just bootstrap`, `just test-fast`, `just verify`, `just ci`.
+
+CLI, MCP gateway and workbench:
 
 ```bash
-just test-m1-geometry
-just mcp-smoke
+# Headless CLI (every mutation takes --expected-revision)
+cargo run -p icstudio-cli -- project create --path demo.icstudio --name demo
+cargo run -p icstudio-cli -- project show --path demo.icstudio
+cargo run -p icstudio-cli -- truth
+
+# MCP stdio gateway; configure ICSTUDIO_PROJECT_ROOT and ICSTUDIO_ACTIVE_PROJECT
+cargo run -p icstudio-mcp
+
+# Desktop workbench, or its authoritative headless summary
+cargo run -p icstudio-ui -- --project demo.icstudio
+cargo run -p icstudio-ui -- --headless --project demo.icstudio
 ```
 
-Generate programme and supply-chain evidence:
+Every mutating command validates the caller's expected revision, so a stale edit fails instead of silently overwriting newer project state.
 
-```bash
-just capability-report
-just sbom
-```
+## Conformance oracle
 
-Verify the current accepted checkpoint. `CP-JAVA-M0-FACTORY` is historical: it records the J0 state and resumes only against that state.
-
-```bash
-just resume-check CP-JAVA-M1-KERNEL
-```
-
-Without `just`, use the Maven Wrapper directly: `./mvnw -B -ntp verify` (on Windows, `.\mvnw.cmd -B -ntp verify`).
-
-## Project workflow
-
-Create a project, inspect revision zero, and apply revision-safe hierarchy edits:
-
-```bash
-just cli project create --path demo.icstudio --name demo
-just cli project show --path demo.icstudio
-
-just cli project add-library --path demo.icstudio --name analog --expected-revision 0
-just cli project add-cell --path demo.icstudio --library analog --name inverter --expected-revision 1
-just cli project add-view --path demo.icstudio --library analog --cell inverter \
-  --name schematic --kind schematic --expected-revision 2
-```
-
-Every mutating command validates the caller's expected revision. A stale edit fails rather than silently overwriting newer project state.
-
-## Desktop workbench
-
-```bash
-just studio --project demo.icstudio
-```
-
-The workbench opens the project read-only through the same transactional service the CLI uses. It shows the library tree, the Skia hierarchy canvas, and the project inspector. In a headless environment, `just studio` prints the authoritative summary instead of opening a window.
-
-## MCP server
-
-The gateway speaks MCP revision `2025-11-25` over stdio. Configure it with `ICSTUDIO_PROJECT_ROOT` (the programme root) and `ICSTUDIO_ACTIVE_PROJECT` (the project directory), then run the `dev.icstudio.mcp.McpMain` entry point from the reactor classes. It exposes:
-
-- programme resource: `icstudio://status`
-- active-project resource: `icstudio://project/revision/{revision}`
-- tools: `capability.report`, `project.inspect`
-- prompts: `icstudio.m0.status`, `icstudio.project.review`
-
-The MCP surface is read-only. Transactional semantic design patches arrive in a later milestone.
-
-## Contracts
-
-- `schemas/project-v1.txt`, `schemas/rpc-v1.txt`, `schemas/pdk-v1.txt`, `schemas/results-v1.txt`, `schemas/ui-snapshot-v1.txt`
-- `java/icstudio-conformance/src/test/resources/rust-oracle/` — the recorded M1 behaviour that the Java implementation must keep reproducing
-
-The SPICE and GDSII implementations are deliberately bounded parser scaffolds. They do not claim simulation semantics or full import and export fidelity.
+`rust/oracle/` holds the recorded M1 kernel corpus (project, geometry, PDK, netlist, results, formats, RPC, worker, MCP, CLI and evidence transcripts). The Rust test suite replays it as a differential oracle, comparing byte-for-byte or message-for-message. Do not edit the fixtures.
 
 ## Licence
 
-Project-owned code and documentation are licensed under the [MIT License](LICENSE). Third-party dependencies are listed in the CycloneDX SBOM and must pass the allowlist in `SbomLicencePolicyTest`. See `docs/CONSTITUTION.md` for third-party, clean-room, PDK, model, and solver provenance requirements.
+Project-owned code and documentation are licensed under the [MIT License](LICENSE). gpui and gpui-kit are Apache-2.0; every dependency needs licence evidence and must pass the policy in `icstudio_platform::licence::LicencePolicy` (`cargo run -p icstudio-cli -- license-check`). See `docs/CONSTITUTION.md` for third-party, clean-room, PDK, model and solver provenance requirements.
