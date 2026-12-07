@@ -18,6 +18,11 @@ pub use ids::{PROJECT_FORMAT_VERSION, ProjectIds};
 pub use names::{ProjectNames, ProjectNamesError};
 
 pub mod gds;
+pub mod layout;
+pub use layout::{
+    Geometry, Instance, Layout, LayoutCell, LayoutError, LayoutShape, Rect, Transform, read_gds,
+    write_gds,
+};
 
 mod store;
 pub use store::{
