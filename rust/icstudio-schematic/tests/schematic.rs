@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use icstudio_connectivity::Terminal;
 use icstudio_netlist::{DeviceKind, SpiceWriter};
+use icstudio_pdk::DevicePackage;
 use icstudio_schematic::{Instance, NetMerge, Schematic, netlist};
 
 fn nets(names: &[&str]) -> Vec<String> {
@@ -403,4 +404,93 @@ fn duplicate_instance_names_are_rejected() {
         .unwrap();
     let error = schematic.with_instance(first).unwrap_err();
     assert!(error.0.contains("already exists"), "{}", error.0);
+}
+
+#[test]
+fn bind_package_returns_a_bound_copy() {
+    let package = DevicePackage::sky130_style();
+    let schematic = Schematic::new("inv")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(mosfet("MN", "nmos", &["out", "out", "0", "0"], &[]))
+        .unwrap();
+    let bound = schematic.bind_package(&package).unwrap();
+    assert_eq!(bound.name(), "inv");
+    assert_eq!(bound.ports(), ["out"]);
+    assert_eq!(bound.instances().len(), 1);
+    // The receiver is untouched.
+    assert!(schematic.instances()["MN"].parameters().is_empty());
+}
+
+#[test]
+fn bind_package_applies_device_defaults() {
+    let package = DevicePackage::sky130_style();
+    let bound = Schematic::new("inv")
+        .unwrap()
+        .with_instance(mosfet("MN", "nmos", &["out", "in", "0", "0"], &[]))
+        .unwrap()
+        .bind_package(&package)
+        .unwrap();
+    let parameters = bound.instances()["MN"].parameters();
+    assert_eq!(parameters.get("w").map(String::as_str), Some("1u"));
+    assert_eq!(parameters.get("l").map(String::as_str), Some("0.15u"));
+}
+
+#[test]
+fn bind_package_instance_parameters_win() {
+    let package = DevicePackage::sky130_style();
+    let bound = Schematic::new("inv")
+        .unwrap()
+        .with_instance(mosfet(
+            "MN",
+            "nmos",
+            &["out", "in", "0", "0"],
+            &[("w", "4u")],
+        ))
+        .unwrap()
+        .bind_package(&package)
+        .unwrap();
+    let parameters = bound.instances()["MN"].parameters();
+    assert_eq!(parameters.get("w").map(String::as_str), Some("4u"));
+    assert_eq!(parameters.get("l").map(String::as_str), Some("0.15u"));
+}
+
+#[test]
+fn bind_package_rejects_an_unknown_model_naming_the_instance() {
+    let package = DevicePackage::sky130_style();
+    let error = Schematic::new("inv")
+        .unwrap()
+        .with_instance(mosfet("MN", "nope", &["out", "in", "0", "0"], &[]))
+        .unwrap()
+        .bind_package(&package)
+        .unwrap_err();
+    assert!(error.0.contains("MN"), "{}", error.0);
+    assert!(error.0.contains("nope"), "{}", error.0);
+}
+
+#[test]
+fn bind_package_rejects_an_arity_mismatch_naming_the_instance() {
+    let package = DevicePackage::sky130_style();
+    // A resistor has two terminals; the `nmos` device has four pins.
+    let error = Schematic::new("inv")
+        .unwrap()
+        .with_instance(resistor("R1", &["a", "b"], "nmos"))
+        .unwrap()
+        .bind_package(&package)
+        .unwrap_err();
+    assert!(error.0.contains("R1"), "{}", error.0);
+    assert!(error.0.contains("2 terminals"), "{}", error.0);
+    assert!(error.0.contains("4 pins"), "{}", error.0);
+}
+
+#[test]
+fn bind_package_skips_subcircuits() {
+    let package = DevicePackage::sky130_style();
+    let schematic = Schematic::new("top")
+        .unwrap()
+        .with_instance(Instance::subcircuit("X1", "inv", nets(&["a", "b"])).unwrap())
+        .unwrap();
+    let bound = schematic.bind_package(&package).unwrap();
+    assert_eq!(bound, schematic);
 }

@@ -3582,6 +3582,7 @@ version = "0.1.0"
 dependencies = [
  "icstudio-command",
  "icstudio-netlist",
+ "icstudio-pdk",
  "icstudio-platform",
  "icstudio-project",
  "icstudio-schematic",
@@ -3614,6 +3615,7 @@ version = "0.1.0"
 dependencies = [
  "icstudio-connectivity",
  "icstudio-netlist",
+ "icstudio-pdk",
 ]
 
 [[package]]

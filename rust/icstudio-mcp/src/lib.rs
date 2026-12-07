@@ -44,7 +44,7 @@ const TOOLS: &str = "{\"tools\":[\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"simulate\",\"title\":\"Simulate stored schematic\",\
 \"description\":\"Netlist against all stored schematics and run the native SPICE engine (op or dc), returning a bounded summary.\",\
-\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"package\":{\"type\":\"string\",\"enum\":[\"sky130_style\",\"gf180_style\"],\"default\":\"sky130_style\",\"description\":\"Primitive-device package used to resolve MOSFET models\"},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 

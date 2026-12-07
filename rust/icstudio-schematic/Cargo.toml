@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 icstudio-connectivity = { path = "../icstudio-connectivity" }
 icstudio-netlist = { path = "../icstudio-netlist" }
+icstudio-pdk = { path = "../icstudio-pdk" }
 
 [lints.rust]
 unsafe_code = "forbid"

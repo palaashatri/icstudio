@@ -299,6 +299,116 @@ fn simulate_op_caps_node_voltages_at_64_nodes() {
     assert_eq!(nodes.len(), 64);
 }
 
+/// V1 drives `in`; M1 is a diode-connected MOSFET of `model`.
+fn diode_connected_mosfet(model: &str) -> Schematic {
+    Schematic::new("amp")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "M1",
+                DeviceKind::Mosfet,
+                nets(&["in", "in", "0", "0"]),
+                model,
+            )
+            .unwrap(),
+        )
+        .unwrap()
+}
+
+fn node_voltage(summary: &JsonValue, node: &str) -> f64 {
+    summary
+        .get("nodeVoltages")
+        .expect("node voltages")
+        .as_array()
+        .expect("node voltage array")
+        .iter()
+        .find(|entry| entry.get("node").unwrap().as_str() == Some(node))
+        .and_then(|entry| entry.get("voltage"))
+        .and_then(JsonValue::as_f64)
+        .unwrap_or_else(|| panic!("node '{node}' has no voltage"))
+}
+
+fn error_message(response: &JsonValue) -> &str {
+    response
+        .get("error")
+        .expect("error response")
+        .get("message")
+        .expect("error message")
+        .as_str()
+        .expect("string message")
+}
+
+#[test]
+fn simulate_uses_the_default_package() {
+    let root = unique_temp();
+    SchematicStore::save(&root, 0, &diode_connected_mosfet("nmos")).unwrap();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            21,
+            "simulate",
+            "{\"name\":\"amp\",\"analysis\":\"op\"}",
+        )],
+    );
+    assert_eq!(node_voltage(structured(&responses[0]), "in"), 1.0);
+}
+
+#[test]
+fn simulate_accepts_the_gf180_style_package() {
+    let root = unique_temp();
+    SchematicStore::save(&root, 0, &diode_connected_mosfet("nmos")).unwrap();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            22,
+            "simulate",
+            "{\"name\":\"amp\",\"analysis\":\"op\",\"package\":\"gf180_style\"}",
+        )],
+    );
+    assert_eq!(node_voltage(structured(&responses[0]), "in"), 1.0);
+}
+
+#[test]
+fn simulate_rejects_an_unknown_package() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            23,
+            "simulate",
+            "{\"name\":\"amp\",\"analysis\":\"op\",\"package\":\"acme\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+    assert!(error_message(&responses[0]).contains("acme"));
+}
+
+#[test]
+fn simulate_rejects_an_unknown_device_model() {
+    let root = unique_temp();
+    SchematicStore::save(&root, 0, &diode_connected_mosfet("nope")).unwrap();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            24,
+            "simulate",
+            "{\"name\":\"amp\",\"analysis\":\"op\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(error_message(&responses[0]).contains("nope"));
+}
+
 #[test]
 fn errors_map_to_the_documented_codes() {
     let root = unique_temp();

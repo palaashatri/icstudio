@@ -1,11 +1,15 @@
 //! Deterministic technology metadata: units, layer-purpose mappings, and model
-//! references.
+//! references, plus structural primitive-device packages ([`DevicePackage`]).
 //!
 //! This crate does not execute PCells, rule decks, or compact models. Rust port
 //! of `dev.icstudio.pdk` per ADR-0002, conformance-first against the recorded
 //! `rust-oracle/pdk` corpus. No `unsafe`.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+mod device;
+
+pub use device::{DevicePackage, PrimitiveDevice, PrimitiveDeviceKind};
 
 /// Schema version of the PDK metadata format.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -24,7 +28,7 @@ impl std::fmt::Display for PdkError {
 
 impl std::error::Error for PdkError {}
 
-fn invalid(message: impl Into<String>) -> PdkError {
+pub(crate) fn invalid(message: impl Into<String>) -> PdkError {
     PdkError(message.into())
 }
 

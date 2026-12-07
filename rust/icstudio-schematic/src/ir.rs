@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use icstudio_netlist::DeviceKind;
+use icstudio_pdk::DevicePackage;
 
 use crate::SchematicError;
 
@@ -491,5 +492,48 @@ impl Schematic {
             instance.validate()?;
         }
         Ok(())
+    }
+
+    /// Binds every primitive instance to a device in `package`.
+    ///
+    /// A primitive instance's model or value must name a package device; its
+    /// terminal count must match the device pin count; and the device's
+    /// default parameters are merged under the instance's parameters (instance
+    /// values win). Subcircuit instances are skipped. The receiver is not
+    /// mutated: the bound schematic is returned.
+    pub fn bind_package(&self, package: &DevicePackage) -> Result<Schematic, SchematicError> {
+        package
+            .validate()
+            .map_err(|error| SchematicError(error.0))?;
+        let mut bound = self.clone();
+        for (name, instance) in &self.instances {
+            if !matches!(instance.master(), Master::Primitive(_)) {
+                continue;
+            }
+            let model = instance.model_or_value();
+            let Some(device) = package.device(model) else {
+                return Err(SchematicError(format!(
+                    "instance '{name}' references unknown device model '{model}' in package '{}'",
+                    package.name()
+                )));
+            };
+            if instance.terminals().len() != device.terminals.len() {
+                return Err(SchematicError(format!(
+                    "instance '{name}' has {} terminals but device '{model}' has {} pins",
+                    instance.terminals().len(),
+                    device.terminals.len()
+                )));
+            }
+            let mut parameters = device.parameters.clone();
+            for (key, value) in instance.parameters() {
+                parameters.insert(key.clone(), value.clone());
+            }
+            bound
+                .instances
+                .get_mut(name)
+                .expect("instance exists in the cloned schematic")
+                .parameters = parameters;
+        }
+        Ok(bound)
     }
 }

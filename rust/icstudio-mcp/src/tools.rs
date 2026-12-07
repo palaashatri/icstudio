@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use icstudio_netlist::{DeviceKind, Netlist};
+use icstudio_pdk::{DevicePackage, PrimitiveDeviceKind};
 use icstudio_platform::json::{JsonValue, Members, escape};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
@@ -113,8 +114,22 @@ impl McpServer {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let package_name = match optional_string(arguments, "package") {
+            Ok(Some(package)) => package,
+            Ok(None) => "sky130_style".to_string(),
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(package) = device_package(&package_name) else {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown device package '{package_name}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
         match analysis.as_str() {
-            "op" => self.simulate_operating_point(id, &name),
+            "op" => self.simulate_operating_point(id, &name, &package),
             "dc" => {
                 let source = match required_string(arguments, "source") {
                     Ok(source) => source,
@@ -132,7 +147,7 @@ impl McpServer {
                     Ok(step) => step,
                     Err(message) => return error_response(id, -32602, &message),
                 };
-                self.simulate_dc(id, &name, &source, start, stop, step)
+                self.simulate_dc(id, &name, &source, start, stop, step, &package)
             }
             other => error_response(
                 id,
@@ -142,8 +157,8 @@ impl McpServer {
         }
     }
 
-    fn simulate_operating_point(&self, id: &str, name: &str) -> String {
-        let circuit = match self.simulation_circuit(name) {
+    fn simulate_operating_point(&self, id: &str, name: &str, package: &DevicePackage) -> String {
+        let circuit = match self.simulation_circuit(name, package) {
             Ok(circuit) => circuit,
             Err((code, message)) => return error_response(id, code, &message),
         };
@@ -175,6 +190,7 @@ impl McpServer {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn simulate_dc(
         &self,
         id: &str,
@@ -183,8 +199,9 @@ impl McpServer {
         start: f64,
         stop: f64,
         step: f64,
+        package: &DevicePackage,
     ) -> String {
-        let circuit = match self.simulation_circuit(name) {
+        let circuit = match self.simulation_circuit(name, package) {
             Ok(circuit) => circuit,
             Err((code, message)) => return error_response(id, code, &message),
         };
@@ -230,8 +247,12 @@ impl McpServer {
     }
 
     /// Netlists the named schematic against every stored schematic and binds
-    /// the supported MOSFET models.
-    fn simulation_circuit(&self, name: &str) -> Result<Circuit, (i32, String)> {
+    /// MOSFET models through the selected device package.
+    fn simulation_circuit(
+        &self,
+        name: &str,
+        package: &DevicePackage,
+    ) -> Result<Circuit, (i32, String)> {
         let Some(active) = &self.active_project else {
             return Err((
                 -32003,
@@ -248,10 +269,14 @@ impl McpServer {
         let mut models = BTreeMap::new();
         for instance in top_circuit.instances().values() {
             if instance.kind == DeviceKind::Mosfet {
-                let model = model_for(&instance.model_or_value).ok_or_else(|| {
+                let model = mosfet_model(package, &instance.model_or_value).ok_or_else(|| {
                     (
                         -32001,
-                        format!("unknown MOSFET model '{}'", instance.model_or_value),
+                        format!(
+                            "unknown MOSFET model '{}' in package '{}'",
+                            instance.model_or_value,
+                            package.name()
+                        ),
                     )
                 })?;
                 models.insert(instance.model_or_value.clone(), model);
@@ -273,15 +298,25 @@ fn schematic_library(
     Ok(library)
 }
 
-/// Supported model names for the native Level-1 engine.
-///
-/// `_lv` variants are aliases: no low-voltage model card parameters are part of
-/// the contract yet, so inventing different values would be unsupported.
-fn model_for(name: &str) -> Option<MosfetModel> {
+/// The built-in device package selected by name.
+fn device_package(name: &str) -> Option<DevicePackage> {
     match name {
-        "nmos" | "nmos_lv" => Some(MosfetModel::nmos(0.4, 1e-3)),
-        "pmos" | "pmos_lv" => Some(MosfetModel::pmos(0.4, 2e-3)),
+        "sky130_style" => Some(DevicePackage::sky130_style()),
+        "gf180_style" => Some(DevicePackage::gf180_style()),
         _ => None,
+    }
+}
+
+/// The native Level-1 model for a MOSFET device declared by `package`.
+///
+/// A name that is not a MOSFET device of the package has no model.
+fn mosfet_model(package: &DevicePackage, name: &str) -> Option<MosfetModel> {
+    match package.device(name)?.kind {
+        PrimitiveDeviceKind::Nmos => Some(MosfetModel::nmos(0.4, 1e-3)),
+        PrimitiveDeviceKind::Pmos => Some(MosfetModel::pmos(0.4, 2e-3)),
+        PrimitiveDeviceKind::Resistor
+        | PrimitiveDeviceKind::Capacitor
+        | PrimitiveDeviceKind::Diode => None,
     }
 }
 
@@ -634,10 +669,18 @@ mod tests {
 
     #[test]
     fn supported_models_are_named() {
-        assert!(model_for("nmos").is_some());
-        assert!(model_for("pmos").is_some());
-        assert!(model_for("nmos_lv").is_some());
-        assert!(model_for("pmos_lv").is_some());
-        assert!(model_for("nope").is_none());
+        let package = DevicePackage::sky130_style();
+        assert!(mosfet_model(&package, "nmos").is_some());
+        assert!(mosfet_model(&package, "pmos").is_some());
+        // Non-MOSFET devices and unknown names have no MOSFET model.
+        assert!(mosfet_model(&package, "res").is_none());
+        assert!(mosfet_model(&package, "nope").is_none());
+    }
+
+    #[test]
+    fn only_the_builtin_packages_are_selectable() {
+        assert!(device_package("sky130_style").is_some());
+        assert!(device_package("gf180_style").is_some());
+        assert!(device_package("acme").is_none());
     }
 }
