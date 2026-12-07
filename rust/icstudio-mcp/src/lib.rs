@@ -9,6 +9,7 @@
 
 mod drc;
 mod lvs;
+mod pex;
 pub mod request;
 mod results;
 mod tools;
@@ -57,6 +58,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"lvs.run\",\"title\":\"Run layout versus schematic\",\
 \"description\":\"Extract devices and nets from a stored layout with a text extraction deck, compare them with a stored schematic's flattened netlist, and return a bounded match summary; persist stores the full report under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_LVS tab-separated deck text\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/lvs and return persistedRun\"}},\"required\":[\"layout\",\"schematic\",\"rules\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"pex.run\",\"title\":\"Extract layout parasitics\",\
+\"description\":\"Extract resistance, ground capacitance, and coupling from a stored layout with a text PEX deck, optionally back-annotating a stored schematic netlist, and return a bounded summary; persist stores the full report and annotated SPICE text under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_PEX tab-separated deck text\"},\"schematic\":{\"type\":\"string\",\"description\":\"Optional stored schematic to back-annotate\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report and annotated netlist under <activeProject>/.icstudio/pex and return persistedRun\"}},\"required\":[\"layout\",\"rules\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -229,6 +234,20 @@ impl McpServer {
                     ));
                 }
             }
+            resources.push(resource_entry(
+                "icstudio://pex",
+                "Parasitic extraction reports",
+                "Run ids stored under the active project's PEX report directory",
+            ));
+            if let Ok(runs) = pex::list_runs(active) {
+                for run in runs.iter().take(pex::MAX_LISTED_RUNS) {
+                    resources.push(resource_entry(
+                        &format!("icstudio://pex/{run}"),
+                        &format!("PEX report {run}"),
+                        "Bounded parasitic summary and first 16 nets",
+                    ));
+                }
+            }
         }
         success(id, &format!("{{\"resources\":[{}]}}", resources.join(",")))
     }
@@ -261,6 +280,12 @@ impl McpServer {
         }
         if let Some(run_id) = uri.strip_prefix("icstudio://lvs/") {
             return self.lvs_resource(id, run_id);
+        }
+        if uri == "icstudio://pex" {
+            return self.pex_index(id);
+        }
+        if let Some(run_id) = uri.strip_prefix("icstudio://pex/") {
+            return self.pex_resource(id, run_id);
         }
         error_response(id, -32002, &format!("unknown resource: {uri}"))
     }
@@ -363,7 +388,8 @@ impl McpServer {
         match name.as_str() {
             "capability.report" => self.capability_tool(id),
             "project.inspect" => self.project_inspect_tool(id),
-            "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run" => {
+            "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
+            | "pex.run" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -373,6 +399,7 @@ impl McpServer {
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
+                    "pex.run" => self.pex_run_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

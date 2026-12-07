@@ -207,7 +207,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "schematic.patch",
             "simulate",
             "drc.run",
-            "lvs.run"
+            "lvs.run",
+            "pex.run"
         ]
     );
 

@@ -10,6 +10,7 @@ members = [
     "icstudio-lvs",
     "icstudio-mcp",
     "icstudio-netlist",
+    "icstudio-pex",
     "icstudio-pdk",
     "icstudio-platform",
     "icstudio-project",

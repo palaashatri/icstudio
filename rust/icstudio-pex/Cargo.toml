@@ -1,0 +1,14 @@
+[package]
+name = "icstudio-pex"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio native parasitic extraction over the hierarchical layout model: text extraction decks, per-net resistance and capacitance, coupling, and SPICE back-annotation"
+publish = false
+
+[dependencies]
+icstudio-netlist = { path = "../icstudio-netlist" }
+icstudio-project = { path = "../icstudio-project" }
+
+[lints.rust]
+unsafe_code = "forbid"

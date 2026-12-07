@@ -570,7 +570,7 @@ pub(crate) fn required_string(object: &JsonValue, key: &str) -> Result<String, S
     }
 }
 
-fn optional_string(object: &JsonValue, key: &str) -> Result<Option<String>, String> {
+pub(crate) fn optional_string(object: &JsonValue, key: &str) -> Result<Option<String>, String> {
     match object.get(key) {
         Some(value) => value
             .as_str()

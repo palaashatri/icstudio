@@ -12,6 +12,7 @@ icstudio-drc = { path = "../icstudio-drc" }
 icstudio-lvs = { path = "../icstudio-lvs" }
 icstudio-netlist = { path = "../icstudio-netlist" }
 icstudio-pdk = { path = "../icstudio-pdk" }
+icstudio-pex = { path = "../icstudio-pex" }
 icstudio-platform = { path = "../icstudio-platform" }
 icstudio-project = { path = "../icstudio-project" }
 icstudio-results = { path = "../icstudio-results" }
