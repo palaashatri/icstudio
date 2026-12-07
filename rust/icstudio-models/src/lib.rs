@@ -1,0 +1,431 @@
+//! Compact MOS device models for the ICStudio reference engine.
+//!
+//! [`Bsim4Subset`] is a small, documented *subset* of the concepts found in the
+//! BSIM4 family of compact models. It is **not** BSIM4-conformant: it has no
+//! short-channel threshold roll-off, no quantisation or poly-depletion terms,
+//! no gate tunnelling, no overlap capacitances, no charge-based transient
+//! model, and no PMOS polarity handling (it describes an n-channel device; the
+//! caller mirrors the bias for a p-channel device). It exists so the reference
+//! experiment engine has a modern-style MOS card with DIBL, body effect,
+//! subthreshold conduction, velocity saturation, and channel-length
+//! modulation, implemented from public literature.
+//!
+//! # Equation families
+//!
+//! The drain current is one continuous expression assembled from three
+//! standard compact-model ideas (all in SI units internally):
+//!
+//! 1. **Threshold with body effect and DIBL** (short-channel threshold shift):
+//!
+//!    `Vth = VTH0 + K1 (sqrt(PHI - Vbs) - sqrt(PHI)) - ETA0 Vds`
+//!
+//!    `K1` is the body-effect coefficient, `ETA0` the drain-induced barrier
+//!    lowering (DIBL) coefficient, and `PHI` the surface potential. Reverse
+//!    body bias (`Vbs < 0`) raises the threshold; a larger drain voltage
+//!    lowers it.
+//!
+//! 2. **Smooth effective overdrive** interpolating weak and strong inversion:
+//!
+//!    `Vgsteff = 2 n Vt ln(1 + exp((Vgs - Vth) / (2 n Vt)))`, `n = NFACTOR`.
+//!
+//!    In weak inversion `Vgsteff ~ 2 n Vt exp((Vgs - Vth)/(2 n Vt))`, so the
+//!    current follows `exp((Vgs - Vth)/(n Vt))`: a subthreshold swing of
+//!    `n Vt ln(10)` volts per decade. In strong inversion `Vgsteff ~ Vgs - Vth`.
+//!    The interpolation is infinitely differentiable in `Vgs`.
+//!
+//! 3. **Drift current with velocity saturation and channel-length
+//!    modulation**:
+//!
+//!    `Id = beta Vgsteff^2 / (2 (1 + Vgsteff / (Esat L))) * f(Vds / Vdsat) * (1 + LAMBDA Vds)`
+//!
+//!    with `beta = U0 Cox W / L`, `Cox = eps_ox / TOXE`, `Esat = 2 VSAT / U0`,
+//!    `Vdsat = Vgsteff Esat L / (Vgsteff + Esat L)` and
+//!    `f(x) = x (2 - x)` for `x <= 1`, `1` otherwise. `f` is the classic
+//!    linear-to-saturation interpolation; it is continuous with a continuous
+//!    first derivative at `x = 1`. `LAMBDA` adds the saturation-region output
+//!    conductance.
+//!
+//! The model is symmetric under drain/source exchange: for `Vds < 0` the
+//! roles are swapped (`Vgs' = Vgs - Vds`, `Vds' = -Vds`, `Vbs' = Vbs - Vds`)
+//! and the current is negated, as in the reference SPICE engine.
+//!
+//! # Derivatives
+//!
+//! `gm`, `gds`, and `gmb` are central finite differences of the drain
+//! current with the documented relative step [`DERIVATIVE_RELATIVE_STEP`] and
+//! voltage floor [`DERIVATIVE_STEP_FLOOR`]: `h(v) = 1e-6 * max(|v|, 0.1 V)`.
+//! This is deliberate for the reference engine; the equation has kinks only
+//! in the second derivative at the saturation voltage.
+//!
+//! # References
+//!
+//! - BSIM4 MOSFET Model User's Manual, UC Berkeley BSIM Group (public):
+//!   <https://bsim.berkeley.edu/models/bsim4/> -- parameter names and the
+//!   *concepts* of VTH0/K1/ETA0/NFACTOR/U0/VSAT/LAMBDA/TOXE. No BSIM4 code or
+//!   model card data is used.
+//! - S. M. Sze and K. K. Ng, *Physics of Semiconductor Devices*, 3rd ed.
+//!   (Wiley, 2007): subthreshold swing, body effect, DIBL.
+//! - Y. Tsividis, *Operation and Modeling of the MOS Transistor*, 3rd ed.
+//!   (Oxford University Press, 2011): regions of operation, velocity
+//!   saturation, channel-length modulation.
+//! - C. C. Enz, F. Krummenacher, and E. A. Vittoz, "An analytical MOS
+//!   transistor model valid in all regions of operation and dedicated to
+//!   low-voltage and low-current applications", *Analog Integrated Circuits
+//!   and Signal Processing* 8 (1995): smooth weak-to-strong inversion
+//!   interpolation.
+
+/// Boltzmann constant in J/K (exact SI definition).
+pub const BOLTZMANN_CONSTANT: f64 = 1.380_649e-23;
+/// Elementary charge in C (exact SI definition).
+pub const ELECTRON_CHARGE: f64 = 1.602_176_634e-19;
+/// Vacuum permittivity in F/m.
+pub const VACUUM_PERMITTIVITY: f64 = 8.854_187_812_8e-12;
+/// Relative permittivity of silicon dioxide.
+pub const OXIDE_RELATIVE_PERMITTIVITY: f64 = 3.9;
+/// Nominal temperature of the reference engine in K (27 degrees Celsius).
+pub const NOMINAL_TEMPERATURE_K: f64 = 300.15;
+
+/// Relative step of the central finite-difference derivatives.
+pub const DERIVATIVE_RELATIVE_STEP: f64 = 1.0e-6;
+/// Voltage floor (V) below which the derivative step stops shrinking.
+pub const DERIVATIVE_STEP_FLOOR: f64 = 0.1;
+
+/// Floor on `PHI - Vbs` (V) so the body-effect square root stays finite.
+const BODY_ARGUMENT_FLOOR: f64 = 1.0e-3;
+/// Floor on the saturation voltage (V) so the shaping ratio stays finite.
+const VDSAT_FLOOR: f64 = 1.0e-12;
+
+/// Linear-region current and its derivatives at one bias point, in A, A/V,
+/// A/V, and A/V.
+///
+/// `id` is the drain-to-source current (positive for an n-channel device);
+/// `gm = dId/dVgs`, `gds = dId/dVds`, `gmb = dId/dVbs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MosCurrents {
+    pub id: f64,
+    pub gm: f64,
+    pub gds: f64,
+    pub gmb: f64,
+}
+
+/// A documented BSIM4-class subset model card for an n-channel MOSFET.
+///
+/// Every parameter is public and uses BSIM4 naming where the concept matches.
+/// Lengths are in m, `U0` in cm^2/(V s) (as in BSIM4), `VSAT` in m/s, and
+/// `LAMBDA` in 1/V.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bsim4Subset {
+    /// Zero-bias, long-channel threshold voltage at `Vbs = 0` and `Vds = 0` (V).
+    pub vth0: f64,
+    /// Body-effect coefficient (V^0.5).
+    pub k1: f64,
+    /// DIBL coefficient (V/V).
+    pub eta0: f64,
+    /// Subthreshold swing factor; swing is `NFACTOR * Vt * ln(10)`.
+    pub nfactor: f64,
+    /// Low-field mobility in cm^2/(V s) (converted to m^2/(V s) internally).
+    pub u0: f64,
+    /// Saturation velocity in m/s.
+    pub vsat: f64,
+    /// Channel-length modulation coefficient (1/V).
+    pub lambda: f64,
+    /// Gate width in m.
+    pub width: f64,
+    /// Gate length in m.
+    pub length: f64,
+    /// Electrical gate-oxide thickness in m (used as `Cox = eps_ox / TOXE`).
+    pub toxe: f64,
+    /// Surface potential at strong inversion in V (BSIM4's `PHI` concept).
+    pub phi: f64,
+    /// Device temperature in K.
+    pub temperature_k: f64,
+}
+
+impl Default for Bsim4Subset {
+    fn default() -> Self {
+        Bsim4Subset {
+            vth0: 0.5,
+            k1: 0.5,
+            eta0: 0.05,
+            nfactor: 1.3,
+            u0: 400.0,
+            vsat: 1.0e5,
+            lambda: 0.02,
+            width: 1.0e-6,
+            length: 1.0e-6,
+            toxe: 2.0e-9,
+            phi: 0.6,
+            temperature_k: NOMINAL_TEMPERATURE_K,
+        }
+    }
+}
+
+impl Bsim4Subset {
+    /// Thermal voltage `k T / q` at the card temperature (V).
+    pub fn thermal_voltage(&self) -> f64 {
+        BOLTZMANN_CONSTANT * self.temperature_k / ELECTRON_CHARGE
+    }
+
+    /// Oxide capacitance per area `eps_ox / TOXE` in F/m^2.
+    pub fn oxide_capacitance(&self) -> f64 {
+        OXIDE_RELATIVE_PERMITTIVITY * VACUUM_PERMITTIVITY / self.toxe
+    }
+
+    /// Ideal subthreshold swing `NFACTOR * Vt * ln(10)` in V per decade.
+    pub fn subthreshold_swing(&self) -> f64 {
+        self.nfactor * self.thermal_voltage() * std::f64::consts::LN_10
+    }
+
+    /// Threshold voltage at `(Vds, Vbs)` including body effect and DIBL (V).
+    ///
+    /// `PHI - Vbs` is floored at 1 mV so a strong forward body bias stays
+    /// finite instead of producing a complex square root.
+    pub fn threshold_voltage(&self, vds: f64, vbs: f64) -> f64 {
+        let phi = self.phi.max(0.0);
+        let argument = (phi - vbs).max(BODY_ARGUMENT_FLOOR);
+        self.vth0 + self.k1 * (argument.sqrt() - phi.sqrt()) - self.eta0 * vds
+    }
+
+    /// Drain-to-source current in A for `(Vgs, Vds, Vbs)` (n-channel).
+    ///
+    /// The card is evaluated in the forward frame for `Vds >= 0`; negative
+    /// `Vds` swaps drain and source and negates the result.
+    pub fn drain_current(&self, vgs: f64, vds: f64, vbs: f64) -> f64 {
+        if vds >= 0.0 {
+            self.forward_current(vgs, vds, vbs)
+        } else {
+            -self.forward_current(vgs - vds, -vds, vbs - vds)
+        }
+    }
+
+    /// Small-signal terminal currents at `(Vgs, Vds, Vbs)`.
+    ///
+    /// The derivatives are central finite differences of [`Self::drain_current`]
+    /// with `h(v) = DERIVATIVE_RELATIVE_STEP * max(|v|, DERIVATIVE_STEP_FLOOR)`.
+    pub fn terminal_currents(&self, vgs: f64, vds: f64, vbs: f64) -> MosCurrents {
+        let id = self.drain_current(vgs, vds, vbs);
+        let step = |v: f64| DERIVATIVE_RELATIVE_STEP * v.abs().max(DERIVATIVE_STEP_FLOOR);
+        let (hg, hd, hb) = (step(vgs), step(vds), step(vbs));
+        let gm = (self.drain_current(vgs + hg, vds, vbs) - self.drain_current(vgs - hg, vds, vbs))
+            / (2.0 * hg);
+        let gds = (self.drain_current(vgs, vds + hd, vbs) - self.drain_current(vgs, vds - hd, vbs))
+            / (2.0 * hd);
+        let gmb = (self.drain_current(vgs, vds, vbs + hb) - self.drain_current(vgs, vds, vbs - hb))
+            / (2.0 * hb);
+        MosCurrents { id, gm, gds, gmb }
+    }
+
+    /// The forward-frame (Vds >= 0) drain current.
+    fn forward_current(&self, vgs: f64, vds: f64, vbs: f64) -> f64 {
+        debug_assert!(vds >= 0.0);
+        let vt = self.thermal_voltage();
+        let n = self.nfactor.max(1.0e-3);
+        let two_n_vt = 2.0 * n * vt;
+        let vth = self.threshold_voltage(vds, vbs);
+        let vgsteff = two_n_vt * softplus((vgs - vth) / two_n_vt);
+        if vgsteff <= 0.0 {
+            return 0.0;
+        }
+        let u0_si = (self.u0 * 1.0e-4).max(1.0e-12);
+        let beta = u0_si * self.oxide_capacitance() * self.width / self.length;
+        let esat_length = ((2.0 * self.vsat / u0_si) * self.length).max(VDSAT_FLOOR);
+        let vdsat = (vgsteff * esat_length / (vgsteff + esat_length)).max(VDSAT_FLOOR);
+        let ratio = vds / vdsat;
+        let shaping = if ratio >= 1.0 {
+            1.0
+        } else {
+            ratio * (2.0 - ratio)
+        };
+        let saturation = 0.5 * beta * vgsteff * vgsteff / (1.0 + vgsteff / esat_length);
+        saturation * shaping * (1.0 + self.lambda * vds)
+    }
+}
+
+/// Numerically stable `ln(1 + exp(x))`.
+fn softplus(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(actual: f64, expected: f64, relative: f64, label: &str) {
+        let tolerance = relative * expected.abs().max(1e-12);
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn threshold_is_vth0_at_zero_bias() {
+        let model = Bsim4Subset::default();
+        close(
+            model.threshold_voltage(0.0, 0.0),
+            model.vth0,
+            1e-12,
+            "zero-bias threshold",
+        );
+    }
+
+    #[test]
+    fn subthreshold_slope_matches_nfactor_vt_ln10() {
+        let model = Bsim4Subset::default();
+        let vth = model.threshold_voltage(0.5, 0.0);
+        // Two points deep in weak inversion, 100 mV apart.
+        let low = model.drain_current(vth - 0.35, 0.5, 0.0);
+        let high = model.drain_current(vth - 0.25, 0.5, 0.0);
+        assert!(low > 0.0 && high > low);
+        let swing = 0.1 / (high / low).log10();
+        close(
+            swing,
+            model.subthreshold_swing(),
+            0.02,
+            "subthreshold swing",
+        );
+    }
+
+    #[test]
+    fn dibl_lowers_the_threshold_and_raises_weak_inversion_current() {
+        let model = Bsim4Subset::default();
+        let low_vds = model.threshold_voltage(0.05, 0.0);
+        let high_vds = model.threshold_voltage(1.0, 0.0);
+        assert!(
+            high_vds < low_vds,
+            "DIBL must lower Vth: {high_vds} vs {low_vds}"
+        );
+        close(low_vds - high_vds, model.eta0 * 0.95, 1e-12, "DIBL shift");
+        let vgs = low_vds - 0.2;
+        assert!(
+            model.drain_current(vgs, 1.0, 0.0) > model.drain_current(vgs, 0.05, 0.0),
+            "DIBL must raise the weak-inversion current"
+        );
+    }
+
+    #[test]
+    fn reverse_body_bias_raises_the_threshold() {
+        let model = Bsim4Subset::default();
+        let zero = model.threshold_voltage(0.0, 0.0);
+        let reverse = model.threshold_voltage(0.0, -1.0);
+        let forward = model.threshold_voltage(0.0, 0.3);
+        assert!(reverse > zero, "reverse Vbs must raise Vth");
+        assert!(forward < zero, "forward Vbs must lower Vth");
+        let expected = model.vth0 + model.k1 * ((model.phi + 1.0).sqrt() - model.phi.sqrt());
+        close(reverse, expected, 1e-12, "body effect");
+    }
+
+    #[test]
+    fn drain_current_saturates_with_vds() {
+        // Without CLM or DIBL the current is exactly flat in saturation.
+        let model = Bsim4Subset {
+            lambda: 0.0,
+            eta0: 0.0,
+            ..Bsim4Subset::default()
+        };
+        let id1 = model.drain_current(1.0, 1.0, 0.0);
+        let id2 = model.drain_current(1.0, 2.0, 0.0);
+        assert!(id1 > 0.0);
+        close(id2, id1, 1e-12, "saturation without CLM");
+
+        let with_clm = Bsim4Subset {
+            eta0: 0.0,
+            ..Bsim4Subset::default()
+        };
+        let currents = with_clm.terminal_currents(1.0, 2.0, 0.0);
+        let id = with_clm.drain_current(1.0, 2.0, 0.0);
+        close(
+            currents.gds,
+            with_clm.lambda * id / (1.0 + with_clm.lambda * 2.0),
+            1e-4,
+            "CLM output conductance",
+        );
+    }
+
+    #[test]
+    fn current_is_continuous_across_the_weak_strong_transition() {
+        let model = Bsim4Subset::default();
+        let vth = model.threshold_voltage(0.8, -0.1);
+        let delta = 1.0e-9;
+        let below = model.drain_current(vth - delta, 0.8, -0.1);
+        let above = model.drain_current(vth + delta, 0.8, -0.1);
+        let jump = (above - below).abs() / above.abs().max(below.abs());
+        assert!(
+            jump < 1e-6,
+            "relative jump {jump} at the inversion transition"
+        );
+        // Continuity across every linear-to-saturation boundary on a sweep
+        // (Vds = 0 is the swap boundary, where the current itself is zero and
+        // a relative jump is undefined; it is covered by the symmetry test).
+        for step in 1..=20 {
+            let vds = step as f64 * 0.05;
+            let below = model.drain_current(1.0, (vds - delta).max(0.0), 0.0);
+            let above = model.drain_current(1.0, vds + delta, 0.0);
+            let jump = (above - below).abs() / above.abs().max(below.abs()).max(1e-30);
+            assert!(jump < 1e-6, "relative jump {jump} near Vds = {vds}");
+        }
+    }
+
+    #[test]
+    fn current_scales_with_width_over_length() {
+        // In the square-law limit (VSAT = 0) Id is exactly proportional to W/L.
+        let base = Bsim4Subset {
+            vsat: 0.0,
+            ..Bsim4Subset::default()
+        };
+        let narrow = Bsim4Subset {
+            width: 2.0e-6,
+            ..base
+        };
+        let short = Bsim4Subset {
+            length: 5.0e-7,
+            ..base
+        };
+        let reference = base.drain_current(0.8, 0.4, -0.2);
+        close(
+            narrow.drain_current(0.8, 0.4, -0.2),
+            2.0 * reference,
+            1e-12,
+            "width scaling",
+        );
+        close(
+            short.drain_current(0.8, 0.4, -0.2),
+            2.0 * reference,
+            1e-12,
+            "length scaling",
+        );
+    }
+
+    #[test]
+    fn derivatives_match_an_independent_finite_difference() {
+        let model = Bsim4Subset::default();
+        let (vgs, vds, vbs) = (1.0, 0.8, -0.2);
+        let currents = model.terminal_currents(vgs, vds, vbs);
+        // A different, larger step exercises the same limit independently.
+        let h = 1.0e-3;
+        let gm = (model.drain_current(vgs + h, vds, vbs) - model.drain_current(vgs - h, vds, vbs))
+            / (2.0 * h);
+        let gds = (model.drain_current(vgs, vds + h, vbs) - model.drain_current(vgs, vds - h, vbs))
+            / (2.0 * h);
+        let gmb = (model.drain_current(vgs, vds, vbs + h) - model.drain_current(vgs, vds, vbs - h))
+            / (2.0 * h);
+        close(currents.gm, gm, 1e-4, "gm");
+        close(currents.gds, gds, 1e-4, "gds");
+        close(currents.gmb, gmb, 1e-4, "gmb");
+        close(currents.id, model.drain_current(vgs, vds, vbs), 1e-12, "id");
+    }
+
+    #[test]
+    fn negative_vds_is_symmetric() {
+        let model = Bsim4Subset::default();
+        let forward = model.drain_current(1.0, 0.4, -0.1);
+        let reversed = model.drain_current(1.0, -0.4, -0.1);
+        let swapped = model.drain_current(1.4, 0.4, 0.3);
+        close(reversed, -swapped, 1e-12, "drain/source swap");
+        assert!(forward > 0.0);
+    }
+}

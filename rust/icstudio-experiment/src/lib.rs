@@ -1,7 +1,16 @@
-//! Immutable description of one planned analysis run, bound to a project revision.
+//! Deterministic experiment sweeps and statistics for ADE-style runs.
 //!
-//! This is the experiment-domain skeleton. No solver is attached and no run is
-//! executed. Rust port of `dev.icstudio.experiment`.
+//! Everything here is deterministic: corner results keep the input order,
+//! Monte Carlo draws come from a documented fixed PRNG, and summaries are
+//! computed from sorted values with documented percentile rules.
+
+pub mod corners;
+pub mod montecarlo;
+pub mod summary;
+
+pub use corners::{Corner, run_corners, run_corners_checked};
+pub use montecarlo::{Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, Variation};
+pub use summary::Summary;
 
 /// One planned analysis run.
 #[derive(Debug, Clone, PartialEq, Eq)]

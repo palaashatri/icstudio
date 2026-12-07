@@ -9,6 +9,7 @@ members = [
     "icstudio-geometry",
     "icstudio-lvs",
     "icstudio-mcp",
+    "icstudio-models",
     "icstudio-netlist",
     "icstudio-pex",
     "icstudio-pdk",

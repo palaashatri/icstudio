@@ -3609,6 +3609,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "icstudio-models"
+version = "0.1.0"
+
+[[package]]
 name = "icstudio-netlist"
 version = "0.1.0"
 
@@ -3649,6 +3653,8 @@ dependencies = [
 name = "icstudio-spice"
 version = "0.1.0"
 dependencies = [
+ "icstudio-experiment",
+ "icstudio-models",
  "icstudio-netlist",
  "icstudio-results",
 ]
