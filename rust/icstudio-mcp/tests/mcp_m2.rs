@@ -128,7 +128,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "schematic.inspect",
             "schematic.patch",
             "simulate",
-            "drc.run"
+            "drc.run",
+            "lvs.run"
         ]
     );
     for tool in &tools[2..] {

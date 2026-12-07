@@ -1,0 +1,14 @@
+[package]
+name = "icstudio-lvs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "ICStudio native layout-versus-schematic: text extraction decks, flattened net/device extraction, and structural graph matching"
+publish = false
+
+[dependencies]
+icstudio-netlist = { path = "../icstudio-netlist" }
+icstudio-project = { path = "../icstudio-project" }
+
+[lints.rust]
+unsafe_code = "forbid"

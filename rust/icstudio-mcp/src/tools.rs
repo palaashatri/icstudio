@@ -389,7 +389,7 @@ impl McpServer {
 }
 
 /// Every stored schematic, keyed by name, as the netlister library.
-fn schematic_library(
+pub(crate) fn schematic_library(
     root: &Path,
 ) -> Result<BTreeMap<String, Schematic>, icstudio_schematic::SchematicError> {
     let mut library = BTreeMap::new();

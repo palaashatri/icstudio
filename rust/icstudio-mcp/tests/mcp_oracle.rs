@@ -64,8 +64,9 @@ const RECORDED_RESOURCES_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":6,";
 /// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
 ///
 /// The deliberate M2 extension is the appended tool definitions
-/// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`). They are
-/// validated as JSON here; nothing else in the recorded response may change.
+/// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`).
+/// They are validated as JSON here; nothing else in the recorded response may
+/// change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -93,19 +94,21 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "schematic.inspect",
             "schematic.patch",
             "simulate",
-            "drc.run"
+            "drc.run",
+            "lvs.run"
         ]
     );
 }
 
 /// Compares the recorded M1 `resources/list` response as a byte-exact prefix.
 ///
-/// The deliberate M2 extension is the appended `icstudio://results` and
-/// `icstudio://drc` entries plus one `icstudio://result/{runId}` or
-/// `icstudio://drc/{runId}` entry per persisted run. Every appended entry is
+/// The deliberate M2 extension is the appended `icstudio://results`,
+/// `icstudio://drc`, and `icstudio://lvs` entries plus one
+/// `icstudio://result/{runId}`, `icstudio://drc/{runId}`, or
+/// `icstudio://lvs/{runId}` entry per persisted run. Every appended entry is
 /// validated as JSON here; nothing else in the recorded response may change.
-/// The oracle project has no persisted runs, so only the two index entries are
-/// appended during replay.
+/// The oracle project has no persisted runs, so only the three index entries
+/// are appended during replay.
 fn assert_m2_resources_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -128,8 +131,10 @@ fn assert_m2_resources_extension(recorded: &str, actual: &str) {
         assert!(
             uri == "icstudio://results"
                 || uri == "icstudio://drc"
+                || uri == "icstudio://lvs"
                 || uri.starts_with("icstudio://result/")
-                || uri.starts_with("icstudio://drc/"),
+                || uri.starts_with("icstudio://drc/")
+                || uri.starts_with("icstudio://lvs/"),
             "unexpected appended resource '{uri}'"
         );
         assert_eq!(

@@ -7,6 +7,7 @@ members = [
     "icstudio-drc",
     "icstudio-experiment",
     "icstudio-geometry",
+    "icstudio-lvs",
     "icstudio-mcp",
     "icstudio-netlist",
     "icstudio-pdk",

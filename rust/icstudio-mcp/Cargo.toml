@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 icstudio-command = { path = "../icstudio-command" }
 icstudio-drc = { path = "../icstudio-drc" }
+icstudio-lvs = { path = "../icstudio-lvs" }
 icstudio-netlist = { path = "../icstudio-netlist" }
 icstudio-pdk = { path = "../icstudio-pdk" }
 icstudio-platform = { path = "../icstudio-platform" }

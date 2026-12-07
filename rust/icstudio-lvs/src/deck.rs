@@ -1,0 +1,327 @@
+//! Text LVS extraction-deck compiler.
+//!
+//! Directives are tab-separated; every error names the 1-based line:
+//!
+//! - `ICSTUDIO_LVS<TAB>1` header (exactly once, first non-blank line)
+//! - `conductor<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (wires/plates)
+//! - `contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (connects shapes it overlaps)
+//! - `gate<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
+//! - `diff<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
+//! - `label<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (a shape on this layer names a net)
+//!
+//! Blank lines are ignored. Names must be unique across all directives, and a
+//! layer/datatype pair may be bound to only one directive: a flattened shape is
+//! exactly one of conductor, contact, gate, diff, or label.
+
+use std::collections::BTreeMap;
+
+use crate::LvsError;
+
+/// Deck header keyword.
+pub const HEADER: &str = "ICSTUDIO_LVS";
+/// Supported deck version.
+pub const VERSION: u32 = 1;
+
+/// The extraction purpose of one layer/datatype pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    Conductor,
+    Contact,
+    Gate,
+    Diff,
+    Label,
+}
+
+impl Role {
+    /// Canonical deck spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Conductor => "conductor",
+            Role::Contact => "contact",
+            Role::Gate => "gate",
+            Role::Diff => "diff",
+            Role::Label => "label",
+        }
+    }
+}
+
+/// One named layer/datatype binding.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LayerSpec {
+    pub role: Role,
+    pub name: String,
+    pub layer: u16,
+    pub datatype: u16,
+}
+
+/// Compiled extraction deck: bindings in source order plus a geometry index.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuleDeck {
+    layers: Vec<LayerSpec>,
+    index: BTreeMap<(u16, u16), usize>,
+}
+
+impl RuleDeck {
+    /// Compiles a tab-separated deck, validating the header, field counts,
+    /// name uniqueness, layer/datatype uniqueness, and numeric ranges.
+    pub fn compile(text: &str) -> Result<Self, LvsError> {
+        let mut deck = RuleDeck::default();
+        let mut header_seen = false;
+        for (index, line) in text.lines().enumerate() {
+            let line_number = index + 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            if !header_seen {
+                if fields[0] != HEADER {
+                    return Err(LvsError::line(
+                        line_number,
+                        format!("missing {HEADER} header"),
+                    ));
+                }
+                if fields.len() != 2 {
+                    return Err(LvsError::line(
+                        line_number,
+                        format!("{HEADER} header must have 2 fields, found {}", fields.len()),
+                    ));
+                }
+                let version: u32 = fields[1].parse().map_err(|_| {
+                    LvsError::line(
+                        line_number,
+                        format!("invalid deck version '{}'; expected {VERSION}", fields[1]),
+                    )
+                })?;
+                if version != VERSION {
+                    return Err(LvsError::line(
+                        line_number,
+                        format!("unsupported deck version {version}; expected {VERSION}"),
+                    ));
+                }
+                header_seen = true;
+                continue;
+            }
+            if fields[0] == HEADER {
+                return Err(LvsError::line(
+                    line_number,
+                    format!("duplicate {HEADER} header"),
+                ));
+            }
+            let role = match fields[0] {
+                "conductor" => Role::Conductor,
+                "contact" => Role::Contact,
+                "gate" => Role::Gate,
+                "diff" => Role::Diff,
+                "label" => Role::Label,
+                other => {
+                    return Err(LvsError::line(
+                        line_number,
+                        format!(
+                            "unknown directive '{other}'; expected conductor, contact, gate, diff, or label"
+                        ),
+                    ));
+                }
+            };
+            deck.compile_binding(role, &fields, line_number)?;
+        }
+        if !header_seen {
+            return Err(LvsError::line(1, format!("missing {HEADER} header")));
+        }
+        Ok(deck)
+    }
+
+    fn compile_binding(
+        &mut self,
+        role: Role,
+        fields: &[&str],
+        line: usize,
+    ) -> Result<(), LvsError> {
+        if fields.len() != 4 {
+            return Err(LvsError::line(
+                line,
+                format!(
+                    "{} directive must have 4 fields, found {}",
+                    role.as_str(),
+                    fields.len()
+                ),
+            ));
+        }
+        let name = fields[1];
+        validate_name(name, role.as_str(), line)?;
+        if self.layers.iter().any(|spec| spec.name == name) {
+            return Err(LvsError::line(
+                line,
+                format!("duplicate layer name '{name}'"),
+            ));
+        }
+        let layer = parse_u16(fields[2], "layer number", line)?;
+        let datatype = parse_u16(fields[3], "datatype", line)?;
+        if let Some(existing) = self.index.get(&(layer, datatype)) {
+            let existing = &self.layers[*existing];
+            return Err(LvsError::line(
+                line,
+                format!(
+                    "layer/datatype {layer}/{datatype} is already bound to {} '{}'",
+                    existing.role.as_str(),
+                    existing.name
+                ),
+            ));
+        }
+        self.index.insert((layer, datatype), self.layers.len());
+        self.layers.push(LayerSpec {
+            role,
+            name: name.to_string(),
+            layer,
+            datatype,
+        });
+        Ok(())
+    }
+
+    /// Every binding, in source order.
+    pub fn layers(&self) -> &[LayerSpec] {
+        &self.layers
+    }
+
+    /// The binding of a layer/datatype pair, when the deck declares it.
+    pub fn spec(&self, layer: u16, datatype: u16) -> Option<&LayerSpec> {
+        self.index
+            .get(&(layer, datatype))
+            .map(|index| &self.layers[*index])
+    }
+
+    /// Index of the binding of a layer/datatype pair.
+    pub fn spec_index(&self, layer: u16, datatype: u16) -> Option<usize> {
+        self.index.get(&(layer, datatype)).copied()
+    }
+
+    /// Indices of every binding with `role`, in source order.
+    pub fn indices(&self, role: Role) -> Vec<usize> {
+        self.layers
+            .iter()
+            .enumerate()
+            .filter(|(_, spec)| spec.role == role)
+            .map(|(index, _)| index)
+            .collect()
+    }
+}
+
+fn validate_name(name: &str, kind: &str, line: usize) -> Result<(), LvsError> {
+    if name.is_empty() {
+        return Err(LvsError::line(
+            line,
+            format!("{kind} name must not be empty"),
+        ));
+    }
+    if !name.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(LvsError::line(
+            line,
+            format!("{kind} name '{name}' must be printable ASCII without whitespace"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_u16(text: &str, field: &str, line: usize) -> Result<u16, LvsError> {
+    text.parse().map_err(|_| {
+        LvsError::line(
+            line,
+            format!("invalid {field} '{text}'; expected 0..=65535"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER_LINE: &str = "ICSTUDIO_LVS\t1";
+
+    #[test]
+    fn compiles_every_role_in_source_order() {
+        let text = format!(
+            "{HEADER_LINE}\nconductor\tM1\t1\t0\ncontact\tVIA1\t2\t0\n\
+gate\tPOLY\t3\t0\ndiff\tNDIFF\t4\t0\nlabel\tPIN\t5\t0\n"
+        );
+        let deck = RuleDeck::compile(&text).unwrap();
+        assert_eq!(deck.layers().len(), 5);
+        assert_eq!(deck.spec(4, 0).unwrap().role, Role::Diff);
+        assert_eq!(deck.spec(4, 0).unwrap().name, "NDIFF");
+        assert_eq!(deck.indices(Role::Label), [4]);
+        assert!(deck.spec(9, 0).is_none());
+    }
+
+    #[test]
+    fn blank_lines_are_ignored() {
+        let text = format!("\n{HEADER_LINE}\n\nconductor\tM1\t1\t0\n\n");
+        let deck = RuleDeck::compile(&text).unwrap();
+        assert_eq!(deck.layers().len(), 1);
+    }
+
+    #[test]
+    fn header_errors_name_the_line() {
+        assert_eq!(
+            RuleDeck::compile("").unwrap_err().0,
+            "line 1: missing ICSTUDIO_LVS header"
+        );
+        assert_eq!(
+            RuleDeck::compile("conductor\tM1\t1\t0\n").unwrap_err().0,
+            "line 1: missing ICSTUDIO_LVS header"
+        );
+        assert_eq!(
+            RuleDeck::compile("ICSTUDIO_LVS\t2\n").unwrap_err().0,
+            "line 1: unsupported deck version 2; expected 1"
+        );
+        assert_eq!(
+            RuleDeck::compile("ICSTUDIO_LVS\n").unwrap_err().0,
+            "line 1: ICSTUDIO_LVS header must have 2 fields, found 1"
+        );
+        assert_eq!(
+            RuleDeck::compile("ICSTUDIO_LVS\t1\nICSTUDIO_LVS\t1\n")
+                .unwrap_err()
+                .0,
+            "line 2: duplicate ICSTUDIO_LVS header"
+        );
+    }
+
+    #[test]
+    fn malformed_directives_name_the_line() {
+        let text = format!("{HEADER_LINE}\nconductor\tM1\t1\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: conductor directive must have 4 fields, found 3"
+        );
+        let text = format!("{HEADER_LINE}\nfrobnicate\tM1\t1\t0\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, or label"
+        );
+        let text = format!("{HEADER_LINE}\nconductor\tM1\tx\t0\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: invalid layer number 'x'; expected 0..=65535"
+        );
+    }
+
+    #[test]
+    fn duplicate_names_and_layers_are_rejected() {
+        let text = format!("{HEADER_LINE}\nconductor\tM1\t1\t0\ngate\tM1\t2\t0\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 3: duplicate layer name 'M1'"
+        );
+        let text = format!("{HEADER_LINE}\nconductor\tM1\t1\t0\ncontact\tVIA\t1\t0\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 3: layer/datatype 1/0 is already bound to conductor 'M1'"
+        );
+    }
+
+    #[test]
+    fn empty_names_are_rejected() {
+        let text = format!("{HEADER_LINE}\nconductor\t\t1\t0\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: conductor name must not be empty"
+        );
+    }
+}

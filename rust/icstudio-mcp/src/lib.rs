@@ -8,6 +8,7 @@
 //! `dev.icstudio.mcp.McpServer`.
 
 mod drc;
+mod lvs;
 pub mod request;
 mod results;
 mod tools;
@@ -52,6 +53,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"drc.run\",\"title\":\"Run design-rule checks\",\
 \"description\":\"Compile a text rule deck and check a stored layout, returning a bounded violation summary; persist stores the full report under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_DRC tab-separated deck text\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/drc and return persistedRun\"}},\"required\":[\"layout\",\"rules\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"lvs.run\",\"title\":\"Run layout versus schematic\",\
+\"description\":\"Extract devices and nets from a stored layout with a text extraction deck, compare them with a stored schematic's flattened netlist, and return a bounded match summary; persist stores the full report under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_LVS tab-separated deck text\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report under <activeProject>/.icstudio/lvs and return persistedRun\"}},\"required\":[\"layout\",\"schematic\",\"rules\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -210,6 +215,20 @@ impl McpServer {
                     ));
                 }
             }
+            resources.push(resource_entry(
+                "icstudio://lvs",
+                "LVS reports",
+                "Run ids stored under the active project's LVS report directory",
+            ));
+            if let Ok(runs) = lvs::list_runs(active) {
+                for run in runs.iter().take(lvs::MAX_LISTED_RUNS) {
+                    resources.push(resource_entry(
+                        &format!("icstudio://lvs/{run}"),
+                        &format!("LVS report {run}"),
+                        "Bounded match summary and first 16 mismatches",
+                    ));
+                }
+            }
         }
         success(id, &format!("{{\"resources\":[{}]}}", resources.join(",")))
     }
@@ -236,6 +255,12 @@ impl McpServer {
         }
         if let Some(run_id) = uri.strip_prefix("icstudio://drc/") {
             return self.drc_resource(id, run_id);
+        }
+        if uri == "icstudio://lvs" {
+            return self.lvs_index(id);
+        }
+        if let Some(run_id) = uri.strip_prefix("icstudio://lvs/") {
+            return self.lvs_resource(id, run_id);
         }
         error_response(id, -32002, &format!("unknown resource: {uri}"))
     }
@@ -338,7 +363,7 @@ impl McpServer {
         match name.as_str() {
             "capability.report" => self.capability_tool(id),
             "project.inspect" => self.project_inspect_tool(id),
-            "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" => {
+            "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -347,6 +372,7 @@ impl McpServer {
                     "schematic.inspect" => self.schematic_inspect_tool(id, &arguments),
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
+                    "lvs.run" => self.lvs_run_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }
