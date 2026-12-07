@@ -5,30 +5,23 @@
 //! voltages are rendered with six significant digits.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use icstudio_command::TransactionalProjectService;
-use icstudio_models::{DeviceModel, DeviceModelPackage};
-use icstudio_netlist::{DeviceKind, Netlist};
-use icstudio_pdk::{DevicePackage, PrimitiveDeviceKind};
+use icstudio_netlist::Netlist;
 use icstudio_platform::json::{JsonValue, Members, escape};
-use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
 use icstudio_spice::{
-    Circuit, Element, MosfetModel, from_netlist, from_netlist_with_model_package,
+    Analysis, SimulationErrorKind, SimulationRequest, device_model_package, device_package,
+    run_simulation, schematic_library,
 };
 
-use crate::results::{results_root, run_identity};
 use crate::{McpServer, error_response, success};
 
 /// Maximum number of ports, instances, parameters, or nodes in one response.
 const MAX_ENTRIES: usize = 64;
 /// Maximum number of flattened instances in a dry-run netlist summary.
 const MAX_SUMMARY_INSTANCES: usize = 32;
-/// Significant digits for every reported voltage.
-const VOLTAGE_DIGITS: usize = 6;
 
 impl McpServer {
     pub(crate) fn schematic_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -125,7 +118,7 @@ impl McpServer {
             Ok(None) => "sky130_style".to_string(),
             Err(message) => return error_response(id, -32602, &message),
         };
-        let Some(package) = device_package(&package_name) else {
+        let Some(_) = device_package(&package_name) else {
             return error_response(
                 id,
                 -32602,
@@ -139,7 +132,7 @@ impl McpServer {
             Ok(None) => "open_demo_level1".to_string(),
             Err(message) => return error_response(id, -32602, &message),
         };
-        let Some(model_package) = device_model_package(&model_package_name) else {
+        if device_model_package(&model_package_name).is_none() {
             return error_response(
                 id,
                 -32602,
@@ -147,13 +140,13 @@ impl McpServer {
                     "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ),
             );
-        };
+        }
         let persist = match optional_bool(arguments, "persist") {
             Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
         };
-        match analysis.as_str() {
-            "op" => self.simulate_operating_point(id, &name, &package, &model_package, persist),
+        let analysis = match analysis.as_str() {
+            "op" => Analysis::Op,
             "dc" => {
                 let source = match required_string(arguments, "source") {
                     Ok(source) => source,
@@ -171,337 +164,43 @@ impl McpServer {
                     Ok(step) => step,
                     Err(message) => return error_response(id, -32602, &message),
                 };
-                self.simulate_dc(
-                    id,
-                    &name,
-                    &source,
+                Analysis::Dc {
+                    source,
                     start,
                     stop,
                     step,
-                    &package,
-                    &model_package,
-                    persist,
-                )
-            }
-            other => error_response(
-                id,
-                -32602,
-                &format!("unsupported analysis '{other}'; expected 'op' or 'dc'"),
-            ),
-        }
-    }
-
-    fn simulate_operating_point(
-        &self,
-        id: &str,
-        name: &str,
-        package: &DevicePackage,
-        model_package: &DeviceModelPackage,
-        persist: bool,
-    ) -> String {
-        let (circuit, canonical) = match self.simulation_input(name, package, model_package) {
-            Ok(input) => input,
-            Err((code, message)) => return error_response(id, code, &message),
-        };
-        let solution = match circuit.operating_point() {
-            Ok(solution) => solution,
-            Err(error) => return error_response(id, -32001, &error.0),
-        };
-        let mut voltages = Vec::with_capacity(circuit.node_names().len());
-        for node in circuit.node_names() {
-            match solution.voltage(node) {
-                Ok(voltage) => voltages.push((node.clone(), voltage)),
-                Err(error) => return error_response(id, -32001, &error.0),
-            }
-        }
-        let mut entries = Vec::new();
-        for (node, voltage) in voltages.iter().take(MAX_ENTRIES) {
-            let text = match significant(*voltage, VOLTAGE_DIGITS) {
-                Ok(text) => text,
-                Err(message) => return error_response(id, -32001, &message),
-            };
-            entries.push(format!(
-                "{{\"node\":{},\"voltage\":{text}}}",
-                json_string(node)
-            ));
-        }
-        let mut persisted = None;
-        if persist {
-            // One sample per node; the operating point has no sweep axis.
-            let signals = voltages
-                .iter()
-                .skip(1)
-                .map(|(node, voltage)| Signal {
-                    name: node.clone(),
-                    unit: "V".to_string(),
-                    axis: vec![0.0],
-                    values: vec![*voltage],
-                })
-                .collect();
-            match self.persist_result(name, "op", &canonical, signals) {
-                Ok(run) => persisted = Some(run),
-                Err((code, message)) => return error_response(id, code, &message),
-            }
-        }
-        tool_result(
-            id,
-            &format!(
-                "{{\"analysis\":\"op\",\"nodeVoltages\":[{}]{}}}",
-                entries.join(","),
-                persisted_field(persisted)
-            ),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn simulate_dc(
-        &self,
-        id: &str,
-        name: &str,
-        source: &str,
-        start: f64,
-        stop: f64,
-        step: f64,
-        package: &DevicePackage,
-        model_package: &DeviceModelPackage,
-        persist: bool,
-    ) -> String {
-        let (circuit, canonical) = match self.simulation_input(name, package, model_package) {
-            Ok(input) => input,
-            Err((code, message)) => return error_response(id, code, &message),
-        };
-        let Some(node) = swept_node(&circuit, source) else {
-            return error_response(
-                id,
-                -32001,
-                &format!("unknown independent source '{source}'"),
-            );
-        };
-        let sweeps = match circuit.dc_sweep(source, start, stop, step) {
-            Ok(sweeps) => sweeps,
-            Err(error) => return error_response(id, -32001, &error.0),
-        };
-        let mut values = Vec::with_capacity(sweeps.len());
-        for (_, solution) in &sweeps {
-            match solution.voltage(&node) {
-                Ok(value) => values.push(value),
-                Err(error) => return error_response(id, -32001, &error.0),
-            }
-        }
-        let minimum = values.iter().copied().fold(f64::INFINITY, f64::min);
-        let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-        let final_value = *values.last().expect("a DC sweep has at least one point");
-        let mut texts = Vec::with_capacity(3);
-        for value in [minimum, maximum, final_value] {
-            match significant(value, VOLTAGE_DIGITS) {
-                Ok(text) => texts.push(text),
-                Err(message) => return error_response(id, -32001, &message),
-            }
-        }
-        let mut persisted = None;
-        if persist {
-            // Every non-ground node becomes a signal over the swept source axis.
-            let axis: Vec<f64> = sweeps.iter().map(|(value, _)| *value).collect();
-            let mut signals = Vec::new();
-            for node in circuit.node_names().iter().skip(1) {
-                let values = sweeps
-                    .iter()
-                    .map(|(_, solution)| solution.voltage(node).unwrap_or(0.0))
-                    .collect();
-                signals.push(Signal {
-                    name: node.clone(),
-                    unit: "V".to_string(),
-                    axis: axis.clone(),
-                    values,
-                });
-            }
-            match self.persist_result(name, "dc", &canonical, signals) {
-                Ok(run) => persisted = Some(run),
-                Err((code, message)) => return error_response(id, code, &message),
-            }
-        }
-        tool_result(
-            id,
-            &format!(
-                "{{\"analysis\":\"dc\",\"points\":{},\"source\":{},\"output\":{{\"min\":{},\"max\":{},\"final\":{}}}{}}}",
-                sweeps.len(),
-                json_string(source),
-                texts[0],
-                texts[1],
-                texts[2],
-                persisted_field(persisted)
-            ),
-        )
-    }
-
-    /// Netlists the named schematic against every stored schematic, binds
-    /// MOSFET models through the selected structural device package and the
-    /// selected compact-model package, and returns the circuit plus the run
-    /// input text (canonical netlist and model package) used as the input hash.
-    fn simulation_input(
-        &self,
-        name: &str,
-        package: &DevicePackage,
-        model_package: &DeviceModelPackage,
-    ) -> Result<(Circuit, String), (i32, String)> {
-        let Some(active) = &self.active_project else {
-            return Err((
-                -32003,
-                "ICSTUDIO_ACTIVE_PROJECT is not configured".to_string(),
-            ));
-        };
-        let top = SchematicStore::open(active, name).map_err(|error| (-32001, error.0))?;
-        let library = schematic_library(active).map_err(|error| (-32001, error.0))?;
-        let flattened = netlist(&top, &library).map_err(|error| (-32001, error.0))?;
-        let canonical = icstudio_netlist::SpiceWriter::canonical_text(&flattened)
-            .map_err(|error| (-32001, error.0))?;
-        let top_circuit = flattened
-            .circuits()
-            .get(flattened.top())
-            .ok_or_else(|| (-32001, "netlist top circuit is missing".to_string()))?;
-        // The structural PDK package still decides which device names exist;
-        // the model package supplies the electrical cards.
-        let mut level1_models = BTreeMap::new();
-        let mut all_level1 = true;
-        for instance in top_circuit.instances().values() {
-            if instance.kind != DeviceKind::Mosfet {
-                continue;
-            }
-            if mosfet_model(package, &instance.model_or_value).is_none() {
-                return Err((
-                    -32001,
-                    format!(
-                        "unknown MOSFET model '{}' in package '{}'",
-                        instance.model_or_value,
-                        package.name()
-                    ),
-                ));
-            }
-            match model_package.device(&instance.model_or_value) {
-                Some(DeviceModel::Level1(card)) => {
-                    level1_models.insert(instance.model_or_value.clone(), *card);
-                }
-                Some(DeviceModel::Bsim4(_)) => all_level1 = false,
-                None => {
-                    return Err((
-                        -32001,
-                        format!(
-                            "unknown MOSFET model '{}' in model package '{}'",
-                            instance.model_or_value, model_package.name
-                        ),
-                    ));
                 }
             }
-        }
-        let circuit = if all_level1 {
-            from_netlist(&flattened, &level1_models, &BTreeMap::new())
-        } else {
-            from_netlist_with_model_package(&flattened, model_package)
-        }
-        .map_err(|error| (-32001, error.0))?;
-        // The model package changes the electrical result, so it is part of
-        // the run identity together with the canonical netlist.
-        let run_input = format!("{canonical}model-package: {}\n", model_package.name);
-        Ok((circuit, run_input))
-    }
-
-    /// Saves one exact result set under the active project and returns its run id.
-    ///
-    /// The manifest records the active project snapshot's id and revision, the
-    /// analysis, the run-input hash (canonical netlist plus model package), and
-    /// the reference solver identity; the run id is
-    /// `<schematic>-<analysis>-<input hash>`.
-    fn persist_result(
-        &self,
-        schematic: &str,
-        analysis: &str,
-        run_input: &str,
-        signals: Vec<Signal>,
-    ) -> Result<String, (i32, String)> {
-        let Some(active) = &self.active_project else {
-            return Err((
-                -32003,
-                "ICSTUDIO_ACTIVE_PROJECT is not configured".to_string(),
-            ));
-        };
-        let service = TransactionalProjectService::open(active)
-            .map_err(|error| (-32001, error.to_string()))?;
-        let snapshot = service.snapshot();
-        let (run_id, input_hash) = run_identity(schematic, analysis, run_input);
-        let manifest = RunManifest {
-            run_id: run_id.clone(),
-            project_id: snapshot.project_id.to_hex(),
-            project_revision: snapshot.revision.0,
-            analysis: analysis.to_string(),
-            input_hash,
-            solver: "icstudio-reference".to_string(),
-            solver_version: "0.1.0".to_string(),
-        };
-        let stored =
-            ResultSet::new(manifest, signals).map_err(|error| (-32001, error.to_string()))?;
-        let directory = results_root(active).join(&run_id);
-        ResultStore::save(&directory, &stored).map_err(|error| (-32001, error.to_string()))?;
-        Ok(run_id)
-    }
-}
-
-/// Every stored schematic, keyed by name, as the netlister library.
-pub(crate) fn schematic_library(
-    root: &Path,
-) -> Result<BTreeMap<String, Schematic>, icstudio_schematic::SchematicError> {
-    let mut library = BTreeMap::new();
-    for name in SchematicStore::list(root)? {
-        let schematic = SchematicStore::open(root, &name)?;
-        library.insert(name, schematic);
-    }
-    Ok(library)
-}
-
-/// The built-in device package selected by name.
-fn device_package(name: &str) -> Option<DevicePackage> {
-    match name {
-        "sky130_style" => Some(DevicePackage::sky130_style()),
-        "gf180_style" => Some(DevicePackage::gf180_style()),
-        _ => None,
-    }
-}
-
-/// The built-in compact device-model package selected by name.
-fn device_model_package(name: &str) -> Option<DeviceModelPackage> {
-    match name {
-        "open_demo_level1" => Some(DeviceModelPackage::open_demo_level1()),
-        "open_demo_bsim4" => Some(DeviceModelPackage::open_demo_bsim4()),
-        _ => None,
-    }
-}
-
-/// The native Level-1 model for a MOSFET device declared by `package`.
-///
-/// A name that is not a MOSFET device of the package has no model.
-fn mosfet_model(package: &DevicePackage, name: &str) -> Option<MosfetModel> {
-    match package.device(name)?.kind {
-        PrimitiveDeviceKind::Nmos => Some(MosfetModel::nmos(0.4, 1e-3)),
-        PrimitiveDeviceKind::Pmos => Some(MosfetModel::pmos(0.4, 2e-3)),
-        PrimitiveDeviceKind::Resistor
-        | PrimitiveDeviceKind::Capacitor
-        | PrimitiveDeviceKind::Diode => None,
-    }
-}
-
-/// The node whose voltage a DC sweep reports: the swept source's positive node.
-fn swept_node(circuit: &Circuit, source: &str) -> Option<String> {
-    for element in circuit.elements() {
-        match element {
-            Element::VoltageSource { name, positive, .. }
-            | Element::CurrentSource { name, positive, .. }
-                if name == source =>
-            {
-                return circuit.node_names().get(*positive).cloned();
+            other => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!("unsupported analysis '{other}'; expected 'op' or 'dc'"),
+                );
             }
-            _ => {}
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let request = SimulationRequest {
+            schematic_name: name,
+            analysis,
+            device_package: package_name,
+            model_package: model_package_name,
+            persist,
+        };
+        match run_simulation(active, &request) {
+            Ok(summary) => tool_result(id, &summary.to_json()),
+            Err(error) => error_response(
+                id,
+                match error.kind() {
+                    SimulationErrorKind::Request => -32602,
+                    SimulationErrorKind::Runtime => -32001,
+                },
+                error.message(),
+            ),
         }
     }
-    None
 }
 
 fn schematic_summary(schematic: &Schematic) -> String {
@@ -587,14 +286,6 @@ fn netlist_summary(netlist: &Netlist) -> String {
         json_string(netlist.top()),
         circuits.join(",")
     )
-}
-
-/// The optional `persistedRun` member appended to a simulation summary.
-fn persisted_field(run: Option<String>) -> String {
-    match run {
-        Some(run) => format!(",\"persistedRun\":{}", json_string(&run)),
-        None => String::new(),
-    }
 }
 
 pub(crate) fn tool_result(id: &str, structured: &str) -> String {
@@ -800,74 +491,4 @@ fn operation(json: &JsonValue, index: usize) -> Result<PatchOp, String> {
         other => return Err(format!("{context}: unknown operation '{other}'")),
     };
     result.map_err(|message| format!("{context}: {message}"))
-}
-
-/// Renders a finite voltage with `digits` significant digits.
-fn significant(value: f64, digits: usize) -> Result<String, String> {
-    if !value.is_finite() {
-        return Err(format!("simulation produced a non-finite value {value}"));
-    }
-    if value == 0.0 {
-        return Ok("0".to_string());
-    }
-    let exponent = value.abs().log10().floor() as i32;
-    if exponent >= -4 && exponent < digits as i32 {
-        let decimals = (digits as i32 - 1 - exponent).max(0) as usize;
-        let mut text = format!("{value:.decimals$}");
-        if text.contains('.') {
-            while text.ends_with('0') {
-                text.pop();
-            }
-            if text.ends_with('.') {
-                text.pop();
-            }
-        }
-        return Ok(text);
-    }
-    Ok(format!("{:.*e}", digits - 1, value))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn voltages_use_six_significant_digits() {
-        assert_eq!(significant(0.0, 6).unwrap(), "0");
-        assert_eq!(significant(-0.0, 6).unwrap(), "0");
-        assert_eq!(significant(0.5, 6).unwrap(), "0.5");
-        assert_eq!(significant(2.0, 6).unwrap(), "2");
-        assert_eq!(significant(1.234_567_89, 6).unwrap(), "1.23457");
-        assert_eq!(significant(1.0e-6, 6).unwrap(), "1.00000e-6");
-        assert!(significant(f64::NAN, 6).is_err());
-        assert!(significant(f64::INFINITY, 6).is_err());
-    }
-
-    #[test]
-    fn supported_models_are_named() {
-        let package = DevicePackage::sky130_style();
-        assert!(mosfet_model(&package, "nmos").is_some());
-        assert!(mosfet_model(&package, "pmos").is_some());
-        // Non-MOSFET devices and unknown names have no MOSFET model.
-        assert!(mosfet_model(&package, "res").is_none());
-        assert!(mosfet_model(&package, "nope").is_none());
-    }
-
-    #[test]
-    fn only_the_builtin_packages_are_selectable() {
-        assert!(device_package("sky130_style").is_some());
-        assert!(device_package("gf180_style").is_some());
-        assert!(device_package("acme").is_none());
-    }
-
-    #[test]
-    fn only_the_builtin_model_packages_are_selectable() {
-        let level1 = device_model_package("open_demo_level1").unwrap();
-        assert_eq!(level1.name, "open_demo_level1");
-        assert!(!level1.qualified);
-        let bsim4 = device_model_package("open_demo_bsim4").unwrap();
-        assert_eq!(bsim4.name, "open_demo_bsim4");
-        assert!(!bsim4.qualified);
-        assert!(device_model_package("acme").is_none());
-    }
 }

@@ -3552,6 +3552,9 @@ dependencies = [
  "icstudio-command",
  "icstudio-platform",
  "icstudio-project",
+ "icstudio-results",
+ "icstudio-schematic",
+ "icstudio-spice",
 ]
 
 [[package]]
@@ -3595,6 +3598,7 @@ dependencies = [
 name = "icstudio-mcp"
 version = "0.1.0"
 dependencies = [
+ "icstudio-cli",
  "icstudio-command",
  "icstudio-drc",
  "icstudio-lvs",
@@ -3657,7 +3661,11 @@ dependencies = [
  "icstudio-experiment",
  "icstudio-models",
  "icstudio-netlist",
+ "icstudio-pdk",
+ "icstudio-platform",
+ "icstudio-project",
  "icstudio-results",
+ "icstudio-schematic",
 ]
 
 [[package]]
@@ -3670,6 +3678,7 @@ dependencies = [
  "icstudio-project",
  "icstudio-results",
  "icstudio-schematic",
+ "icstudio-spice",
 ]
 
 [[package]]

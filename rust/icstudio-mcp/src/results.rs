@@ -20,23 +20,7 @@ pub(crate) const MAX_LISTED_RUNS: usize = 64;
 
 /// Result database directory of a project root.
 pub(crate) fn results_root(project: &Path) -> PathBuf {
-    project.join(".icstudio").join("results")
-}
-
-/// Run id and input hash for one simulation.
-///
-/// The hash is the first 8 lowercase hex digits of the FNV-1a-64 digest of the
-/// canonical netlist text (the same digest `icstudio-platform` uses for
-/// programme evidence). The run id is `<schematic>-<analysis>-<hash>` and the
-/// manifest's `inputHash` is the same 8-digit text.
-pub(crate) fn run_identity(
-    schematic: &str,
-    analysis: &str,
-    canonical_netlist: &str,
-) -> (String, String) {
-    let digest = icstudio_platform::evidence::fnv1a64(canonical_netlist.as_bytes());
-    let short = digest[..8].to_string();
-    (format!("{schematic}-{analysis}-{short}"), short)
+    icstudio_spice::results_root(project)
 }
 
 /// Whether `run_id` is one safe path component naming a stored run.
@@ -164,14 +148,16 @@ mod tests {
 
     #[test]
     fn run_identity_uses_the_first_eight_fnv_digits() {
-        let (run, hash) = run_identity("divider", "op", ".subckt divider\n.ends divider\n");
+        // The gateway's visible run identity is the shared SDK identity.
+        let identity = icstudio_spice::run_identity;
+        let (run, hash) = identity("divider", "op", ".subckt divider\n.ends divider\n");
         assert_eq!(run, format!("divider-op-{hash}"));
         assert_eq!(hash.len(), 8);
         assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
         // Deterministic for the same canonical netlist.
         assert_eq!(
             (run, hash),
-            run_identity("divider", "op", ".subckt divider\n.ends divider\n")
+            identity("divider", "op", ".subckt divider\n.ends divider\n")
         );
     }
 

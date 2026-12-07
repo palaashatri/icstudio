@@ -15,8 +15,9 @@ use icstudio_project::LayoutStore;
 use icstudio_schematic::{SchematicCodec, SchematicStore};
 
 use crate::results::valid_run_id;
-use crate::tools::{optional_bool, required_string, schematic_library, tool_result};
+use crate::tools::{optional_bool, required_string, tool_result};
 use crate::{McpServer, error_response, text_resource};
+use icstudio_spice::schematic_library;
 
 /// Maximum mismatch entries in one bounded summary.
 pub(crate) const MAX_MISMATCHES: usize = MAX_SUMMARY_MISMATCHES;

@@ -20,5 +20,9 @@ icstudio-results = { path = "../icstudio-results" }
 icstudio-schematic = { path = "../icstudio-schematic" }
 icstudio-spice = { path = "../icstudio-spice" }
 
+[dev-dependencies]
+# Equivalence proof: the CLI is exercised beside the MCP gateway.
+icstudio-cli = { path = "../icstudio-cli" }
+
 [lints.rust]
 unsafe_code = "forbid"

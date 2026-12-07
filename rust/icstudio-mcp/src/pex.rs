@@ -16,11 +16,10 @@ use icstudio_pex::{PexResult, back_annotate};
 use icstudio_platform::json::{self, JsonValue, escape};
 use icstudio_project::LayoutStore;
 use icstudio_schematic::{SchematicCodec, SchematicStore};
+use icstudio_spice::schematic_library;
 
 use crate::results::valid_run_id;
-use crate::tools::{
-    optional_bool, optional_string, required_string, schematic_library, tool_result,
-};
+use crate::tools::{optional_bool, optional_string, required_string, tool_result};
 use crate::{McpServer, error_response, text_resource};
 
 /// Maximum per-net entries in one bounded summary.

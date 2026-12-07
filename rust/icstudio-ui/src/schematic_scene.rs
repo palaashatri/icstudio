@@ -26,8 +26,23 @@ pub const MARGIN: f32 = 24.0;
 pub const COLUMNS: usize = 3;
 /// Radius of a terminal pin dot.
 pub const PIN_RADIUS: f32 = 4.0;
+/// Decimal places kept by a canvas voltage annotation.
+pub const ANNOTATION_DECIMALS: usize = 3;
 /// Clearance kept between a bus lane and an instance box edge.
 const LANE_CLEARANCE: f32 = 8.0;
+
+/// Formats a node voltage for a canvas annotation, bounded to three decimals.
+///
+/// A value that rounds to zero prints as `0.000`, never `-0.000`.
+pub fn voltage_text(voltage: f64) -> String {
+    let scale = 10f64.powi(-(ANNOTATION_DECIMALS as i32));
+    let bounded = if voltage.abs() < 0.5 * scale {
+        0.0
+    } else {
+        voltage
+    };
+    format!("{bounded:.*}", ANNOTATION_DECIMALS)
+}
 
 /// A point in canvas coordinates (origin at the canvas top-left).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -131,6 +146,7 @@ pub struct ScenePin {
     index: usize,
     side: PinSide,
     position: Point,
+    annotation: Option<String>,
 }
 
 impl ScenePin {
@@ -152,6 +168,11 @@ impl ScenePin {
     /// Pin dot centre in canvas coordinates.
     pub fn position(&self) -> Point {
         self.position
+    }
+
+    /// Voltage annotation text (`<net> <volts>`), when the scene was annotated.
+    pub fn annotation(&self) -> Option<&str> {
+        self.annotation.as_deref()
     }
 }
 
@@ -314,6 +335,23 @@ impl SchematicScene {
             .ok()
             .map(|index| &self.instances[index])
     }
+
+    /// Returns a copy whose pins carry `<net> <voltage>` annotations.
+    ///
+    /// A pin is annotated only when its net has a voltage in `voltages`; the
+    /// text is bounded to [`ANNOTATION_DECIMALS`] decimals. The layout itself
+    /// is unchanged, so hit testing and wiring stay identical.
+    pub fn with_net_voltages(&self, voltages: &BTreeMap<String, f64>) -> Self {
+        let mut annotated = self.clone();
+        for instance in &mut annotated.instances {
+            for pin in &mut instance.pins {
+                if let Some(voltage) = voltages.get(&pin.terminal) {
+                    pin.annotation = Some(format!("{} {}", pin.terminal, voltage_text(*voltage)));
+                }
+            }
+        }
+        annotated
+    }
 }
 
 fn layout_instances(schematic: &Schematic) -> Vec<SceneInstance> {
@@ -372,6 +410,7 @@ fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
                 index,
                 side,
                 position: Point::new(x, y),
+                annotation: None,
             }
         })
         .collect()
@@ -669,5 +708,36 @@ mod tests {
         );
         assert_eq!(scene.pin_position("M1", "missing"), None);
         assert_eq!(scene.pin_position("missing", "out"), None);
+    }
+
+    #[test]
+    fn net_voltages_annotate_pins_with_three_decimals() {
+        let scene = SchematicScene::layout(&fixture());
+        let mut voltages = BTreeMap::new();
+        voltages.insert("out".to_string(), 0.9);
+        voltages.insert("gnd".to_string(), -0.0004);
+        let annotated = scene.with_net_voltages(&voltages);
+
+        // Only pins whose net has a voltage are annotated.
+        for instance in annotated.instances() {
+            for pin in instance.pins() {
+                match pin.terminal() {
+                    "out" => assert_eq!(pin.annotation(), Some("out 0.900")),
+                    "gnd" => assert_eq!(pin.annotation(), Some("gnd 0.000")),
+                    _ => assert_eq!(pin.annotation(), None),
+                }
+            }
+        }
+        // The layout is unchanged: same boxes, wires, and bounds.
+        assert_eq!(annotated.bounds(), scene.bounds());
+        assert_eq!(annotated.wires(), scene.wires());
+        assert_eq!(
+            annotated.instances().first().map(SceneInstance::rect),
+            scene.instances().first().map(SceneInstance::rect)
+        );
+
+        assert_eq!(voltage_text(0.9004), "0.900");
+        assert_eq!(voltage_text(-0.0004), "0.000");
+        assert_eq!(voltage_text(1.0), "1.000");
     }
 }

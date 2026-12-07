@@ -10,6 +10,11 @@ publish = false
 icstudio-command = { path = "../icstudio-command" }
 icstudio-platform = { path = "../icstudio-platform" }
 icstudio-project = { path = "../icstudio-project" }
+icstudio-spice = { path = "../icstudio-spice" }
+
+[dev-dependencies]
+icstudio-results = { path = "../icstudio-results" }
+icstudio-schematic = { path = "../icstudio-schematic" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -140,6 +140,7 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
             Ok(())
         }
         "license-check" => licence_check(&root, &mut args, out),
+        "simulate" => simulate_command(&root, &mut args, out),
         "help" | "--help" | "-h" => {
             writeln!(out, "{USAGE}")?;
             Ok(())
@@ -239,6 +240,86 @@ fn commit_mutation(
     )?;
     writeln!(out, "{}", service.snapshot().summary_json())?;
     Ok(())
+}
+
+/// `simulate --path <project> --schematic NAME --analysis op|dc ...`
+///
+/// Prints exactly the shared [`icstudio_spice::SimulationSummary`] JSON that
+/// the MCP `simulate` tool returns as structured content. `--package` selects
+/// the compact device-model package (default [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]);
+/// the structural device package is the shared default because the CLI has no
+/// separate option for it.
+fn simulate_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("simulate requires --path"))?;
+    let schematic =
+        take_option(args, "--schematic")?.ok_or_else(|| usage("simulate requires --schematic"))?;
+    let analysis_name =
+        take_option(args, "--analysis")?.ok_or_else(|| usage("simulate requires --analysis"))?;
+    let package = take_option(args, "--package")?
+        .unwrap_or_else(|| icstudio_spice::DEFAULT_MODEL_PACKAGE.to_string());
+    let persist = take_flag(args, "--persist");
+    let analysis = match analysis_name.as_str() {
+        "op" => icstudio_spice::Analysis::Op,
+        "dc" => icstudio_spice::Analysis::Dc {
+            source: take_option(args, "--source")?
+                .ok_or_else(|| usage("simulate --analysis dc requires --source"))?,
+            start: required_number(args, "--start")?,
+            stop: required_number(args, "--stop")?,
+            step: required_number(args, "--step")?,
+        },
+        other => {
+            return Err(usage(format!(
+                "unsupported analysis '{other}'; expected 'op' or 'dc'"
+            )));
+        }
+    };
+    require_empty(args)?;
+    let request = icstudio_spice::SimulationRequest {
+        schematic_name: schematic,
+        analysis,
+        device_package: icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
+        model_package: package,
+        persist,
+    };
+    match icstudio_spice::run_simulation(&path, &request) {
+        Ok(summary) => {
+            writeln!(out, "{}", summary.to_json())?;
+            Ok(())
+        }
+        Err(error) => Err(CliError::Failure(error.message().to_string())),
+    }
+}
+
+/// A finite numeric option value.
+fn required_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> {
+    let text =
+        take_option(args, name)?.ok_or_else(|| usage(format!("simulate requires {name}")))?;
+    let value = text
+        .parse::<f64>()
+        .map_err(|_| usage(format!("{name} requires a number, found '{text}'")))?;
+    if !value.is_finite() {
+        return Err(usage(format!(
+            "{name} requires a finite number, found '{text}'"
+        )));
+    }
+    Ok(value)
+}
+
+/// Removes a valueless flag, reporting whether it was present.
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    match args.iter().position(|arg| arg == name) {
+        Some(index) => {
+            args.remove(index);
+            true
+        }
+        None => false,
+    }
 }
 
 fn licence_check(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
@@ -401,5 +482,239 @@ mod tests {
         assert_eq!(status, 0);
         assert!(out.contains("\"libraries\":1"));
         let _ = std::fs::remove_dir_all(directory);
+    }
+
+    /// A project root holding a stored divider: V1 drives `in`; R1/R2 divide
+    /// it onto `out`.
+    fn simulate_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-simulate-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // A leftover directory from an aborted run must not make `create` fail.
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "simulate-demo",
+            icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let divider = Schematic::new("divider")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &divider).expect("save schematic");
+        directory
+    }
+
+    fn summary(out: &str) -> icstudio_platform::json::JsonValue {
+        icstudio_platform::json::parse(out.trim()).expect("summary JSON")
+    }
+
+    fn node_voltage(summary: &icstudio_platform::json::JsonValue, node: &str) -> f64 {
+        summary
+            .get("nodeVoltages")
+            .expect("node voltages")
+            .as_array()
+            .expect("node voltage array")
+            .iter()
+            .find(|entry| entry.get("node").and_then(|value| value.as_str()) == Some(node))
+            .and_then(|entry| entry.get("voltage"))
+            .and_then(|value| value.as_f64())
+            .unwrap_or_else(|| panic!("node '{node}' has no voltage"))
+    }
+
+    #[test]
+    fn simulate_op_prints_the_shared_summary() {
+        let root = simulate_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let summary = summary(&out);
+        assert_eq!(
+            summary.get("analysis").and_then(|value| value.as_str()),
+            Some("op")
+        );
+        let run = summary
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id");
+        assert!(run.starts_with("divider-op-"), "{run}");
+        assert_eq!(node_voltage(&summary, "in"), 1.0);
+        assert_eq!(node_voltage(&summary, "out"), 0.5);
+        // No persistence requested: no result directory and no run member.
+        assert!(summary.get("persistedRun").is_none());
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_dc_prints_the_swept_output() {
+        let root = simulate_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "dc",
+            "--source",
+            "V_V1",
+            "--start",
+            "0",
+            "--stop",
+            "2",
+            "--step",
+            "1",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let summary = summary(&out);
+        assert_eq!(
+            summary.get("analysis").and_then(|value| value.as_str()),
+            Some("dc")
+        );
+        assert!(
+            summary
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .unwrap()
+                .starts_with("divider-dc-")
+        );
+        assert_eq!(
+            summary.get("points").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            summary.get("source").and_then(|value| value.as_str()),
+            Some("V_V1")
+        );
+        let output = summary.get("output").expect("output summary");
+        assert_eq!(
+            output.get("min").and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        assert_eq!(
+            output.get("max").and_then(|value| value.as_f64()),
+            Some(2.0)
+        );
+        assert_eq!(
+            output.get("final").and_then(|value| value.as_f64()),
+            Some(2.0)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_persist_writes_the_shared_result_manifest() {
+        let root = simulate_project();
+        let path = root.to_string_lossy().to_string();
+        let arguments = [
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "op",
+            "--persist",
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let first = summary(&out);
+        let run = first
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run");
+        assert_eq!(
+            first.get("runId").and_then(|value| value.as_str()),
+            Some(run)
+        );
+        let directory = root.join(".icstudio/results").join(run);
+        assert!(directory.join("manifest.icres").is_file());
+        let stored = icstudio_results::ResultStore::open(&directory).expect("reopen results");
+        assert_eq!(stored.manifest().run_id, run);
+        assert_eq!(stored.manifest().analysis, "op");
+        assert_eq!(stored.manifest().solver, icstudio_spice::SOLVER);
+        // A second identical run is deterministic and idempotent.
+        let (status, again, _) = run_capture(&arguments);
+        assert_eq!(status, 0);
+        let again = summary(&again);
+        assert_eq!(
+            again.get("persistedRun").and_then(|value| value.as_str()),
+            Some(run)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_reports_the_mcp_messages_for_unknown_schematic_and_package() {
+        let root = simulate_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "missing",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: cannot read schematic 'missing':"),
+            "{err}"
+        );
+
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "op",
+            "--package",
+            "acme",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            "icstudio: unknown model package 'acme'; expected 'open_demo_level1' or 'open_demo_bsim4'\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

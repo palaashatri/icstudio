@@ -16,6 +16,8 @@ icstudio-project = { path = "../icstudio-project" }
 icstudio-schematic = { path = "../icstudio-schematic" }
 # Exact waveform storage rendered by the results panel (M2).
 icstudio-results = { path = "../icstudio-results" }
+# Shared simulation workflow (same run manifest as the CLI and MCP gateway).
+icstudio-spice = { path = "../icstudio-spice" }
 
 [dev-dependencies]
 # Headless UI integration testing; feature unifies with the normal dependency in tests.

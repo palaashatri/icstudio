@@ -21,13 +21,16 @@ use icstudio_results::ResultSet;
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicError, SchematicPatch, SchematicStore,
 };
+use icstudio_spice::{SimulationRequest, SimulationSummary};
 
 use crate::layout_edit::{LayoutOperation, apply_layout_operation as edit_layout};
 use crate::layout_scene::{
     LayoutScene, MAX_DEPTH, SceneGeometry, ShapeKey, ShapeRef, Viewport, layout_bounds,
 };
 use crate::project::{ObjectId, ProjectSnapshot};
-use crate::schematic_scene::{PIN_RADIUS, SceneInstance, ScenePin, SchematicScene, WireSegment};
+use crate::schematic_scene::{
+    PIN_RADIUS, PinSide, SceneInstance, ScenePin, SchematicScene, WireSegment, voltage_text,
+};
 use crate::waveform_view::{PLOT_PADDING, WaveformPoint, WaveformView};
 
 /// Placeholder text shown in the empty engineering canvas.
@@ -90,6 +93,8 @@ struct SchematicCanvas {
     selected: Option<String>,
     /// Editable store binding; `None` for a read-only schematic.
     session: Option<SchematicSession>,
+    /// Last simulation summary, kept for the inspector and pin annotations.
+    simulation: Option<SimulationSummary>,
 }
 
 /// Live editing session over one durable schematic.
@@ -185,6 +190,7 @@ impl Workbench {
             scene: SchematicScene::layout(&schematic),
             selected: None,
             session: None,
+            simulation: None,
         });
         self
     }
@@ -211,6 +217,7 @@ impl Workbench {
                 schematic,
                 form: None,
             }),
+            simulation: None,
         });
         self.last_error = None;
     }
@@ -543,6 +550,40 @@ impl Workbench {
 
     fn selected_instance_name(&self) -> Option<String> {
         self.schematic.as_ref()?.selected.clone()
+    }
+
+    /// Runs the opened schematic with a fixed operating-point analysis.
+    ///
+    /// The workbench uses the shared defaults (structural `sky130_style`,
+    /// compact `open_demo_level1`) and does not persist the result set: the
+    /// summary lives in the canvas for the inspector and pin annotations. The
+    /// run id is still the deterministic shared identity, so it matches what
+    /// the CLI and MCP gateway would report for the same request.
+    fn simulate_open_schematic(&mut self) {
+        let Some(session) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+        else {
+            self.last_error = Some("no editable schematic is open".to_string());
+            return;
+        };
+        let root = session.root.clone();
+        let request = SimulationRequest::op(&session.name);
+        match icstudio_spice::run_simulation(&root, &request) {
+            Ok(summary) => {
+                let voltages: BTreeMap<String, f64> =
+                    summary.node_voltages().iter().cloned().collect();
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.scene = canvas.scene.with_net_voltages(&voltages);
+                    canvas.simulation = Some(summary);
+                }
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.last_error = Some(error.message().to_string());
+            }
+        }
     }
 
     /// Creates the editing form on first render; an [`InputState`] needs a window.
@@ -1374,6 +1415,9 @@ fn instance_box(
 
     for pin in instance.pins() {
         card = card.child(pin_dot(instance, pin));
+        if let Some(annotation) = pin.annotation() {
+            card = card.child(pin_annotation(instance, pin, annotation));
+        }
     }
     card
 }
@@ -1392,6 +1436,24 @@ fn pin_dot(instance: &SceneInstance, pin: &ScenePin) -> impl IntoElement {
         .h(gpui_kit::px(PIN_RADIUS * 2.0))
         .rounded_full()
         .bg(gpui_kit::rgb(0x2563eb))
+}
+
+/// A pin's voltage annotation (`<net> <volts>`), beside its pin dot.
+fn pin_annotation(instance: &SceneInstance, pin: &ScenePin, text: &str) -> impl IntoElement {
+    let rect = instance.rect();
+    let x = match pin.side() {
+        PinSide::Left => pin.position().x - rect.x + PIN_RADIUS * 2.0 + 2.0,
+        PinSide::Right => pin.position().x - rect.x - 64.0,
+    };
+    Label::new(text.to_string())
+        .id(format!(
+            "schematic-pin-annotation-{}-{}",
+            instance.name(),
+            pin.index()
+        ))
+        .absolute()
+        .left(gpui_kit::px(x))
+        .top(gpui_kit::px(pin.position().y - rect.y - 6.0))
 }
 
 fn inspector(
@@ -1503,6 +1565,23 @@ fn inspector(
             }
             None => {
                 panel = panel.child(Label::new("instance: none").id("inspector-instance-none"));
+            }
+        }
+        if let Some(simulation) = schematic.simulation.as_ref() {
+            panel = panel
+                .child(
+                    Label::new(format!("run: {}", simulation.run_id()))
+                        .id("inspector-simulate-run"),
+                )
+                .child(
+                    Label::new(format!("analysis: {}", simulation.analysis()))
+                        .id("inspector-simulate-analysis"),
+                );
+            for (net, voltage) in simulation.node_voltages() {
+                panel = panel.child(
+                    Label::new(format!("{net} = {}", voltage_text(*voltage)))
+                        .id(format!("inspector-net-{net}")),
+                );
             }
         }
         if schematic.session.is_some() {
@@ -1633,7 +1712,22 @@ fn schematic_editor(
         Label::new(format!("revision: {}", session.revision)).id("inspector-schematic-revision"),
     );
     section = section
-        .child(Label::new(format!("store: {}", session.name)).id("inspector-schematic-store"));
+        .child(Label::new(format!("store: {}", session.name)).id("inspector-schematic-store"))
+        .child(
+            // Fixed operating-point analysis with the shared default packages;
+            // the summary is kept in the canvas, not persisted to the store.
+            Button::new("simulate-schematic")
+                .label("Simulate")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.simulate_open_schematic();
+                        cx.notify();
+                    },
+                )),
+        );
     let Some(form) = session.form.as_ref() else {
         return section;
     };
@@ -2285,6 +2379,80 @@ mod tests {
         })
         .unwrap();
         stored(root.path(), 1);
+    }
+
+    /// V1 drives `in`; R1/R2 divide it onto `out` (out = 0.5 V).
+    fn divider_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("divider")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .expect("V1"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k")
+                    .expect("R2"),
+            )
+            .expect("add R2")
+    }
+
+    #[gpui_kit::test]
+    fn simulate_action_runs_op_and_annotates_the_canvas(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &divider_fixture()).expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("simulate-schematic", cx);
+
+            // The shared summary is stored and shown in the inspector.
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string();
+            assert!(run.starts_with("run: divider-op-"), "{run}");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: op")
+            );
+            assert_eq!(
+                window.find("inspector-net-out").value(),
+                Some("out = 0.500")
+            );
+
+            // The canvas annotates each pin with its net and 3-decimal voltage.
+            assert_eq!(
+                window.find("schematic-pin-annotation-R1-1").value(),
+                Some("out 0.500")
+            );
+            assert_eq!(
+                window.find("schematic-pin-annotation-V1-0").value(),
+                Some("in 1.000")
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

@@ -19,10 +19,18 @@ pub mod complex;
 pub mod linalg;
 pub mod netlist;
 pub mod oracle;
+pub mod simulate;
 
 pub use netlist::{from_netlist, from_netlist_with_model_package, parse_spice_value};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
+};
+pub use simulate::{
+    AcSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary,
+    MAX_SUMMARY_NODES, SOLVER, SOLVER_VERSION, SimulationError, SimulationErrorKind,
+    SimulationRequest, SimulationSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
+    build_run_manifest, device_model_package, device_package, mosfet_model, results_root,
+    run_identity, run_simulation, schematic_library, significant,
 };
 
 use std::collections::{BTreeMap, HashMap};
