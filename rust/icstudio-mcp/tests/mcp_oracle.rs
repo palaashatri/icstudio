@@ -61,12 +61,15 @@ const RECORDED_TOOLS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":13,";
 /// The recorded `resources/list` response the M2 surface deliberately extends.
 const RECORDED_RESOURCES_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":6,";
 
+/// The recorded `prompts/list` response the M4 recipe prompt extends.
+const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
+
 /// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
 ///
-/// The deliberate M2/M3 extension is the appended tool definitions
+/// The deliberate M2/M4 extension is the appended tool definitions
 /// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`,
-/// `pex.run`, `layout.inspect`, `layout.patch`). They are validated as JSON
-/// here; nothing else in the recorded response may change.
+/// `pex.run`, `layout.inspect`, `layout.patch`, `agent.recipe`). They are
+/// validated as JSON here; nothing else in the recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -98,7 +101,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "lvs.run",
             "pex.run",
             "layout.inspect",
-            "layout.patch"
+            "layout.patch",
+            "agent.recipe"
         ]
     );
 }
@@ -149,6 +153,35 @@ fn assert_m2_resources_extension(recorded: &str, actual: &str) {
     }
 }
 
+/// Compares the recorded M1 `prompts/list` response as a byte-exact prefix.
+///
+/// The deliberate M4 extension is the appended `icstudio.recipe.inverter`
+/// prompt. It is validated as JSON here; nothing else in the recorded response
+/// may change.
+fn assert_prompts_extension(recorded: &str, actual: &str) {
+    let prefix = recorded
+        .strip_suffix("]}}")
+        .expect("recorded prompts/list result ends with the prompts array");
+    assert!(
+        actual.starts_with(prefix),
+        "recorded M1 prompts must stay byte-identical"
+    );
+    let extension = actual[prefix.len()..]
+        .strip_prefix(',')
+        .and_then(|rest| rest.strip_suffix("]}}"))
+        .expect("M4 prompts are appended before the closing prompts array");
+    let parsed = icstudio_platform::json::parse(&format!("[{extension}]"))
+        .expect("appended M4 prompt definitions are valid JSON");
+    let names: Vec<&str> = parsed
+        .as_array()
+        .expect("prompts array")
+        .iter()
+        .filter_map(|prompt| prompt.get("name"))
+        .filter_map(|name| name.as_str())
+        .collect();
+    assert_eq!(names, ["icstudio.recipe.inverter"]);
+}
+
 #[test]
 fn transcript_matches_the_m1_gateway_line_for_line() {
     let temporary = unique_temp("replay");
@@ -177,6 +210,10 @@ fn transcript_matches_the_m1_gateway_line_for_line() {
         }
         if expected.starts_with(RECORDED_RESOURCES_LIST_PREFIX) {
             assert_m2_resources_extension(expected, actual);
+            continue;
+        }
+        if expected.starts_with(RECORDED_PROMPTS_LIST_PREFIX) {
+            assert_prompts_extension(expected, actual);
             continue;
         }
         let normalized = actual.replace(&escape(CLAIM), &escape(RECORDED_CLAIM));

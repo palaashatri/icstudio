@@ -11,6 +11,7 @@ mod drc;
 mod layout;
 mod lvs;
 mod pex;
+pub mod recipe;
 pub mod request;
 mod results;
 mod tools;
@@ -71,6 +72,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"layout.patch\",\"title\":\"Patch stored layout\",\
 \"description\":\"Apply rectangle add, shape remove, and shape move operations all-or-nothing through the revision-checked layout store; dry runs preview the next revision without writing.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"dryRun\":{\"type\":\"boolean\"},\"operations\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"name\",\"expectedRevision\",\"operations\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"agent.recipe\",\"title\":\"Run a guarded agent recipe\",\
+\"description\":\"Execute a fixed, guarded multi-step workflow over the active project with per-step provenance. The inverter recipe inspects a stored inverter, proves a dry-run patch writes nothing, commits it exactly once with the inspected revision as the guard, simulates an operating point, and optionally runs DRC on a stored layout.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipe\":{\"type\":\"string\",\"enum\":[\"inverter_characterize\"],\"description\":\"Recipe name\"},\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"layout\":{\"type\":\"string\",\"description\":\"Optional stored layout to check with DRC\"}},\"required\":[\"recipe\",\"schematic\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}}\
 ]}";
 
@@ -78,7 +83,9 @@ const PROMPTS: &str = "{\"prompts\":[\
 {\"name\":\"icstudio.m0.status\",\"title\":\"Review ICStudio programme status\",\
 \"description\":\"Evaluate capability evidence without overstating implementation.\",\"arguments\":[]},\
 {\"name\":\"icstudio.project.review\",\"title\":\"Review active project hierarchy\",\
-\"description\":\"Inspect the bounded revision-addressed project summary.\",\"arguments\":[]}\
+\"description\":\"Inspect the bounded revision-addressed project summary.\",\"arguments\":[]},\
+{\"name\":\"icstudio.recipe.inverter\",\"title\":\"Characterize an inverter with guards\",\
+\"description\":\"Guided inspect, dry-run, revision-checked commit, simulate, and optional DRC flow with per-step provenance.\",\"arguments\":[]}\
 ]}";
 
 const PROMPT_STATUS: &str = "{\"description\":\"Evidence-first milestone review\",\
@@ -90,6 +97,13 @@ const PROMPT_PROJECT: &str = "{\"description\":\"Revision-safe project review\",
 \"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Call project.inspect and report the \
 active project ID, revision, and hierarchy counts. Treat the returned revision as immutable context \
 and do not request mutations.\"}}]}";
+
+const PROMPT_INVERTER: &str = "{\"description\":\"Guarded inverter characterization\",\
+\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Call agent.recipe with recipe \
+'inverter_characterize', the stored inverter schematic, and optionally a stored layout. The recipe inspects \
+the schematic, dry-runs a semantic patch without writing, commits it once with the inspected revision as \
+the guard, simulates the operating point, and runs DRC when a layout is named. Report every provenance \
+entry and stop when ok is false; never retry a failed step with a guessed revision.\"}}]}";
 
 /// MCP stdio gateway.
 pub struct McpServer {
@@ -397,6 +411,13 @@ impl McpServer {
         match name.as_str() {
             "capability.report" => self.capability_tool(id),
             "project.inspect" => self.project_inspect_tool(id),
+            "agent.recipe" => {
+                let arguments = match tools::tool_arguments(params) {
+                    Ok(arguments) => arguments,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                recipe::agent_recipe_tool(self, id, &arguments)
+            }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" => {
                 let arguments = match tools::tool_arguments(params) {
@@ -465,6 +486,7 @@ impl McpServer {
         match name.as_str() {
             "icstudio.m0.status" => success(id, PROMPT_STATUS),
             "icstudio.project.review" => success(id, PROMPT_PROJECT),
+            "icstudio.recipe.inverter" => success(id, PROMPT_INVERTER),
             other => error_response(id, -32602, &format!("unknown prompt: {other}")),
         }
     }

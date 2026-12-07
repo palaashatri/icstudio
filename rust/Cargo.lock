@@ -3572,6 +3572,7 @@ version = "0.1.0"
 name = "icstudio-drc"
 version = "0.1.0"
 dependencies = [
+ "icstudio-pdk",
  "icstudio-platform",
  "icstudio-project",
 ]
@@ -3592,6 +3593,7 @@ name = "icstudio-lvs"
 version = "0.1.0"
 dependencies = [
  "icstudio-netlist",
+ "icstudio-pdk",
  "icstudio-project",
 ]
 
@@ -3629,12 +3631,16 @@ version = "0.1.0"
 [[package]]
 name = "icstudio-pdk"
 version = "0.1.0"
+dependencies = [
+ "icstudio-project",
+]
 
 [[package]]
 name = "icstudio-pex"
 version = "0.1.0"
 dependencies = [
  "icstudio-netlist",
+ "icstudio-pdk",
  "icstudio-project",
 ]
 

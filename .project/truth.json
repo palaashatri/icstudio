@@ -2,8 +2,8 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 39.0,
-  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 re-earned at CP-RUST-M0-M1 (8/100) with cross-platform CI run 47826700814; M2 accepted at CP-RUST-M2 (21/100); M3 accepted at CP-RUST-M3 (39/100) -- layout and GDSII, native DRC/LVS/PEX, layout editor, marker browser, MCP layout/verification surfaces, crash-safe undo/redo, cross-probing, and visual QA are all evidenced. M4-M8 remain.",
+  "reported_score": 54.0,
+  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 re-earned at CP-RUST-M0-M1 (8/100) with cross-platform CI run 47826700814; M2 accepted at CP-RUST-M2 (21/100); M3 accepted at CP-RUST-M3 (39/100); M4 accepted at CP-RUST-M4 (54/100) -- modern MOS subset, noise, corners/Monte Carlo, PCell cache/packages, module regressions, open-PDK corpus, and the guarded MCP agent recipe are evidenced. M5-M8 remain.",
   "milestones": [
     {
       "id": "M0",
@@ -72,9 +72,19 @@
       "id": "M4",
       "name": "ADE experiments and open-PDK beta",
       "weight": 15.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Reproducible corner and seeded Monte Carlo experiments with deterministic summaries",
+        "Noise analysis (resistor/MOSFET thermal + flicker, input-referred, integrated) and transient module benchmarks",
+        "Bsim4Subset qualified against analytic references (square-law, swing, DIBL, body effect, continuity, derivatives)",
+        "Deterministic PCell cache and package manager with manifests, hashes, verify and list",
+        "Inverter, ring oscillator, 5T op-amp, and 6T SRAM bitcell modules pass",
+        "Public capability report generated from .project state by the CLI",
+        "Open-PDK qualification corpus run through DRC/LVS/PEX",
+        "Guarded MCP agent recipe (inverter_characterize) with per-step provenance, exposed as a prompt",
+        "450 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M5",

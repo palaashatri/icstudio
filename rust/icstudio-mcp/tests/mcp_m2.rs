@@ -132,7 +132,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "lvs.run",
             "pex.run",
             "layout.inspect",
-            "layout.patch"
+            "layout.patch",
+            "agent.recipe"
         ]
     );
     for tool in &tools[2..] {

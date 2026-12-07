@@ -10,5 +10,8 @@ publish = false
 icstudio-platform = { path = "../icstudio-platform" }
 icstudio-project = { path = "../icstudio-project" }
 
+[dev-dependencies]
+icstudio-pdk = { path = "../icstudio-pdk" }
+
 [lints.rust]
 unsafe_code = "forbid"

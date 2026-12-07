@@ -6,5 +6,8 @@ license = "MIT"
 description = "ICStudio deterministic PDK metadata: technology, layer-purpose GDS mapping, model references (Rust port of icstudio-pdk, ADR-0002)"
 publish = false
 
+[dependencies]
+icstudio-project = { path = "../icstudio-project" }
+
 [lints.rust]
 unsafe_code = "forbid"

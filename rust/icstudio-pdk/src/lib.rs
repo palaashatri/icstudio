@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod device;
+pub mod qualification;
 
 pub use device::{DevicePackage, PrimitiveDevice, PrimitiveDeviceKind};
 
