@@ -66,10 +66,11 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 
 /// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
 ///
-/// The deliberate M2/M4 extension is the appended tool definitions
+/// The deliberate M2/M4/M5 extension is the appended tool definitions
 /// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`,
-/// `pex.run`, `layout.inspect`, `layout.patch`, `agent.recipe`). They are
-/// validated as JSON here; nothing else in the recorded response may change.
+/// `pex.run`, `layout.inspect`, `layout.patch`, `agent.recipe`, `rf.sparams`,
+/// `fastspice.report`). They are validated as JSON here; nothing else in the
+/// recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -103,7 +104,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "layout.inspect",
             "layout.patch",
             "agent.recipe",
-            "rf.sparams"
+            "rf.sparams",
+            "fastspice.report"
         ]
     );
 }

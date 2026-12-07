@@ -17,6 +17,7 @@
 
 pub mod accuracy;
 pub mod complex;
+pub mod fastspice;
 pub mod linalg;
 pub mod netlist;
 pub mod noise;
@@ -25,6 +26,10 @@ pub mod rf;
 pub mod simulate;
 
 pub use accuracy::{AccuracyMode, AccuracySettings};
+pub use fastspice::{
+    Block, BlockSummary, FastSpiceOutcome, FastSpiceReport, Group, MAX_REPORT_BLOCKS, Partitioning,
+    RepeatedInstances,
+};
 pub use netlist::{from_netlist, from_netlist_with_model_package, parse_spice_value};
 pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{

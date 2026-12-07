@@ -307,6 +307,47 @@ impl McpServer {
             Err(error) => error_response(id, -32001, &error.0),
         }
     }
+
+    /// `fastspice.report`: bounded partitioning and accuracy report of a
+    /// stored schematic's partitioned operating point.
+    pub(crate) fn fastspice_report_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let accuracy = match optional_string(arguments, "accuracy") {
+            Ok(Some(name)) => match AccuracyMode::parse(&name) {
+                Some(mode) => mode,
+                None => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "unknown accuracy mode '{name}'; expected 'liberal', 'moderate', or 'conservative'"
+                        ),
+                    );
+                }
+            },
+            Ok(None) => AccuracyMode::Moderate,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let circuit = match load_circuit(
+            active,
+            &schematic,
+            DEFAULT_DEVICE_PACKAGE,
+            DEFAULT_MODEL_PACKAGE,
+        ) {
+            Ok(circuit) => circuit,
+            Err(error) => return error_response(id, -32001, error.message()),
+        };
+        match circuit.fastspice_operating_point_with_accuracy(accuracy) {
+            Ok(outcome) => tool_result(id, &outcome.report.to_json()),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
 }
 
 fn schematic_summary(schematic: &Schematic) -> String {

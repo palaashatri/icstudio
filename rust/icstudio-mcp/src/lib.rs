@@ -80,6 +80,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"rf.sparams\",\"title\":\"Extract 2-port S-parameters\",\
 \"description\":\"Solve a stored schematic at its operating point and return bounded two-port S-parameters (magnitudes at up to 16 sampled frequencies) with reciprocity and unitarity worst-case metrics.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"port1\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":2,\"maxItems\":2,\"description\":\"[node, reference] nets of port 1\"},\"port2\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":2,\"maxItems\":2,\"description\":\"[node, reference] nets of port 2\"},\"z0\":{\"type\":\"number\",\"default\":50,\"description\":\"Reference impedance in ohms\"},\"start\":{\"type\":\"number\",\"default\":1000000,\"description\":\"First frequency in Hz\"},\"stop\":{\"type\":\"number\",\"default\":1000000000,\"description\":\"Last frequency in Hz\"},\"points\":{\"type\":\"integer\",\"default\":11,\"description\":\"Number of log-spaced frequencies (1 to 512)\"}},\"required\":[\"schematic\",\"port1\",\"port2\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"fastspice.report\",\"title\":\"Report FastSPICE partitioning\",\
+\"description\":\"Partition a stored schematic, group repeated instances, run a partitioned operating point, and return a bounded FastSPICE accuracy report (counts, convergence, and at most 16 block summaries).\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"accuracy\":{\"type\":\"string\",\"enum\":[\"liberal\",\"moderate\",\"conservative\"],\"default\":\"moderate\",\"description\":\"Newton convergence tolerances and iteration cap\"}},\"required\":[\"schematic\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -423,7 +427,7 @@ impl McpServer {
                 recipe::agent_recipe_tool(self, id, &arguments)
             }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
-            | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" => {
+            | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -437,6 +441,7 @@ impl McpServer {
                     "layout.inspect" => self.layout_inspect_tool(id, &arguments),
                     "layout.patch" => self.layout_patch_tool(id, &arguments),
                     "rf.sparams" => self.rf_sparams_tool(id, &arguments),
+                    "fastspice.report" => self.fastspice_report_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }
