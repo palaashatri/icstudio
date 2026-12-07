@@ -8,7 +8,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use icstudio_project::{Project, ProjectError, ProjectStore, Revision, STATE_DIRECTORY};
+use icstudio_project::{
+    Project, ProjectDiff, ProjectError, ProjectStore, Revision, STATE_DIRECTORY,
+};
 
 /// `ProjectCommand`: typed project mutation applied to an immutable value.
 pub trait ProjectCommand {
@@ -130,10 +132,14 @@ impl Journal {
     }
 
     /// `Journal.recover`. Removes incomplete `.tmp`; replays `.ready` newer than snapshot; removes `.ready`.
+    ///
+    /// Runs under the same commit lock as [`TransactionalProjectService::commit`],
+    /// so recovery never races an in-flight commit.
     pub fn recover(root: &Path) -> io::Result<()> {
         let normalized = normalize_abs(root);
         let directory = journal_path(&normalized);
         std::fs::create_dir_all(&directory)?;
+        let _lock = commit_lock(&normalized)?;
 
         // delete incomplete temporaries
         for entry in list_dir(&directory)? {
@@ -226,6 +232,13 @@ impl TransactionalProjectService {
     }
 
     /// `TransactionalProjectService.commit`.
+    ///
+    /// The revision check, command application, journal publication, and
+    /// snapshot replacement run under an exclusive commit lock, so two
+    /// concurrent writers cannot both commit from the same base revision: the
+    /// second one observes the first one's revision and fails with a
+    /// [`CommandError::RevisionConflict`] carrying the semantic
+    /// [`ProjectDiff`] between its expected base and the current state.
     pub fn commit(
         &mut self,
         expected_revision: Revision,
@@ -237,14 +250,27 @@ impl TransactionalProjectService {
         require_non_blank("request_id", request_id)?;
         require_non_blank("actor", actor)?;
 
-        if expected_revision != self.project.revision {
+        // Fail with the store's diagnostic before creating a lock file when
+        // there is no project at all.
+        ProjectStore::open(&self.root).map_err(CommandError::Store)?;
+        let _lock = commit_lock(&self.root).map_err(CommandError::Io)?;
+
+        // Re-read under the lock: another writer may have advanced the
+        // authoritative snapshot since this service was opened.
+        let mut store = ProjectStore::open(&self.root).map_err(CommandError::Store)?;
+        let current = store.project().clone();
+        if expected_revision != current.revision {
             return Err(CommandError::RevisionConflict {
                 expected: expected_revision.to_unsigned_string(),
-                current: self.project.revision.to_unsigned_string(),
+                current: current.revision.to_unsigned_string(),
+                diff: Box::new(ProjectDiff::between(
+                    &self.project.snapshot(),
+                    &current.snapshot(),
+                )),
             });
         }
 
-        let next = CommandBus::apply(&self.project, commands)?;
+        let next = CommandBus::apply(&current, commands)?;
 
         self.journal.publish(&next).map_err(CommandError::Io)?;
 
@@ -253,7 +279,6 @@ impl TransactionalProjectService {
         }
 
         // persist snapshot
-        let mut store = ProjectStore::open(&self.root).map_err(CommandError::Store)?;
         store.save(next.clone()).map_err(CommandError::Store)?;
         self.journal
             .retire(next.revision)
@@ -272,11 +297,29 @@ pub enum CommandError {
     RevisionConflict {
         expected: String,
         current: String,
+        /// Semantic difference between the writer's expected base and the
+        /// current authoritative state.
+        diff: Box<ProjectDiff>,
     },
     Io(io::Error),
     Store(icstudio_project::ProjectStoreError),
     /// `CommitFailpoint.AFTER_JOURNAL_READY` injected `IOException`.
     InjectedTermination,
+}
+
+impl CommandError {
+    /// The semantic diff carried by a revision conflict, if this is one.
+    ///
+    /// The diff compares the service's last known snapshot with the current
+    /// authoritative state. For a stale writer that opened at its expected
+    /// revision - the normal case - that is exactly its expected base versus
+    /// the current state.
+    pub fn conflict_diff(&self) -> Option<&ProjectDiff> {
+        match self {
+            CommandError::RevisionConflict { diff, .. } => Some(diff.as_ref()),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for CommandError {
@@ -285,7 +328,9 @@ impl std::fmt::Display for CommandError {
             CommandError::Invalid(m) => write!(f, "{m}"),
             CommandError::Project(e) => write!(f, "{e}"),
             CommandError::Revision(e) => write!(f, "{e}"),
-            CommandError::RevisionConflict { expected, current } => {
+            CommandError::RevisionConflict {
+                expected, current, ..
+            } => {
                 write!(
                     f,
                     "revision conflict: expected {expected}, current {current}"
@@ -319,6 +364,60 @@ fn require_non_blank(field: &str, value: &str) -> Result<(), CommandError> {
 
 fn journal_path(root: &Path) -> PathBuf {
     root.join(STATE_DIRECTORY).join(JOURNAL_DIRECTORY)
+}
+
+/// Name of the exclusive commit lock inside `.icstudio`.
+const COMMIT_LOCK_FILE: &str = "commit.lock";
+
+/// Acquires the exclusive commit lock of a project root.
+fn commit_lock(root: &Path) -> io::Result<FileLock> {
+    FileLock::acquire(root.join(STATE_DIRECTORY).join(COMMIT_LOCK_FILE))
+}
+
+/// Cross-process exclusive lock built from an atomically created lock file.
+///
+/// `std` exposes no portable file locking and the crates forbid `unsafe`, so
+/// the lock is a `create_new` sentinel: whoever creates it owns the critical
+/// section and removes it on drop. Contenders poll with a short sleep and give
+/// up after [`LOCK_TIMEOUT`].
+struct FileLock {
+    path: PathBuf,
+}
+
+/// How long a writer waits for the commit lock before reporting failure.
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Poll interval while waiting for the commit lock.
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+impl FileLock {
+    fn acquire(path: PathBuf) -> io::Result<Self> {
+        let deadline = std::time::Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(FileLock { path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            format!("timed out waiting for lock {}", path.display()),
+                        ));
+                    }
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// `Journal.paddedRevision`: zero-pad to 20 digits.

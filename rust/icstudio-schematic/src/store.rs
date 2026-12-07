@@ -1,7 +1,11 @@
 //! Durable schematic store rooted at a project directory.
 //!
 //! Schematics live at `<root>/.icstudio/schematics/<name>.icsch`. Saves are
-//! revision-checked and atomic (temporary file, fsync, rename).
+//! revision-checked, serialized by a per-schematic lock file, and atomic
+//! (temporary file, fsync, rename), so two concurrent writers can never both
+//! commit from the same base revision. A stale writer receives a
+//! [`SchematicConflict`] carrying the semantic [`SchematicDiff`] between the
+//! stored schematic and its rejected proposal.
 
 use std::fs;
 use std::io::Write as _;
@@ -10,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::SchematicError;
 use crate::codec::SchematicCodec;
+use crate::diff::SchematicDiff;
 use crate::ir::{Schematic, validate_name};
 
 /// Project-directory store for durable schematics.
@@ -17,6 +22,99 @@ pub struct SchematicStore;
 
 const EXTENSION: &str = "icsch";
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// A stale-writer conflict: the stored revision differs from the expected one.
+///
+/// `diff` is the semantic difference from the currently stored schematic to
+/// the rejected proposal (or from an empty schematic when nothing is stored),
+/// so the writer can see exactly what changed in the meantime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchematicConflict {
+    expected: u64,
+    current: u64,
+    diff: Box<SchematicDiff>,
+}
+
+impl SchematicConflict {
+    /// Revision the writer based its change on.
+    pub fn expected(&self) -> u64 {
+        self.expected
+    }
+
+    /// Revision currently stored.
+    pub fn current(&self) -> u64 {
+        self.current
+    }
+
+    /// Semantic diff from the stored schematic to the rejected proposal.
+    pub fn diff(&self) -> &SchematicDiff {
+        self.diff.as_ref()
+    }
+
+    /// The stable conflict message (`revision conflict: expected N, current M`).
+    pub fn message(&self) -> String {
+        format!(
+            "revision conflict: expected {}, current {}",
+            self.expected, self.current
+        )
+    }
+}
+
+impl std::fmt::Display for SchematicConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+/// Failure of [`SchematicStore::save_with_report`].
+#[derive(Debug)]
+pub enum SchematicSaveError {
+    /// The expected revision was stale; carries the semantic diff.
+    Conflict(SchematicConflict),
+    /// Any other storage, codec, or validation failure.
+    Message(SchematicError),
+}
+
+impl SchematicSaveError {
+    /// Human-readable message; the conflict prefix is unchanged.
+    pub fn message(&self) -> String {
+        match self {
+            SchematicSaveError::Conflict(conflict) => conflict.message(),
+            SchematicSaveError::Message(error) => error.0.clone(),
+        }
+    }
+
+    /// The semantic diff when this is a revision conflict.
+    pub fn diff(&self) -> Option<&SchematicDiff> {
+        match self {
+            SchematicSaveError::Conflict(conflict) => Some(conflict.diff()),
+            SchematicSaveError::Message(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SchematicSaveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for SchematicSaveError {}
+
+impl From<SchematicSaveError> for SchematicError {
+    fn from(error: SchematicSaveError) -> Self {
+        match error {
+            SchematicSaveError::Conflict(conflict) => SchematicError(conflict.message()),
+            SchematicSaveError::Message(error) => error,
+        }
+    }
+}
+
+impl From<SchematicError> for SchematicSaveError {
+    fn from(error: SchematicError) -> Self {
+        SchematicSaveError::Message(error)
+    }
+}
 
 impl SchematicStore {
     fn directory(root: &Path) -> PathBuf {
@@ -26,6 +124,11 @@ impl SchematicStore {
     fn path(root: &Path, name: &str) -> Result<PathBuf, SchematicError> {
         validate_store_name(name)?;
         Ok(Self::directory(root).join(format!("{name}.{EXTENSION}")))
+    }
+
+    fn lock_path(root: &Path, name: &str) -> Result<PathBuf, SchematicError> {
+        validate_store_name(name)?;
+        Ok(Self::directory(root).join(format!(".{name}.{EXTENSION}.lock")))
     }
 
     /// Reads and decodes one stored schematic.
@@ -53,28 +156,53 @@ impl SchematicStore {
         expected_revision: u64,
         schematic: &Schematic,
     ) -> Result<Schematic, SchematicError> {
+        Self::save_with_report(root, expected_revision, schematic).map_err(SchematicError::from)
+    }
+
+    /// Like [`SchematicStore::save`], but a stale revision returns the
+    /// [`SchematicConflict`] with its semantic diff instead of a plain message.
+    ///
+    /// The revision check and the write run under an exclusive per-schematic
+    /// lock, so of two concurrent writers starting from the same revision
+    /// exactly one commits and the other observes the winner's revision.
+    pub fn save_with_report(
+        root: &Path,
+        expected_revision: u64,
+        schematic: &Schematic,
+    ) -> Result<Schematic, SchematicSaveError> {
         let name = schematic.name();
         let path = Self::path(root, name)?;
-        let current_revision = match fs::read_to_string(&path) {
-            Ok(text) => SchematicCodec::deserialize(&text)?.revision(),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(error) => {
-                return Err(SchematicError(format!(
-                    "cannot read schematic '{name}': {error}"
-                )));
-            }
-        };
-        if current_revision != expected_revision {
-            return Err(SchematicError(format!(
-                "revision conflict: expected {expected_revision}, current {current_revision}"
-            )));
-        }
-        let saved = schematic.clone().with_revision(expected_revision + 1);
-        let text = SchematicCodec::serialize(&saved)?;
         let directory = Self::directory(root);
         fs::create_dir_all(&directory).map_err(|error| {
             SchematicError(format!("cannot create schematic directory: {error}"))
         })?;
+        let _lock = FileLock::acquire(Self::lock_path(root, name)?)
+            .map_err(|error| SchematicError(format!("cannot lock schematic '{name}': {error}")))?;
+
+        let current = match fs::read_to_string(&path) {
+            Ok(text) => Some(SchematicCodec::deserialize(&text)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(SchematicSaveError::Message(SchematicError(format!(
+                    "cannot read schematic '{name}': {error}"
+                ))));
+            }
+        };
+        let current_revision = current.as_ref().map(Schematic::revision).unwrap_or(0);
+        if current_revision != expected_revision {
+            let base = match current {
+                Some(current) => current,
+                None => Schematic::new(name)?,
+            };
+            return Err(SchematicSaveError::Conflict(SchematicConflict {
+                expected: expected_revision,
+                current: current_revision,
+                diff: Box::new(SchematicDiff::between(&base, schematic)),
+            }));
+        }
+
+        let saved = schematic.clone().with_revision(expected_revision + 1);
+        let text = SchematicCodec::serialize(&saved)?;
         let temporary = directory.join(format!(
             ".{name}.{EXTENSION}.tmp.{}.{}",
             std::process::id(),
@@ -88,9 +216,9 @@ impl SchematicStore {
         };
         if let Err(error) = write() {
             let _ = fs::remove_file(&temporary);
-            return Err(SchematicError(format!(
+            return Err(SchematicSaveError::Message(SchematicError(format!(
                 "cannot write schematic '{name}': {error}"
-            )));
+            ))));
         }
         Ok(saved)
     }
@@ -130,6 +258,49 @@ impl SchematicStore {
         }
         names.sort();
         Ok(names)
+    }
+}
+
+/// Cross-process exclusive lock built from an atomically created lock file.
+///
+/// `std` exposes no portable file locking and the crates forbid `unsafe`, so
+/// the lock is a `create_new` sentinel: whoever creates it owns the critical
+/// section and removes it on drop.
+struct FileLock {
+    path: PathBuf,
+}
+
+const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+impl FileLock {
+    fn acquire(path: PathBuf) -> std::io::Result<Self> {
+        let deadline = std::time::Instant::now() + LOCK_TIMEOUT;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(_) => return Ok(FileLock { path }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WouldBlock,
+                            format!("timed out waiting for lock {}", path.display()),
+                        ));
+                    }
+                    std::thread::sleep(LOCK_POLL);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 

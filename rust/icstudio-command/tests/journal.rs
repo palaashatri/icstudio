@@ -80,7 +80,9 @@ fn revision_conflict_is_rejected() {
         ) // stale expected revision
         .unwrap_err();
     match err {
-        CommandError::RevisionConflict { expected, current } => {
+        CommandError::RevisionConflict {
+            expected, current, ..
+        } => {
             assert_eq!(expected, "0");
             assert_eq!(current, "1");
         }
@@ -88,6 +90,51 @@ fn revision_conflict_is_rejected() {
     }
     // failed commit did not advance revision
     assert_eq!(svc.snapshot().revision, Revision(1));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn revision_conflict_carries_the_semantic_diff() {
+    let root = tmpdir("conflict-diff");
+    TransactionalProjectService::create(&root, "demo", ID).unwrap();
+    let mut winner = TransactionalProjectService::open(&root).unwrap();
+    let mut loser = TransactionalProjectService::open(&root).unwrap();
+
+    winner
+        .commit(
+            Revision(0),
+            "r1",
+            "agent",
+            &[lib("analog")],
+            CommitFailpoint::None,
+        )
+        .unwrap();
+    let error = loser
+        .commit(
+            Revision(0),
+            "r2",
+            "agent",
+            &[lib("digital")],
+            CommitFailpoint::None,
+        )
+        .unwrap_err();
+    // The message prefix is unchanged; the diff is exposed separately.
+    assert!(
+        error
+            .to_string()
+            .starts_with("revision conflict: expected 0, current 1"),
+        "{error}"
+    );
+    let diff = error.conflict_diff().expect("conflict carries a diff");
+    assert_eq!(diff.libraries_added, ["analog"]);
+    assert!(diff.libraries_removed.is_empty());
+    assert!(!diff.is_empty());
+
+    // The loser wrote nothing.
+    let snapshot = TransactionalProjectService::open(&root).unwrap().snapshot();
+    assert_eq!(snapshot.revision, Revision(1));
+    assert!(snapshot.libraries.contains_key("analog"));
+    assert!(!snapshot.libraries.contains_key("digital"));
     let _ = std::fs::remove_dir_all(&root);
 }
 

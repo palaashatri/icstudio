@@ -1042,14 +1042,10 @@ fn failpoint(point: Failpoint) -> Result<(), LayoutStoreError> {
 /// Stable 64-bit FNV-1a digest of a state, as lowercase hex.
 ///
 /// FNV-1a is documented and platform independent (unlike `DefaultHasher`),
-/// which matters because digests are persisted in the history file.
+/// which matters because digests are persisted in the history file. The
+/// implementation is shared with review packages via [`crate::content_hash`].
 fn state_digest(bytes: &[u8]) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in bytes {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    crate::content_hash(bytes)
 }
 
 /// Escapes one free-text field so it stays on a single line.

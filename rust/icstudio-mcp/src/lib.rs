@@ -7,8 +7,10 @@
 //! [`TransactionalProjectService`], the same path the CLI uses. Rust port of
 //! `dev.icstudio.mcp.McpServer`.
 
+mod collaboration;
 mod drc;
 mod em;
+pub mod jobs;
 mod layout;
 mod lvs;
 mod pex;
@@ -93,7 +95,31 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"em.extract\",\"title\":\"Extract EM capacitance\",\
 \"description\":\"Extract a bounded capacitance matrix from a stored layout with either the 2.5D electrostatic finite-difference solver or the planar method of moments, and return at most 16 conductors, a 16x16 matrix with six significant digits, the smallest eigenvalue, and a passivity flag.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"mode\":{\"type\":\"string\",\"enum\":[\"electrostatic\",\"mom\"],\"description\":\"Extraction engine\"},\"refinement\":{\"type\":\"integer\",\"default\":1,\"description\":\"Mesh density factor: 1 to 8 (electrostatic) or 1 to 4 (mom)\"}},\"required\":[\"layout\",\"mode\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"branch.create\",\"title\":\"Create project branch\",\
+\"description\":\"Copy the active project's authoritative snapshot into an independent branch for bounded multi-agent exploration.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Branch name: 1-128 safe ASCII characters\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"branch.list\",\"title\":\"List project branches\",\
+\"description\":\"Return the sorted branch names with their snapshot revisions, bounded to 64 entries.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"branch.compare\",\"title\":\"Compare project branches\",\
+\"description\":\"Return the semantic project diff (added and removed libraries, cells, and views) from branch a to branch b.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"description\":\"Base branch\"},\"b\":{\"type\":\"string\",\"description\":\"Compared branch\"}},\"required\":[\"a\",\"b\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"review.package\",\"title\":\"Create review package\",\
+\"description\":\"Write a deterministic review package (manifest, project diff, branch summaries, FNV-1a-64 content hash) under the active project and return the canonical manifest.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Review id: 1-128 safe ASCII characters\"},\"a\":{\"type\":\"string\",\"description\":\"Base branch\"},\"b\":{\"type\":\"string\",\"description\":\"Compared branch\"},\"notes\":{\"type\":\"string\",\"description\":\"Optional reviewer notes (at most 4096 bytes)\"}},\"required\":[\"id\",\"a\",\"b\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"job.status\",\"title\":\"Read job status\",\
+\"description\":\"Read one job's bounded status record from the active project's job registry.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Job id\"}},\"required\":[\"id\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"job.cancel\",\"title\":\"Cancel job\",\
+\"description\":\"Mark a job cancelled unless it is already done; returns the resulting state and whether it was cancelled.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Job id\"}},\"required\":[\"id\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -288,6 +314,16 @@ impl McpServer {
                     ));
                 }
             }
+            resources.push(resource_entry(
+                "icstudio://branches",
+                "Project branches",
+                "Independent branch snapshots for bounded exploration",
+            ));
+            resources.push(resource_entry(
+                "icstudio://jobs",
+                "Job statuses",
+                "Bounded status records from the active project's job registry",
+            ));
         }
         success(id, &format!("{{\"resources\":[{}]}}", resources.join(",")))
     }
@@ -326,6 +362,12 @@ impl McpServer {
         }
         if let Some(run_id) = uri.strip_prefix("icstudio://pex/") {
             return self.pex_resource(id, run_id);
+        }
+        if uri == "icstudio://branches" {
+            return self.branches_resource(id);
+        }
+        if uri == "icstudio://jobs" {
+            return self.jobs_resource(id);
         }
         error_response(id, -32002, &format!("unknown resource: {uri}"))
     }
@@ -455,6 +497,21 @@ impl McpServer {
                     "digital.simulate" => self.digital_simulate_tool(id, &arguments),
                     "em.extract" => self.em_extract_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
+                }
+            }
+            "branch.create" | "branch.list" | "branch.compare" | "review.package"
+            | "job.status" | "job.cancel" => {
+                let arguments = match tools::tool_arguments(params) {
+                    Ok(arguments) => arguments,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                match name.as_str() {
+                    "branch.create" => self.branch_create_tool(id, &arguments),
+                    "branch.list" => self.branch_list_tool(id),
+                    "branch.compare" => self.branch_compare_tool(id, &arguments),
+                    "review.package" => self.review_package_tool(id, &arguments),
+                    "job.status" => self.job_status_tool(id, &arguments),
+                    _ => self.job_cancel_tool(id, &arguments),
                 }
             }
             other => error_response(id, -32602, &format!("unknown tool: {other}")),

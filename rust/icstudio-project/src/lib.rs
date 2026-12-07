@@ -17,6 +17,13 @@ pub use codec::ProjectCodec;
 pub use ids::{PROJECT_FORMAT_VERSION, ProjectIds};
 pub use names::{ProjectNames, ProjectNamesError};
 
+mod branch;
+pub use branch::{BRANCHES_DIRECTORY, ProjectBranch, ProjectBranchError, validate_branch_name};
+mod diff;
+pub use diff::ProjectDiff;
+mod review;
+pub use review::{REVIEWS_DIRECTORY, ReviewManifest, ReviewPackage, ReviewPackageError};
+
 pub mod gds;
 pub mod layout;
 pub use layout::{
@@ -518,6 +525,20 @@ impl ProjectSnapshot {
             c.views
         )
     }
+}
+
+/// Stable 64-bit FNV-1a digest of `bytes`, as 16 lowercase hex characters.
+///
+/// FNV-1a is documented and platform independent (unlike `DefaultHasher`), so
+/// the digest is reproducible across runs, machines, and toolchains. It is used
+/// for persisted layout history digests and review-package content hashes.
+pub fn content_hash(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// `ProjectSnapshot.escapeJson`.

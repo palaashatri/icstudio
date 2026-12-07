@@ -215,7 +215,13 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "rf.sparams",
             "fastspice.report",
             "digital.simulate",
-            "em.extract"
+            "em.extract",
+            "branch.create",
+            "branch.list",
+            "branch.compare",
+            "review.package",
+            "job.status",
+            "job.cancel"
         ]
     );
 

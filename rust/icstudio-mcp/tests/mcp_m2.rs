@@ -137,7 +137,13 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "rf.sparams",
             "fastspice.report",
             "digital.simulate",
-            "em.extract"
+            "em.extract",
+            "branch.create",
+            "branch.list",
+            "branch.compare",
+            "review.package",
+            "job.status",
+            "job.cancel"
         ]
     );
     for tool in &tools[2..] {

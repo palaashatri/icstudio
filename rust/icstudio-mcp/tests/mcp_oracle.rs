@@ -69,8 +69,10 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 /// The deliberate M2/M4/M5 extension is the appended tool definitions
 /// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`,
 /// `pex.run`, `layout.inspect`, `layout.patch`, `agent.recipe`, `rf.sparams`,
-/// `fastspice.report`, `digital.simulate`, `em.extract`). They are validated as
-/// JSON here; nothing else in the recorded response may change.
+/// `fastspice.report`, `digital.simulate`, `em.extract`, `branch.create`,
+/// `branch.list`, `branch.compare`, `review.package`, `job.status`,
+/// `job.cancel`). They are validated as JSON here; nothing else in the
+/// recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -107,7 +109,13 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "rf.sparams",
             "fastspice.report",
             "digital.simulate",
-            "em.extract"
+            "em.extract",
+            "branch.create",
+            "branch.list",
+            "branch.compare",
+            "review.package",
+            "job.status",
+            "job.cancel"
         ]
     );
 }
@@ -145,6 +153,8 @@ fn assert_m2_resources_extension(recorded: &str, actual: &str) {
                 || uri == "icstudio://drc"
                 || uri == "icstudio://lvs"
                 || uri == "icstudio://pex"
+                || uri == "icstudio://branches"
+                || uri == "icstudio://jobs"
                 || uri.starts_with("icstudio://result/")
                 || uri.starts_with("icstudio://drc/")
                 || uri.starts_with("icstudio://lvs/")

@@ -2,8 +2,8 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 54.0,
-  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 re-earned at CP-RUST-M0-M1 (8/100) with cross-platform CI run 47826700814; M2 accepted at CP-RUST-M2 (21/100); M3 accepted at CP-RUST-M3 (39/100); M4 accepted at CP-RUST-M4 (54/100) -- modern MOS subset, noise, corners/Monte Carlo, PCell cache/packages, module regressions, open-PDK corpus, and the guarded MCP agent recipe are evidenced. M5-M8 remain.",
+  "reported_score": 68.0,
+  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 at CP-RUST-M0-M1 (8/100, cross-platform CI run 47826700814); M2 at CP-RUST-M2 (21); M3 at CP-RUST-M3 (39); M4 at CP-RUST-M4 (54); M5 accepted at CP-RUST-M5 (68/100) -- RF, FastSPICE, digital/AMS, PEX/EM, and collaboration tracks are evidenced. M6-M8 remain.",
   "milestones": [
     {
       "id": "M0",
@@ -90,9 +90,17 @@
       "id": "M5",
       "name": "Parallel solver expansion I",
       "weight": 14.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "RF track: two-port S-parameters with reciprocity/unitarity metrics and accuracy modes",
+        "FastSPICE track: deterministic partitioning, repeated-instance LU reuse, block Gauss-Seidel matching monolithic results",
+        "Digital/AMS track: four-state event simulator with inertial delay and DFFs, synchronized analog/digital bridges",
+        "PEX/EM track: capped mesher, 2.5D electrostatic extraction, planar MoM prototype, passivity-aware reduction",
+        "Collaboration track: semantic project/schematic diffs on conflicts, concurrent-writer race proofs, isolated branches, deterministic review packages, bounded job registry",
+        "No solver track bypasses the shared IR/provenance contracts; end-to-end regression green",
+        "562 Rust workspace tests pass locally; clippy and fmt clean"
+      ]
     },
     {
       "id": "M6",
