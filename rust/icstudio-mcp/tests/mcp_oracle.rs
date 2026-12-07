@@ -1,6 +1,8 @@
 //! Replays the recorded JSON-RPC transcript and compares every response line
 //! with the M1 gateway. The scoped architecture claim is the only deliberate
-//! difference, exactly as in the M1 conformance suite.
+//! difference, exactly as in the M1 conformance suite. The M2 write surface
+//! appends tool definitions to `tools/list`; that response is compared as the
+//! recorded prefix plus a validated, documented extension.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -52,6 +54,38 @@ fn project_copy(snapshot: &str, target: &Path) -> PathBuf {
 const RECORDED_CLAIM: &str =
     "Java 25 Swing migration in progress; Rust M1 retained as conformance oracle";
 
+/// The one recorded response the M2 surface deliberately extends: `tools/list`.
+const RECORDED_TOOLS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":13,";
+
+/// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
+///
+/// The deliberate M2 extension is the three appended tool definitions
+/// (`schematic.inspect`, `schematic.patch`, `simulate`). They are validated as
+/// JSON here; nothing else in the recorded response may change.
+fn assert_m2_tools_extension(recorded: &str, actual: &str) {
+    let prefix = recorded
+        .strip_suffix("]}}")
+        .expect("recorded tools/list result ends with the tools array");
+    assert!(
+        actual.starts_with(prefix),
+        "recorded M1 tool definitions must stay byte-identical"
+    );
+    let extension = actual[prefix.len()..]
+        .strip_prefix(',')
+        .and_then(|rest| rest.strip_suffix("]}}"))
+        .expect("M2 tools are appended before the closing tools array");
+    let parsed = icstudio_platform::json::parse(&format!("[{extension}]"))
+        .expect("appended M2 tool definitions are valid JSON");
+    let names: Vec<&str> = parsed
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter_map(|tool| tool.get("name"))
+        .filter_map(|name| name.as_str())
+        .collect();
+    assert_eq!(names, ["schematic.inspect", "schematic.patch", "simulate"]);
+}
+
 #[test]
 fn transcript_matches_the_m1_gateway_line_for_line() {
     let temporary = unique_temp("replay");
@@ -74,6 +108,10 @@ fn transcript_matches_the_m1_gateway_line_for_line() {
 
     assert_eq!(expected.len(), actual.len(), "response count");
     for (index, (expected, actual)) in expected.iter().zip(actual.iter()).enumerate() {
+        if expected.starts_with(RECORDED_TOOLS_LIST_PREFIX) {
+            assert_m2_tools_extension(expected, actual);
+            continue;
+        }
         let normalized = actual.replace(&escape(CLAIM), &escape(RECORDED_CLAIM));
         assert_eq!(*expected, normalized, "response {index}");
     }

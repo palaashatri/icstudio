@@ -1,11 +1,14 @@
 //! Model Context Protocol stdio gateway over the same project services as the
 //! CLI and desktop.
 //!
-//! The gateway is read-only for M1. It never parses project files itself: every
-//! project read goes through [`TransactionalProjectService`], the same path the
-//! CLI uses. Rust port of `dev.icstudio.mcp.McpServer`.
+//! The M1 surface is read-only; the M2 surface adds durable schematic
+//! inspection, semantic patches, and native SPICE simulation. The gateway never
+//! parses project files itself: every project read goes through
+//! [`TransactionalProjectService`], the same path the CLI uses. Rust port of
+//! `dev.icstudio.mcp.McpServer`.
 
 pub mod request;
+mod tools;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
@@ -30,6 +33,18 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"project.inspect\",\"title\":\"Inspect active ICStudio project\",\
 \"description\":\"Return the same authoritative project and revision summary exposed by the CLI.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"schematic.inspect\",\"title\":\"Inspect stored schematic\",\
+\"description\":\"Return the bounded revision, ports, instances, and parameters of a stored schematic.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored schematic name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"schematic.patch\",\"title\":\"Patch stored schematic\",\
+\"description\":\"Apply semantic operations all-or-nothing; dry runs preview the canonical netlist summary.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"dryRun\":{\"type\":\"boolean\"},\"operations\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"name\",\"expectedRevision\",\"operations\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"simulate\",\"title\":\"Simulate stored schematic\",\
+\"description\":\"Netlist against all stored schematics and run the native SPICE engine (op or dc), returning a bounded summary.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -242,6 +257,17 @@ impl McpServer {
         match name.as_str() {
             "capability.report" => self.capability_tool(id),
             "project.inspect" => self.project_inspect_tool(id),
+            "schematic.inspect" | "schematic.patch" | "simulate" => {
+                let arguments = match tools::tool_arguments(params) {
+                    Ok(arguments) => arguments,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                match name.as_str() {
+                    "schematic.inspect" => self.schematic_inspect_tool(id, &arguments),
+                    "schematic.patch" => self.schematic_patch_tool(id, &arguments),
+                    _ => self.simulate_tool(id, &arguments),
+                }
+            }
             other => error_response(id, -32602, &format!("unknown tool: {other}")),
         }
     }

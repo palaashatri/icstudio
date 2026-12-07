@@ -175,11 +175,13 @@ Verified on 2026-12-07 (local macOS; cross-platform CI still pending):
     expected transfer curve. The MOSFET primitive is symmetric (drain/source swap for reverse
     operation) and the solver uses gmin shunts plus source stepping so CMOS operating points
     converge.
-129 tests pass across the Rust workspace (`cargo test --workspace`);
+150 tests pass across the Rust workspace (`cargo test --workspace`);
 `cargo clippy --workspace --all-targets` is clean.
 
-The M2 gates are NOT complete: there is no schematic editor canvas, no PDK device packages,
-no ngspice/Xyce oracle adapters, and no MCP semantic-patch/simulation/results workflow yet.
+  - M2 MCP write surface: durable revision-checked schematic store, semantic patch
+    (dry-run + transactional commit), and bounded op/dc simulation summaries. The M2 gates are
+    still NOT complete: there is no schematic editor canvas, no PDK device packages, no
+    ngspice/Xyce oracle adapters, and no full results/plotting workflow.
 """
 
 truth_policy_if_accepted = """

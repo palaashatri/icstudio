@@ -3581,8 +3581,11 @@ name = "icstudio-mcp"
 version = "0.1.0"
 dependencies = [
  "icstudio-command",
+ "icstudio-netlist",
  "icstudio-platform",
  "icstudio-project",
+ "icstudio-schematic",
+ "icstudio-spice",
 ]
 
 [[package]]

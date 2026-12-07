@@ -31,6 +31,39 @@ impl Master {
             Master::Subcircuit(name) => name,
         }
     }
+
+    /// Durable text form: `primitive:<device>` or `subckt:<name>`.
+    pub fn text(&self) -> String {
+        match self {
+            Master::Primitive(kind) => format!("primitive:{}", kind.canonical_name()),
+            Master::Subcircuit(name) => format!("subckt:{name}"),
+        }
+    }
+
+    /// Parses the durable text form produced by [`Master::text`].
+    pub fn parse(text: &str) -> Result<Self, SchematicError> {
+        if let Some(device) = text.strip_prefix("primitive:") {
+            let kind = match device {
+                "resistor" => DeviceKind::Resistor,
+                "capacitor" => DeviceKind::Capacitor,
+                "voltage_source" => DeviceKind::VoltageSource,
+                "mosfet" => DeviceKind::Mosfet,
+                other => {
+                    return Err(SchematicError(format!(
+                        "unknown primitive master '{other}'"
+                    )));
+                }
+            };
+            return Ok(Master::Primitive(kind));
+        }
+        if let Some(name) = text.strip_prefix("subckt:") {
+            validate_name("subcircuit", name)?;
+            return Ok(Master::Subcircuit(name.to_string()));
+        }
+        Err(SchematicError(format!(
+            "master '{text}' is not 'primitive:<device>' or 'subckt:<name>'"
+        )))
+    }
 }
 
 /// Validates a name: non-empty, at most [`MAX_NAME_BYTES`] bytes, no whitespace
@@ -139,6 +172,34 @@ impl Instance {
         Self::new(name, Master::Subcircuit(master.into()), terminals)
     }
 
+    /// Builds an instance from decoded parts, enforcing the same invariants.
+    ///
+    /// Primitive masters require a non-empty model or value; subcircuits
+    /// require it to be empty.
+    pub fn from_parts(
+        name: impl Into<String>,
+        master: Master,
+        terminals: Vec<String>,
+        model_or_value: impl Into<String>,
+        parameters: BTreeMap<String, String>,
+    ) -> Result<Self, SchematicError> {
+        let mut instance = Self::new(name, master, terminals)?;
+        let model_or_value = model_or_value.into();
+        if matches!(instance.master, Master::Primitive(_)) {
+            validate_value("model or value", &model_or_value)?;
+            instance.model_or_value = model_or_value;
+        } else if !model_or_value.is_empty() {
+            return Err(SchematicError(format!(
+                "subcircuit instance '{}' does not take a model or value",
+                instance.name
+            )));
+        }
+        for (key, value) in parameters {
+            instance = instance.with_parameter(key, value)?;
+        }
+        Ok(instance)
+    }
+
     /// Sets the model or value of a primitive instance.
     pub fn with_model_or_value(mut self, value: impl Into<String>) -> Result<Self, SchematicError> {
         if matches!(self.master, Master::Subcircuit(_)) {
@@ -193,6 +254,14 @@ impl Instance {
         &self.parameters
     }
 
+    /// Inserts or replaces a parameter (patch semantics).
+    pub(crate) fn set_parameter(&mut self, name: &str, value: &str) -> Result<(), SchematicError> {
+        validate_name("parameter", name)?;
+        validate_value("parameter", value)?;
+        self.parameters.insert(name.to_string(), value.to_string());
+        Ok(())
+    }
+
     /// Re-checks the instance invariants (constructors already enforce them).
     pub fn validate(&self) -> Result<(), SchematicError> {
         validate_name("instance", &self.name)?;
@@ -245,22 +314,30 @@ impl Instance {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schematic {
     name: String,
+    revision: u64,
     ports: Vec<String>,
     parameters: BTreeMap<String, String>,
     instances: BTreeMap<String, Instance>,
 }
 
 impl Schematic {
-    /// An empty schematic with a validated name.
+    /// An empty schematic with a validated name and revision zero.
     pub fn new(name: impl Into<String>) -> Result<Self, SchematicError> {
         let name = name.into();
         validate_name("schematic", &name)?;
         Ok(Schematic {
             name,
+            revision: 0,
             ports: Vec::new(),
             parameters: BTreeMap::new(),
             instances: BTreeMap::new(),
         })
+    }
+
+    /// Sets the durable revision; only the store assigns revisions.
+    pub fn with_revision(mut self, revision: u64) -> Self {
+        self.revision = revision;
+        self
     }
 
     /// Appends a port; duplicates are rejected.
@@ -315,6 +392,10 @@ impl Schematic {
         &self.name
     }
 
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn ports(&self) -> &[String] {
         &self.ports
     }
@@ -325,6 +406,66 @@ impl Schematic {
 
     pub fn instances(&self) -> &BTreeMap<String, Instance> {
         &self.instances
+    }
+
+    /// Removes a port, erroring when it does not exist.
+    pub(crate) fn remove_port(&mut self, port: &str) -> Result<(), SchematicError> {
+        match self.ports.iter().position(|candidate| candidate == port) {
+            Some(index) => {
+                self.ports.remove(index);
+                Ok(())
+            }
+            None => Err(SchematicError(format!(
+                "port '{port}' does not exist in schematic '{}'",
+                self.name
+            ))),
+        }
+    }
+
+    /// Inserts or replaces a schematic parameter (patch semantics).
+    pub(crate) fn set_parameter(&mut self, name: &str, value: &str) -> Result<(), SchematicError> {
+        validate_name("parameter", name)?;
+        validate_value("parameter", value)?;
+        self.parameters.insert(name.to_string(), value.to_string());
+        Ok(())
+    }
+
+    /// Removes a schematic parameter, erroring when it does not exist.
+    pub(crate) fn remove_parameter(&mut self, name: &str) -> Result<(), SchematicError> {
+        if self.parameters.remove(name).is_none() {
+            return Err(SchematicError(format!(
+                "parameter '{name}' does not exist in schematic '{}'",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Removes an instance, erroring when it does not exist.
+    pub(crate) fn remove_instance(&mut self, name: &str) -> Result<(), SchematicError> {
+        if self.instances.remove(name).is_none() {
+            return Err(SchematicError(format!(
+                "instance '{name}' does not exist in schematic '{}'",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// Inserts or replaces one parameter of an existing instance.
+    pub(crate) fn set_instance_parameter(
+        &mut self,
+        instance: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<(), SchematicError> {
+        let target = self.instances.get_mut(instance).ok_or_else(|| {
+            SchematicError(format!(
+                "instance '{instance}' does not exist in schematic '{}'",
+                self.name
+            ))
+        })?;
+        target.set_parameter(name, value)
     }
 
     /// Re-checks the schematic invariants (constructors already enforce them).

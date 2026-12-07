@@ -14,14 +14,20 @@
 //! Every collection is ordered (`Vec`/`BTreeMap`), so all operations are
 //! deterministic. No `unsafe`.
 
+mod codec;
 mod connectivity;
 mod ir;
 mod netlister;
+mod patch;
+mod store;
 
+pub use codec::SchematicCodec;
 pub use connectivity::NetMerge;
 pub use icstudio_netlist::DeviceKind;
 pub use ir::{Instance, MAX_NAME_BYTES, Master, Schematic};
 pub use netlister::netlist;
+pub use patch::{PatchOp, SchematicPatch};
+pub use store::SchematicStore;
 
 /// Schematic, connectivity, or netlisting error with a human-readable message.
 #[derive(Debug, Clone, PartialEq, Eq)]
