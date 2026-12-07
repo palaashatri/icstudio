@@ -470,11 +470,7 @@ mod tests {
 
     #[test]
     fn save_and_open_preserve_provenance_and_summary() {
-        let directory = std::env::temp_dir().join(format!(
-            "icstudio-results-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
-        ));
+        let directory = temporary("save");
         ResultStore::save(&directory, &fixture()).unwrap();
         let opened = ResultStore::open(&directory).unwrap();
         assert_eq!(
@@ -489,10 +485,15 @@ mod tests {
     }
 
     fn temporary(label: &str) -> std::path::PathBuf {
+        // Digits only: the debug format of SystemTime contains characters Windows
+        // forbids in file names.
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
         std::env::temp_dir().join(format!(
-            "icstudio-results-{label}-{}-{:?}",
-            std::process::id(),
-            std::time::SystemTime::now()
+            "icstudio-results-{label}-{}-{unique}",
+            std::process::id()
         ))
     }
 

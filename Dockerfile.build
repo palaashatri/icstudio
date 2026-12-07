@@ -23,6 +23,7 @@ RUN apt-get update \
         libvulkan-dev \
         mesa-vulkan-drivers \
         libfontconfig1-dev \
+        libxkbcommon-x11-dev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace/rust
@@ -53,6 +54,7 @@ RUN apt-get update \
         libvulkan1 \
         mesa-vulkan-drivers \
         libfontconfig1 \
+        libxkbcommon-x11-0 \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 icstudio
 
