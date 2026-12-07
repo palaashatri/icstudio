@@ -8,6 +8,7 @@
 //! `dev.icstudio.mcp.McpServer`.
 
 mod drc;
+mod layout;
 mod lvs;
 mod pex;
 pub mod request;
@@ -62,7 +63,15 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"pex.run\",\"title\":\"Extract layout parasitics\",\
 \"description\":\"Extract resistance, ground capacitance, and coupling from a stored layout with a text PEX deck, optionally back-annotating a stored schematic netlist, and return a bounded summary; persist stores the full report and annotated SPICE text under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_PEX tab-separated deck text\"},\"schematic\":{\"type\":\"string\",\"description\":\"Optional stored schematic to back-annotate\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report and annotated netlist under <activeProject>/.icstudio/pex and return persistedRun\"}},\"required\":[\"layout\",\"rules\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"layout.inspect\",\"title\":\"Inspect stored layout\",\
+\"description\":\"Return the bounded revision, top cell, per-cell shape and instance counts, and layers of a stored layout.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored layout name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"layout.patch\",\"title\":\"Patch stored layout\",\
+\"description\":\"Apply rectangle add, shape remove, and shape move operations all-or-nothing through the revision-checked layout store; dry runs preview the next revision without writing.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"expectedRevision\":{\"type\":\"integer\"},\"dryRun\":{\"type\":\"boolean\"},\"operations\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}}},\"required\":[\"name\",\"expectedRevision\",\"operations\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -389,7 +398,7 @@ impl McpServer {
             "capability.report" => self.capability_tool(id),
             "project.inspect" => self.project_inspect_tool(id),
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
-            | "pex.run" => {
+            | "pex.run" | "layout.inspect" | "layout.patch" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -400,6 +409,8 @@ impl McpServer {
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
                     "pex.run" => self.pex_run_tool(id, &arguments),
+                    "layout.inspect" => self.layout_inspect_tool(id, &arguments),
+                    "layout.patch" => self.layout_patch_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

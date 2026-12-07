@@ -15,4 +15,4 @@ pub use layout_scene::{LayoutScene, ShapeKey, ShapeRef};
 pub use project::{ProjectSnapshot, ProjectStore};
 pub use schematic_scene::SchematicScene;
 pub use waveform_view::{SignalStats, WaveformPoint, WaveformView};
-pub use workbench::Workbench;
+pub use workbench::{DrcReportError, Workbench};

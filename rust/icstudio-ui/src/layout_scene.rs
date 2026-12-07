@@ -197,6 +197,28 @@ impl Viewport {
             (y as f64 * f64::from(self.scale) + f64::from(self.offset_y)) as f32,
         )
     }
+
+    /// Maps a layout-space rectangle to canvas space, clipped to the canvas.
+    ///
+    /// Returns `None` when the rectangle lies entirely outside the viewport.
+    /// Degenerate (zero-area) rectangles survive as zero-size canvas rects so
+    /// callers can still draw a minimum-size marker.
+    pub fn screen_rect(&self, rect: LayoutRect) -> Option<Rect> {
+        let a = self.screen(i128::from(rect.min_x), i128::from(rect.min_y));
+        let b = self.screen(i128::from(rect.max_x), i128::from(rect.max_y));
+        let min_x = a.x.min(b.x);
+        let min_y = a.y.min(b.y);
+        let max_x = a.x.max(b.x);
+        let max_y = a.y.max(b.y);
+        if max_x < 0.0 || max_y < 0.0 || min_x > self.width || min_y > self.height {
+            return None;
+        }
+        let x = min_x.max(0.0);
+        let y = min_y.max(0.0);
+        let right = max_x.min(self.width);
+        let bottom = max_y.min(self.height);
+        Some(Rect::new(x, y, right - x, bottom - y))
+    }
 }
 
 /// Screen-space geometry of one drawn shape.
@@ -1331,5 +1353,29 @@ mod tests {
         let max = viewport.screen(500, 300);
         assert!(min.x >= 9.9 && min.y >= 9.9, "{min:?}");
         assert!(max.x <= 390.1 && max.y <= 290.1, "{max:?}");
+    }
+
+    #[test]
+    fn screen_rect_maps_and_clips_layout_rectangles() {
+        let viewport = Viewport::identity(100.0, 100.0);
+        assert_eq!(
+            viewport.screen_rect(LayoutRect::new(10, 20, 30, 50).unwrap()),
+            Some(Rect::new(10.0, 20.0, 20.0, 30.0))
+        );
+        // Partially outside: the shared interior is kept.
+        assert_eq!(
+            viewport.screen_rect(LayoutRect::new(-50, -50, 50, 50).unwrap()),
+            Some(Rect::new(0.0, 0.0, 50.0, 50.0))
+        );
+        // Entirely outside: nothing to draw.
+        assert_eq!(
+            viewport.screen_rect(LayoutRect::new(200, 200, 300, 300).unwrap()),
+            None
+        );
+        // A degenerate marker survives with zero size.
+        assert_eq!(
+            viewport.screen_rect(LayoutRect::new(10, 10, 10, 10).unwrap()),
+            Some(Rect::new(10.0, 10.0, 0.0, 0.0))
+        );
     }
 }

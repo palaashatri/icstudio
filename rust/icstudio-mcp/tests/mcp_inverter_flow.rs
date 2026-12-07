@@ -208,7 +208,9 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "simulate",
             "drc.run",
             "lvs.run",
-            "pex.run"
+            "pex.run",
+            "layout.inspect",
+            "layout.patch"
         ]
     );
 

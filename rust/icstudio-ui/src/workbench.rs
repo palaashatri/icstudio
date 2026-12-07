@@ -14,6 +14,7 @@ use gpui_kit::{
     Render, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
     Window, div,
 };
+use icstudio_drc::{DrcReport, Violation};
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
 };
@@ -25,7 +26,8 @@ use icstudio_spice::{SimulationRequest, SimulationSummary};
 
 use crate::layout_edit::{LayoutOperation, apply_layout_operation as edit_layout};
 use crate::layout_scene::{
-    LayoutScene, MAX_DEPTH, SceneGeometry, ShapeKey, ShapeRef, Viewport, layout_bounds,
+    LayoutScene, MAX_DEPTH, Rect as CanvasRect, SceneGeometry, ShapeKey, ShapeRef, Viewport,
+    layout_bounds,
 };
 use crate::project::{ObjectId, ProjectSnapshot};
 use crate::schematic_scene::{
@@ -44,6 +46,12 @@ pub const LAYOUT_CANVAS_WIDTH: f32 = 520.0;
 pub const LAYOUT_CANVAS_HEIGHT: f32 = 360.0;
 /// Margin kept around fitted layout content.
 const LAYOUT_PADDING: f32 = 12.0;
+/// Maximum DRC markers listed and overlaid by the marker browser.
+pub const MAX_DRC_MARKERS: usize = 200;
+/// Directory of persisted DRC reports under a project root.
+const DRC_DIRECTORY: &str = ".icstudio/drc";
+/// File name of a persisted DRC report.
+const DRC_REPORT_FILE: &str = "report.json";
 /// Deterministic palette cycled by `(layer, datatype)`.
 const LAYER_COLORS: [u32; 8] = [
     0x2563eb, 0xdc2626, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2, 0xdb2777, 0x65a30d,
@@ -131,6 +139,8 @@ pub struct Workbench {
     schematic: Option<SchematicCanvas>,
     layout: Option<LayoutCanvas>,
     waveform: Option<WaveformView>,
+    /// Loaded DRC marker browser; independent of whether a layout is open.
+    drc: Option<DrcMarkers>,
     /// Last schematic or layout edit failure, shown in the inspector.
     last_error: Option<String>,
 }
@@ -170,6 +180,43 @@ struct LayoutForm {
     dy: Entity<InputState>,
 }
 
+/// One loaded DRC marker browser: the persisted report plus the selected row.
+struct DrcMarkers {
+    run_id: String,
+    report: DrcReport,
+    /// Index into `report.violations`.
+    selected: Option<usize>,
+}
+
+/// Error reading a persisted DRC report into the workbench.
+#[derive(Debug)]
+pub enum DrcReportError {
+    /// The run id is not one safe path component.
+    InvalidRunId(String),
+    /// The report file could not be read.
+    Io(std::io::Error),
+    /// The report file is not a valid DRC report.
+    Report(icstudio_drc::DrcError),
+}
+
+impl std::fmt::Display for DrcReportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DrcReportError::InvalidRunId(message) => f.write_str(message),
+            DrcReportError::Io(error) => write!(f, "DRC report file error: {error}"),
+            DrcReportError::Report(error) => write!(f, "invalid DRC report: {}", error.0),
+        }
+    }
+}
+
+impl std::error::Error for DrcReportError {}
+
+impl From<std::io::Error> for DrcReportError {
+    fn from(error: std::io::Error) -> Self {
+        DrcReportError::Io(error)
+    }
+}
+
 impl Workbench {
     /// Build a workbench, optionally bound read-only to an opened project.
     pub fn new(snapshot: Option<ProjectSnapshot>, project_root: Option<PathBuf>) -> Self {
@@ -180,6 +227,7 @@ impl Workbench {
             schematic: None,
             layout: None,
             waveform: None,
+            drc: None,
             last_error: None,
         }
     }
@@ -248,6 +296,36 @@ impl Workbench {
             }),
         });
         self.last_error = None;
+    }
+
+    /// Opens a persisted DRC report into a fresh workbench.
+    ///
+    /// Reads `<root>/.icstudio/drc/<run_id>/report.json` through
+    /// [`DrcReport::from_json`]. The marker browser is independent of a layout:
+    /// with no layout open the list still renders and the canvas explains that
+    /// there is nothing to overlay.
+    pub fn open_drc_report(root: &Path, run_id: &str) -> Result<Self, DrcReportError> {
+        let mut workbench = Self::new(None, Some(root.to_path_buf()));
+        workbench.load_drc_report(root, run_id)?;
+        Ok(workbench)
+    }
+
+    /// Loads or replaces the DRC marker browser on this workbench.
+    pub fn load_drc_report(&mut self, root: &Path, run_id: &str) -> Result<(), DrcReportError> {
+        let report = read_drc_report(root, run_id)?;
+        self.drc = Some(DrcMarkers {
+            run_id: run_id.to_string(),
+            report,
+            selected: None,
+        });
+        Ok(())
+    }
+
+    /// Builder form of [`Workbench::load_drc_report`], for chaining after
+    /// [`Workbench::open_layout`].
+    pub fn with_drc_report(mut self, root: &Path, run_id: &str) -> Result<Self, DrcReportError> {
+        self.load_drc_report(root, run_id)?;
+        Ok(self)
     }
 
     /// Commits one layout operation through the revision-checked store.
@@ -735,6 +813,57 @@ fn no_schematic() -> SchematicError {
     SchematicError("no editable schematic is open".to_string())
 }
 
+/// One safe path component: the same rule as the MCP run-id resources.
+fn valid_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id.len() <= 256
+        && run_id != "."
+        && run_id != ".."
+        && !run_id
+            .chars()
+            .any(|character| character == '/' || character == '\\' || character.is_control())
+}
+
+/// Reads and parses one persisted DRC report.
+fn read_drc_report(root: &Path, run_id: &str) -> Result<DrcReport, DrcReportError> {
+    if !valid_run_id(run_id) {
+        return Err(DrcReportError::InvalidRunId(format!(
+            "invalid DRC run id: {run_id}"
+        )));
+    }
+    let path = root.join(DRC_DIRECTORY).join(run_id).join(DRC_REPORT_FILE);
+    let text = std::fs::read_to_string(path)?;
+    DrcReport::from_json(&text).map_err(DrcReportError::Report)
+}
+
+/// `[minX,minY]..[maxX,maxY]` marker text used by rows and the inspector.
+fn marker_text(rect: &LayoutRect) -> String {
+    format!(
+        "[{},{}]..[{},{}]",
+        rect.min_x, rect.min_y, rect.max_x, rect.max_y
+    )
+}
+
+/// `M1 (1/0), M2 (2/0)` layer text of one violation.
+fn violation_layers(violation: &Violation) -> String {
+    violation
+        .layers
+        .iter()
+        .map(|layer| format!("{} ({}/{})", layer.name, layer.layer, layer.datatype))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Short row/overlay identity of one violation.
+fn violation_text(index: usize, violation: &Violation) -> String {
+    format!(
+        "#{index} {} \u{00b7} {} \u{00b7} {}",
+        violation.rule,
+        violation.cell,
+        marker_text(&violation.marker)
+    )
+}
+
 /// Fits the whole flattened layout into the fixed canvas viewport.
 fn fitted_layout_viewport(layout: &Layout) -> Viewport {
     match layout_bounds(layout, &layout.top) {
@@ -804,21 +933,26 @@ impl Render for Workbench {
                         self.snapshot.as_ref(),
                         self.selection.as_ref(),
                         self.layout.as_ref(),
+                        self.drc.as_ref(),
                         cx,
                     ))
                     .child(canvas(
                         self.schematic.as_mut(),
                         self.layout.as_mut(),
                         self.waveform.as_ref(),
+                        self.drc.as_ref(),
                         cx,
                     ))
                     .child(inspector(
-                        self.snapshot.as_ref(),
-                        self.selection.as_ref(),
-                        self.schematic.as_mut(),
-                        self.layout.as_mut(),
-                        self.waveform.as_ref(),
-                        self.last_error.as_deref(),
+                        InspectorPanels {
+                            snapshot: self.snapshot.as_ref(),
+                            selection: self.selection.as_ref(),
+                            schematic: self.schematic.as_mut(),
+                            layout: self.layout.as_mut(),
+                            waveform: self.waveform.as_ref(),
+                            drc: self.drc.as_ref(),
+                            last_error: self.last_error.as_deref(),
+                        },
                         cx,
                     )),
             )
@@ -856,6 +990,7 @@ fn sidebar(
     snapshot: Option<&ProjectSnapshot>,
     selection: Option<&Selection>,
     layout: Option<&LayoutCanvas>,
+    drc: Option<&DrcMarkers>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut panel = div()
@@ -925,6 +1060,9 @@ fn sidebar(
     if let Some(layout) = layout {
         panel = panel.child(layout_tree(layout));
     }
+    if let Some(drc) = drc {
+        panel = panel.child(drc_marker_list(drc, cx));
+    }
     panel
 }
 
@@ -983,6 +1121,75 @@ fn layout_tree(canvas: &LayoutCanvas) -> impl IntoElement {
     panel
 }
 
+/// Bounded DRC marker rows: rule, cell, and marker bbox per violation.
+///
+/// The list is capped at [`MAX_DRC_MARKERS`]; the cap row says how many
+/// markers were omitted. Clicking a row selects it on the canvas and in the
+/// inspector.
+fn drc_marker_list(drc: &DrcMarkers, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut panel = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_2()
+        .child(Label::new("DRC markers"))
+        .child(Label::new(format!("run: {}", drc.run_id)).id("drc-run"))
+        .child(Label::new(format!("layout: {}", drc.report.layout)).id("drc-report-layout"));
+
+    for (index, violation) in drc
+        .report
+        .violations
+        .iter()
+        .take(MAX_DRC_MARKERS)
+        .enumerate()
+    {
+        let selected = drc.selected == Some(index);
+        let text = violation_text(index, violation);
+        let mut row = div()
+            .id(format!("drc-marker-row-{index}"))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(text.clone())
+            .aria_selected(selected)
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    if let Some(drc) = this.drc.as_mut() {
+                        drc.selected = Some(index);
+                    }
+                    cx.notify();
+                },
+            ))
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(gpui_kit::px(20.))
+            .px_1()
+            .rounded_md()
+            .cursor_pointer()
+            .child(Label::new(text).id(format!("drc-marker-row-{index}-label")));
+        row = if selected {
+            row.bg(gpui_kit::rgb(0xdbeafe))
+        } else {
+            row.hover(|style| style.bg(gpui_kit::rgb(0xe4e4e7)))
+        };
+        panel = panel.child(row);
+    }
+
+    if drc.report.violations.len() > MAX_DRC_MARKERS {
+        panel = panel.child(
+            Label::new(format!(
+                "showing first {MAX_DRC_MARKERS} of {} markers",
+                drc.report.violations.len()
+            ))
+            .id("drc-marker-cap"),
+        );
+    }
+    panel
+}
+
 fn hierarchy_row(
     cx: &mut Context<Workbench>,
     selection: Selection,
@@ -1025,13 +1232,14 @@ fn hierarchy_row(
     row
 }
 
-/// Centre canvas: the open layout, else the schematic scene, else the waveform
-/// panel, else the placeholder. Precedence is layout > schematic > waveform, so
-/// a layout wins over a schematic, which wins over a waveform.
+/// Centre canvas: the open layout, else the DRC explanation, else the
+/// schematic scene, else the waveform panel, else the placeholder. Precedence
+/// is layout > DRC > schematic > waveform.
 fn canvas(
     schematic: Option<&mut SchematicCanvas>,
     layout: Option<&mut LayoutCanvas>,
     waveform: Option<&WaveformView>,
+    drc: Option<&DrcMarkers>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut area = div()
@@ -1048,7 +1256,18 @@ fn canvas(
             .flex()
             .items_start()
             .justify_start()
-            .child(layout_canvas(layout, cx));
+            .child(layout_canvas(layout, drc, cx));
+    }
+
+    if let Some(drc) = drc {
+        // The marker list is still usable without a canvas to overlay.
+        return area.flex().items_center().justify_center().child(
+            Label::new(format!(
+                "DRC report '{}' for layout '{}' \u{2014} no layout is open; open a layout to see markers",
+                drc.run_id, drc.report.layout
+            ))
+            .id("drc-canvas-empty"),
+        );
     }
 
     if let Some(schematic) = schematic {
@@ -1073,8 +1292,13 @@ fn canvas(
         .child(Label::new(CANVAS_PLACEHOLDER))
 }
 
-/// Layout canvas: absolutely positioned, clickable shape boxes in draw order.
-fn layout_canvas(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+/// Layout canvas: absolutely positioned, clickable shape boxes in draw order,
+/// then the DRC marker overlays on top.
+fn layout_canvas(
+    canvas: &mut LayoutCanvas,
+    drc: Option<&DrcMarkers>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     let mut area = div()
         .id("layout-canvas")
         .test_support()
@@ -1090,7 +1314,69 @@ fn layout_canvas(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl
         let is_selected = selected.as_ref() == Some(&shape.key());
         area = area.child(layout_shape(shape, index, is_selected, cx));
     }
+
+    // Markers are absolute database-unit rectangles, so they map through the
+    // same viewport as the flattened shapes. Only markers of the open layout's
+    // report are overlaid; the list stays available when they do not match.
+    if let Some(drc) = drc
+        && canvas_layout_name(canvas) == Some(drc.report.layout.as_str())
+    {
+        for (index, violation) in drc
+            .report
+            .violations
+            .iter()
+            .take(MAX_DRC_MARKERS)
+            .enumerate()
+        {
+            if let Some(rect) = canvas.viewport.screen_rect(violation.marker) {
+                area = area.child(drc_marker_overlay(
+                    index,
+                    rect,
+                    drc.selected == Some(index),
+                    &violation_text(index, violation),
+                ));
+            }
+        }
+    }
     area
+}
+
+/// Library name of the open layout, when an editable session holds it.
+fn canvas_layout_name(canvas: &LayoutCanvas) -> Option<&str> {
+    canvas
+        .session
+        .as_ref()
+        .map(|session| session.layout.name.as_str())
+}
+
+/// One DRC marker rectangle painted over the layout shapes in a distinct
+/// style; the selected marker gets a stronger fill and border.
+fn drc_marker_overlay(
+    index: usize,
+    rect: CanvasRect,
+    selected: bool,
+    label: &str,
+) -> impl IntoElement {
+    div()
+        .id(format!("drc-marker-overlay-{index}"))
+        .test_support()
+        .role(Role::ListItem)
+        .aria_label(label.to_string())
+        .aria_selected(selected)
+        .absolute()
+        .left(gpui_kit::px(rect.x))
+        .top(gpui_kit::px(rect.y))
+        .w(gpui_kit::px(rect.width.max(1.0)))
+        .h(gpui_kit::px(rect.height.max(1.0)))
+        .border_2()
+        .border_color(if selected {
+            gpui_kit::rgb(0xf59e0b)
+        } else {
+            gpui_kit::rgb(0xdc2626)
+        })
+        .bg(gpui_kit::rgba(
+            (0xdc2626 << 8) | if selected { 0x66 } else { 0x22 },
+        ))
 }
 
 /// One absolutely positioned shape box, coloured by layer/datatype and
@@ -1456,15 +1742,27 @@ fn pin_annotation(instance: &SceneInstance, pin: &ScenePin, text: &str) -> impl 
         .top(gpui_kit::px(pin.position().y - rect.y - 6.0))
 }
 
-fn inspector(
-    snapshot: Option<&ProjectSnapshot>,
-    selection: Option<&Selection>,
-    schematic: Option<&mut SchematicCanvas>,
-    layout: Option<&mut LayoutCanvas>,
-    waveform: Option<&WaveformView>,
-    last_error: Option<&str>,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
+/// Borrowed panels the inspector renders.
+struct InspectorPanels<'a> {
+    snapshot: Option<&'a ProjectSnapshot>,
+    selection: Option<&'a Selection>,
+    schematic: Option<&'a mut SchematicCanvas>,
+    layout: Option<&'a mut LayoutCanvas>,
+    waveform: Option<&'a WaveformView>,
+    drc: Option<&'a DrcMarkers>,
+    last_error: Option<&'a str>,
+}
+
+fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let InspectorPanels {
+        snapshot,
+        selection,
+        schematic,
+        layout,
+        waveform,
+        drc,
+        last_error,
+    } = panels;
     let mut panel = div()
         .flex()
         .flex_col()
@@ -1635,6 +1933,48 @@ fn inspector(
         }
         if layout.session.is_some() {
             panel = panel.child(layout_editor(layout, cx));
+        }
+    }
+
+    if let Some(drc) = drc {
+        panel = panel
+            .child(Label::new(format!("DRC run: {}", drc.run_id)).id("inspector-drc-run"))
+            .child(
+                Label::new(format!("report layout: {}", drc.report.layout))
+                    .id("inspector-drc-layout"),
+            )
+            .child(
+                Label::new(format!("violations: {}", drc.report.violations.len()))
+                    .id("inspector-drc-count"),
+            );
+        match drc
+            .selected
+            .and_then(|index| drc.report.violations.get(index))
+        {
+            Some(violation) => {
+                panel = panel
+                    .child(Label::new(format!("rule: {}", violation.rule)).id("inspector-drc-rule"))
+                    .child(
+                        Label::new(format!("kind: {}", violation.kind.as_str()))
+                            .id("inspector-drc-kind"),
+                    )
+                    .child(Label::new(format!("cell: {}", violation.cell)).id("inspector-drc-cell"))
+                    .child(
+                        Label::new(format!("marker: {}", marker_text(&violation.marker)))
+                            .id("inspector-drc-marker"),
+                    )
+                    .child(
+                        Label::new(format!("layers: {}", violation_layers(violation)))
+                            .id("inspector-drc-layers"),
+                    )
+                    .child(
+                        Label::new(format!("message: {}", violation.message))
+                            .id("inspector-drc-message"),
+                    );
+            }
+            None => {
+                panel = panel.child(Label::new("marker: none").id("inspector-drc-none"));
+            }
         }
     }
 
@@ -2957,6 +3297,194 @@ mod tests {
                 on_disk.cells["TOP"].shapes[0].geometry,
                 Geometry::Rectangle(LayoutRect::new(100, 100, 300, 200).unwrap()),
                 "the rejected move must not reach the disk"
+            );
+        })
+        .unwrap();
+    }
+
+    // --- DRC marker browser over persisted reports ---
+
+    use icstudio_drc::{DrcReport, LayerSpec, RuleDeck, RuleKind, Violation};
+
+    /// Writes a report where the MCP gateway persists it and returns the run id.
+    fn persist_drc_report(root: &Path, report: &DrcReport) -> String {
+        let run_id = format!("{}-drc-00000000", report.layout);
+        let directory = root.join(".icstudio/drc").join(&run_id);
+        std::fs::create_dir_all(&directory).expect("create DRC report directory");
+        std::fs::write(directory.join("report.json"), report.to_json())
+            .expect("write persisted DRC report");
+        run_id
+    }
+
+    /// Runs the native DRC engine over the stored `chip` fixture.
+    ///
+    /// Sorted violations: LEAF.WIDTH on the placed LEAF rectangle, then
+    /// M1.WIDTH on the TOP rectangle.
+    fn seeded_report(root: &Path) -> (DrcReport, String) {
+        let (layout, _) = LayoutStore::open(root, "chip").expect("open layout");
+        let deck = RuleDeck::compile(
+            "ICSTUDIO_DRC\t1\n\
+layer\tM1\t1\t0\nlayer\tLEAF\t10\t2\n\
+rule\tM1.WIDTH\tmin_width\tM1\t250\n\
+rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
+        )
+        .expect("compile deck");
+        let report = icstudio_drc::run(&layout, &deck).expect("run DRC");
+        assert_eq!(report.violations.len(), 2, "{report:?}");
+        let run_id = persist_drc_report(root, &report);
+        (report, run_id)
+    }
+
+    #[gpui_kit::test]
+    fn drc_marker_browser_lists_and_highlights_a_persisted_report(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let (report, run_id) = seeded_report(root.path());
+
+        // The stored layout and the persisted report open together.
+        let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        workbench
+            .load_drc_report(root.path(), &run_id)
+            .expect("load DRC report");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // One row per violation: rule, cell, and marker bbox.
+            let first = report.violations[0].clone();
+            let second = report.violations[1].clone();
+            assert_eq!(first.rule, "LEAF.WIDTH");
+            assert_eq!(second.rule, "M1.WIDTH");
+            let row0 = window.find("drc-marker-row-0");
+            assert!(row0.visible());
+            assert_eq!(row0.role(), Some(Role::ListItem));
+            assert_eq!(row0.selected(), Some(false));
+            let label0 = row0.label().expect("row 0 label").to_string();
+            assert!(label0.contains("LEAF.WIDTH"), "{label0}");
+            assert!(label0.contains("LEAF"), "{label0}");
+            assert!(label0.contains("[400,100]..[460,140]"), "{label0}");
+            let label1 = window
+                .find("drc-marker-row-1")
+                .label()
+                .expect("row 1 label")
+                .to_string();
+            assert!(label1.contains("M1.WIDTH"), "{label1}");
+            assert!(label1.contains("TOP"), "{label1}");
+            assert!(label1.contains("[100,100]..[300,200]"), "{label1}");
+
+            // Every listed marker is also overlaid on the canvas.
+            assert!(window.find("drc-marker-overlay-0").visible());
+            assert!(window.find("drc-marker-overlay-1").visible());
+            assert_eq!(window.find("drc-marker-overlay-1").selected(), Some(false));
+
+            // Clicking a row selects it on the canvas and in the inspector.
+            window.click("drc-marker-row-1", cx);
+            assert_eq!(window.find("drc-marker-row-1").selected(), Some(true));
+            assert_eq!(window.find("drc-marker-row-0").selected(), Some(false));
+            assert_eq!(window.find("drc-marker-overlay-1").selected(), Some(true));
+            assert_eq!(window.find("drc-marker-overlay-0").selected(), Some(false));
+            assert_eq!(
+                window.find("inspector-drc-run").value(),
+                Some(format!("DRC run: {run_id}").as_str())
+            );
+            assert_eq!(
+                window.find("inspector-drc-rule").value(),
+                Some("rule: M1.WIDTH")
+            );
+            assert_eq!(
+                window.find("inspector-drc-kind").value(),
+                Some("kind: min_width")
+            );
+            assert_eq!(window.find("inspector-drc-cell").value(), Some("cell: TOP"));
+            assert_eq!(
+                window.find("inspector-drc-marker").value(),
+                Some("marker: [100,100]..[300,200]")
+            );
+            assert_eq!(
+                window.find("inspector-drc-layers").value(),
+                Some("layers: M1 (1/0)")
+            );
+            let message = window
+                .find("inspector-drc-message")
+                .value()
+                .expect("message label")
+                .to_string();
+            assert!(message.contains("min_width"), "{message}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn drc_marker_list_renders_without_a_layout(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let deck =
+            RuleDeck::compile("ICSTUDIO_DRC\t1\nlayer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t500\n")
+                .expect("compile deck");
+        let report = icstudio_drc::run(&fixture_layout(), &deck).expect("run DRC");
+        assert!(!report.violations.is_empty());
+        let run_id = persist_drc_report(root.path(), &report);
+
+        let workbench = Workbench::open_drc_report(root.path(), &run_id).expect("open report");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The list renders...
+            assert!(window.find("drc-marker-row-0").visible());
+            // ...while the canvas explains there is nothing to overlay.
+            let empty = window
+                .find("drc-canvas-empty")
+                .value()
+                .expect("empty canvas label")
+                .to_string();
+            assert!(empty.contains("no layout is open"), "{empty}");
+            assert!(window.try_find("drc-marker-overlay-0").is_none());
+
+            // Selection still works and reaches the inspector.
+            window.click("drc-marker-row-0", cx);
+            assert_eq!(window.find("drc-marker-row-0").selected(), Some(true));
+            assert!(window.find("inspector-drc-rule").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn drc_marker_list_is_capped_and_says_so(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let violations = (0..205)
+            .map(|index| Violation {
+                rule: "W".to_string(),
+                kind: RuleKind::MinWidth,
+                layers: vec![LayerSpec {
+                    name: "M1".to_string(),
+                    layer: 1,
+                    datatype: 0,
+                }],
+                marker: LayoutRect::new(i64::from(index), 0, i64::from(index) + 1, 1).unwrap(),
+                cell: "TOP".to_string(),
+                message: "min_width".to_string(),
+            })
+            .collect();
+        let report = DrcReport {
+            layout: "many".to_string(),
+            violations,
+            checked_rules: 1,
+            checked_shapes: 205,
+        };
+        let run_id = persist_drc_report(root.path(), &report);
+        let workbench = Workbench::open_drc_report(root.path(), &run_id).expect("open report");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("drc-marker-row-199").is_some());
+            assert!(window.try_find("drc-marker-row-200").is_none());
+            assert_eq!(
+                window.find("drc-marker-cap").value(),
+                Some("showing first 200 of 205 markers")
             );
         })
         .unwrap();

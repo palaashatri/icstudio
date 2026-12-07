@@ -298,11 +298,11 @@ pub(crate) fn tool_result(id: &str, structured: &str) -> String {
     )
 }
 
-fn json_string(value: &str) -> String {
+pub(crate) fn json_string(value: &str) -> String {
     format!("\"{}\"", escape(value))
 }
 
-fn json_array(items: impl IntoIterator<Item = String>) -> String {
+pub(crate) fn json_array(items: impl IntoIterator<Item = String>) -> String {
     format!("[{}]", items.into_iter().collect::<Vec<_>>().join(","))
 }
 
@@ -337,7 +337,7 @@ pub(crate) fn optional_string(object: &JsonValue, key: &str) -> Result<Option<St
     }
 }
 
-fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String> {
+pub(crate) fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String> {
     match object.get(key) {
         Some(value) => match value.as_i64() {
             Some(number) if number >= 0 => Ok(number as u64),
@@ -399,7 +399,7 @@ fn optional_string_map(object: &JsonValue, key: &str) -> Result<BTreeMap<String,
     Ok(map)
 }
 
-fn reject_unknown_fields(
+pub(crate) fn reject_unknown_fields(
     object: &JsonValue,
     allowed: &[&str],
     context: &str,

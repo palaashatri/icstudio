@@ -63,10 +63,10 @@ const RECORDED_RESOURCES_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":6,";
 
 /// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
 ///
-/// The deliberate M2 extension is the appended tool definitions
+/// The deliberate M2/M3 extension is the appended tool definitions
 /// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`,
-/// `pex.run`). They are validated as JSON here; nothing else in the recorded
-/// response may change.
+/// `pex.run`, `layout.inspect`, `layout.patch`). They are validated as JSON
+/// here; nothing else in the recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     let prefix = recorded
         .strip_suffix("]}}")
@@ -96,7 +96,9 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "simulate",
             "drc.run",
             "lvs.run",
-            "pex.run"
+            "pex.run",
+            "layout.inspect",
+            "layout.patch"
         ]
     );
 }

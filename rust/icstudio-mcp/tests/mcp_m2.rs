@@ -130,7 +130,9 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "simulate",
             "drc.run",
             "lvs.run",
-            "pex.run"
+            "pex.run",
+            "layout.inspect",
+            "layout.patch"
         ]
     );
     for tool in &tools[2..] {

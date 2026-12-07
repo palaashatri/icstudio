@@ -337,3 +337,34 @@ fn invalid_layouts_are_rejected() {
     assert!(error.0.contains("invalid layout"), "{error}");
     assert!(error.0.contains("MISSING"), "{error}");
 }
+
+#[test]
+fn report_json_round_trips_through_the_public_reader() {
+    let layout = layout(
+        "ROUND",
+        "TOP",
+        vec![cell(
+            "TOP",
+            vec![
+                rect_shape(1, 0, 0, 0, 5, 100),
+                rect_shape(1, 0, 15, 0, 25, 100),
+            ],
+            vec![],
+        )],
+    );
+    let deck = RuleDeck::compile(&format!(
+        "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t10\nrule\tS\tmin_spacing\tM1\tM1\t20\n",
+        header()
+    ))
+    .unwrap();
+    let report = run(&layout, &deck).unwrap();
+    assert_eq!(report.violations.len(), 2);
+    let parsed = icstudio_drc::DrcReport::from_json(&report.to_json()).unwrap();
+    assert_eq!(parsed, report);
+    // The reader is a strict inverse: a missing field is named in the error.
+    let broken = "{\"layout\":\"ROUND\",\"violations\":[],\"checkedRules\":2}";
+    let error = icstudio_drc::DrcReport::from_json(broken).unwrap_err();
+    assert!(error.0.contains("checkedShapes"), "{error}");
+    let error = icstudio_drc::DrcReport::from_json("not json").unwrap_err();
+    assert!(error.0.contains("invalid DRC report JSON"), "{error}");
+}

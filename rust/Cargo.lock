@@ -3572,6 +3572,7 @@ version = "0.1.0"
 name = "icstudio-drc"
 version = "0.1.0"
 dependencies = [
+ "icstudio-platform",
  "icstudio-project",
 ]
 
@@ -3674,6 +3675,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "icstudio-cli",
+ "icstudio-drc",
  "icstudio-mcp",
  "icstudio-project",
  "icstudio-results",

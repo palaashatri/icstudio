@@ -1,7 +1,9 @@
-//! Deterministic DRC report model and JSON rendering.
+//! Deterministic DRC report model and JSON rendering/parsing.
 
+use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::Rect;
 
+use crate::DrcError;
 use crate::deck::{LayerSpec, RuleKind};
 
 /// One rule violation with its marker rectangle.
@@ -36,6 +38,33 @@ impl Violation {
             escape(&self.message)
         )
     }
+
+    /// Inverse of [`Violation::to_json`].
+    ///
+    /// Every field is required; unknown fields are ignored so newer writers
+    /// can add data without breaking older readers.
+    pub fn from_json(value: &JsonValue) -> Result<Self, DrcError> {
+        let kind = parse_kind(string_field(value, "kind")?)?;
+        let layers = value
+            .get("layers")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| DrcError("DRC violation is missing 'layers'".to_string()))?
+            .iter()
+            .map(parse_layer)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Violation {
+            rule: string_field(value, "rule")?.to_string(),
+            kind,
+            layers,
+            marker: parse_marker(
+                value
+                    .get("marker")
+                    .ok_or_else(|| DrcError("DRC violation is missing 'marker'".to_string()))?,
+            )?,
+            cell: string_field(value, "cell")?.to_string(),
+            message: string_field(value, "message")?.to_string(),
+        })
+    }
 }
 
 /// Complete rule-check result for one layout.
@@ -66,6 +95,91 @@ impl DrcReport {
             self.checked_shapes
         )
     }
+
+    /// Parses the canonical JSON written by [`DrcReport::to_json`].
+    ///
+    /// This is the public reader for persisted reports
+    /// (`<project>/.icstudio/drc/<runId>/report.json`). Violations keep their
+    /// stored order, which the engine already sorts deterministically.
+    pub fn from_json(text: &str) -> Result<Self, DrcError> {
+        let value = parse(text)
+            .map_err(|error| DrcError(format!("invalid DRC report JSON: {}", error.0)))?;
+        let violations = value
+            .get("violations")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| DrcError("DRC report is missing 'violations'".to_string()))?
+            .iter()
+            .enumerate()
+            .map(|(index, violation)| {
+                Violation::from_json(violation)
+                    .map_err(|error| DrcError(format!("violation {index}: {}", error.0)))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(DrcReport {
+            layout: string_field(&value, "layout")?.to_string(),
+            violations,
+            checked_rules: count_field(&value, "checkedRules")?,
+            checked_shapes: count_field(&value, "checkedShapes")?,
+        })
+    }
+}
+
+fn string_field<'a>(value: &'a JsonValue, key: &str) -> Result<&'a str, DrcError> {
+    value
+        .get(key)
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| DrcError(format!("DRC report is missing string field '{key}'")))
+}
+
+fn count_field(value: &JsonValue, key: &str) -> Result<usize, DrcError> {
+    let count = value
+        .get(key)
+        .and_then(JsonValue::as_i64)
+        .ok_or_else(|| DrcError(format!("DRC report is missing integer field '{key}'")))?;
+    usize::try_from(count)
+        .map_err(|_| DrcError(format!("DRC report field '{key}' is negative: {count}")))
+}
+
+fn parse_kind(text: &str) -> Result<RuleKind, DrcError> {
+    match text {
+        "min_width" => Ok(RuleKind::MinWidth),
+        "min_spacing" => Ok(RuleKind::MinSpacing),
+        "enclosure" => Ok(RuleKind::Enclosure),
+        other => Err(DrcError(format!("unknown DRC rule kind '{other}'"))),
+    }
+}
+
+fn parse_layer(value: &JsonValue) -> Result<LayerSpec, DrcError> {
+    Ok(LayerSpec {
+        name: string_field(value, "name")?.to_string(),
+        layer: layer_number(value, "layer")?,
+        datatype: layer_number(value, "datatype")?,
+    })
+}
+
+fn layer_number(value: &JsonValue, key: &str) -> Result<u16, DrcError> {
+    let number = value
+        .get(key)
+        .and_then(JsonValue::as_i64)
+        .ok_or_else(|| DrcError(format!("DRC layer is missing integer field '{key}'")))?;
+    u16::try_from(number)
+        .map_err(|_| DrcError(format!("DRC layer field '{key}' is out of range: {number}")))
+}
+
+fn parse_marker(value: &JsonValue) -> Result<Rect, DrcError> {
+    let coordinate = |key: &str| {
+        value
+            .get(key)
+            .and_then(JsonValue::as_i64)
+            .ok_or_else(|| DrcError(format!("DRC marker is missing integer field '{key}'")))
+    };
+    Rect::new(
+        coordinate("minX")?,
+        coordinate("minY")?,
+        coordinate("maxX")?,
+        coordinate("maxY")?,
+    )
+    .map_err(|error| DrcError(format!("invalid DRC marker: {}", error.0)))
 }
 
 fn layer_json(layer: &LayerSpec) -> String {

@@ -1,0 +1,411 @@
+//! Layout tools: bounded inspection and revision-checked semantic patches.
+//!
+//! `layout.inspect` summarizes a stored GDSII layout without modifying it.
+//! `layout.patch` applies an ordered, all-or-nothing operation list to a clone
+//! of the stored layout and commits it through [`LayoutStore::save_at`], so a
+//! stale `expectedRevision` is rejected before anything is written.
+//!
+//! Every response is bounded: at most [`MAX_CELLS`] cell rows and
+//! [`MAX_LAYERS`] layer entries are listed.
+
+use std::collections::BTreeSet;
+
+use icstudio_platform::json::JsonValue;
+use icstudio_project::{
+    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, Rect,
+};
+
+use crate::tools::{
+    json_array, json_string, optional_bool, reject_unknown_fields, required_string, required_u64,
+    tool_result,
+};
+use crate::{McpServer, error_response};
+
+/// Maximum cell rows in one layout summary.
+pub(crate) const MAX_CELLS: usize = 64;
+/// Maximum layer entries in one layout summary.
+pub(crate) const MAX_LAYERS: usize = 64;
+
+/// One semantic layout edit, addressed by cell name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LayoutPatchOp {
+    /// Append an axis-aligned rectangle to a cell.
+    AddRectangle {
+        cell: String,
+        layer: u16,
+        datatype: u16,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+    },
+    /// Remove one shape by its index in the cell's shape list.
+    RemoveShape { cell: String, index: usize },
+    /// Translate one shape by `(dx, dy)` database units.
+    MoveShape {
+        cell: String,
+        index: usize,
+        dx: i64,
+        dy: i64,
+    },
+}
+
+impl LayoutPatchOp {
+    /// Stable operation name used by [`LayoutPatch::describe`].
+    fn kind(&self) -> &'static str {
+        match self {
+            LayoutPatchOp::AddRectangle { .. } => "add_rectangle",
+            LayoutPatchOp::RemoveShape { .. } => "remove_shape",
+            LayoutPatchOp::MoveShape { .. } => "move_shape",
+        }
+    }
+
+    fn apply(&self, layout: &mut Layout) -> Result<(), String> {
+        match self {
+            LayoutPatchOp::AddRectangle {
+                cell,
+                layer,
+                datatype,
+                x,
+                y,
+                w,
+                h,
+            } => {
+                let max_x = x.checked_add(*w).ok_or("x + w overflows i64")?;
+                let max_y = y.checked_add(*h).ok_or("y + h overflows i64")?;
+                let shape = LayoutShape {
+                    layer: *layer,
+                    datatype: *datatype,
+                    geometry: Geometry::Rectangle(
+                        Rect::new(*x, *y, max_x, max_y).map_err(|error| error.0)?,
+                    ),
+                };
+                shape.validate().map_err(|error| error.0)?;
+                cell_mut(layout, cell)?.shapes.push(shape);
+            }
+            LayoutPatchOp::RemoveShape { cell, index } => {
+                let target = cell_mut(layout, cell)?;
+                if *index >= target.shapes.len() {
+                    return Err(format!(
+                        "shape index {index} does not exist in cell '{cell}' ({} shapes)",
+                        target.shapes.len()
+                    ));
+                }
+                target.shapes.remove(*index);
+            }
+            LayoutPatchOp::MoveShape {
+                cell,
+                index,
+                dx,
+                dy,
+            } => {
+                let target = cell_mut(layout, cell)?;
+                let count = target.shapes.len();
+                let shape = target.shapes.get_mut(*index).ok_or_else(|| {
+                    format!("shape index {index} does not exist in cell '{cell}' ({count} shapes)")
+                })?;
+                shape.geometry = translate(&shape.geometry, *dx, *dy)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An ordered, all-or-nothing list of [`LayoutPatchOp`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct LayoutPatch {
+    operations: Vec<LayoutPatchOp>,
+}
+
+impl LayoutPatch {
+    /// Applies every operation in order; any failure discards all of them.
+    pub(crate) fn apply(&self, layout: &Layout) -> Result<Layout, String> {
+        let mut next = layout.clone();
+        for (index, operation) in self.operations.iter().enumerate() {
+            operation
+                .apply(&mut next)
+                .map_err(|message| format!("operation {index}: {message}"))?;
+        }
+        next.validate()
+            .map_err(|error| format!("patched layout is invalid: {}", error.0))?;
+        Ok(next)
+    }
+
+    /// Compact summary such as `2 operations: add_rectangle x1, move_shape x1`.
+    pub(crate) fn describe(&self) -> String {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for operation in &self.operations {
+            match counts
+                .iter_mut()
+                .find(|(kind, _)| *kind == operation.kind())
+            {
+                Some((_, count)) => *count += 1,
+                None => counts.push((operation.kind(), 1)),
+            }
+        }
+        let detail = counts
+            .iter()
+            .map(|(kind, count)| format!("{kind} x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if detail.is_empty() {
+            "0 operations".to_string()
+        } else {
+            format!("{} operations: {detail}", self.operations.len())
+        }
+    }
+}
+
+/// Mutable cell by name, reporting a missing cell with the layout name.
+fn cell_mut<'a>(layout: &'a mut Layout, cell: &str) -> Result<&'a mut LayoutCell, String> {
+    if !layout.cells.contains_key(cell) {
+        return Err(format!(
+            "cell '{cell}' does not exist in layout '{}'",
+            layout.name
+        ));
+    }
+    Ok(layout.cells.get_mut(cell).expect("cell checked above"))
+}
+
+/// Translates geometry with checked coordinate arithmetic.
+fn translate(geometry: &Geometry, dx: i64, dy: i64) -> Result<Geometry, String> {
+    fn shift(value: i64, delta: i64, axis: &str) -> Result<i64, String> {
+        value
+            .checked_add(delta)
+            .ok_or_else(|| format!("coordinate overflow: {axis}={value} cannot move by {delta}"))
+    }
+    let point = |x: i64, y: i64| -> Result<(i64, i64), String> {
+        Ok((shift(x, dx, "x")?, shift(y, dy, "y")?))
+    };
+    Ok(match geometry {
+        Geometry::Rectangle(rect) => {
+            let (min_x, min_y) = point(rect.min_x, rect.min_y)?;
+            let (max_x, max_y) = point(rect.max_x, rect.max_y)?;
+            Geometry::Rectangle(Rect {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            })
+        }
+        Geometry::Path { points, width } => Geometry::Path {
+            points: points
+                .iter()
+                .map(|(x, y)| point(*x, *y))
+                .collect::<Result<_, _>>()?,
+            width: *width,
+        },
+        Geometry::Polygon(points) => Geometry::Polygon(
+            points
+                .iter()
+                .map(|(x, y)| point(*x, *y))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
+}
+
+/// Bounded summary of a stored layout: identity, revision, cells, layers.
+pub(crate) fn layout_summary(layout: &Layout, revision: u64) -> String {
+    format!(
+        "{{\"name\":{},\"revision\":{revision},\"top\":{},\"cells\":{},\"layers\":{}}}",
+        json_string(&layout.name),
+        json_string(&layout.top),
+        cells_json(layout),
+        layers_json(layout)
+    )
+}
+
+fn cells_json(layout: &Layout) -> String {
+    json_array(layout.cells.values().take(MAX_CELLS).map(|cell| {
+        format!(
+            "{{\"name\":{},\"shapes\":{},\"instances\":{}}}",
+            json_string(&cell.name),
+            cell.shapes.len(),
+            cell.instances.len()
+        )
+    }))
+}
+
+fn layers_json(layout: &Layout) -> String {
+    let layers: BTreeSet<(u16, u16)> = layout
+        .cells
+        .values()
+        .flat_map(|cell| &cell.shapes)
+        .map(|shape| (shape.layer, shape.datatype))
+        .collect();
+    json_array(
+        layers
+            .iter()
+            .take(MAX_LAYERS)
+            .map(|(layer, datatype)| format!("{{\"layer\":{layer},\"datatype\":{datatype}}}")),
+    )
+}
+
+/// Parses the `operations` array of a `layout.patch` call.
+fn patch_operations(arguments: &JsonValue) -> Result<LayoutPatch, String> {
+    let member = arguments
+        .get("operations")
+        .ok_or_else(|| "missing JSON array field 'operations'".to_string())?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    let operations = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| operation(item, index))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LayoutPatch { operations })
+}
+
+fn operation(json: &JsonValue, index: usize) -> Result<LayoutPatchOp, String> {
+    let context = format!("operation {index}");
+    let op = required_string(json, "op")?;
+    let result: Result<LayoutPatchOp, String> = match op.as_str() {
+        "add_rectangle" => {
+            reject_unknown_fields(
+                json,
+                &["op", "cell", "layer", "datatype", "x", "y", "w", "h"],
+                &context,
+            )?;
+            let cell = required_string(json, "cell")?;
+            let layer = required_u16(json, "layer")?;
+            let datatype = required_u16(json, "datatype")?;
+            let x = required_i64(json, "x")?;
+            let y = required_i64(json, "y")?;
+            let w = required_i64(json, "w")?;
+            let h = required_i64(json, "h")?;
+            // Validate the rectangle eagerly so a bad op is rejected before
+            // the store is opened.
+            let max_x = x.checked_add(w).ok_or("x + w overflows i64")?;
+            let max_y = y.checked_add(h).ok_or("y + h overflows i64")?;
+            Rect::new(x, y, max_x, max_y).map_err(|error| error.0)?;
+            Ok(LayoutPatchOp::AddRectangle {
+                cell,
+                layer,
+                datatype,
+                x,
+                y,
+                w,
+                h,
+            })
+        }
+        "remove_shape" => {
+            reject_unknown_fields(json, &["op", "cell", "index"], &context)?;
+            Ok(LayoutPatchOp::RemoveShape {
+                cell: required_string(json, "cell")?,
+                index: required_index(json, "index")?,
+            })
+        }
+        "move_shape" => {
+            reject_unknown_fields(json, &["op", "cell", "index", "dx", "dy"], &context)?;
+            Ok(LayoutPatchOp::MoveShape {
+                cell: required_string(json, "cell")?,
+                index: required_index(json, "index")?,
+                dx: required_i64(json, "dx")?,
+                dy: required_i64(json, "dy")?,
+            })
+        }
+        other => return Err(format!("{context}: unknown operation '{other}'")),
+    };
+    result.map_err(|message| format!("{context}: {message}"))
+}
+
+fn required_i64(object: &JsonValue, key: &str) -> Result<i64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_i64()
+            .ok_or_else(|| format!("field '{key}' must be a 64-bit integer")),
+        None => Err(format!("missing JSON integer field '{key}'")),
+    }
+}
+
+fn required_u16(object: &JsonValue, key: &str) -> Result<u16, String> {
+    let value = required_i64(object, key)?;
+    u16::try_from(value).map_err(|_| format!("field '{key}' must be in 0..=65535, found {value}"))
+}
+
+fn required_index(object: &JsonValue, key: &str) -> Result<usize, String> {
+    let value = required_i64(object, key)?;
+    usize::try_from(value)
+        .map_err(|_| format!("field '{key}' must be a non-negative index, found {value}"))
+}
+
+impl McpServer {
+    /// `layout.inspect`: bounded summary of a stored layout.
+    pub(crate) fn layout_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match LayoutStore::open(active, &name) {
+            Ok((layout, revision)) => tool_result(id, &layout_summary(&layout, revision)),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `layout.patch`: all-or-nothing edit through the revision-checked store.
+    pub(crate) fn layout_patch_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let expected_revision = match required_u64(arguments, "expectedRevision") {
+            Ok(revision) => revision,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let dry_run = match optional_bool(arguments, "dryRun") {
+            Ok(dry_run) => dry_run,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let patch = match patch_operations(arguments) {
+            Ok(patch) => patch,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let (layout, revision) = match LayoutStore::open(active, &name) {
+            Ok(opened) => opened,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let patched = match patch.apply(&layout) {
+            Ok(patched) => patched,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // A dry run previews the patch against the current revision. The
+        // expected revision is enforced only on commit, by the store.
+        if dry_run {
+            let Some(next) = revision.checked_add(1) else {
+                return error_response(id, -32001, "layout revision overflow");
+            };
+            return tool_result(
+                id,
+                &format!(
+                    "{{\"dryRun\":true,\"describe\":{},\"revision\":{revision},\"nextRevision\":{next},\"top\":{},\"cells\":{},\"layers\":{}}}",
+                    json_string(&patch.describe()),
+                    json_string(&patched.top),
+                    cells_json(&patched),
+                    layers_json(&patched)
+                ),
+            );
+        }
+        match LayoutStore::save_at(active, expected_revision, &patched) {
+            Ok(saved) => tool_result(
+                id,
+                &format!(
+                    "{{\"dryRun\":false,\"describe\":{},\"revision\":{saved}}}",
+                    json_string(&patch.describe())
+                ),
+            ),
+            Err(LayoutStoreError::RevisionConflict { expected, current }) => error_response(
+                id,
+                -32004,
+                &format!("revision conflict: expected {expected}, current {current}"),
+            ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+}
