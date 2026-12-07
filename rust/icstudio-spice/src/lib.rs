@@ -18,10 +18,12 @@
 pub mod complex;
 pub mod linalg;
 pub mod netlist;
+pub mod noise;
 pub mod oracle;
 pub mod simulate;
 
 pub use netlist::{from_netlist, from_netlist_with_model_package, parse_spice_value};
+pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
 };
@@ -620,23 +622,37 @@ impl Circuit {
             return Err(invalid("AC frequency must be positive"));
         }
         let operating_point = self.operating_point()?;
+        let matrix = self.complex_matrix(frequency, &operating_point);
+        let rhs = self.ac_rhs();
+        let x = solve_complex(&matrix, &rhs)?;
+        let mut node_voltages = BTreeMap::new();
+        node_voltages.insert("0".to_string(), Complex::ZERO);
+        for (index, name) in self.node_names.iter().enumerate().skip(1) {
+            node_voltages.insert(name.clone(), x[index - 1]);
+        }
+        Ok(AcSolution {
+            frequency,
+            node_voltages,
+        })
+    }
+
+    /// Complex MNA matrix at `frequency` (Hz), linearised at `operating_point`.
+    ///
+    /// Independent sources are stamped with their branch topology but no
+    /// excitation, so the same matrix serves every right-hand side of an AC or
+    /// noise analysis.
+    fn complex_matrix(&self, frequency: f64, operating_point: &Solution) -> Matrix<Complex> {
         let omega = 2.0 * std::f64::consts::PI * frequency;
         let size = self.unknowns();
+        let nodes = self.node_names.len();
         let mut matrix: Matrix<Complex> = Matrix::zeros(size);
-        let mut rhs = vec![Complex::ZERO; size];
 
         for (index, element) in self.elements.iter().enumerate() {
             match element {
                 Element::Resistor {
                     a, b, resistance, ..
                 } => {
-                    complex_g(
-                        &mut matrix,
-                        *a,
-                        *b,
-                        self.node_names.len(),
-                        Complex::real(1.0 / resistance),
-                    );
+                    complex_g(&mut matrix, *a, *b, nodes, Complex::real(1.0 / resistance));
                 }
                 Element::Capacitor {
                     a, b, capacitance, ..
@@ -645,7 +661,7 @@ impl Circuit {
                         &mut matrix,
                         *a,
                         *b,
-                        self.node_names.len(),
+                        nodes,
                         Complex::new(0.0, omega * capacitance),
                     );
                 }
@@ -653,40 +669,18 @@ impl Circuit {
                     a, b, inductance, ..
                 } => {
                     let branch_index = self.branch_index(index).expect("inductor is a branch");
-                    let row = self.node_names.len() - 1 + branch_index;
-                    complex_branch(&mut matrix, self.node_names.len(), *a, *b, row);
+                    let row = nodes - 1 + branch_index;
+                    complex_branch(&mut matrix, nodes, *a, *b, row);
                     matrix.set(row, row, Complex::new(0.0, -omega * inductance));
                 }
                 Element::VoltageSource {
-                    positive,
-                    negative,
-                    ac,
-                    ..
+                    positive, negative, ..
                 } => {
                     let branch_index = self.branch_index(index).expect("source is a branch");
-                    let row = self.node_names.len() - 1 + branch_index;
-                    complex_branch(
-                        &mut matrix,
-                        self.node_names.len(),
-                        *positive,
-                        *negative,
-                        row,
-                    );
-                    rhs[row] = *ac;
+                    let row = nodes - 1 + branch_index;
+                    complex_branch(&mut matrix, nodes, *positive, *negative, row);
                 }
-                Element::CurrentSource {
-                    positive,
-                    negative,
-                    ac,
-                    ..
-                } => {
-                    if *positive > 0 {
-                        rhs[*positive - 1] = rhs[*positive - 1] + *ac;
-                    }
-                    if *negative > 0 {
-                        rhs[*negative - 1] = rhs[*negative - 1] - *ac;
-                    }
-                }
+                Element::CurrentSource { .. } => {}
                 Element::Diode {
                     anode,
                     cathode,
@@ -696,13 +690,7 @@ impl Circuit {
                     let v =
                         operating_point.voltage_at(*anode) - operating_point.voltage_at(*cathode);
                     let (_, g) = diode_current(v, model);
-                    complex_g(
-                        &mut matrix,
-                        *anode,
-                        *cathode,
-                        self.node_names.len(),
-                        Complex::real(g),
-                    );
+                    complex_g(&mut matrix, *anode, *cathode, nodes, Complex::real(g));
                 }
                 Element::Mosfet {
                     drain,
@@ -723,17 +711,16 @@ impl Circuit {
                     let point = mosfet_operating_point(
                         voltages.0, voltages.1, voltages.2, voltages.3, *width, *length, model,
                     );
-                    let (gm, gds, gmb) = (point.gm, point.gds, point.gmb);
                     complex_mosfet(
                         &mut matrix,
-                        self.node_names.len(),
+                        nodes,
                         *drain,
                         *gate,
                         *source,
                         *bulk,
-                        gm,
-                        gds,
-                        gmb,
+                        point.gm,
+                        point.gds,
+                        point.gmb,
                     );
                 }
                 Element::Bsim4Mosfet {
@@ -756,7 +743,7 @@ impl Circuit {
                         bsim4_operating_point(voltages.0, voltages.1, voltages.2, voltages.3, card);
                     complex_mosfet(
                         &mut matrix,
-                        self.node_names.len(),
+                        nodes,
                         *drain,
                         *gate,
                         *source,
@@ -768,16 +755,81 @@ impl Circuit {
                 }
             }
         }
-        let x = solve_complex(&matrix, &rhs)?;
-        let mut node_voltages = BTreeMap::new();
-        node_voltages.insert("0".to_string(), Complex::ZERO);
-        for (index, name) in self.node_names.iter().enumerate().skip(1) {
-            node_voltages.insert(name.clone(), x[index - 1]);
+        matrix
+    }
+
+    /// AC right-hand side from every independent source's stored phasor.
+    fn ac_rhs(&self) -> Vec<Complex> {
+        let mut rhs = vec![Complex::ZERO; self.unknowns()];
+        let nodes = self.node_names.len();
+        let mut branch = 0usize;
+        for element in &self.elements {
+            match element {
+                Element::VoltageSource { ac, .. } => {
+                    rhs[nodes - 1 + branch] = *ac;
+                    branch += 1;
+                }
+                Element::Inductor { .. } => branch += 1,
+                Element::CurrentSource {
+                    positive,
+                    negative,
+                    ac,
+                    ..
+                } => {
+                    if *positive > 0 {
+                        rhs[*positive - 1] = rhs[*positive - 1] + *ac;
+                    }
+                    if *negative > 0 {
+                        rhs[*negative - 1] = rhs[*negative - 1] - *ac;
+                    }
+                }
+                _ => {}
+            }
         }
-        Ok(AcSolution {
-            frequency,
-            node_voltages,
-        })
+        rhs
+    }
+
+    /// AC right-hand side with exactly one independent source driven by
+    /// `drive` and every other source at zero.
+    ///
+    /// For a voltage source the drive is volts; for a current source it is
+    /// amperes injected into the source's positive node.
+    fn driven_rhs(&self, source: &str, drive: Complex) -> Result<Vec<Complex>, SimError> {
+        let mut rhs = vec![Complex::ZERO; self.unknowns()];
+        let nodes = self.node_names.len();
+        let mut branch = 0usize;
+        let mut found = false;
+        for element in &self.elements {
+            match element {
+                Element::VoltageSource { name, .. } => {
+                    if name == source {
+                        rhs[nodes - 1 + branch] = drive;
+                        found = true;
+                    }
+                    branch += 1;
+                }
+                Element::Inductor { .. } => branch += 1,
+                Element::CurrentSource {
+                    name,
+                    positive,
+                    negative,
+                    ..
+                } if name == source => {
+                    if *positive > 0 {
+                        rhs[*positive - 1] = rhs[*positive - 1] + drive;
+                    }
+                    if *negative > 0 {
+                        rhs[*negative - 1] = rhs[*negative - 1] - drive;
+                    }
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        if !found {
+            return Err(invalid(format!("unknown independent source '{source}'")));
+        }
+        Ok(rhs)
     }
 
     /// Backward-Euler transient analysis from the DC operating point.

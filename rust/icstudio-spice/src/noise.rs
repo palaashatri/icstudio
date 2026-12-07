@@ -1,0 +1,372 @@
+//! Small-signal noise analysis at the DC operating point.
+//!
+//! Every noise source is an independent current source in parallel with the
+//! device it belongs to. The circuit is linearised at the operating point into
+//! the same complex MNA matrix as the AC analysis, and for each source the
+//! engine solves once with a unit current excitation to obtain that source's
+//! complex transfer impedance `Z_i(f)` from the source terminals to the
+//! output node. Because the sources are independent, their output-referred
+//! power densities add:
+//!
+//! `S_out(f) = sum_i |Z_i(f)|^2 S_i(f)`  (V^2/Hz)
+//!
+//! # Noise sources
+//!
+//! Only resistors and MOSFETs contribute in this reference implementation;
+//! ideal sources, capacitors, inductors, and the Shockley diode are noiseless.
+//!
+//! - **Resistor thermal noise** (Nyquist): a current source across the
+//!   resistor with `S = 4 k T / R` (A^2/Hz).
+//! - **MOSFET drain thermal noise**: a current source from drain to source
+//!   with `S = 4 k T gamma gm` (A^2/Hz). `gamma` is the long-channel
+//!   white-noise coefficient, [`DEFAULT_GAMMA`] = 2/3.
+//! - **MOSFET flicker (1/f) noise**: `S = KF |Id|^AF / (f Cox L^2)`
+//!   (A^2/Hz), where `Id` is the drain current at the operating point, `Cox`
+//!   the oxide capacitance per area, and `L` the gate length. `KF` and `AF`
+//!   are public model parameters of [`NoiseParameters`]; the defaults are
+//!   [`DEFAULT_FLICKER_KF`] and [`DEFAULT_FLICKER_AF`]. For a Level-1 device
+//!   `Cox` is [`NoiseParameters::oxide_capacitance`] (the Level-1 card has no
+//!   oxide thickness), while a [`crate::Element::Bsim4Mosfet`] uses its own
+//!   `TOXE` and `L`.
+//!
+//! The absolute drain current is used, so the equations apply to both
+//! polarities.
+//!
+//! # Input-referred noise
+//!
+//! `S_in(f) = S_out(f) / |A(f)|^2`, where `A` is the gain from the named
+//! independent source (driven with unit amplitude, volts for a voltage source
+//! and amperes for a current source) to the output node.
+//!
+//! # Integration
+//!
+//! Band powers are integrated with the trapezoidal rule in log frequency:
+//! `integral S df = integral S f d(ln f)`, so a `1/f` spectrum integrates
+//! exactly and a flat spectrum converges as the log-spaced points are refined.
+//! A single frequency point has zero bandwidth and integrates to zero.
+
+use crate::{
+    Circuit, Complex, Element, SimError, ac_frequencies, bsim4_operating_point, invalid,
+    linalg::solve_complex, mosfet_operating_point,
+};
+use icstudio_models::{
+    BOLTZMANN_CONSTANT, NOMINAL_TEMPERATURE_K, OXIDE_RELATIVE_PERMITTIVITY, VACUUM_PERMITTIVITY,
+};
+
+/// Default long-channel white-noise coefficient `gamma` (dimensionless).
+pub const DEFAULT_GAMMA: f64 = 2.0 / 3.0;
+/// Default flicker-noise coefficient `KF` in `A^(2-AF) F`.
+///
+/// A representative reference value, not process data: with `AF = 1` and the
+/// default 2 nm oxide it puts the 1/f corner of a typical reference MOSFET in
+/// the low-kilohertz range.
+pub const DEFAULT_FLICKER_KF: f64 = 1.0e-25;
+/// Default flicker-noise current exponent `AF` (dimensionless).
+pub const DEFAULT_FLICKER_AF: f64 = 1.0;
+/// Default oxide thickness behind [`NoiseParameters::oxide_capacitance`] (m).
+pub const DEFAULT_OXIDE_THICKNESS: f64 = 2.0e-9;
+
+/// Parameters of the noise-source models.
+///
+/// The defaults describe the reference engine at [`NOMINAL_TEMPERATURE_K`];
+/// they are public reference numbers, not foundry data.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoiseParameters {
+    /// Device temperature in K.
+    pub temperature_k: f64,
+    /// MOSFET white-noise coefficient `gamma` (see [`DEFAULT_GAMMA`]).
+    pub gamma: f64,
+    /// Flicker-noise coefficient `KF` (see [`DEFAULT_FLICKER_KF`]).
+    pub flicker_kf: f64,
+    /// Flicker-noise current exponent `AF` (see [`DEFAULT_FLICKER_AF`]).
+    pub flicker_af: f64,
+    /// Oxide capacitance per area (F/m^2) used for Level-1 flicker noise.
+    pub oxide_capacitance: f64,
+}
+
+impl Default for NoiseParameters {
+    fn default() -> Self {
+        NoiseParameters {
+            temperature_k: NOMINAL_TEMPERATURE_K,
+            gamma: DEFAULT_GAMMA,
+            flicker_kf: DEFAULT_FLICKER_KF,
+            flicker_af: DEFAULT_FLICKER_AF,
+            oxide_capacitance: OXIDE_RELATIVE_PERMITTIVITY * VACUUM_PERMITTIVITY
+                / DEFAULT_OXIDE_THICKNESS,
+        }
+    }
+}
+
+impl NoiseParameters {
+    /// Checks that every parameter is finite and physical: positive
+    /// temperature and oxide capacitance, non-negative `gamma` and `KF`.
+    pub fn validate(&self) -> Result<(), SimError> {
+        if !self.temperature_k.is_finite() || self.temperature_k <= 0.0 {
+            return Err(invalid("noise temperature must be finite and positive"));
+        }
+        if !self.gamma.is_finite() || self.gamma < 0.0 {
+            return Err(invalid("noise gamma must be finite and non-negative"));
+        }
+        if !self.flicker_kf.is_finite() || self.flicker_kf < 0.0 {
+            return Err(invalid("noise KF must be finite and non-negative"));
+        }
+        if !self.flicker_af.is_finite() {
+            return Err(invalid("noise AF must be finite"));
+        }
+        if !self.oxide_capacitance.is_finite() || self.oxide_capacitance <= 0.0 {
+            return Err(invalid(
+                "noise oxide capacitance must be finite and positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Output-referred and input-referred noise over a frequency sweep.
+///
+/// Densities are one-sided power spectral densities; `output_density` is in
+/// V^2/Hz at the output node and `input_referred` is the same noise referred
+/// to the named input source (V^2/Hz for a voltage source, A^2/Hz for a
+/// current source). The integrated fields are the band powers (V^2 or the
+/// input quantity squared).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoiseResult {
+    /// Sweep frequencies in Hz, log-spaced with both endpoints exact.
+    pub frequencies: Vec<f64>,
+    /// Output noise density in V^2/Hz at each frequency.
+    pub output_density: Vec<f64>,
+    /// Input-referred noise density at each frequency.
+    pub input_referred: Vec<f64>,
+    /// Integral of `output_density` over the sweep band (V^2).
+    pub integrated_output_variance: f64,
+    /// Integral of `input_referred` over the sweep band.
+    pub integrated_input_variance: f64,
+}
+
+/// One independent noise current source between two nodes.
+///
+/// Its power density is `white + flicker / f` in A^2/Hz. Resistors are pure
+/// white; MOSFETs carry both terms.
+struct NoiseSource {
+    from: usize,
+    to: usize,
+    white: f64,
+    flicker: f64,
+}
+
+impl NoiseSource {
+    fn density(&self, frequency: f64) -> f64 {
+        self.white + self.flicker / frequency
+    }
+
+    /// Unit current from `from` to `to` on the MNA right-hand side.
+    fn stamp(&self, rhs: &mut [Complex]) {
+        let one = Complex::real(1.0);
+        if self.from > 0 && self.from < rhs.len() + 1 {
+            rhs[self.from - 1] = rhs[self.from - 1] + one;
+        }
+        if self.to > 0 && self.to < rhs.len() + 1 {
+            rhs[self.to - 1] = rhs[self.to - 1] - one;
+        }
+    }
+}
+
+impl Circuit {
+    /// Noise analysis from `start_frequency` to `stop_frequency` (Hz),
+    /// referred to `input_source`, with the default [`NoiseParameters`].
+    ///
+    /// The output is the small-signal voltage at `output_node`; `points`
+    /// frequencies are spaced logarithmically (SPICE `dec` semantics), as in
+    /// [`Circuit::ac_results`].
+    pub fn noise(
+        &self,
+        output_node: &str,
+        input_source: &str,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> Result<NoiseResult, SimError> {
+        self.noise_with_parameters(
+            output_node,
+            input_source,
+            start_frequency,
+            stop_frequency,
+            points,
+            &NoiseParameters::default(),
+        )
+    }
+
+    /// Noise analysis with explicit noise-model parameters.
+    pub fn noise_with_parameters(
+        &self,
+        output_node: &str,
+        input_source: &str,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+        parameters: &NoiseParameters,
+    ) -> Result<NoiseResult, SimError> {
+        parameters.validate()?;
+        let frequencies = ac_frequencies(start_frequency, stop_frequency, points)?;
+        let output = self
+            .node_names()
+            .iter()
+            .position(|name| name == output_node)
+            .ok_or_else(|| invalid(format!("unknown node '{output_node}'")))?;
+        let operating_point = self.operating_point()?;
+        let sources = self.noise_sources(&operating_point, parameters);
+        // The input is driven at unit amplitude; its stored AC phasor is not
+        // used, so a source left at zero still defines the transfer function.
+        let gain_rhs = self.driven_rhs(input_source, Complex::real(1.0))?;
+        let size = self.unknowns();
+
+        let mut output_density = Vec::with_capacity(frequencies.len());
+        let mut input_referred = Vec::with_capacity(frequencies.len());
+        for &frequency in &frequencies {
+            let matrix = self.complex_matrix(frequency, &operating_point);
+            let gain = node_value(&solve_complex(&matrix, &gain_rhs)?, output);
+            let gain_squared = gain.abs_squared();
+            if gain_squared <= 0.0 || !gain_squared.is_finite() {
+                return Err(invalid(format!(
+                    "input source '{input_source}' has zero gain to output node '{output_node}'"
+                )));
+            }
+            let mut density = 0.0;
+            for source in &sources {
+                let mut rhs = vec![Complex::ZERO; size];
+                source.stamp(&mut rhs);
+                let solution = solve_complex(&matrix, &rhs)?;
+                let transfer = node_value(&solution, output);
+                density += transfer.abs_squared() * source.density(frequency);
+            }
+            output_density.push(density);
+            input_referred.push(density / gain_squared);
+        }
+        Ok(NoiseResult {
+            integrated_output_variance: integrate(&frequencies, &output_density),
+            integrated_input_variance: integrate(&frequencies, &input_referred),
+            frequencies,
+            output_density,
+            input_referred,
+        })
+    }
+
+    /// Every noise current source of the circuit at the operating point.
+    fn noise_sources(
+        &self,
+        point: &crate::Solution,
+        parameters: &NoiseParameters,
+    ) -> Vec<NoiseSource> {
+        let four_kt = 4.0 * BOLTZMANN_CONSTANT * parameters.temperature_k;
+        let mut sources = Vec::new();
+        for element in self.elements() {
+            match element {
+                Element::Resistor {
+                    a, b, resistance, ..
+                } => sources.push(NoiseSource {
+                    from: *a,
+                    to: *b,
+                    white: four_kt / resistance,
+                    flicker: 0.0,
+                }),
+                Element::Mosfet {
+                    drain,
+                    gate,
+                    source,
+                    bulk,
+                    width,
+                    length,
+                    model,
+                    ..
+                } => {
+                    let device = mosfet_operating_point(
+                        point.voltage_at(*drain),
+                        point.voltage_at(*gate),
+                        point.voltage_at(*source),
+                        point.voltage_at(*bulk),
+                        *width,
+                        *length,
+                        model,
+                    );
+                    sources.push(NoiseSource {
+                        from: *drain,
+                        to: *source,
+                        white: four_kt * parameters.gamma * device.gm,
+                        flicker: flicker_density(
+                            parameters,
+                            device.current,
+                            parameters.oxide_capacitance,
+                            *length,
+                        ),
+                    });
+                }
+                Element::Bsim4Mosfet {
+                    drain,
+                    gate,
+                    source,
+                    bulk,
+                    card,
+                    ..
+                } => {
+                    let device = bsim4_operating_point(
+                        point.voltage_at(*drain),
+                        point.voltage_at(*gate),
+                        point.voltage_at(*source),
+                        point.voltage_at(*bulk),
+                        card,
+                    );
+                    sources.push(NoiseSource {
+                        from: *drain,
+                        to: *source,
+                        white: four_kt * parameters.gamma * device.gm,
+                        flicker: flicker_density(
+                            parameters,
+                            device.current,
+                            card.oxide_capacitance(),
+                            card.length,
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        sources
+    }
+}
+
+/// Flicker-noise current density numerator `KF |Id|^AF / (Cox L^2)` (A^2).
+///
+/// The returned value is multiplied by `1/f` at each frequency.
+fn flicker_density(
+    parameters: &NoiseParameters,
+    drain_current: f64,
+    oxide_capacitance: f64,
+    length: f64,
+) -> f64 {
+    if parameters.flicker_kf == 0.0 {
+        return 0.0;
+    }
+    parameters.flicker_kf * drain_current.abs().powf(parameters.flicker_af)
+        / (oxide_capacitance * length * length)
+}
+
+fn node_value(solution: &[Complex], node: usize) -> Complex {
+    if node == 0 {
+        Complex::ZERO
+    } else {
+        solution.get(node - 1).copied().unwrap_or(Complex::ZERO)
+    }
+}
+
+/// Trapezoidal integration of a density over log-spaced frequencies:
+/// `integral S df = integral S f d(ln f)`.
+fn integrate(frequencies: &[f64], density: &[f64]) -> f64 {
+    let mut total = 0.0;
+    for index in 1..frequencies.len().min(density.len()) {
+        let (f0, f1) = (frequencies[index - 1], frequencies[index]);
+        if f1 > f0 {
+            total += 0.5 * (density[index - 1] * f0 + density[index] * f1) * (f1 / f0).ln();
+        }
+    }
+    total
+}

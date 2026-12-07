@@ -84,9 +84,11 @@
 
 mod level1;
 mod package;
+mod pcell;
 
 pub use level1::{MosfetKind, MosfetModel};
 pub use package::{DeviceModel, DeviceModelPackage};
+pub use pcell::{PackageFile, PackageManager, PackageManifest, PcellCache, PcellKey};
 
 /// Validation error for a device-model card or package.
 #[derive(Debug, Clone, PartialEq, Eq)]

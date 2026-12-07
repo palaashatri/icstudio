@@ -3617,6 +3617,10 @@ dependencies = [
 [[package]]
 name = "icstudio-models"
 version = "0.1.0"
+dependencies = [
+ "icstudio-platform",
+ "icstudio-project",
+]
 
 [[package]]
 name = "icstudio-netlist"

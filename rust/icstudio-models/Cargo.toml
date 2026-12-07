@@ -6,5 +6,9 @@ license = "MIT"
 description = "ICStudio compact device models: a documented BSIM4-class subset for the reference SPICE engine"
 publish = false
 
+[dependencies]
+icstudio-platform = { path = "../icstudio-platform" }
+icstudio-project = { path = "../icstudio-project" }
+
 [lints.rust]
 unsafe_code = "forbid"
