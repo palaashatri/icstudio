@@ -51,7 +51,7 @@ const TOOLS: &str = "{\"tools\":[\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"simulate\",\"title\":\"Simulate stored schematic\",\
 \"description\":\"Netlist against all stored schematics and run the native SPICE engine (op or dc), returning a bounded summary; persist stores the exact result set under the active project.\",\
-\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"package\":{\"type\":\"string\",\"enum\":[\"sky130_style\",\"gf180_style\"],\"default\":\"sky130_style\",\"description\":\"Structural primitive-device package used to resolve device names\"},\"modelPackage\":{\"type\":\"string\",\"enum\":[\"open_demo_level1\",\"open_demo_bsim4\"],\"default\":\"open_demo_level1\",\"description\":\"Compact device-model package bound to MOSFET instances\"},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results and return persistedRun\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"analysis\":{\"type\":\"string\",\"enum\":[\"op\",\"dc\"]},\"package\":{\"type\":\"string\",\"enum\":[\"sky130_style\",\"gf180_style\"],\"default\":\"sky130_style\",\"description\":\"Structural primitive-device package used to resolve device names\"},\"modelPackage\":{\"type\":\"string\",\"enum\":[\"open_demo_level1\",\"open_demo_bsim4\"],\"default\":\"open_demo_level1\",\"description\":\"Compact device-model package bound to MOSFET instances\"},\"source\":{\"type\":\"string\"},\"start\":{\"type\":\"number\"},\"stop\":{\"type\":\"number\"},\"step\":{\"type\":\"number\"},\"accuracy\":{\"type\":\"string\",\"enum\":[\"liberal\",\"moderate\",\"conservative\"],\"default\":\"moderate\",\"description\":\"Newton convergence tolerances and iteration cap\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results and return persistedRun\"}},\"required\":[\"name\",\"analysis\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"drc.run\",\"title\":\"Run design-rule checks\",\
 \"description\":\"Compile a text rule deck and check a stored layout, returning a bounded violation summary; persist stores the full report under the active project.\",\
@@ -76,7 +76,11 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"agent.recipe\",\"title\":\"Run a guarded agent recipe\",\
 \"description\":\"Execute a fixed, guarded multi-step workflow over the active project with per-step provenance. The inverter recipe inspects a stored inverter, proves a dry-run patch writes nothing, commits it exactly once with the inspected revision as the guard, simulates an operating point, and optionally runs DRC on a stored layout.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"recipe\":{\"type\":\"string\",\"enum\":[\"inverter_characterize\"],\"description\":\"Recipe name\"},\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"layout\":{\"type\":\"string\",\"description\":\"Optional stored layout to check with DRC\"}},\"required\":[\"recipe\",\"schematic\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"rf.sparams\",\"title\":\"Extract 2-port S-parameters\",\
+\"description\":\"Solve a stored schematic at its operating point and return bounded two-port S-parameters (magnitudes at up to 16 sampled frequencies) with reciprocity and unitarity worst-case metrics.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"port1\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":2,\"maxItems\":2,\"description\":\"[node, reference] nets of port 1\"},\"port2\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":2,\"maxItems\":2,\"description\":\"[node, reference] nets of port 2\"},\"z0\":{\"type\":\"number\",\"default\":50,\"description\":\"Reference impedance in ohms\"},\"start\":{\"type\":\"number\",\"default\":1000000,\"description\":\"First frequency in Hz\"},\"stop\":{\"type\":\"number\",\"default\":1000000000,\"description\":\"Last frequency in Hz\"},\"points\":{\"type\":\"integer\",\"default\":11,\"description\":\"Number of log-spaced frequencies (1 to 512)\"}},\"required\":[\"schematic\",\"port1\",\"port2\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -419,7 +423,7 @@ impl McpServer {
                 recipe::agent_recipe_tool(self, id, &arguments)
             }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
-            | "pex.run" | "layout.inspect" | "layout.patch" => {
+            | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -432,6 +436,7 @@ impl McpServer {
                     "pex.run" => self.pex_run_tool(id, &arguments),
                     "layout.inspect" => self.layout_inspect_tool(id, &arguments),
                     "layout.patch" => self.layout_patch_tool(id, &arguments),
+                    "rf.sparams" => self.rf_sparams_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

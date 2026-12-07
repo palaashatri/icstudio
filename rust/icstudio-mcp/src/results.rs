@@ -103,24 +103,31 @@ fn manifest_json(manifest: &RunManifest) -> String {
 
 /// Uniform-stride decimation of `(axis, values)` to at most `maximum` points.
 ///
-/// The selected indices are `round(k * (n - 1) / (m - 1))`, so the first and
-/// last samples are always included and the stride is as even as rounding
-/// allows. Shorter signals are returned unchanged.
+/// The selected indices come from [`sample_indices`], so the first and last
+/// samples are always included and the stride is as even as rounding allows.
+/// Shorter signals are returned unchanged.
 pub(crate) fn decimate(axis: &[f64], values: &[f64], maximum: usize) -> Vec<(f64, f64)> {
     let samples = axis.len().min(values.len());
-    if samples == 0 || maximum == 0 {
+    sample_indices(samples, maximum)
+        .into_iter()
+        .map(|index| (axis[index], values[index]))
+        .collect()
+}
+
+/// Uniform-stride indices into `len` samples: `round(k * (len - 1) / (kept - 1))`.
+///
+/// The first and last indices are always included and at most `maximum` are
+/// returned. A single sample maps to index zero.
+pub(crate) fn sample_indices(len: usize, maximum: usize) -> Vec<usize> {
+    if len == 0 || maximum == 0 {
         return Vec::new();
     }
-    let kept = samples.min(maximum);
+    let kept = len.min(maximum);
     if kept == 1 {
-        return vec![(axis[0], values[0])];
+        return vec![0];
     }
     (0..kept)
-        .map(|index| {
-            let source =
-                ((index as f64) * ((samples - 1) as f64) / ((kept - 1) as f64)).round() as usize;
-            (axis[source], values[source])
-        })
+        .map(|index| ((index as f64) * ((len - 1) as f64) / ((kept - 1) as f64)).round() as usize)
         .collect()
 }
 

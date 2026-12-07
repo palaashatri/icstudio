@@ -211,7 +211,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "pex.run",
             "layout.inspect",
             "layout.patch",
-            "agent.recipe"
+            "agent.recipe",
+            "rf.sparams"
         ]
     );
 

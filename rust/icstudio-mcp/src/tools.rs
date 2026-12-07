@@ -12,8 +12,9 @@ use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
 use icstudio_spice::{
-    Analysis, SimulationErrorKind, SimulationRequest, device_model_package, device_package,
-    run_simulation, schematic_library,
+    AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE,
+    SimulationErrorKind, SimulationRequest, Sparams, device_model_package, device_package,
+    load_circuit, run_simulation_with_accuracy, schematic_library, significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -22,6 +23,18 @@ use crate::{McpServer, error_response, success};
 const MAX_ENTRIES: usize = 64;
 /// Maximum number of flattened instances in a dry-run netlist summary.
 const MAX_SUMMARY_INSTANCES: usize = 32;
+/// Maximum number of frequencies one `rf.sparams` call simulates.
+const MAX_RF_POINTS: usize = 512;
+/// Maximum number of frequency samples rendered by one `rf.sparams` summary.
+const MAX_RF_SAMPLES: usize = 16;
+/// Default S-parameter reference impedance (ohm).
+const DEFAULT_RF_Z0: f64 = 50.0;
+/// Default S-parameter sweep start (Hz).
+const DEFAULT_RF_START: f64 = 1.0e6;
+/// Default S-parameter sweep stop (Hz).
+const DEFAULT_RF_STOP: f64 = 1.0e9;
+/// Default number of S-parameter sweep points.
+const DEFAULT_RF_POINTS: usize = 11;
 
 impl McpServer {
     pub(crate) fn schematic_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -145,6 +158,22 @@ impl McpServer {
             Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let accuracy = match optional_string(arguments, "accuracy") {
+            Ok(Some(name)) => match AccuracyMode::parse(&name) {
+                Some(mode) => mode,
+                None => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!(
+                            "unknown accuracy mode '{name}'; expected 'liberal', 'moderate', or 'conservative'"
+                        ),
+                    );
+                }
+            },
+            Ok(None) => AccuracyMode::Moderate,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         let analysis = match analysis.as_str() {
             "op" => Analysis::Op,
             "dc" => {
@@ -189,7 +218,7 @@ impl McpServer {
             model_package: model_package_name,
             persist,
         };
-        match run_simulation(active, &request) {
+        match run_simulation_with_accuracy(active, &request, accuracy) {
             Ok(summary) => tool_result(id, &summary.to_json()),
             Err(error) => error_response(
                 id,
@@ -199,6 +228,83 @@ impl McpServer {
                 },
                 error.message(),
             ),
+        }
+    }
+
+    /// `rf.sparams`: bounded two-port S-parameter summary of a stored
+    /// schematic.
+    pub(crate) fn rf_sparams_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let port1 = match port_pair(arguments, "port1") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let port2 = match port_pair(arguments, "port2") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if port1 == port2 {
+            return error_response(id, -32602, "port1 and port2 must be different ports");
+        }
+        let z0 = match optional_number(arguments, "z0", DEFAULT_RF_Z0) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let start = match optional_number(arguments, "start", DEFAULT_RF_START) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let stop = match optional_number(arguments, "stop", DEFAULT_RF_STOP) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let points = match optional_usize(arguments, "points", DEFAULT_RF_POINTS) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if !z0.is_finite() || z0 <= 0.0 {
+            return error_response(id, -32602, "z0 must be a finite positive number");
+        }
+        if !start.is_finite() || !stop.is_finite() || start <= 0.0 || stop < start {
+            return error_response(
+                id,
+                -32602,
+                "start and stop must be finite frequencies with 0 < start <= stop",
+            );
+        }
+        if points == 0 || points > MAX_RF_POINTS {
+            return error_response(
+                id,
+                -32602,
+                &format!("points must be between 1 and {MAX_RF_POINTS}"),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let circuit = match load_circuit(
+            active,
+            &schematic,
+            DEFAULT_DEVICE_PACKAGE,
+            DEFAULT_MODEL_PACKAGE,
+        ) {
+            Ok(circuit) => circuit,
+            Err(error) => return error_response(id, -32001, error.message()),
+        };
+        let port1 = match resolve_port(&circuit, &port1, "port1") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let port2 = match resolve_port(&circuit, &port2, "port2") {
+            Ok(port) => port,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        match circuit.sparameters(port1, port2, z0, start, stop, points) {
+            Ok(sparams) => tool_result(id, &sparams_json(&schematic, &sparams, z0, start, stop)),
+            Err(error) => error_response(id, -32001, &error.0),
         }
     }
 }
@@ -363,6 +469,109 @@ pub(crate) fn optional_bool(object: &JsonValue, key: &str) -> Result<bool, Strin
         Some(_) => Err("JSON value is not a boolean".to_string()),
         None => Ok(false),
     }
+}
+
+/// Reads an optional number member, falling back to `default`.
+fn optional_number(object: &JsonValue, key: &str, default: f64) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_f64()
+            .ok_or_else(|| "JSON value is not a number".to_string()),
+        None => Ok(default),
+    }
+}
+
+/// Reads an optional non-negative integer member, falling back to `default`.
+fn optional_usize(object: &JsonValue, key: &str, default: usize) -> Result<usize, String> {
+    match object.get(key) {
+        Some(value) => match value.as_i64() {
+            Some(number) if number >= 0 => Ok(number as usize),
+            Some(_) => Err(format!("field '{key}' must be a non-negative integer")),
+            None => Err("JSON value is not an integer".to_string()),
+        },
+        None => Ok(default),
+    }
+}
+
+/// Reads a two-net port specification such as `["in","0"]`.
+fn port_pair(object: &JsonValue, key: &str) -> Result<(String, String), String> {
+    let member = object
+        .get(key)
+        .ok_or_else(|| format!("missing JSON array field '{key}'"))?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    if items.len() != 2 {
+        return Err(format!(
+            "field '{key}' must be an array of exactly two net names"
+        ));
+    }
+    let net = |value: &JsonValue| {
+        value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "JSON value is not a string".to_string())
+    };
+    let first = net(&items[0])?;
+    let second = net(&items[1])?;
+    if first == second {
+        return Err(format!("field '{key}' must name two different nets"));
+    }
+    Ok((first, second))
+}
+
+/// Resolves a `(net, reference)` pair to circuit node indices.
+fn resolve_port(
+    circuit: &Circuit,
+    port: &(String, String),
+    label: &str,
+) -> Result<(usize, usize), String> {
+    let index = |net: &str| {
+        circuit
+            .node_names()
+            .iter()
+            .position(|name| name == net)
+            .ok_or_else(|| format!("{label}: unknown net '{net}'"))
+    };
+    Ok((index(&port.0)?, index(&port.1)?))
+}
+
+/// Bounded JSON summary of an S-parameter sweep: at most
+/// [`MAX_RF_SAMPLES`] uniformly strided frequency samples (endpoints always
+/// included) plus reciprocity and unitarity worst cases.
+fn sparams_json(schematic: &str, sparams: &Sparams, z0: f64, start: f64, stop: f64) -> String {
+    let indices = crate::results::sample_indices(sparams.points(), MAX_RF_SAMPLES);
+    let samples = indices
+        .iter()
+        .map(|index| {
+            format!(
+                "{{\"frequency\":{},\"s11\":{},\"s21\":{},\"s12\":{},\"s22\":{}}}",
+                json_number(sparams.frequencies[*index]),
+                json_number(sparams.s11[*index].magnitude()),
+                json_number(sparams.s21[*index].magnitude()),
+                json_number(sparams.s12[*index].magnitude()),
+                json_number(sparams.s22[*index].magnitude())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schematic\":{},\"z0\":{},\"start\":{},\"stop\":{},\"points\":{},\"sampled\":{},\
+\"samples\":[{samples}],\"worstCase\":{{\"reciprocity\":{},\"unitarity\":{}}}}}",
+        json_string(schematic),
+        json_number(z0),
+        json_number(start),
+        json_number(stop),
+        sparams.points(),
+        indices.len(),
+        json_number(sparams.reciprocity_error()),
+        json_number(sparams.unitarity_error())
+    )
+}
+
+/// A finite JSON number with six significant digits.
+fn json_number(value: f64) -> String {
+    significant(value, 6).unwrap_or_else(|_| "null".to_string())
 }
 
 fn string_array(object: &JsonValue, key: &str) -> Result<Vec<String>, String> {

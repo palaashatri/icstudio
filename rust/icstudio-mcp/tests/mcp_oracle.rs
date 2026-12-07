@@ -102,7 +102,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "pex.run",
             "layout.inspect",
             "layout.patch",
-            "agent.recipe"
+            "agent.recipe",
+            "rf.sparams"
         ]
     );
 }

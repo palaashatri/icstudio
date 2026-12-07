@@ -133,7 +133,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "pex.run",
             "layout.inspect",
             "layout.patch",
-            "agent.recipe"
+            "agent.recipe",
+            "rf.sparams"
         ]
     );
     for tool in &tools[2..] {
@@ -425,6 +426,74 @@ fn simulate_rejects_an_unknown_device_model() {
     );
     assert_eq!(error_code(&responses[0]), -32001);
     assert!(error_message(&responses[0]).contains("nope"));
+}
+
+#[test]
+fn simulate_accepts_an_accuracy_mode_and_reports_it() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                50,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"accuracy\":\"liberal\"}",
+            ),
+            tool_call(51, "simulate", "{\"name\":\"divider\",\"analysis\":\"op\"}"),
+            tool_call(
+                52,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"accuracy\":\"fast\"}",
+            ),
+            tool_call(
+                53,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"dc\",\"source\":\"V_V1\",\
+\"start\":0,\"stop\":2,\"step\":1,\"accuracy\":\"conservative\"}",
+            ),
+        ],
+    );
+    let liberal = structured(&responses[0]);
+    let block = liberal.get("accuracy").expect("accuracy block");
+    assert_eq!(
+        block.get("mode").and_then(JsonValue::as_str),
+        Some("liberal")
+    );
+    assert_eq!(
+        block.get("maxIterations").and_then(JsonValue::as_i64),
+        Some(50)
+    );
+    assert_eq!(liberal.get("converged"), Some(&JsonValue::Bool(true)));
+    assert!(liberal.get("iterations").unwrap().as_i64().unwrap() > 0);
+
+    // The default is moderate.
+    let moderate = structured(&responses[1]);
+    assert_eq!(
+        moderate
+            .get("accuracy")
+            .and_then(|block| block.get("mode"))
+            .and_then(JsonValue::as_str),
+        Some("moderate")
+    );
+
+    // Unknown modes are rejected as malformed parameters.
+    assert_eq!(error_code(&responses[2]), -32602);
+    assert!(error_message(&responses[2]).contains("fast"));
+
+    // DC summaries carry the block too.
+    let conservative = structured(&responses[3]);
+    assert_eq!(
+        conservative
+            .get("accuracy")
+            .and_then(|block| block.get("mode"))
+            .and_then(JsonValue::as_str),
+        Some("conservative")
+    );
+    assert_eq!(
+        conservative.get("points").and_then(JsonValue::as_i64),
+        Some(3)
+    );
 }
 
 fn resources_list(id: u64) -> String {

@@ -23,7 +23,9 @@ use icstudio_project::{ProjectStore, ProjectStoreError};
 use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
 use icstudio_schematic::{Schematic, SchematicError, SchematicStore, netlist};
 
-use crate::{Circuit, MosfetModel, SimError, from_netlist, from_netlist_with_model_package};
+use crate::{
+    AccuracyMode, Circuit, MosfetModel, SimError, from_netlist, from_netlist_with_model_package,
+};
 
 /// Structural primitive-device package used when a request does not name one.
 pub const DEFAULT_DEVICE_PACKAGE: &str = "sky130_style";
@@ -311,6 +313,10 @@ pub struct SimulationSummary {
     analysis: String,
     run_id: String,
     persisted_run: Option<String>,
+    accuracy: AccuracyMode,
+    iterations: usize,
+    converged: bool,
+    warning: Option<String>,
     node_voltages: Vec<(String, f64)>,
     dc: Option<DcSummary>,
     ac: Option<AcSummary>,
@@ -332,6 +338,28 @@ impl SimulationSummary {
         self.persisted_run.as_deref()
     }
 
+    /// Accuracy mode the analysis ran under.
+    pub fn accuracy(&self) -> AccuracyMode {
+        self.accuracy
+    }
+
+    /// Newton iterations spent by the analysis (the operating-point solve for
+    /// AC, every sweep point for DC).
+    pub fn iterations(&self) -> usize {
+        self.iterations
+    }
+
+    /// Whether the analysis converged. A non-converged operating point still
+    /// returns a summary, with this flag false and [`Self::warning`] set.
+    pub fn converged(&self) -> bool {
+        self.converged
+    }
+
+    /// Solver warning, when the analysis did not converge.
+    pub fn warning(&self) -> Option<&str> {
+        self.warning.as_deref()
+    }
+
     /// Operating-point node voltages in circuit node order, capped at
     /// [`MAX_SUMMARY_NODES`] entries. Empty for a DC or AC sweep.
     pub fn node_voltages(&self) -> &[(String, f64)] {
@@ -348,15 +376,36 @@ impl SimulationSummary {
         self.ac.as_ref()
     }
 
+    /// The accuracy block plus iteration and convergence fields.
+    fn accuracy_json(&self) -> String {
+        let settings = self.accuracy.settings();
+        let warning = match &self.warning {
+            Some(warning) => format!(",\"warning\":\"{}\"", escape(warning)),
+            None => String::new(),
+        };
+        format!(
+            "\"accuracy\":{{\"mode\":\"{}\",\"reltol\":{},\"abstol\":{},\"vntol\":{},\
+\"maxIterations\":{}}},\"iterations\":{},\"converged\":{}{warning}",
+            self.accuracy.name(),
+            format_voltage(settings.reltol),
+            format_voltage(settings.abstol),
+            format_voltage(settings.vntol),
+            settings.max_iterations,
+            self.iterations,
+            self.converged
+        )
+    }
+
     /// The one-line summary JSON every surface prints or returns.
     pub fn to_json(&self) -> String {
         let persisted = match &self.persisted_run {
             Some(run) => format!(",\"persistedRun\":\"{}\"", escape(run)),
             None => String::new(),
         };
+        let accuracy = self.accuracy_json();
         match (&self.dc, &self.ac) {
             (Some(dc), _) => format!(
-                "{{\"analysis\":\"dc\",\"runId\":\"{}\",\"points\":{},\"source\":\"{}\",\
+                "{{\"analysis\":\"dc\",\"runId\":\"{}\",{accuracy},\"points\":{},\"source\":\"{}\",\
 \"output\":{{\"min\":{},\"max\":{},\"final\":{}}}{persisted}}}",
                 escape(&self.run_id),
                 dc.points,
@@ -366,7 +415,7 @@ impl SimulationSummary {
                 format_voltage(dc.final_value)
             ),
             (None, Some(ac)) => format!(
-                "{{\"analysis\":\"ac\",\"runId\":\"{}\",\"points\":{},\"start\":{},\
+                "{{\"analysis\":\"ac\",\"runId\":\"{}\",{accuracy},\"points\":{},\"start\":{},\
 \"stop\":{},\"signals\":{}{persisted}}}",
                 escape(&self.run_id),
                 ac.points,
@@ -387,7 +436,7 @@ impl SimulationSummary {
                     })
                     .collect::<Vec<_>>();
                 format!(
-                    "{{\"analysis\":\"op\",\"runId\":\"{}\",\"nodeVoltages\":[{}]{persisted}}}",
+                    "{{\"analysis\":\"op\",\"runId\":\"{}\",{accuracy},\"nodeVoltages\":[{}]{persisted}}}",
                     escape(&self.run_id),
                     entries.join(",")
                 )
@@ -478,41 +527,97 @@ pub fn build_run_manifest(
     }
 }
 
-/// Runs one [`SimulationRequest`] against a project root.
+/// Loads a stored schematic into its bound native circuit and canonical
+/// netlist text.
 ///
-/// The run identity depends only on the stored schematic's canonical netlist,
-/// the model package, and the analysis parameters, so repeated calls and every
-/// surface agree. The manifest's project id and revision come from the project
-/// snapshot; a non-persisted run tolerates a project root with no snapshot so a
-/// bare schematic store stays simulatable, while persistence requires one.
-pub fn run_simulation(
+/// The structural package decides which device names exist; the model package
+/// supplies the electrical cards. Unknown names are errors, never defaults.
+fn load_bound(
     root: &Path,
-    request: &SimulationRequest,
-) -> Result<SimulationSummary, SimulationError> {
-    let device_package = device_package(&request.device_package).ok_or_else(|| {
+    schematic_name: &str,
+    device_package_name: &str,
+    model_package_name: &str,
+) -> Result<(Circuit, String), SimulationError> {
+    let device_package = device_package(device_package_name).ok_or_else(|| {
         SimulationError::request(format!(
-            "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-            request.device_package
+            "unknown device package '{device_package_name}'; expected 'sky130_style' or 'gf180_style'"
         ))
     })?;
-    let model_package = device_model_package(&request.model_package).ok_or_else(|| {
+    let model_package = device_model_package(model_package_name).ok_or_else(|| {
         SimulationError::request(format!(
-            "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-            request.model_package
+            "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-
-    let top = SchematicStore::open(root, &request.schematic_name)?;
+    let top = SchematicStore::open(root, schematic_name)?;
     let library = schematic_library(root)?;
     let flattened = netlist(&top, &library)?;
     let canonical = SpiceWriter::canonical_text(&flattened)?;
     let circuit = bind_circuit(&flattened, &device_package, &model_package)?;
+    Ok((circuit, canonical))
+}
 
-    // The model package changes the electrical result and the analysis
-    // parameters change the sampled data, so both are part of the identity.
+/// Loads a stored schematic into the bound native circuit (no analysis).
+///
+/// This is the entry point for analyses that are not one of the shared
+/// [`Analysis`] variants, such as RF S-parameter extraction.
+pub fn load_circuit(
+    root: &Path,
+    schematic_name: &str,
+    device_package_name: &str,
+    model_package_name: &str,
+) -> Result<Circuit, SimulationError> {
+    load_bound(
+        root,
+        schematic_name,
+        device_package_name,
+        model_package_name,
+    )
+    .map(|(circuit, _)| circuit)
+}
+
+/// Runs one [`SimulationRequest`] against a project root with the default
+/// [`AccuracyMode::Moderate`].
+///
+/// The run identity depends only on the stored schematic's canonical netlist,
+/// the model package, the accuracy mode, and the analysis parameters, so
+/// repeated calls and every surface agree. The manifest's project id and
+/// revision come from the project snapshot; a non-persisted run tolerates a
+/// project root with no snapshot so a bare schematic store stays simulatable,
+/// while persistence requires one.
+pub fn run_simulation(
+    root: &Path,
+    request: &SimulationRequest,
+) -> Result<SimulationSummary, SimulationError> {
+    run_simulation_with_accuracy(root, request, AccuracyMode::Moderate)
+}
+
+/// Runs one [`SimulationRequest`] against a project root under `accuracy`.
+///
+/// The mode changes the Newton tolerances, so it is part of the run identity:
+/// two runs that differ only in accuracy get different run ids.
+///
+/// A non-converged operating-point analysis still returns a summary, with
+/// `converged` false, the iterations spent, and a `warning`; DC and AC
+/// analyses propagate the solver error instead.
+pub fn run_simulation_with_accuracy(
+    root: &Path,
+    request: &SimulationRequest,
+    accuracy: AccuracyMode,
+) -> Result<SimulationSummary, SimulationError> {
+    let (circuit, canonical) = load_bound(
+        root,
+        &request.schematic_name,
+        &request.device_package,
+        &request.model_package,
+    )?;
+
+    // The model package and accuracy mode change the electrical result and
+    // the analysis parameters change the sampled data, so all are part of the
+    // identity.
     let run_input = format!(
-        "{canonical}model-package: {}\n{}",
-        model_package.name,
+        "{canonical}model-package: {}\naccuracy: {}\n{}",
+        request.model_package,
+        accuracy.name(),
         request.analysis.identity_text()
     );
     let (run_id, input_hash) =
@@ -530,6 +635,10 @@ pub fn run_simulation(
         analysis: request.analysis.name().to_string(),
         run_id,
         persisted_run: None,
+        accuracy,
+        iterations: 0,
+        converged: true,
+        warning: None,
         node_voltages: Vec::new(),
         dc: None,
         ac: None,
@@ -537,7 +646,17 @@ pub fn run_simulation(
     let mut stored: Option<ResultSet> = None;
     match &request.analysis {
         Analysis::Op => {
-            let solution = circuit.operating_point()?;
+            let point = match circuit.operating_point_with_accuracy(accuracy) {
+                Ok(point) => point,
+                Err(failure) => {
+                    summary.converged = false;
+                    summary.iterations = failure.iterations;
+                    summary.warning = Some(failure.error.to_string());
+                    return Ok(summary);
+                }
+            };
+            summary.iterations = point.iterations;
+            let solution = point.solution;
             let mut voltages = Vec::with_capacity(circuit.node_names().len());
             for node in circuit.node_names() {
                 let voltage = solution.voltage(node)?;
@@ -573,7 +692,9 @@ pub fn run_simulation(
             let node = swept_node(&circuit, source).ok_or_else(|| {
                 SimulationError::runtime(format!("unknown independent source '{source}'"))
             })?;
-            let sweeps = circuit.dc_sweep(source, *start, *stop, *step)?;
+            let (sweeps, iterations) =
+                circuit.dc_sweep_with_accuracy(source, *start, *stop, *step, accuracy)?;
+            summary.iterations = iterations;
             let mut values = Vec::with_capacity(sweeps.len());
             for (_, solution) in &sweeps {
                 values.push(solution.voltage(&node)?);
@@ -619,8 +740,14 @@ pub fn run_simulation(
             stop_frequency,
             points,
         } => {
-            let set =
-                circuit.ac_results(manifest.clone(), *start_frequency, *stop_frequency, *points)?;
+            let (set, iterations) = circuit.ac_results_with_accuracy(
+                manifest.clone(),
+                *start_frequency,
+                *stop_frequency,
+                *points,
+                accuracy,
+            )?;
+            summary.iterations = iterations;
             summary.ac = Some(AcSummary {
                 points: *points,
                 start_frequency: *start_frequency,

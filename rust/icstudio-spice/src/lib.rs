@@ -15,24 +15,29 @@
 //! (constitution §15.3 and §26), and an oracle is skipped when its binary is
 //! absent.
 
+pub mod accuracy;
 pub mod complex;
 pub mod linalg;
 pub mod netlist;
 pub mod noise;
 pub mod oracle;
+pub mod rf;
 pub mod simulate;
 
+pub use accuracy::{AccuracyMode, AccuracySettings};
 pub use netlist::{from_netlist, from_netlist_with_model_package, parse_spice_value};
 pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
 };
+pub use rf::Sparams;
 pub use simulate::{
     AcSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary,
     MAX_SUMMARY_NODES, SOLVER, SOLVER_VERSION, SimulationError, SimulationErrorKind,
     SimulationRequest, SimulationSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
-    build_run_manifest, device_model_package, device_package, mosfet_model, results_root,
-    run_identity, run_simulation, schematic_library, significant,
+    build_run_manifest, device_model_package, device_package, load_circuit, mosfet_model,
+    results_root, run_identity, run_simulation, run_simulation_with_accuracy, schematic_library,
+    significant,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -546,16 +551,47 @@ impl Circuit {
     /// points), the sources are ramped from zero with source stepping, using
     /// each accepted solution as the next initial guess.
     pub fn operating_point(&self) -> Result<Solution, SimError> {
+        self.operating_point_with_accuracy(AccuracyMode::default())
+            .map(|point| point.solution)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Solves the DC operating point under `accuracy`.
+    ///
+    /// Same strategy as [`Circuit::operating_point`], but the Newton
+    /// tolerances and iteration cap come from `accuracy`, and the returned
+    /// [`OperatingPoint`] carries the total iteration count over every attempt
+    /// (direct solve plus source-stepping steps).
+    pub fn operating_point_with_accuracy(
+        &self,
+        accuracy: AccuracyMode,
+    ) -> Result<OperatingPoint, OperatingPointFailure> {
         let initial = vec![0.0; self.unknowns()];
-        if let Ok(solution) = self.newton(initial.clone(), None, 1.0, |_, _| Ok(())) {
-            return Ok(solution);
+        let mut iterations = 0;
+        let first = self.newton_with_accuracy(initial.clone(), None, 1.0, accuracy, |_, _| Ok(()));
+        iterations += first.iterations;
+        if let Ok(solution) = first.solution {
+            return Ok(OperatingPoint {
+                solution,
+                iterations,
+            });
         }
         let mut x = initial;
         for step in 1..=20 {
             let scale = step as f64 / 20.0;
-            x = self.newton(x, None, scale, |_, _| Ok(()))?.x();
+            let attempt = self.newton_with_accuracy(x, None, scale, accuracy, |_, _| Ok(()));
+            iterations += attempt.iterations;
+            match attempt.solution {
+                Ok(solution) => x = solution.x(),
+                Err(error) => {
+                    return Err(OperatingPointFailure { error, iterations });
+                }
+            }
         }
-        Ok(self.solution(x))
+        Ok(OperatingPoint {
+            solution: self.solution(x),
+            iterations,
+        })
     }
 
     /// Sweeps one independent source's DC value and returns each operating point.
@@ -566,21 +602,39 @@ impl Circuit {
         stop: f64,
         step: f64,
     ) -> Result<Vec<(f64, Solution)>, SimError> {
+        self.dc_sweep_with_accuracy(source, start, stop, step, AccuracyMode::default())
+            .map(|(points, _)| points)
+    }
+
+    /// [`Circuit::dc_sweep`] under `accuracy`, also returning the total Newton
+    /// iterations across every sweep point.
+    pub fn dc_sweep_with_accuracy(
+        &self,
+        source: &str,
+        start: f64,
+        stop: f64,
+        step: f64,
+        accuracy: AccuracyMode,
+    ) -> Result<(Vec<(f64, Solution)>, usize), SimError> {
         if step == 0.0 || (stop - start) / step < 0.0 {
             return Err(invalid("DC sweep step must progress from start to stop"));
         }
         let mut results = Vec::new();
         let mut guess = vec![0.0; self.unknowns()];
         let mut value = start;
+        let mut points = 0usize;
         let mut iterations = 0usize;
         loop {
             let scaled = value;
             let circuit = self.with_source_value(source, scaled)?;
-            let solution = circuit.newton(guess.clone(), None, 1.0, |_, _| Ok(()))?;
+            let attempt =
+                circuit.newton_with_accuracy(guess.clone(), None, 1.0, accuracy, |_, _| Ok(()));
+            iterations += attempt.iterations;
+            let solution = attempt.solution?;
             guess = solution.x();
             results.push((scaled, solution));
-            iterations += 1;
-            if iterations > 10_000 {
+            points += 1;
+            if points > 10_000 {
                 return Err(invalid("DC sweep exceeded the safety iteration limit"));
             }
             if (step > 0.0 && value >= stop) || (step < 0.0 && value <= stop) {
@@ -591,7 +645,7 @@ impl Circuit {
                 value = stop;
             }
         }
-        Ok(results)
+        Ok((results, iterations))
     }
 
     fn with_source_value(&self, source: &str, value: f64) -> Result<Circuit, SimError> {
@@ -622,7 +676,15 @@ impl Circuit {
             return Err(invalid("AC frequency must be positive"));
         }
         let operating_point = self.operating_point()?;
-        let matrix = self.complex_matrix(frequency, &operating_point);
+        self.ac_at(frequency, &operating_point)
+    }
+
+    /// AC solve at `frequency` for an already-computed operating point.
+    fn ac_at(&self, frequency: f64, operating_point: &Solution) -> Result<AcSolution, SimError> {
+        if !frequency.is_finite() || frequency <= 0.0 {
+            return Err(invalid("AC frequency must be positive"));
+        }
+        let matrix = self.complex_matrix(frequency, operating_point);
         let rhs = self.ac_rhs();
         let x = solve_complex(&matrix, &rhs)?;
         let mut node_voltages = BTreeMap::new();
@@ -876,10 +938,34 @@ impl Circuit {
         stop_frequency: f64,
         points: usize,
     ) -> Result<icstudio_results::ResultSet, SimError> {
+        self.ac_results_with_accuracy(
+            manifest,
+            start_frequency,
+            stop_frequency,
+            points,
+            AccuracyMode::default(),
+        )
+        .map(|(results, _)| results)
+    }
+
+    /// [`Circuit::ac_results`] under `accuracy`, also returning the
+    /// operating-point Newton iterations (solved once and reused for every
+    /// frequency).
+    pub fn ac_results_with_accuracy(
+        &self,
+        manifest: icstudio_results::RunManifest,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+        accuracy: AccuracyMode,
+    ) -> Result<(icstudio_results::ResultSet, usize), SimError> {
         let frequencies = ac_frequencies(start_frequency, stop_frequency, points)?;
+        let operating_point = self
+            .operating_point_with_accuracy(accuracy)
+            .map_err(|failure| failure.error)?;
         let solutions = frequencies
             .iter()
-            .map(|frequency| self.ac(*frequency))
+            .map(|frequency| self.ac_at(*frequency, &operating_point.solution))
             .collect::<Result<Vec<_>, _>>()?;
         let signals = self.node_names.iter().enumerate().skip(1).map(|(_, name)| {
             let values = solutions
@@ -900,8 +986,9 @@ impl Circuit {
                 values,
             }
         });
-        icstudio_results::ResultSet::new(manifest, signals)
-            .map_err(|error| invalid(error.to_string()))
+        let results = icstudio_results::ResultSet::new(manifest, signals)
+            .map_err(|error| invalid(error.to_string()))?;
+        Ok((results, operating_point.iterations))
     }
 
     fn transient_waveforms(
@@ -988,7 +1075,7 @@ impl Circuit {
         Ok(())
     }
 
-    /// Newton iteration over a real MNA system.
+    /// Newton iteration over a real MNA system with the default accuracy.
     ///
     /// `extra` stamps iteration-dependent companion models; `initial` is the
     /// starting point.
@@ -999,33 +1086,86 @@ impl Circuit {
         source_scale: f64,
         extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
     ) -> Result<Solution, SimError> {
+        self.newton_with_accuracy(
+            initial,
+            source_time,
+            source_scale,
+            AccuracyMode::default(),
+            extra,
+        )
+        .solution
+    }
+
+    /// Newton iteration over a real MNA system under `accuracy`.
+    ///
+    /// `extra` stamps iteration-dependent companion models; `initial` is the
+    /// starting point. A step is accepted when every unknown meets the mode's
+    /// tolerances (node voltages against `vntol`, branch currents against
+    /// `abstol`, both plus `reltol * |value|`).
+    fn newton_with_accuracy(
+        &self,
+        initial: Vec<f64>,
+        source_time: Option<f64>,
+        source_scale: f64,
+        accuracy: AccuracyMode,
+        extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
+    ) -> NewtonAttempt {
+        let settings = accuracy.settings();
         let size = self.unknowns();
         if initial.len() != size {
-            return Err(invalid("initial solution has the wrong size"));
+            return NewtonAttempt {
+                solution: Err(invalid("initial solution has the wrong size")),
+                iterations: 0,
+            };
         }
         let mut x = initial;
-        for iteration in 0..200 {
+        for iteration in 0..settings.max_iterations {
             let mut system = RealSystem::new(size, self.node_names.len());
             self.stamp_linear(&mut system, source_time, source_scale);
             self.stamp_nonlinear(&mut system, &x);
-            extra(&mut system, iteration)?;
+            if let Err(error) = extra(&mut system, iteration) {
+                return NewtonAttempt {
+                    solution: Err(error),
+                    iterations: iteration,
+                };
+            }
             // gmin: a tiny shunt keeps floating nodes solvable, as in SPICE.
             for node in 1..self.node_names.len() {
                 system.add_g(node, 0, GMIN);
             }
-            let next = solve_real(&system.matrix, &system.rhs)?;
-            let mut max_delta: f64 = 0.0;
-            let mut max_value: f64 = 0.0;
-            for (old, new) in x.iter().zip(next.iter()) {
-                max_delta = max_delta.max((new - old).abs());
-                max_value = max_value.max(new.abs());
+            let next = match solve_real(&system.matrix, &system.rhs) {
+                Ok(next) => next,
+                Err(message) => {
+                    return NewtonAttempt {
+                        solution: Err(SimError(message)),
+                        iterations: iteration,
+                    };
+                }
+            };
+            let mut converged = true;
+            for (index, (old, new)) in x.iter().zip(next.iter()).enumerate() {
+                let is_voltage = index < self.node_names.len() - 1;
+                if !settings.converged((new - old).abs(), *new, is_voltage) {
+                    converged = false;
+                    break;
+                }
             }
             x = next;
-            if max_delta <= 1e-9 + 1e-6 * max_value {
-                return Ok(self.solution(x));
+            if converged {
+                return NewtonAttempt {
+                    solution: Ok(self.solution(x)),
+                    iterations: iteration + 1,
+                };
             }
         }
-        Err(invalid("Newton iteration did not converge"))
+        NewtonAttempt {
+            solution: Err(invalid(format!(
+                "Newton iteration did not converge under {} accuracy after {} iterations",
+                accuracy.name(),
+                settings.max_iterations
+            ))),
+            iterations: settings.max_iterations,
+        }
     }
 
     fn solution(&self, x: Vec<f64>) -> Solution {
@@ -1208,6 +1348,13 @@ struct RealSystem {
     matrix: Matrix<f64>,
     rhs: Vec<f64>,
     nodes: usize,
+}
+
+/// Outcome of one Newton solve: the accepted solution or the error, plus the
+/// number of iterations spent.
+struct NewtonAttempt {
+    solution: Result<Solution, SimError>,
+    iterations: usize,
 }
 
 impl RealSystem {
@@ -1504,6 +1651,20 @@ impl Solution {
         x.extend_from_slice(&self.branch_currents);
         x
     }
+}
+
+/// A converged operating point and the Newton iterations it took.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperatingPoint {
+    pub solution: Solution,
+    pub iterations: usize,
+}
+
+/// A failed operating-point solve and the Newton iterations it spent.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperatingPointFailure {
+    pub error: SimError,
+    pub iterations: usize,
 }
 
 /// AC solution at one frequency.
