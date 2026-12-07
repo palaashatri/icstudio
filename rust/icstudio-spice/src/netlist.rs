@@ -4,9 +4,15 @@
 //! the schematic netlister produced is bound to device models and becomes a
 //! solvable [`Circuit`]. Values use SPICE scale suffixes; models are looked up
 //! by the name in the netlist, so nothing is silently defaulted.
+//!
+//! Two bindings are provided: [`from_netlist`] with explicit Level-1 MOSFET
+//! cards (the historical signature), and [`from_netlist_with_model_package`]
+//! with an [`icstudio_models::DeviceModelPackage`] that may mix Level-1 and
+//! BSIM4-subset cards.
 
 use std::collections::BTreeMap;
 
+use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_netlist::{DeviceKind, Instance, Netlist};
 
 use crate::{Circuit, DiodeModel, MosfetModel, SimError};
@@ -56,7 +62,8 @@ pub fn parse_spice_value(text: &str) -> Result<f64, SimError> {
     Err(SimError(format!("invalid SPICE value '{text}'")))
 }
 
-/// Binds a validated structural netlist to device models and builds a solvable circuit.
+/// Binds a validated structural netlist to Level-1 MOSFET models and builds a
+/// solvable circuit.
 ///
 /// The netlist's top circuit must contain only primitive instances (flatten it
 /// first with the schematic netlister); `X` instances are rejected.
@@ -64,6 +71,33 @@ pub fn from_netlist(
     netlist: &Netlist,
     mosfet_models: &BTreeMap<String, MosfetModel>,
     diode_models: &BTreeMap<String, DiodeModel>,
+) -> Result<Circuit, SimError> {
+    let _ = diode_models;
+    build_circuit(netlist, |circuit, instance| {
+        bind_level1_mosfet(circuit, instance, mosfet_models)
+    })
+}
+
+/// Binds a validated structural netlist to a [`DeviceModelPackage`].
+///
+/// Each MOSFET instance's `model_or_value` is looked up in the package:
+/// Level-1 cards become [`crate::Element::Mosfet`] and BSIM4-subset cards
+/// become [`crate::Element::Bsim4Mosfet`]. Instance `w`/`l` parameters
+/// override the card dimensions for BSIM4 devices (Level-1 keeps the
+/// historical default of 1.0 when they are absent). An unknown model name is
+/// an error, never a default.
+pub fn from_netlist_with_model_package(
+    netlist: &Netlist,
+    models: &DeviceModelPackage,
+) -> Result<Circuit, SimError> {
+    build_circuit(netlist, |circuit, instance| {
+        bind_package_mosfet(circuit, instance, models)
+    })
+}
+
+fn build_circuit(
+    netlist: &Netlist,
+    bind_mosfet: impl Fn(&mut Circuit, &Instance) -> Result<(), SimError>,
 ) -> Result<Circuit, SimError> {
     netlist
         .validate()
@@ -74,7 +108,7 @@ pub fn from_netlist(
         .ok_or_else(|| SimError(format!("top circuit '{}' does not exist", netlist.top())))?;
     let mut circuit = Circuit::new();
     for instance in top.instances().values() {
-        bind_instance(&mut circuit, instance, mosfet_models, diode_models)?;
+        bind_instance(&mut circuit, instance, &bind_mosfet)?;
     }
     Ok(circuit)
 }
@@ -82,8 +116,7 @@ pub fn from_netlist(
 fn bind_instance(
     circuit: &mut Circuit,
     instance: &Instance,
-    mosfet_models: &BTreeMap<String, MosfetModel>,
-    _diode_models: &BTreeMap<String, DiodeModel>,
+    bind_mosfet: &impl Fn(&mut Circuit, &Instance) -> Result<(), SimError>,
 ) -> Result<(), SimError> {
     let mut terminal = |index: usize| -> Result<usize, SimError> {
         instance
@@ -113,28 +146,7 @@ fn bind_instance(
             let value = parse_spice_value(&instance.model_or_value)?;
             circuit.voltage_source(&instance.name, positive, negative, value);
         }
-        DeviceKind::Mosfet => {
-            let (drain, gate, source, bulk) =
-                (terminal(0)?, terminal(1)?, terminal(2)?, terminal(3)?);
-            let model = mosfet_models.get(&instance.model_or_value).ok_or_else(|| {
-                SimError(format!(
-                    "unknown MOSFET model '{}' for instance '{}'",
-                    instance.model_or_value, instance.name
-                ))
-            })?;
-            let width = parameter(instance, "w", 1.0)?;
-            let length = parameter(instance, "l", 1.0)?;
-            circuit.mosfet(
-                &instance.name,
-                drain,
-                gate,
-                source,
-                bulk,
-                width,
-                length,
-                *model,
-            );
-        }
+        DeviceKind::Mosfet => bind_mosfet(circuit, instance)?,
         DeviceKind::Subcircuit => {
             return Err(SimError(format!(
                 "instance '{}' is a subcircuit; flatten the netlist before simulation",
@@ -145,6 +157,99 @@ fn bind_instance(
     Ok(())
 }
 
+fn bind_level1_mosfet(
+    circuit: &mut Circuit,
+    instance: &Instance,
+    mosfet_models: &BTreeMap<String, MosfetModel>,
+) -> Result<(), SimError> {
+    let (drain, gate, source, bulk) = mosfet_terminals(circuit, instance)?;
+    let model = mosfet_models.get(&instance.model_or_value).ok_or_else(|| {
+        SimError(format!(
+            "unknown MOSFET model '{}' for instance '{}'",
+            instance.model_or_value, instance.name
+        ))
+    })?;
+    let width = parameter(instance, "w", 1.0)?;
+    let length = parameter(instance, "l", 1.0)?;
+    circuit.mosfet(
+        &instance.name,
+        drain,
+        gate,
+        source,
+        bulk,
+        width,
+        length,
+        *model,
+    );
+    Ok(())
+}
+
+fn bind_package_mosfet(
+    circuit: &mut Circuit,
+    instance: &Instance,
+    models: &DeviceModelPackage,
+) -> Result<(), SimError> {
+    let (drain, gate, source, bulk) = mosfet_terminals(circuit, instance)?;
+    let model = models.device(&instance.model_or_value).ok_or_else(|| {
+        SimError(format!(
+            "unknown MOSFET model '{}' for instance '{}' in model package '{}'",
+            instance.model_or_value, instance.name, models.name
+        ))
+    })?;
+    match model {
+        DeviceModel::Level1(card) => {
+            let width = parameter(instance, "w", 1.0)?;
+            let length = parameter(instance, "l", 1.0)?;
+            circuit.mosfet(
+                &instance.name,
+                drain,
+                gate,
+                source,
+                bulk,
+                width,
+                length,
+                *card,
+            );
+        }
+        DeviceModel::Bsim4(card) => {
+            let mut card = *card;
+            if let Some(width) = optional_parameter(instance, "w")? {
+                card.width = width;
+            }
+            if let Some(length) = optional_parameter(instance, "l")? {
+                card.length = length;
+            }
+            if card.width <= 0.0 || card.length <= 0.0 {
+                return Err(SimError(format!(
+                    "instance '{}' has non-positive BSIM4 dimensions (W={}, L={})",
+                    instance.name, card.width, card.length
+                )));
+            }
+            circuit.bsim4_mosfet(&instance.name, drain, gate, source, bulk, card);
+        }
+    }
+    Ok(())
+}
+
+fn mosfet_terminals(
+    circuit: &mut Circuit,
+    instance: &Instance,
+) -> Result<(usize, usize, usize, usize), SimError> {
+    let mut terminal = |index: usize| -> Result<usize, SimError> {
+        instance
+            .terminals
+            .get(index)
+            .map(|name| circuit_node(circuit, name))
+            .ok_or_else(|| {
+                SimError(format!(
+                    "instance '{}' is missing terminal {index}",
+                    instance.name
+                ))
+            })
+    };
+    Ok((terminal(0)?, terminal(1)?, terminal(2)?, terminal(3)?))
+}
+
 fn circuit_node(circuit: &mut Circuit, name: &str) -> usize {
     circuit.node(name)
 }
@@ -153,6 +258,13 @@ fn parameter(instance: &Instance, name: &str, default: f64) -> Result<f64, SimEr
     match instance.parameters.get(name) {
         Some(value) => parse_spice_value(value),
         None => Ok(default),
+    }
+}
+
+fn optional_parameter(instance: &Instance, name: &str) -> Result<Option<f64>, SimError> {
+    match instance.parameters.get(name) {
+        Some(value) => parse_spice_value(value).map(Some),
+        None => Ok(None),
     }
 }
 

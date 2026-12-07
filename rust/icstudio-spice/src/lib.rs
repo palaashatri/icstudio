@@ -4,7 +4,8 @@
 //! This is the independent M2 reference engine (not an adapter): it solves the
 //! circuit itself with exact IEEE-754 arithmetic, a dense LU factorisation, and
 //! companion models for reactive elements. Device models are intentionally
-//! bounded: a Shockley diode and a Level-1 (Shichman-Hodges) MOSFET.
+//! bounded: a Shockley diode, a Level-1 (Shichman-Hodges) MOSFET, and the
+//! clean-room BSIM4-class subset from `icstudio-models`.
 //!
 //! The engine is a reference implementation. Sparse/iterative solvers,
 //! production device models, and Verilog-A arrive in later milestones.
@@ -19,7 +20,7 @@ pub mod linalg;
 pub mod netlist;
 pub mod oracle;
 
-pub use netlist::{from_netlist, parse_spice_value};
+pub use netlist::{from_netlist, from_netlist_with_model_package, parse_spice_value};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
 };
@@ -56,51 +57,9 @@ fn invalid(message: impl Into<String>) -> SimError {
 }
 
 /// MOSFET polarity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MosfetKind {
-    Nmos,
-    Pmos,
-}
-
-/// Level-1 (Shichman-Hodges) MOSFET model card.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MosfetModel {
-    pub kind: MosfetKind,
-    /// Zero-bias threshold magnitude (positive for both polarities).
-    pub vto: f64,
-    /// Transconductance parameter `KP` in A/V^2.
-    pub kp: f64,
-    /// Channel-length modulation.
-    pub lambda: f64,
-    /// Body-effect coefficient.
-    pub gamma: f64,
-    /// Surface potential.
-    pub phi: f64,
-}
-
-impl MosfetModel {
-    pub fn nmos(vto: f64, kp: f64) -> Self {
-        MosfetModel {
-            kind: MosfetKind::Nmos,
-            vto,
-            kp,
-            lambda: 0.0,
-            gamma: 0.0,
-            phi: 0.6,
-        }
-    }
-
-    pub fn pmos(vto: f64, kp: f64) -> Self {
-        MosfetModel {
-            kind: MosfetKind::Pmos,
-            vto,
-            kp,
-            lambda: 0.0,
-            gamma: 0.0,
-            phi: 0.6,
-        }
-    }
-}
+///
+/// Re-exported from `icstudio-models`, where the card data lives.
+pub use icstudio_models::{Bsim4Subset, MosfetKind, MosfetModel};
 
 /// Shockley diode model card.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -250,6 +209,19 @@ pub enum Element {
         length: f64,
         model: MosfetModel,
     },
+    /// MOSFET evaluated by the BSIM4-class subset card in `icstudio-models`.
+    ///
+    /// Terminals follow the same `drain, gate, source, bulk` convention as
+    /// [`Element::Mosfet`]; the card is n-channel, and the model itself swaps
+    /// drain and source internally for `Vds < 0` (reverse mode).
+    Bsim4Mosfet {
+        name: String,
+        drain: usize,
+        gate: usize,
+        source: usize,
+        bulk: usize,
+        card: Bsim4Subset,
+    },
 }
 
 impl Element {
@@ -261,7 +233,8 @@ impl Element {
             | Element::VoltageSource { name, .. }
             | Element::CurrentSource { name, .. }
             | Element::Diode { name, .. }
-            | Element::Mosfet { name, .. } => name,
+            | Element::Mosfet { name, .. }
+            | Element::Bsim4Mosfet { name, .. } => name,
         }
     }
 
@@ -504,6 +477,33 @@ impl Circuit {
         })
     }
 
+    /// Adds a MOSFET evaluated by a BSIM4-class subset card.
+    ///
+    /// Width and length come from the card (`card.width`, `card.length`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bsim4_mosfet(
+        &mut self,
+        name: &str,
+        drain: usize,
+        gate: usize,
+        source: usize,
+        bulk: usize,
+        card: Bsim4Subset,
+    ) -> &mut Self {
+        assert!(
+            card.width > 0.0 && card.length > 0.0,
+            "BSIM4 MOSFET dimensions must be positive"
+        );
+        self.push(Element::Bsim4Mosfet {
+            name: name.to_string(),
+            drain,
+            gate,
+            source,
+            bulk,
+            card,
+        })
+    }
+
     fn push(&mut self, element: Element) -> &mut Self {
         self.elements.push(element);
         self
@@ -726,6 +726,36 @@ impl Circuit {
                         gm,
                         gds,
                         gmb,
+                    );
+                }
+                Element::Bsim4Mosfet {
+                    drain,
+                    gate,
+                    source,
+                    bulk,
+                    card,
+                    ..
+                } => {
+                    // Same linearisation as the Level-1 device, from the
+                    // subset card's terminal currents at the operating point.
+                    let voltages = (
+                        operating_point.voltage_at(*drain),
+                        operating_point.voltage_at(*gate),
+                        operating_point.voltage_at(*source),
+                        operating_point.voltage_at(*bulk),
+                    );
+                    let point =
+                        bsim4_operating_point(voltages.0, voltages.1, voltages.2, voltages.3, card);
+                    complex_mosfet(
+                        &mut matrix,
+                        self.node_names.len(),
+                        *drain,
+                        *gate,
+                        *source,
+                        *bulk,
+                        point.gm,
+                        point.gds,
+                        point.gmb,
                     );
                 }
             }
@@ -1000,7 +1030,7 @@ impl Circuit {
                     system.add_i(*positive, value);
                     system.add_i(*negative, -value);
                 }
-                Element::Diode { .. } | Element::Mosfet { .. } => {}
+                Element::Diode { .. } | Element::Mosfet { .. } | Element::Bsim4Mosfet { .. } => {}
             }
         }
     }
@@ -1041,6 +1071,31 @@ impl Circuit {
                     let point = mosfet_operating_point(
                         voltages.0, voltages.1, voltages.2, voltages.3, *width, *length, model,
                     );
+                    stamp_mosfet(
+                        system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
+                    );
+                }
+                Element::Bsim4Mosfet {
+                    drain,
+                    gate,
+                    source,
+                    bulk,
+                    card,
+                    ..
+                } => {
+                    let voltages = (
+                        node_voltage(x, nodes, *drain),
+                        node_voltage(x, nodes, *gate),
+                        node_voltage(x, nodes, *source),
+                        node_voltage(x, nodes, *bulk),
+                    );
+                    let point =
+                        bsim4_operating_point(voltages.0, voltages.1, voltages.2, voltages.3, card);
+                    // The subset already handles reverse mode internally
+                    // (drain/source swap for Vds < 0), so its derivatives are
+                    // stamped directly; Level-1 instead transforms them in
+                    // `primitive_with_swap`, but both reach the same generic
+                    // current-plus-conductance stamp.
                     stamp_mosfet(
                         system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
                     );
@@ -1236,6 +1291,29 @@ fn mosfet_operating_point(
         gm,
         gds,
         gmb,
+    }
+}
+
+/// Linearised BSIM4-subset drain current and its derivatives.
+///
+/// The card is n-channel only: unlike [`mosfet_operating_point`] there is no
+/// PMOS polarity mirror, because [`Bsim4Subset`] documents that the caller
+/// mirrors the bias for a p-channel device. Reverse mode (`Vds < 0`) is part
+/// of the card itself, so the returned derivatives are already with respect
+/// to the given terminal voltages.
+fn bsim4_operating_point(
+    drain: f64,
+    gate: f64,
+    source: f64,
+    bulk: f64,
+    card: &Bsim4Subset,
+) -> MosfetPoint {
+    let currents = card.terminal_currents(gate - source, drain - source, bulk - source);
+    MosfetPoint {
+        current: currents.id,
+        gm: currents.gm,
+        gds: currents.gds,
+        gmb: currents.gmb,
     }
 }
 

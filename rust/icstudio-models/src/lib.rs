@@ -10,6 +10,14 @@
 //! subthreshold conduction, velocity saturation, and channel-length
 //! modulation, implemented from public literature.
 //!
+//! # Device-model packages
+//!
+//! [`DeviceModelPackage`] groups named [`DeviceModel`] cards (Level-1 or
+//! BSIM4 subset) for the native SPICE engine and the MCP `simulate` tool.
+//! [`DeviceModelPackage::open_demo_level1`] and
+//! [`DeviceModelPackage::open_demo_bsim4`] are clean-room demo packages marked
+//! unqualified.
+//!
 //! # Equation families
 //!
 //! The drain current is one continuous expression assembled from three
@@ -73,6 +81,28 @@
 //!   low-voltage and low-current applications", *Analog Integrated Circuits
 //!   and Signal Processing* 8 (1995): smooth weak-to-strong inversion
 //!   interpolation.
+
+mod level1;
+mod package;
+
+pub use level1::{MosfetKind, MosfetModel};
+pub use package::{DeviceModel, DeviceModelPackage};
+
+/// Validation error for a device-model card or package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceModelError(pub String);
+
+impl std::fmt::Display for DeviceModelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DeviceModelError {}
+
+fn invalid_error(message: impl Into<String>) -> DeviceModelError {
+    DeviceModelError(message.into())
+}
 
 /// Boltzmann constant in J/K (exact SI definition).
 pub const BOLTZMANN_CONSTANT: f64 = 1.380_649e-23;
@@ -174,6 +204,55 @@ impl Bsim4Subset {
     /// Ideal subthreshold swing `NFACTOR * Vt * ln(10)` in V per decade.
     pub fn subthreshold_swing(&self) -> f64 {
         self.nfactor * self.thermal_voltage() * std::f64::consts::LN_10
+    }
+
+    /// Checks that the card is finite and physically usable: positive
+    /// dimensions, oxide thickness, mobility, surface potential and
+    /// temperature, and a non-negative saturation velocity, DIBL, and
+    /// channel-length modulation.
+    pub fn validate(&self) -> Result<(), DeviceModelError> {
+        let finite = [
+            ("VTH0", self.vth0),
+            ("K1", self.k1),
+            ("ETA0", self.eta0),
+            ("NFACTOR", self.nfactor),
+            ("U0", self.u0),
+            ("VSAT", self.vsat),
+            ("LAMBDA", self.lambda),
+            ("W", self.width),
+            ("L", self.length),
+            ("TOXE", self.toxe),
+            ("PHI", self.phi),
+            ("TEMP", self.temperature_k),
+        ];
+        for (name, value) in finite {
+            if !value.is_finite() {
+                return Err(invalid_error(format!("BSIM4 subset {name} is not finite")));
+            }
+        }
+        for (name, value) in [
+            ("W", self.width),
+            ("L", self.length),
+            ("TOXE", self.toxe),
+            ("U0", self.u0),
+            ("NFACTOR", self.nfactor),
+            ("TEMP", self.temperature_k),
+        ] {
+            if value <= 0.0 {
+                return Err(invalid_error(format!(
+                    "BSIM4 subset {name} must be positive, got {value}"
+                )));
+            }
+        }
+        if self.phi < 0.0 {
+            return Err(invalid_error("BSIM4 subset PHI must not be negative"));
+        }
+        if self.vsat < 0.0 || self.lambda < 0.0 || self.eta0 < 0.0 {
+            return Err(invalid_error(
+                "BSIM4 subset VSAT, LAMBDA, and ETA0 must not be negative",
+            ));
+        }
+        Ok(())
     }
 
     /// Threshold voltage at `(Vds, Vbs)` including body effect and DIBL (V).

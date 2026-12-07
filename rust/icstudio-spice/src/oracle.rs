@@ -501,6 +501,9 @@ fn element_line(
             );
             Ok((line, Some(card)))
         }
+        Element::Bsim4Mosfet { name, .. } => Err(SimError(format!(
+            "element '{name}' uses the clean-room BSIM4 subset, which has no external SPICE oracle card"
+        ))),
     }
 }
 

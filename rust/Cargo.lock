@@ -3598,6 +3598,7 @@ dependencies = [
  "icstudio-command",
  "icstudio-drc",
  "icstudio-lvs",
+ "icstudio-models",
  "icstudio-netlist",
  "icstudio-pdk",
  "icstudio-pex",

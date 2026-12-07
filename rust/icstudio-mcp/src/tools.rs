@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use icstudio_command::TransactionalProjectService;
+use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_netlist::{DeviceKind, Netlist};
 use icstudio_pdk::{DevicePackage, PrimitiveDeviceKind};
 use icstudio_platform::json::{JsonValue, Members, escape};
@@ -15,7 +16,9 @@ use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
-use icstudio_spice::{Circuit, Element, MosfetModel, from_netlist};
+use icstudio_spice::{
+    Circuit, Element, MosfetModel, from_netlist, from_netlist_with_model_package,
+};
 
 use crate::results::{results_root, run_identity};
 use crate::{McpServer, error_response, success};
@@ -131,12 +134,26 @@ impl McpServer {
                 ),
             );
         };
+        let model_package_name = match optional_string(arguments, "modelPackage") {
+            Ok(Some(package)) => package,
+            Ok(None) => "open_demo_level1".to_string(),
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(model_package) = device_model_package(&model_package_name) else {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
         let persist = match optional_bool(arguments, "persist") {
             Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
         };
         match analysis.as_str() {
-            "op" => self.simulate_operating_point(id, &name, &package, persist),
+            "op" => self.simulate_operating_point(id, &name, &package, &model_package, persist),
             "dc" => {
                 let source = match required_string(arguments, "source") {
                     Ok(source) => source,
@@ -154,7 +171,17 @@ impl McpServer {
                     Ok(step) => step,
                     Err(message) => return error_response(id, -32602, &message),
                 };
-                self.simulate_dc(id, &name, &source, start, stop, step, &package, persist)
+                self.simulate_dc(
+                    id,
+                    &name,
+                    &source,
+                    start,
+                    stop,
+                    step,
+                    &package,
+                    &model_package,
+                    persist,
+                )
             }
             other => error_response(
                 id,
@@ -169,9 +196,10 @@ impl McpServer {
         id: &str,
         name: &str,
         package: &DevicePackage,
+        model_package: &DeviceModelPackage,
         persist: bool,
     ) -> String {
-        let (circuit, canonical) = match self.simulation_input(name, package) {
+        let (circuit, canonical) = match self.simulation_input(name, package, model_package) {
             Ok(input) => input,
             Err((code, message)) => return error_response(id, code, &message),
         };
@@ -235,9 +263,10 @@ impl McpServer {
         stop: f64,
         step: f64,
         package: &DevicePackage,
+        model_package: &DeviceModelPackage,
         persist: bool,
     ) -> String {
-        let (circuit, canonical) = match self.simulation_input(name, package) {
+        let (circuit, canonical) = match self.simulation_input(name, package, model_package) {
             Ok(input) => input,
             Err((code, message)) => return error_response(id, code, &message),
         };
@@ -306,12 +335,14 @@ impl McpServer {
     }
 
     /// Netlists the named schematic against every stored schematic, binds
-    /// MOSFET models through the selected device package, and returns the
-    /// circuit plus the canonical netlist text used as the run input hash.
+    /// MOSFET models through the selected structural device package and the
+    /// selected compact-model package, and returns the circuit plus the run
+    /// input text (canonical netlist and model package) used as the input hash.
     fn simulation_input(
         &self,
         name: &str,
         package: &DevicePackage,
+        model_package: &DeviceModelPackage,
     ) -> Result<(Circuit, String), (i32, String)> {
         let Some(active) = &self.active_project else {
             return Err((
@@ -328,37 +359,63 @@ impl McpServer {
             .circuits()
             .get(flattened.top())
             .ok_or_else(|| (-32001, "netlist top circuit is missing".to_string()))?;
-        let mut models = BTreeMap::new();
+        // The structural PDK package still decides which device names exist;
+        // the model package supplies the electrical cards.
+        let mut level1_models = BTreeMap::new();
+        let mut all_level1 = true;
         for instance in top_circuit.instances().values() {
-            if instance.kind == DeviceKind::Mosfet {
-                let model = mosfet_model(package, &instance.model_or_value).ok_or_else(|| {
-                    (
+            if instance.kind != DeviceKind::Mosfet {
+                continue;
+            }
+            if mosfet_model(package, &instance.model_or_value).is_none() {
+                return Err((
+                    -32001,
+                    format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        package.name()
+                    ),
+                ));
+            }
+            match model_package.device(&instance.model_or_value) {
+                Some(DeviceModel::Level1(card)) => {
+                    level1_models.insert(instance.model_or_value.clone(), *card);
+                }
+                Some(DeviceModel::Bsim4(_)) => all_level1 = false,
+                None => {
+                    return Err((
                         -32001,
                         format!(
-                            "unknown MOSFET model '{}' in package '{}'",
-                            instance.model_or_value,
-                            package.name()
+                            "unknown MOSFET model '{}' in model package '{}'",
+                            instance.model_or_value, model_package.name
                         ),
-                    )
-                })?;
-                models.insert(instance.model_or_value.clone(), model);
+                    ));
+                }
             }
         }
-        let circuit = from_netlist(&flattened, &models, &BTreeMap::new())
-            .map_err(|error| (-32001, error.0))?;
-        Ok((circuit, canonical))
+        let circuit = if all_level1 {
+            from_netlist(&flattened, &level1_models, &BTreeMap::new())
+        } else {
+            from_netlist_with_model_package(&flattened, model_package)
+        }
+        .map_err(|error| (-32001, error.0))?;
+        // The model package changes the electrical result, so it is part of
+        // the run identity together with the canonical netlist.
+        let run_input = format!("{canonical}model-package: {}\n", model_package.name);
+        Ok((circuit, run_input))
     }
 
     /// Saves one exact result set under the active project and returns its run id.
     ///
     /// The manifest records the active project snapshot's id and revision, the
-    /// analysis, the canonical-netlist input hash, and the reference solver
-    /// identity; the run id is `<schematic>-<analysis>-<input hash>`.
+    /// analysis, the run-input hash (canonical netlist plus model package), and
+    /// the reference solver identity; the run id is
+    /// `<schematic>-<analysis>-<input hash>`.
     fn persist_result(
         &self,
         schematic: &str,
         analysis: &str,
-        canonical_netlist: &str,
+        run_input: &str,
         signals: Vec<Signal>,
     ) -> Result<String, (i32, String)> {
         let Some(active) = &self.active_project else {
@@ -370,7 +427,7 @@ impl McpServer {
         let service = TransactionalProjectService::open(active)
             .map_err(|error| (-32001, error.to_string()))?;
         let snapshot = service.snapshot();
-        let (run_id, input_hash) = run_identity(schematic, analysis, canonical_netlist);
+        let (run_id, input_hash) = run_identity(schematic, analysis, run_input);
         let manifest = RunManifest {
             run_id: run_id.clone(),
             project_id: snapshot.project_id.to_hex(),
@@ -405,6 +462,15 @@ fn device_package(name: &str) -> Option<DevicePackage> {
     match name {
         "sky130_style" => Some(DevicePackage::sky130_style()),
         "gf180_style" => Some(DevicePackage::gf180_style()),
+        _ => None,
+    }
+}
+
+/// The built-in compact device-model package selected by name.
+fn device_model_package(name: &str) -> Option<DeviceModelPackage> {
+    match name {
+        "open_demo_level1" => Some(DeviceModelPackage::open_demo_level1()),
+        "open_demo_bsim4" => Some(DeviceModelPackage::open_demo_bsim4()),
         _ => None,
     }
 }
@@ -792,5 +858,16 @@ mod tests {
         assert!(device_package("sky130_style").is_some());
         assert!(device_package("gf180_style").is_some());
         assert!(device_package("acme").is_none());
+    }
+
+    #[test]
+    fn only_the_builtin_model_packages_are_selectable() {
+        let level1 = device_model_package("open_demo_level1").unwrap();
+        assert_eq!(level1.name, "open_demo_level1");
+        assert!(!level1.qualified);
+        let bsim4 = device_model_package("open_demo_bsim4").unwrap();
+        assert_eq!(bsim4.name, "open_demo_bsim4");
+        assert!(!bsim4.qualified);
+        assert!(device_model_package("acme").is_none());
     }
 }
