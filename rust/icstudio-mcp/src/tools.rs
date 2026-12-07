@@ -565,7 +565,7 @@ pub(crate) fn optional_bool(object: &JsonValue, key: &str) -> Result<bool, Strin
 }
 
 /// Reads an optional number member, falling back to `default`.
-fn optional_number(object: &JsonValue, key: &str, default: f64) -> Result<f64, String> {
+pub(crate) fn optional_number(object: &JsonValue, key: &str, default: f64) -> Result<f64, String> {
     match object.get(key) {
         Some(value) => value
             .as_f64()

@@ -17,6 +17,7 @@ mod pex;
 pub mod recipe;
 pub mod request;
 mod results;
+mod thermal;
 mod tools;
 
 use std::io::{BufRead, Write};
@@ -119,7 +120,11 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"job.cancel\",\"title\":\"Cancel job\",\
 \"description\":\"Mark a job cancelled unless it is already done; returns the resulting state and whether it was cancelled.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"Job id\"}},\"required\":[\"id\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"thermal.solve\",\"title\":\"Solve layout thermal conduction\",\
+\"description\":\"Map a stored layout's flattened shapes to planar heat sources (power density times area) on a layered stack, solve steady or transient heat conduction with the finite-volume thermal solver, and return a bounded summary (max temperature and rise, node count, residual, at most 16 sampled time points and 16 sampled source regions); persist stores the full result under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"powerDensityWPerUm2\":{\"type\":\"number\",\"default\":1e-6,\"description\":\"Heat power per square micrometre of each flattened shape (default 1 W/mm2)\"},\"stack\":{\"type\":\"object\",\"properties\":{\"layers\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"thicknessUm\":{\"type\":\"number\"},\"conductivity\":{\"type\":\"number\"}},\"required\":[\"thicknessUm\",\"conductivity\"],\"additionalProperties\":false},\"description\":\"Bottom-to-top layers; heat capacity is the silicon default\"},\"ambient\":{\"type\":\"number\",\"default\":300.15,\"description\":\"Ambient temperature in kelvin\"},\"convection\":{\"type\":\"number\",\"default\":10,\"description\":\"Top-plane heat-transfer coefficient in W/(m2 K)\"}},\"additionalProperties\":false,\"description\":\"Vertical stack; defaults to one 500 um silicon layer\"},\"transient\":{\"type\":\"object\",\"properties\":{\"timeStep\":{\"type\":\"number\"},\"stopTime\":{\"type\":\"number\"}},\"required\":[\"timeStep\",\"stopTime\"],\"additionalProperties\":false,\"description\":\"Backward-Euler transient in seconds; omitted means steady\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full result under <activeProject>/.icstudio/thermal and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -479,7 +484,7 @@ impl McpServer {
             }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
-            | "digital.simulate" | "em.extract" => {
+            | "digital.simulate" | "em.extract" | "thermal.solve" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -496,6 +501,7 @@ impl McpServer {
                     "fastspice.report" => self.fastspice_report_tool(id, &arguments),
                     "digital.simulate" => self.digital_simulate_tool(id, &arguments),
                     "em.extract" => self.em_extract_tool(id, &arguments),
+                    "thermal.solve" => self.thermal_solve_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

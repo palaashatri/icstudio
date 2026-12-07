@@ -84,6 +84,13 @@
 //! prototype), and [`reduce`] (passivity-aware modal reduction). Every solver
 //! is a documented reference implementation with explicit caps and
 //! first-order numerics; see each module for its bounded approximations.
+//!
+//! Thermal conduction is the same finite-volume construction on a tensor
+//! grid: [`ThermalSolver::steady`] solves `div(k grad T) = -q` over a
+//! [`ThermalStack`] with planar [`HeatSource`]s (bottom Dirichlet at ambient,
+//! top Robin convection, insulated sides), and [`ThermalSolver::transient`]
+//! integrates the same system by backward Euler with the lumped capacity
+//! matrix.
 
 mod annotate;
 mod deck;
@@ -94,6 +101,7 @@ mod mesh;
 mod mom;
 mod reduce;
 mod report;
+mod thermal;
 
 pub use annotate::back_annotate;
 pub use deck::{ConductorProperties, CouplingSpec, HEADER, LayerSpec, PexRuleDeck, Role, VERSION};
@@ -106,6 +114,10 @@ pub use mesh::{MAX_CELLS, Mesh};
 pub use mom::{MomProblem, MomSolution, Panel, solve_mom};
 pub use reduce::{ReducedModel, reduce};
 pub use report::{MAX_SUMMARY_NETS, NetParasitic, PexResult};
+pub use thermal::{
+    HeatSource, MAX_SAMPLED_FIELDS, MAX_THERMAL_NODES, MAX_TRANSIENT_STEPS, ThermalGrid,
+    ThermalLayer, ThermalResult, ThermalSolver, ThermalStack, TransientThermalResult,
+};
 
 use icstudio_project::LayoutError;
 

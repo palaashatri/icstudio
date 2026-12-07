@@ -143,7 +143,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "branch.compare",
             "review.package",
             "job.status",
-            "job.cancel"
+            "job.cancel",
+            "thermal.solve"
         ]
     );
     for tool in &tools[2..] {
