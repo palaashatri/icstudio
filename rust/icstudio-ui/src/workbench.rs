@@ -3,15 +3,21 @@
 //! Presentation only. Authoritative engineering state is read-only here; it is
 //! not owned by the UI. See ADR-0002 for the migration boundary.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::{button::Button, label::Label};
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::label::Label;
 use gpui_kit::{
-    ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled, Window, div,
+    AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
+    Window, div,
 };
 use icstudio_results::ResultSet;
-use icstudio_schematic::Schematic;
+use icstudio_schematic::{
+    Instance, Master, PatchOp, Schematic, SchematicError, SchematicPatch, SchematicStore,
+};
 
 use crate::project::{ObjectId, ProjectSnapshot};
 use crate::schematic_scene::{PIN_RADIUS, SceneInstance, ScenePin, SchematicScene, WireSegment};
@@ -56,6 +62,34 @@ struct Selection {
 struct SchematicCanvas {
     scene: SchematicScene,
     selected: Option<String>,
+    /// Editable store binding; `None` for a read-only schematic.
+    session: Option<SchematicSession>,
+}
+
+/// Live editing session over one durable schematic.
+///
+/// The store is authoritative: `revision` is the revision last read or saved,
+/// and every edit is committed with it as the expected revision before the
+/// in-memory schematic and scene change.
+struct SchematicSession {
+    root: PathBuf,
+    name: String,
+    revision: u64,
+    schematic: Schematic,
+    form: Option<SchematicForm>,
+}
+
+/// Text fields backing the editing forms.
+///
+/// They are created on the first render (an [`InputState`] needs a window) and
+/// kept for the life of the session, so values survive re-renders.
+struct SchematicForm {
+    add_name: Entity<InputState>,
+    add_master: Entity<InputState>,
+    add_terminals: Entity<InputState>,
+    add_model: Entity<InputState>,
+    parameter_key: Entity<InputState>,
+    parameter_value: Entity<InputState>,
 }
 
 /// The top-level workbench view.
@@ -65,6 +99,8 @@ pub struct Workbench {
     selection: Option<Selection>,
     schematic: Option<SchematicCanvas>,
     waveform: Option<WaveformView>,
+    /// Last schematic edit failure, shown in the inspector.
+    last_error: Option<String>,
 }
 
 impl Workbench {
@@ -76,6 +112,7 @@ impl Workbench {
             selection: None,
             schematic: None,
             waveform: None,
+            last_error: None,
         }
     }
 
@@ -84,8 +121,265 @@ impl Workbench {
         self.schematic = Some(SchematicCanvas {
             scene: SchematicScene::layout(&schematic),
             selected: None,
+            session: None,
         });
         self
+    }
+
+    /// Opens a durable schematic from a project root for editing.
+    ///
+    /// Reads through [`SchematicStore::open`] and remembers the root, name and
+    /// stored revision, so later edits are revision-checked saves.
+    pub fn open_schematic(root: &Path, name: &str) -> Result<Self, SchematicError> {
+        let schematic = SchematicStore::open(root, name)?;
+        let mut workbench = Self::new(None, Some(root.to_path_buf()));
+        workbench.install_schematic(root, name, schematic);
+        Ok(workbench)
+    }
+
+    fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
+        self.schematic = Some(SchematicCanvas {
+            scene: SchematicScene::layout(&schematic),
+            selected: None,
+            session: Some(SchematicSession {
+                root: root.to_path_buf(),
+                name: name.to_string(),
+                revision: schematic.revision(),
+                schematic,
+                form: None,
+            }),
+        });
+        self.last_error = None;
+    }
+
+    /// Adds an instance through the semantic patch path and saves it.
+    pub fn add_instance(&mut self, instance: Instance) -> Result<(), SchematicError> {
+        self.apply_patch(vec![PatchOp::AddInstance(instance)])
+    }
+
+    /// Removes an instance through the semantic patch path and saves it.
+    pub fn remove_instance(&mut self, name: &str) -> Result<(), SchematicError> {
+        let operation = PatchOp::remove_instance(name)?;
+        self.apply_patch(vec![operation])
+    }
+
+    /// Sets or replaces one instance parameter and saves it.
+    pub fn set_instance_parameter(
+        &mut self,
+        instance: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), SchematicError> {
+        let operation = PatchOp::set_instance_parameter(instance, key, value)?;
+        self.apply_patch(vec![operation])
+    }
+
+    /// Removes one instance parameter and saves it.
+    ///
+    /// The schematic patch vocabulary has no remove-instance-parameter
+    /// operation, so this is one atomic patch: remove the instance, then add
+    /// it back without the parameter. Both operations succeed or neither does.
+    pub fn remove_instance_parameter(
+        &mut self,
+        instance: &str,
+        key: &str,
+    ) -> Result<(), SchematicError> {
+        let Some(current) = self.schematic_in_session().cloned() else {
+            return Err(record_error(&mut self.last_error, no_schematic()));
+        };
+        let target = current.instances().get(instance).ok_or_else(|| {
+            SchematicError(format!(
+                "instance '{instance}' does not exist in schematic '{}'",
+                current.name()
+            ))
+        })?;
+        let mut parameters = target.parameters().clone();
+        if parameters.remove(key).is_none() {
+            return Err(record_error(
+                &mut self.last_error,
+                SchematicError(format!(
+                    "parameter '{key}' does not exist on instance '{instance}'"
+                )),
+            ));
+        }
+        let rebuilt = Instance::from_parts(
+            target.name(),
+            target.master().clone(),
+            target.terminals().to_vec(),
+            target.model_or_value(),
+            parameters,
+        )?;
+        self.apply_patch(vec![
+            PatchOp::remove_instance(instance)?,
+            PatchOp::AddInstance(rebuilt),
+        ])
+    }
+
+    /// Applies a semantic patch and commits it with the expected revision.
+    ///
+    /// The in-memory schematic, revision and scene only change after the
+    /// store accepted the save; a failed patch or stale revision leaves both
+    /// memory and disk untouched and records the error for the inspector.
+    fn apply_patch(&mut self, operations: Vec<PatchOp>) -> Result<(), SchematicError> {
+        let outcome = match self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+        {
+            Some(session) => SchematicPatch::new(operations)
+                .apply(&session.schematic)
+                .and_then(|next| SchematicStore::save(&session.root, session.revision, &next)),
+            None => Err(no_schematic()),
+        };
+        match outcome {
+            Ok(saved) => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.scene = SchematicScene::layout(&saved);
+                    let selected_is_gone = canvas
+                        .selected
+                        .as_deref()
+                        .is_some_and(|name| canvas.scene.instance(name).is_none());
+                    if selected_is_gone {
+                        canvas.selected = None;
+                    }
+                    if let Some(session) = canvas.session.as_mut() {
+                        session.revision = saved.revision();
+                        session.schematic = saved;
+                    }
+                }
+                self.last_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    fn schematic_in_session(&self) -> Option<&Schematic> {
+        self.schematic
+            .as_ref()?
+            .session
+            .as_ref()
+            .map(|session| &session.schematic)
+    }
+
+    fn selected_instance_name(&self) -> Option<String> {
+        self.schematic.as_ref()?.selected.clone()
+    }
+
+    /// Creates the editing form on first render; an [`InputState`] needs a window.
+    fn ensure_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .schematic
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+        else {
+            return;
+        };
+        if session.form.is_none() {
+            session.form = Some(SchematicForm {
+                add_name: cx.new(|cx| InputState::new(window, cx)),
+                add_master: cx.new(|cx| InputState::new(window, cx)),
+                add_terminals: cx.new(|cx| InputState::new(window, cx)),
+                add_model: cx.new(|cx| InputState::new(window, cx)),
+                parameter_key: cx.new(|cx| InputState::new(window, cx)),
+                parameter_value: cx.new(|cx| InputState::new(window, cx)),
+            });
+        }
+    }
+
+    fn form(&self) -> Option<&SchematicForm> {
+        self.schematic.as_ref()?.session.as_ref()?.form.as_ref()
+    }
+
+    fn apply_add_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form() else {
+            return;
+        };
+        let name = form.add_name.read(cx).value().to_string();
+        let master_text = form.add_master.read(cx).value().to_string();
+        let terminals_text = form.add_terminals.read(cx).value().to_string();
+        let model_text = form.add_model.read(cx).value().to_string();
+        let (name_state, master_state, terminals_state, model_state) = (
+            form.add_name.clone(),
+            form.add_master.clone(),
+            form.add_terminals.clone(),
+            form.add_model.clone(),
+        );
+
+        let outcome = (|| {
+            let master = Master::parse(master_text.trim())?;
+            let terminals = terminals_text
+                .split(',')
+                .map(str::trim)
+                .filter(|terminal| !terminal.is_empty())
+                .map(str::to_string)
+                .collect();
+            let instance = Instance::from_parts(
+                name.trim(),
+                master,
+                terminals,
+                model_text.trim(),
+                BTreeMap::new(),
+            )?;
+            self.add_instance(instance)
+        })();
+        if outcome.is_ok() {
+            for state in [name_state, master_state, terminals_state, model_state] {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+        }
+    }
+
+    fn apply_parameter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(instance) = self.selected_instance_name() else {
+            self.last_error = Some("no instance selected".to_string());
+            return;
+        };
+        let Some(form) = self.form() else {
+            return;
+        };
+        let key = form.parameter_key.read(cx).value().to_string();
+        let value = form.parameter_value.read(cx).value().to_string();
+        let key_state = form.parameter_key.clone();
+        let value_state = form.parameter_value.clone();
+        if self
+            .set_instance_parameter(&instance, key.trim(), value.trim())
+            .is_ok()
+        {
+            for state in [key_state, value_state] {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+        }
+    }
+
+    fn remove_parameter_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(instance) = self.selected_instance_name() else {
+            self.last_error = Some("no instance selected".to_string());
+            return;
+        };
+        let Some(form) = self.form() else {
+            return;
+        };
+        let key = form.parameter_key.read(cx).value().to_string();
+        let key_state = form.parameter_key.clone();
+        if self
+            .remove_instance_parameter(&instance, key.trim())
+            .is_ok()
+        {
+            key_state.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    fn remove_selected(&mut self) {
+        match self.selected_instance_name() {
+            Some(name) => {
+                let _ = self.remove_instance(&name);
+            }
+            None => self.last_error = Some("no instance selected".to_string()),
+        }
     }
 
     /// Attaches a result set to the centre canvas as a waveform panel.
@@ -119,8 +413,18 @@ impl Workbench {
     }
 }
 
+fn no_schematic() -> SchematicError {
+    SchematicError("no editable schematic is open".to_string())
+}
+
+fn record_error(slot: &mut Option<String>, error: SchematicError) -> SchematicError {
+    *slot = Some(error.to_string());
+    error
+}
+
 impl Render for Workbench {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_form(window, cx);
         let status = self.status_text();
         let project_label: SharedString = match (&self.snapshot, &self.project_root) {
             (Some(s), _) => s.name.clone().into(),
@@ -153,12 +457,14 @@ impl Render for Workbench {
                     .flex_row()
                     .flex_grow(1.0)
                     .child(sidebar(self.snapshot.as_ref(), self.selection.as_ref(), cx))
-                    .child(canvas(self.schematic.as_ref(), self.waveform.as_ref(), cx))
+                    .child(canvas(self.schematic.as_mut(), self.waveform.as_ref(), cx))
                     .child(inspector(
                         self.snapshot.as_ref(),
                         self.selection.as_ref(),
-                        self.schematic.as_ref(),
+                        self.schematic.as_mut(),
                         self.waveform.as_ref(),
+                        self.last_error.as_deref(),
+                        cx,
                     )),
             )
             // Status bar
@@ -305,7 +611,7 @@ fn hierarchy_row(
 /// Centre canvas: the schematic scene when one is attached, then the waveform
 /// panel, then the placeholder. A schematic wins when both are attached.
 fn canvas(
-    schematic: Option<&SchematicCanvas>,
+    schematic: Option<&mut SchematicCanvas>,
     waveform: Option<&WaveformView>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
@@ -639,8 +945,10 @@ fn pin_dot(instance: &SceneInstance, pin: &ScenePin) -> impl IntoElement {
 fn inspector(
     snapshot: Option<&ProjectSnapshot>,
     selection: Option<&Selection>,
-    schematic: Option<&SchematicCanvas>,
+    schematic: Option<&mut SchematicCanvas>,
     waveform: Option<&WaveformView>,
+    last_error: Option<&str>,
+    cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut panel = div()
         .flex()
@@ -744,6 +1052,13 @@ fn inspector(
                 panel = panel.child(Label::new("instance: none").id("inspector-instance-none"));
             }
         }
+        if schematic.session.is_some() {
+            panel = panel.child(schematic_editor(schematic, cx));
+        }
+    }
+
+    if let Some(error) = last_error {
+        panel = panel.child(Label::new(format!("error: {error}")).id("inspector-error"));
     }
 
     if let Some(waveform) = waveform {
@@ -791,6 +1106,141 @@ fn inspector(
     }
 
     panel
+}
+
+/// Editing controls for the opened schematic: add form, remove, parameters.
+///
+/// The forms are real gpui-kit [`Input`] fields bound to the session's
+/// [`InputState`]s; a button reads them and runs the corresponding
+/// revision-checked workbench action.
+fn schematic_editor(
+    schematic: &mut SchematicCanvas,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .mt_2()
+        .child(Label::new("Schematic edit"));
+
+    let Some(session) = schematic.session.as_ref() else {
+        return section.child(Label::new("read-only").id("inspector-schematic-readonly"));
+    };
+    section = section.child(
+        Label::new(format!("revision: {}", session.revision)).id("inspector-schematic-revision"),
+    );
+    section = section
+        .child(Label::new(format!("store: {}", session.name)).id("inspector-schematic-store"));
+    let Some(form) = session.form.as_ref() else {
+        return section;
+    };
+    let selected = schematic.selected.clone();
+
+    section = section
+        .child(Label::new("Add instance"))
+        .child(text_field("add-instance-name", "name", &form.add_name))
+        .child(text_field(
+            "add-instance-master",
+            "master",
+            &form.add_master,
+        ))
+        .child(text_field(
+            "add-instance-terminals",
+            "terminals",
+            &form.add_terminals,
+        ))
+        .child(text_field(
+            "add-instance-model",
+            "model/value",
+            &form.add_model,
+        ))
+        .child(
+            Button::new("add-instance-apply")
+                .label("Add")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_add_form(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("remove-selected")
+                .label("Remove selected")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.remove_selected();
+                        cx.notify();
+                    },
+                )),
+        );
+
+    if let Some(selected) = selected {
+        section = section
+            .child(Label::new(format!("editing: {selected}")).id("inspector-editing"))
+            .child(text_field(
+                "parameter-key",
+                "parameter",
+                &form.parameter_key,
+            ))
+            .child(text_field(
+                "parameter-value",
+                "value",
+                &form.parameter_value,
+            ))
+            .child(
+                Button::new("set-parameter-apply")
+                    .label("Set parameter")
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.apply_parameter_form(window, cx);
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                Button::new("remove-parameter")
+                    .label("Remove parameter")
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.remove_parameter_form(window, cx);
+                            cx.notify();
+                        },
+                    )),
+            );
+    }
+    section
+}
+
+/// One labelled text field bound to an input state.
+fn text_field(
+    id: &'static str,
+    label: &'static str,
+    state: &Entity<InputState>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(Label::new(label).id(format!("{id}-label")))
+        .child(
+            div()
+                .h(gpui_kit::px(26.))
+                .child(Input::new(state).id(id).aria_label(label)),
+        )
 }
 
 /// Compact fixed-point metric text with trailing zeros removed.
@@ -1122,6 +1572,335 @@ mod tests {
             assert_eq!(
                 window.find("inspector-waveform-samples").value(),
                 Some("samples: 4")
+            );
+        })
+        .unwrap();
+    }
+
+    // --- Editable schematic through the revision-checked store ---
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use icstudio_schematic::{
+        DeviceKind, Instance, PatchOp, Schematic, SchematicPatch, SchematicStore,
+    };
+
+    static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+    /// Unique temp project root, removed on drop.
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "icstudio-ui-workbench-{}-{}",
+                std::process::id(),
+                TEMPORARY.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("create temp project root");
+            TempRoot(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The stored fixture: M1 (nmos, w=1u) and R1 (10k), schematic "amp".
+    fn stored_fixture() -> Schematic {
+        let m1 = Instance::primitive(
+            "M1",
+            DeviceKind::Mosfet,
+            vec!["d".into(), "g".into(), "s".into(), "b".into()],
+            "nmos",
+        )
+        .expect("M1")
+        .with_parameter("w", "1u")
+        .expect("w");
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "10k",
+        )
+        .expect("R1");
+        Schematic::new("amp")
+            .expect("schematic")
+            .with_instance(m1)
+            .expect("add M1")
+            .with_instance(r1)
+            .expect("add R1")
+    }
+
+    /// Saves the fixture at revision 1 and returns its temp root.
+    fn root_with_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let saved = SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save fixture");
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    fn open_workbench(
+        cx: &mut TestAppContext,
+        workbench: Workbench,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        // Tall and wide enough for the canvas and every form field.
+                        size: size(px(1400.), px(1000.)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open test window")
+        })
+    }
+
+    /// Clicks a text field and types into it.
+    fn type_into(window: &mut Window, cx: &mut gpui_kit::App, id: &'static str, text: &str) {
+        window.click(id, cx);
+        window.input(text, cx);
+    }
+
+    fn stored(root: &Path, expected_revision: u64) -> Schematic {
+        let schematic = SchematicStore::open(root, "amp").expect("reopen schematic");
+        assert_eq!(
+            schematic.revision(),
+            expected_revision,
+            "durable revision after reopen"
+        );
+        schematic
+    }
+
+    #[gpui_kit::test]
+    fn opens_schematic_from_the_store(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("schematic-instance-M1").visible());
+            assert!(window.find("schematic-instance-R1").visible());
+            assert_eq!(
+                window.find("inspector-schematic-name").value(),
+                Some("schematic: amp")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-store").value(),
+                Some("store: amp")
+            );
+        })
+        .unwrap();
+        stored(root.path(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn adds_instance_through_the_form_and_saves_a_new_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The first frame created the form states; the second paints them.
+            window.render_frame(cx);
+            type_into(window, cx, "add-instance-name", "M2");
+            type_into(window, cx, "add-instance-master", "primitive:mosfet");
+            type_into(window, cx, "add-instance-terminals", "d,g,s,b");
+            type_into(window, cx, "add-instance-model", "nmos");
+            window.click("add-instance-apply", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert!(window.find("schematic-instance-M2").visible());
+            let reopened = SchematicStore::open(root.path(), "amp").expect("reopen");
+            assert_eq!(reopened.revision(), 2);
+            assert!(reopened.instances().contains_key("M2"));
+
+            // An invalid patch (duplicate name) is rejected: the error is
+            // shown and neither memory nor the file advances.
+            type_into(window, cx, "add-instance-name", "M2");
+            type_into(window, cx, "add-instance-master", "primitive:mosfet");
+            type_into(window, cx, "add-instance-terminals", "d,g,s,b");
+            type_into(window, cx, "add-instance-model", "nmos");
+            window.click("add-instance-apply", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("already exists"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(
+                SchematicStore::open(root.path(), "amp")
+                    .expect("reopen")
+                    .revision(),
+                2
+            );
+        })
+        .unwrap();
+
+        let reopened = stored(root.path(), 2);
+        let m2 = reopened.instances().get("M2").expect("M2 persisted");
+        assert_eq!(m2.master().text(), "primitive:mosfet");
+        assert_eq!(m2.terminals(), ["d", "g", "s", "b"]);
+        assert_eq!(m2.model_or_value(), "nmos");
+    }
+
+    #[gpui_kit::test]
+    fn removes_instances_and_edits_parameters_through_the_inspector(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Select R1, then set a parameter through the form.
+            window.click("schematic-instance-R1", cx);
+            assert_eq!(
+                window.find("inspector-editing").value(),
+                Some("editing: R1")
+            );
+            type_into(window, cx, "parameter-key", "value");
+            type_into(window, cx, "parameter-value", "2k");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            let reopened = stored(root.path(), 2);
+            assert_eq!(
+                reopened.instances()["R1"]
+                    .parameters()
+                    .get("value")
+                    .map(String::as_str),
+                Some("2k")
+            );
+
+            // Remove the same parameter: the form was cleared after the save.
+            type_into(window, cx, "parameter-key", "value");
+            window.click("remove-parameter", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            let reopened = stored(root.path(), 3);
+            assert!(
+                !reopened.instances()["R1"]
+                    .parameters()
+                    .contains_key("value")
+            );
+
+            // Remove the selected instance.
+            window.click("remove-selected", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            assert!(window.try_find("schematic-instance-R1").is_none());
+            assert!(window.find("schematic-instance-M1").visible());
+            let reopened = stored(root.path(), 4);
+            assert!(!reopened.instances().contains_key("R1"));
+            assert_eq!(
+                reopened.instances()["M1"]
+                    .parameters()
+                    .get("w")
+                    .map(String::as_str),
+                Some("1u")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_revision_is_rejected_without_overwriting_the_newer_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+
+        // The workbench reads revision 1 first...
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+
+        // ...then another writer advances the file behind its back.
+        let external = SchematicPatch::new(vec![PatchOp::remove_instance("R1").expect("op")])
+            .apply(&SchematicStore::open(root.path(), "amp").expect("open"))
+            .expect("external patch");
+        let bumped = SchematicStore::save(root.path(), 1, &external).expect("external save");
+        assert_eq!(bumped.revision(), 2);
+
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("schematic-instance-M1", cx);
+            type_into(window, cx, "parameter-key", "l");
+            type_into(window, cx, "parameter-value", "2u");
+            window.click("set-parameter-apply", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("revision conflict: expected 1, current 2"),
+                "unexpected error: {error}"
+            );
+            // In-memory state did not advance, and the selected instance is
+            // unchanged apart from the rejected parameter.
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-instance-parameters").value(),
+                Some("parameters: w=1u")
+            );
+            // The stale canvas still shows the instance the newer file removed.
+            assert!(window.find("schematic-instance-R1").visible());
+
+            // The newer file on disk was not overwritten.
+            let on_disk = SchematicStore::open(root.path(), "amp").expect("reopen");
+            assert_eq!(on_disk.revision(), 2);
+            assert!(!on_disk.instances().contains_key("R1"));
+            assert!(
+                !on_disk.instances()["M1"].parameters().contains_key("l"),
+                "the rejected edit must not reach the disk"
             );
         })
         .unwrap();
