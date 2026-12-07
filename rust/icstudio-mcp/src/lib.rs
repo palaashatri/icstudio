@@ -84,6 +84,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"fastspice.report\",\"title\":\"Report FastSPICE partitioning\",\
 \"description\":\"Partition a stored schematic, group repeated instances, run a partitioned operating point, and return a bounded FastSPICE accuracy report (counts, convergence, and at most 16 block summaries).\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"accuracy\":{\"type\":\"string\",\"enum\":[\"liberal\",\"moderate\",\"conservative\"],\"default\":\"moderate\",\"description\":\"Newton convergence tolerances and iteration cap\"}},\"required\":[\"schematic\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"digital.simulate\",\"title\":\"Simulate a digital gate netlist\",\
+\"description\":\"Parse an inline four-state gate netlist, run the event-driven simulator (inertial delay, DFF), and return a bounded transition summary: at most 16 nets with at most 32 transitions each, plus truncation flags.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"circuit\":{\"type\":\"string\",\"description\":\"Inline gate netlist text: circuit/input/output/gate/dff lines\"},\"inputs\":{\"type\":\"object\",\"description\":\"Per-input waveform: a logic string or an array of [time, logic] pairs\"},\"stopTime\":{\"type\":\"number\",\"description\":\"Last simulated time in seconds (default: the last input event)\"},\"maxEvents\":{\"type\":\"integer\",\"default\":100000,\"description\":\"Event cap (1 to 1000000)\"}},\"required\":[\"circuit\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -427,7 +431,8 @@ impl McpServer {
                 recipe::agent_recipe_tool(self, id, &arguments)
             }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
-            | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report" => {
+            | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
+            | "digital.simulate" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -442,6 +447,7 @@ impl McpServer {
                     "layout.patch" => self.layout_patch_tool(id, &arguments),
                     "rf.sparams" => self.rf_sparams_tool(id, &arguments),
                     "fastspice.report" => self.fastspice_report_tool(id, &arguments),
+                    "digital.simulate" => self.digital_simulate_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

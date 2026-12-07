@@ -16,7 +16,9 @@
 //! absent.
 
 pub mod accuracy;
+pub mod ams;
 pub mod complex;
+pub mod digital;
 pub mod fastspice;
 pub mod linalg;
 pub mod netlist;
@@ -26,6 +28,11 @@ pub mod rf;
 pub mod simulate;
 
 pub use accuracy::{AccuracyMode, AccuracySettings};
+pub use ams::{AMS_MAX_EVENTS, AmsBridge, AmsDirection, AmsResult, ams_cosim, ams_cosim_with_cap};
+pub use digital::{
+    DEFAULT_MAX_EVENTS, Dff, DigitalCircuit, DigitalError, DigitalSimulator, DigitalTrace, Gate,
+    GateKind, Logic, MAX_EVENTS_LIMIT,
+};
 pub use fastspice::{
     Block, BlockSummary, FastSpiceOutcome, FastSpiceReport, Group, MAX_REPORT_BLOCKS, Partitioning,
     RepeatedInstances,

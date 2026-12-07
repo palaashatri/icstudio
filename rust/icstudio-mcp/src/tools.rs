@@ -12,7 +12,8 @@ use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
 use icstudio_spice::{
-    AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE,
+    AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
+    DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, Sparams, device_model_package, device_package,
     load_circuit, run_simulation_with_accuracy, schematic_library, significant,
 };
@@ -35,6 +36,10 @@ const DEFAULT_RF_START: f64 = 1.0e6;
 const DEFAULT_RF_STOP: f64 = 1.0e9;
 /// Default number of S-parameter sweep points.
 const DEFAULT_RF_POINTS: usize = 11;
+/// Maximum number of nets described by one `digital.simulate` summary.
+const MAX_DIGITAL_NETS: usize = 16;
+/// Maximum number of transitions described per net by `digital.simulate`.
+const MAX_DIGITAL_TRANSITIONS: usize = 32;
 
 impl McpServer {
     pub(crate) fn schematic_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -348,6 +353,53 @@ impl McpServer {
             Err(error) => error_response(id, -32001, &error.0),
         }
     }
+
+    /// `digital.simulate`: bounded four-state event summary of an inline gate
+    /// netlist.
+    pub(crate) fn digital_simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let text = match required_string(arguments, "circuit") {
+            Ok(text) => text,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let circuit = match DigitalCircuit::parse(&text) {
+            Ok(circuit) => circuit,
+            Err(error) => return error_response(id, -32602, &error.0),
+        };
+        let inputs = match digital_inputs(arguments) {
+            Ok(inputs) => inputs,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        for net in inputs.keys() {
+            if !circuit.inputs.contains(net) {
+                return error_response(id, -32602, &format!("unknown digital input net '{net}'"));
+            }
+        }
+        let stop_time = match arguments.get("stopTime") {
+            Some(_) => match optional_number(arguments, "stopTime", 0.0) {
+                Ok(value) => value,
+                Err(message) => return error_response(id, -32602, &message),
+            },
+            None => digital_default_stop(&inputs),
+        };
+        if !stop_time.is_finite() || stop_time < 0.0 {
+            return error_response(id, -32602, "stopTime must be a finite non-negative number");
+        }
+        let max_events = match optional_usize(arguments, "maxEvents", DEFAULT_MAX_EVENTS) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if max_events == 0 || max_events > MAX_EVENTS_LIMIT {
+            return error_response(
+                id,
+                -32602,
+                &format!("maxEvents must be between 1 and {MAX_EVENTS_LIMIT}"),
+            );
+        }
+        match circuit.simulate(inputs, stop_time, max_events) {
+            Ok(trace) => tool_result(id, &digital_trace_json(&circuit, stop_time, &trace)),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
 }
 
 fn schematic_summary(schematic: &Schematic) -> String {
@@ -613,6 +665,107 @@ fn sparams_json(schematic: &str, sparams: &Sparams, z0: f64, start: f64, stop: f
 /// A finite JSON number with six significant digits.
 fn json_number(value: f64) -> String {
     significant(value, 6).unwrap_or_else(|_| "null".to_string())
+}
+
+/// Parses the optional `inputs` object: each member is either one logic value
+/// (constant from time zero) or an array of `[time, logic]` pairs.
+fn digital_inputs(arguments: &JsonValue) -> Result<BTreeMap<String, Vec<(f64, Logic)>>, String> {
+    let Some(member) = arguments.get("inputs") else {
+        return Ok(BTreeMap::new());
+    };
+    let JsonValue::Object(members) = member else {
+        return Err("inputs is not an object".to_string());
+    };
+    let mut inputs = BTreeMap::new();
+    for (net, value) in members.iter() {
+        let waveform = match value {
+            JsonValue::String(text) => vec![(0.0, logic_value(text)?)],
+            JsonValue::Array(items) => {
+                let mut waveform = Vec::with_capacity(items.len());
+                for item in items {
+                    let pair = item
+                        .as_array()
+                        .ok_or_else(|| format!("inputs.{net}: event is not an array"))?;
+                    if pair.len() != 2 {
+                        return Err(format!("inputs.{net}: event must be [time, logic]"));
+                    }
+                    let time = pair[0]
+                        .as_f64()
+                        .ok_or_else(|| format!("inputs.{net}: event time is not a number"))?;
+                    if !time.is_finite() || time < 0.0 {
+                        return Err(format!(
+                            "inputs.{net}: event time must be finite and non-negative"
+                        ));
+                    }
+                    let text = pair[1]
+                        .as_str()
+                        .ok_or_else(|| format!("inputs.{net}: event value is not a string"))?;
+                    waveform.push((time, logic_value(text)?));
+                }
+                waveform
+            }
+            _ => {
+                return Err(format!(
+                    "inputs.{net}: expected a logic string or an array of [time, logic] pairs"
+                ));
+            }
+        };
+        inputs.insert(net.to_string(), waveform);
+    }
+    Ok(inputs)
+}
+
+/// One four-state logic literal from the MCP surface.
+fn logic_value(text: &str) -> Result<Logic, String> {
+    Logic::parse(text)
+        .ok_or_else(|| format!("unknown logic value '{text}'; expected 0, 1, x, or z"))
+}
+
+/// Default stop time: the last scheduled input event, or zero.
+fn digital_default_stop(inputs: &BTreeMap<String, Vec<(f64, Logic)>>) -> f64 {
+    inputs
+        .values()
+        .flat_map(|waveform| waveform.iter().map(|(time, _)| *time))
+        .reduce(f64::max)
+        .unwrap_or(0.0)
+}
+
+/// Bounded JSON summary of a digital trace: transition count, first and last
+/// time per net, and at most [`MAX_DIGITAL_NETS`] nets with at most
+/// [`MAX_DIGITAL_TRANSITIONS`] transitions each.
+fn digital_trace_json(circuit: &DigitalCircuit, stop_time: f64, trace: &DigitalTrace) -> String {
+    let mut nets = Vec::new();
+    let mut nets_truncated = false;
+    for (index, (net, transitions)) in trace.transitions.iter().enumerate() {
+        if index >= MAX_DIGITAL_NETS {
+            nets_truncated = true;
+            break;
+        }
+        let truncated = transitions.len() > MAX_DIGITAL_TRANSITIONS;
+        let shown = transitions
+            .iter()
+            .take(MAX_DIGITAL_TRANSITIONS)
+            .map(|(time, value)| format!("[{},\"{}\"]", json_number(*time), value.name()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let first = transitions.first().map(|(time, _)| *time).unwrap_or(0.0);
+        let last = transitions.last().map(|(time, _)| *time).unwrap_or(0.0);
+        nets.push(format!(
+            "{{\"net\":{},\"count\":{},\"first\":{},\"last\":{},\"transitions\":[{shown}],\"truncated\":{truncated}}}",
+            json_string(net),
+            transitions.len(),
+            json_number(first),
+            json_number(last)
+        ));
+    }
+    format!(
+        "{{\"circuit\":{},\"stopTime\":{},\"events\":{},\"netCount\":{},\"netsTruncated\":{nets_truncated},\"nets\":[{}]}}",
+        json_string(&circuit.name),
+        json_number(stop_time),
+        trace.events,
+        trace.transitions.len(),
+        nets.join(",")
+    )
 }
 
 fn string_array(object: &JsonValue, key: &str) -> Result<Vec<String>, String> {
