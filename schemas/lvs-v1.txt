@@ -1,0 +1,72 @@
+ICStudio LVS extraction-deck and report format, version 1
+========================================================
+
+Part A - extraction deck (text, version 1)
+------------------------------------------
+
+Encoding: UTF-8 text, TAB-separated fields, one directive per line. CRLF is
+tolerated on read (the CR is stripped). Blank or whitespace-only lines are
+ignored. Every error is prefixed with the 1-based line number:
+`line {n}: {message}`.
+
+Grammar
+-------
+ICSTUDIO_LVS<TAB>1
+conductor<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+gate<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+diff<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+label<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+
+- The header must be the first non-blank line, with exactly 2 fields; the
+  version is a decimal u32 and must be 1. A second header line is an explicit
+  error.
+- Every directive has exactly 4 fields. LAYER / DATATYPE are decimal
+  0..=65535.
+- Names are non-empty printable ASCII without whitespace (every byte in
+  0x21..=0x7E) and are unique across all directives.
+- A layer/datatype pair may be bound to only one directive: a flattened shape
+  is exactly one of conductor, contact, gate, diff, or label.
+
+Ordering: bindings keep source order; a (layer, datatype) index resolves them.
+
+Documented deck errors
+----------------------
+- `missing ICSTUDIO_LVS header`
+- `duplicate ICSTUDIO_LVS header`
+- `ICSTUDIO_LVS header must have 2 fields, found {n}`
+- `invalid deck version '{value}'; expected 1`
+- `unsupported deck version {n}; expected 1`
+- `unknown directive '{directive}'; expected conductor, contact, gate, diff, or label`
+- `{role} directive must have 4 fields, found {n}`
+- `{role} name must not be empty`
+- `{role} name '{name}' must be printable ASCII without whitespace`
+- `duplicate layer name '{name}'`
+- `layer/datatype {layer}/{datatype} is already bound to {role} '{name}'`
+- `invalid layer number '{text}'; expected 0..=65535`
+- `invalid datatype '{text}'; expected 0..=65535`
+
+Part B - persisted report (JSON)
+-------------------------------
+
+Path: `<project>/.icstudio/lvs/<runId>/report.json`, written by the MCP
+`lvs.run` tool when persistence is requested.
+
+Shape (stable key order, one line):
+{"layout":"...","schematic":"...","matched":true|false,
+ "extractedDevices":N,"expectedDevices":N,"matchedDevices":N,
+ "netCorrespondence":{"extracted":"netlist",...},
+ "deviceCorrespondence":{"extracted":"netlist",...},
+ "mismatches":[
+   {"kind":"missing_device|extra_device|net_mismatch|parameter_mismatch|label_conflict",
+    "detail":"...","extracted":"..."|null,"expected":"..."|null}]}
+
+All strings are JSON escaped. The file is an output only (there is no
+LVS report reader). The bounded summary form (used by the MCP tool, at most
+16 mismatches) is:
+{"layout":"...","schematic":"...","matched":true|false,
+ "extractedDevices":N,"matchedDevices":N,"mismatchCount":N,
+ "mismatches":[...]}
+
+History: v1, 2026-12-08 - new contract documented from
+rust/icstudio-lvs/src/deck.rs, report.rs, and lib.rs.

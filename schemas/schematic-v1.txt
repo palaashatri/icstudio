@@ -1,0 +1,105 @@
+ICStudio schematic format, version 1
+====================================
+
+Scope: one durable schematic cell: name, revision, ordered ports, parameters,
+and named instances of primitive devices or subcircuits.
+Non-scope: layout, symbol geometry, connectivity sidecars, and netlist text
+(the netlister produces SPICE separately).
+
+Encoding
+--------
+UTF-8 text with LF line endings, one record per line, TAB-separated fields.
+Inside a field, backslash, TAB, LF, and CR are escaped as `\\`, `\t`, `\n`,
+and `\r`. A raw CR anywhere is rejected. The writer always ends with LF.
+Blank lines are rejected except the final empty line produced by the trailing
+LF.
+
+Grammar
+-------
+ICSTUDIO_SCHEMATIC<TAB>1
+schematic<TAB>NAME<TAB>REVISION
+port<TAB>NAME
+param<TAB>KEY<TAB>VALUE
+instance<TAB>NAME<TAB>MASTER<TAB>TERM1,TERM2,...<TAB>MODEL_OR_VALUE<TAB>K1=V1;K2=V2
+
+- The header must be the first line, with exactly 2 fields and version `1`.
+- `schematic` is required exactly once and must precede port/param/instance
+  records; REVISION is a decimal u64.
+- Ports are stored in file order.
+- MASTER is `primitive:<device>` with device one of `resistor`, `capacitor`,
+  `voltage_source`, `mosfet`, or `subckt:<name>`.
+- TERM1,TERM2,... is comma separated; an empty field means no terminals.
+- The parameter field is `;` separated `key=value` assignments; an empty
+  field means no parameters. The serialized empty map is the empty final
+  field, so an instance line ends with a TAB.
+- MODEL_OR_VALUE is required and non-empty for a primitive, and must be empty
+  for a subcircuit.
+
+Names and values
+----------------
+Names (schematic, port, parameter, instance, subcircuit, net): 1..=128 bytes,
+no whitespace or control characters. Values (model or value, parameter
+value): non-empty, no whitespace or control characters. Primitive terminal
+counts are 2 for R/C/V and 4 for M; a subcircuit's terminals bind
+positionally to its ports.
+
+Ordering
+--------
+Canonical writer order: header, schematic record, ports in stored order,
+parameters by name, instances by name, each instance's parameters by name.
+
+Invariants
+----------
+- One header, one schematic record, unique port names, unique parameter names,
+  unique instance names.
+- Primitive instances carry a non-empty model or value; subcircuit instances
+  carry none.
+- Instance map keys equal instance names.
+- Serialization rejects a terminal containing `,`, a parameter name
+  containing `=` or `;`, and a parameter value containing `;`.
+
+Documented errors
+-----------------
+- `schematic text is empty or missing the ICSTUDIO_SCHEMATIC header`
+- `schematic record is missing`
+- `line {n}: duplicate or misplaced header`
+- `line {n}: unsupported schematic format; expected 'ICSTUDIO_SCHEMATIC\t1'`
+- `line {n}: raw CR is not allowed; the format uses LF line endings`
+- `line {n}: blank line`
+- `line {n}: duplicate schematic record`
+- `line {n}: record before the schematic line`
+- `line {n}: unknown record '{record}'`
+- `line {n}: record '{record}' has {count} fields, expected {expected}`
+- `line {n}: invalid revision '{value}'`
+- `line {n}: invalid parameter assignment '{assignment}'`
+- `line {n}: duplicate parameter '{key}'`
+- `unsupported field escape '\{char}'`
+- `field ends with a trailing backslash`
+- `{kind} name '{value}' is invalid`
+- `{kind} value '{value}' is invalid`
+- `instance '{name}' has no terminals`
+- `instance '{name}' of kind '{kind}' requires {n} terminals, found {m}`
+- `instance '{name}' uses the subcircuit device kind as a primitive master`
+- `subcircuit instance '{name}' does not take a model or value`
+- `unknown primitive master '{device}'`
+- `master '{text}' is not 'primitive:<device>' or 'subckt:<name>'`
+- `port '{port}' already exists in schematic '{name}'`
+- `parameter '{key}' already exists in schematic '{name}'`
+- `instance '{name}' already exists in schematic '{name}'`
+- `duplicate port '{port}'`
+- `instance map key '{key}' is inconsistent`
+- `terminal '{terminal}' of instance '{name}' contains the terminal separator ','`
+- `parameter name '{key}' of instance '{name}' contains a parameter separator`
+- `parameter value '{value}' of instance '{name}' contains the parameter separator ';'`
+
+Store
+-----
+Schematics live at `<root>/.icstudio/schematics/<name>.icsch`. Saves are
+revision checked: a stale expected revision fails with
+`revision conflict: expected N, current M` (carrying a semantic diff), and a
+successful save stores revision N+1. The write is serialized by the
+`.<name>.icsch.lock` sentinel and is atomic (temporary file, fsync, rename).
+Opening verifies that the file's schematic name equals the requested name.
+
+History: v1, 2026-12-08 - new contract documented from
+rust/icstudio-schematic/src/codec.rs, ir.rs, and store.rs.

@@ -17,9 +17,10 @@ use crate::layout_scene::{LayoutScene, SceneGeometry};
 use crate::schematic_scene::{PIN_RADIUS, SchematicScene};
 
 /// Deterministic palette cycled by `(layer, datatype)`.
-pub const LAYER_COLORS: [u32; 8] = [
-    0x2563eb, 0xdc2626, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2, 0xdb2777, 0x65a30d,
-];
+///
+/// Owned by the design system so the canvas and the golden snapshots cannot
+/// drift apart; re-exported here because the draw list is its QA contract.
+pub use crate::design_system::LAYER_COLORS;
 
 /// Deterministic colour of a layer/datatype pair.
 pub fn layer_color(layer: u16, datatype: u16) -> u32 {

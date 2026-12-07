@@ -168,7 +168,7 @@ Verified on 2026-12-07 (local macOS; cross-platform CI still pending):
     expected transfer curve. The MOSFET primitive is symmetric (drain/source swap for reverse
     operation) and the solver uses gmin shunts plus source stepping so CMOS operating points
     converge.
-598 tests pass across the Rust workspace (`cargo test --workspace`);
+650 tests pass across the Rust workspace (`cargo test --workspace`);
 `cargo clippy --workspace --all-targets` is clean.
 
   - M2 MCP write surface: durable revision-checked schematic store, semantic patch

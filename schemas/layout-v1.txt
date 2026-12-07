@@ -1,0 +1,171 @@
+ICStudio layout format, version 1
+=================================
+
+Scope: the hierarchical layout model and its GDSII stream encoding, plus the
+durable layout store files.
+Non-scope: schematic, project metadata, DRC/LVS/PEX results, and GDSII
+records outside the documented subset (TEXT, NODE, AREF, BOX, properties on
+shapes, ...). The reader rejects unknown records instead of ignoring them.
+
+Model
+-----
+Layout        { name, dbu_in_meters: f64, top, cells: BTreeMap<name, LayoutCell> }
+LayoutCell    { name, shapes: [LayoutShape], instances: [Instance] }
+LayoutShape   { layer: u16, datatype: u16, geometry }
+Geometry      = Rectangle(Rect) | Path { points: [(i64,i64)], width: i64 }
+              | Polygon([(i64,i64)])
+Rect          { min_x, min_y, max_x, max_y: i64 }  (database units)
+Instance      { name, cell, origin: (i64,i64), transform: Transform }
+Transform     = R0 | R90 | R180 | R270 | MX | MY | MXR90 | MYR90
+
+Model invariants (`Layout::validate`)
+-------------------------------------
+- layout name is non-empty; dbu_in_meters is finite and > 0; top is non-empty
+  and names a defined cell.
+- Every cell map key equals the cell name; cell names are non-empty.
+- Instance names are non-empty and unique within a cell; every instance
+  references a defined cell.
+- Rectangle extents are not inverted; a path has at least 2 points and a
+  non-negative width; a polygon has at least 3 points.
+- The cell hierarchy is acyclic (a depth-first search reports the cycle path).
+
+GDSII stream encoding
+---------------------
+Binary, big endian. A stream is a sequence of records:
+
+  length:u16  record_type:u8  data_type:u8  payload[length-4]
+
+length includes the 4 header bytes, must be even and at least 4, and is at
+most 65535 by construction. At most 10,000,000 records are accepted.
+
+Data types: 0x00 NODATA, 0x01 BITARRAY, 0x02 INT2, 0x03 INT4, 0x05 REAL8,
+0x06 ASCII. INT2/INT4 are signed big-endian; REAL8 is the GDSII 8-byte real
+(sign bit, 7-bit excess-64 base-16 exponent, 56-bit fraction in [1/16,1));
+ASCII is NUL-padded to an even length.
+
+Canonical writer record order
+-----------------------------
+HEADER/int2 = 600
+BGNLIB/int2 = twelve zero i16 (timestamps are deterministic)
+LIBNAME/ascii = library name (<= 44 bytes, ASCII, non-empty)
+UNITS/real8 = [dbu_in_meters / 1e-6 (user units per metre), dbu_in_meters]
+for each cell in name order except the top cell:
+  BGNSTR/int2 = twelve zero i16, STRNAME/ascii (<= 32 bytes), elements,
+  ENDSTR/nodata
+the top cell last (GDSII has no explicit top marker; the reader takes the
+last structure as top)
+ENDLIB/nodata
+
+Element records written:
+- Rectangle: BOUNDARY/nodata, LAYER/int2, DATATYPE/int2, XY/int4 with the five
+  closed corners (min,min) (max,min) (max,max) (min,max) (min,min), ENDEL.
+- Polygon: BOUNDARY, LAYER, DATATYPE, XY with the first point appended as the
+  closing point, ENDEL.
+- Path: PATH/nodata, LAYER, DATATYPE, PATHTYPE/int2 = 4, WIDTH/int4,
+  BGNEXTN/int4 = 0, ENDEXTN/int4 = 0, XY (open points), ENDEL.
+- Instance: SREF/nodata, SNAME/ascii (cell), STRANS/bitarray (16 bits, 0x8000
+  set iff mirrored), MAG/real8 = 1.0, ANGLE/real8, XY with one origin point,
+  PROPATTR/int2 = 1, PROPVALUE/ascii (instance name), ENDEL.
+
+Reader acceptance
+-----------------
+- The library prefix is mandatory in order: HEADER/int2 with a non-zero
+  version, BGNLIB/int2, LIBNAME/ascii (non-empty), UNITS/real8 with exactly
+  16 bytes. The database unit is the second real and must be finite and > 0.
+- Structures may follow in any order; each is BGNSTR then STRNAME/ascii
+  (non-empty, unique) then elements until ENDSTR. Only BOUNDARY, PATH, SREF,
+  and ENDSTR are accepted inside a structure.
+- ENDLIB must be empty NODATA and must be the last record.
+- LAYER/DATATYPE are non-negative INT2 (0..=32767). WIDTH, PATHTYPE, BGNEXTN,
+  and ENDEXTN are type-checked; PATHTYPE and the extensions are ignored.
+  Coordinates are INT4 (i32) widened to i64.
+- BOUNDARY requires LAYER, DATATYPE, and XY once each; XY has at least 4
+  points and must close on its first point. Four open points that are exactly
+  the four corners of a non-degenerate axis-aligned rectangle decode as
+  Rectangle; anything else decodes as Polygon with the closing point dropped.
+- PATH requires LAYER, DATATYPE, and XY (>= 2 points) once each; WIDTH is
+  optional and defaults to 0.
+- SREF requires SNAME and exactly one XY origin; STRANS, MAG (must equal 1.0),
+  ANGLE (finite, a multiple of 90 degrees), and PROPATTR/PROPVALUE pairs are
+  optional. Attribute 1 names the instance; otherwise the name is
+  `SREF_<index>`. Mirror bit plus angle map to the eight transforms:
+  0/0=R0, 0/90=R90, 0/180=R180, 0/270=R270, 1/0=MX, 1/90=MXR90, 1/180=MY,
+  1/270=MYR90.
+- Decoded layouts are validated against the model invariants above.
+
+Documented errors (prefix `GDSII`)
+----------------------------------
+Framing: `record count exceeds the M1 safety limit`, `truncated record
+header at byte {n}`, `invalid record length {n} at byte {n}: minimum is 4`,
+`invalid odd record length {n} at byte {n}`, `truncated record at byte {n}:
+needs {n} bytes`.
+Structure: `stream ended before {record}`, `stream must begin with
+HEADER/int2`, `HEADER version must be non-zero`, `HEADER must be followed by
+BGNLIB/int2`, `BGNLIB must be followed by LIBNAME/ASCII`, `library name must
+not be empty`, `LIBNAME must be followed by UNITS with two 8-byte reals`,
+`database unit must be finite and positive, found {v}`, `ENDLIB record must
+not carry data`, `records continue after ENDLIB at byte {n}`, `unexpected
+record 0x{type} at byte {n} outside a structure`, `library contains no
+structures`, `BGNSTR must be followed by STRNAME/ASCII`, `structure name must
+not be empty`, `duplicate structure '{name}'`, `unexpected record 0x{type} at
+byte {n} in structure '{name}'`.
+Elements: `unexpected record 0x{type} at byte {n} in {BOUNDARY|PATH|SREF}`,
+`BOUNDARY is missing {LAYER|DATATYPE|XY}`, `PATH is missing
+{LAYER|DATATYPE|XY}`, `PATH XY must contain at least 2 points`, `PATH width
+must be non-negative, found {v}`, `SREF is missing {SNAME|XY}`, `STRANS record
+must carry a 16-bit bit array`, `SREF XY must contain exactly one origin
+point, found {n}`, `PROPATTR must be followed by PROPVALUE`, `PROPVALUE
+without a preceding PROPATTR`, `SREF magnification must be 1.0, found {v}`,
+`SREF angle must be finite, found {v}`, `SREF angle must be a multiple of 90
+degrees, found {v}`, `unsupported SREF transform: mirror {bool}, angle {v}`,
+`BOUNDARY XY must contain at least 3 points plus the closing point, found
+{n}`, `BOUNDARY XY must close on its first point`.
+Fields: `{record} record must carry a 16-bit integer`, `... a 32-bit
+integer`, `... an 8-byte real`, `... ASCII data`, `{field} must be
+non-negative, found {v}`, `string contains an embedded NUL`, `string is not
+valid UTF-8`, `XY record must carry 32-bit coordinate pairs`, `real must
+contain exactly 8 bytes`.
+Writer: `{kind} name must not be empty`, `{kind} name '{v}' exceeds the
+GDSII limit of {n} bytes`, `{kind} name '{v}' must be ASCII`, `{field} {v}
+does not fit a signed 16-bit record`, `path width {v} does not fit signed
+32-bit`, `XY record supports at most 8191 points, found {n}`, `{X|Y}
+coordinate {v} does not fit signed 32-bit database units`, `real must be
+finite, found {v}`, `real exponent does not fit the 7-bit field`.
+Model: `layout name must not be empty`, `database unit must be finite and
+positive, found {v}`, `top cell name must not be empty`, `top cell '{name}'
+is not defined`, `cell map key '{key}' must equal cell name '{name}'`, `cell
+name must not be empty`, `instance name must not be empty in cell '{cell}'`,
+`duplicate instance name '{name}' in cell '{cell}'`, `instance '{name}' in
+cell '{cell}' references unknown cell '{target}'`, `invalid rectangle
+[{a},{b}]..[{c},{d}]`, `path must contain at least 2 points`, `path width
+must be non-negative, found {v}`, `polygon must contain at least 3 points`,
+`cell hierarchy contains a cycle: {a -> b -> a}`.
+
+Layout store files
+------------------
+Names are project components (1..=128 bytes of [A-Za-z0-9_-.]), never `.` or
+`..`. Under `<root>/.icstudio/layouts/`:
+
+- `<name>.gds`: the GDSII stream above. Opening requires the library name to
+  equal `<name>` (`stored layout '{name}' contains GDSII library '{actual}'`).
+- `<name>.rev`: one unsigned 64-bit decimal revision (surrounding whitespace
+  trimmed). A missing sidecar reads as revision 0; an unparsable one fails
+  with `layout revision file '{path}' is not an unsigned 64-bit integer:
+  "{text}"` (the text is debug-quoted). `save_at` requires the stored revision
+  to equal the expected one (`revision conflict: expected {n}, current {m}`)
+  and stores revision n+1; overflow is `layout revision overflow`.
+- `<name>.history` (at most 64 states), a byte-oriented file whose text lines
+  are UTF-8:
+  `ICSTUDIO_LAYOUT_HISTORY 1`, `cursor {n}`, `entries {n}`, then per entry
+  `entry {revision} {digest16} {previous-digest16|-} {escaped operation}`,
+  `gds {length}`, the raw GDSII bytes, and LF. Digests are FNV-1a-64 as 16
+  lowercase hex characters. Operation text escapes only `\\`, LF, and CR.
+- `journal/<name>/revision-<20-digit>.ready` (and transient `.tmp`):
+  `ICSTUDIO_LAYOUT_JOURNAL 1`, `revision {n}`, `kind commit|undo|redo`,
+  `operation {escaped}`, `cursor-before {n}`, `cursor-after {n}`,
+  `gds {length}`, the raw GDSII bytes, and LF. Recovery replays ready entries
+  newer than the stored revision, removes `.tmp` entries, and retires every
+  `.ready` entry; saves rename the stream before the revision sidecar.
+
+History: v1, 2026-12-08 - new contract documented from
+rust/icstudio-project/src/layout.rs, gds.rs, and layout_store.rs.

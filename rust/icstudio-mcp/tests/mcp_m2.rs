@@ -145,7 +145,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "job.status",
             "job.cancel",
             "thermal.solve",
-            "emir.solve"
+            "emir.solve",
+            "reliability.solve"
         ]
     );
     for tool in &tools[2..] {

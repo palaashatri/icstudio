@@ -117,7 +117,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "job.status",
             "job.cancel",
             "thermal.solve",
-            "emir.solve"
+            "emir.solve",
+            "reliability.solve"
         ]
     );
 }

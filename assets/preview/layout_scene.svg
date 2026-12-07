@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="260" height="200" viewBox="0 0 260 200">
+  <desc>Rendered from the deterministic draw-list golden; not a live screenshot of the ICStudio workbench.</desc>
+  <rect x="0" y="0" width="260" height="200" fill="#f7f7f8"/>
+  <text x="0" y="12" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#1a1a1a">layout TOP · 3 shapes · scale 2.0000</text>
+  <rect x="40" y="30" width="160" height="120" fill="#65a30d"/>
+  <polyline points="40,190 65,200 200,200 220,190" fill="none" stroke="#db2777" stroke-width="8"/>
+  <polygon points="220,50 220,130 160,90" fill="#2563eb"/>
+</svg>

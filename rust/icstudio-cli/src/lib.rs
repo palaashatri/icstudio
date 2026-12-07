@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use icstudio_command::{
     AddCell, AddLibrary, AddView, CommandError, ProjectCommand, TransactionalProjectService,
 };
-use icstudio_platform::{ProgrammeEvidence, licence::LicencePolicy};
+use icstudio_platform::{
+    DependencyLicences, ProgrammeEvidence, check_dependency_licences, generate_sbom,
+    licence::LicencePolicy, parse_cargo_lock,
+};
 use icstudio_project::{ObjectId, Revision};
 
 /// Usage text (the Java-authoritative command list).
@@ -27,7 +30,8 @@ Commands:\n\
 \x20 capabilities [--output PATH]\n\
 \x20 checkpoint --name CP-...\n\
 \x20 resume-check --checkpoint CP-...\n\
-\x20 license-check [--sbom PATH]\n";
+\x20 license-check [--sbom PATH]\n\
+\x20 sbom [--output PATH]\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -140,6 +144,7 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
             Ok(())
         }
         "license-check" => licence_check(&root, &mut args, out),
+        "sbom" => sbom_command(&root, &mut args, out),
         "simulate" => simulate_command(&root, &mut args, out),
         "help" | "--help" | "-h" => {
             writeln!(out, "{USAGE}")?;
@@ -326,17 +331,63 @@ fn licence_check(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Re
     let sbom = take_option(args, "--sbom")?.map(|value| resolve(root, &value));
     require_empty(args)?;
     ProgrammeEvidence::static_licence_check(root)?;
+    let lock = workspace_lock(root)?;
+    let (licences, source) = DependencyLicences::load(root)?;
+    let packages = parse_cargo_lock(&std::fs::read_to_string(&lock)?)?;
+    check_dependency_licences(&packages, &licences)?;
+    writeln!(
+        out,
+        "licence policy: MIT project code with a permissive dependency allowlist"
+    )?;
+    writeln!(
+        out,
+        "locked graph: {} packages checked against {source}",
+        packages.len()
+    )?;
     let Some(sbom) = sbom else {
-        writeln!(
-            out,
-            "licence policy: MIT project code with a permissive dependency allowlist"
-        )?;
         return Ok(());
     };
     for line in LicencePolicy::check(&sbom)? {
         writeln!(out, "{line}")?;
     }
     Ok(())
+}
+
+/// `sbom [--output PATH]`: deterministic CycloneDX 1.5 for the locked graph.
+fn sbom_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
+    let output = take_option(args, "--output")?.map(PathBuf::from);
+    require_empty(args)?;
+    let lock = workspace_lock(root)?;
+    let (licences, _) = DependencyLicences::load(root)?;
+    let packages = parse_cargo_lock(&std::fs::read_to_string(&lock)?)?;
+    let sbom = generate_sbom(&packages, &licences)?;
+    match output {
+        Some(output) => {
+            let destination = root.join(output);
+            if let Some(parent) = destination.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(destination, sbom)?;
+        }
+        None => write!(out, "{sbom}")?,
+    }
+    Ok(())
+}
+
+/// The locked dependency graph: `Cargo.lock` at the project root or under `rust/`.
+fn workspace_lock(root: &Path) -> Result<PathBuf, CliError> {
+    for candidate in [
+        root.join("Cargo.lock"),
+        root.join("rust").join("Cargo.lock"),
+    ] {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(CliError::Failure(format!(
+        "Cargo.lock not found under {}",
+        root.display()
+    )))
 }
 
 fn required_revision(args: &mut Vec<String>) -> Result<Revision, CliError> {
@@ -715,6 +766,129 @@ mod tests {
             err,
             "icstudio: unknown model package 'acme'; expected 'open_demo_level1' or 'open_demo_bsim4'\n"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A temporary project root with a two-package lock and the given allowlist.
+    fn sbom_project(label: &str, allowlist: &str) -> PathBuf {
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-cli-{label}-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".project")).unwrap();
+        std::fs::write(
+            root.join("Cargo.lock"),
+            "version = 4\n\n\
+             [[package]]\nname = \"alpha\"\nversion = \"1.0.0\"\n\n\
+             [[package]]\nname = \"beta\"\nversion = \"0.2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".project/dependency-licences.txt"), allowlist).unwrap();
+        root
+    }
+
+    /// Adds the MIT project licence and one MIT workspace crate manifest.
+    fn mit_project_licence(root: &Path) {
+        std::fs::write(
+            root.join("LICENSE"),
+            "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("rust/icstudio-fixture")).unwrap();
+        std::fs::write(
+            root.join("rust/icstudio-fixture/Cargo.toml"),
+            "[package]\nname = \"icstudio-fixture\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+    }
+
+    const PERMISSIVE_ALLOWLIST: &str = "alpha 1.0.0 MIT\nbeta 0.2.0 Apache-2.0\n";
+
+    #[test]
+    fn sbom_prints_cyclonedx_json_to_stdout() {
+        let root = sbom_project("sbom-stdout", PERMISSIVE_ALLOWLIST);
+        let (status, out, err) = run_capture(&["--project-root", root.to_str().unwrap(), "sbom"]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = icstudio_platform::json::parse(&out).expect("strict JSON");
+        assert_eq!(
+            parsed.get("specVersion").and_then(|value| value.as_str()),
+            Some("1.5")
+        );
+        let components = parsed.get("components").unwrap().as_array().unwrap();
+        assert_eq!(components.len(), 2);
+        assert_eq!(
+            components[0].get("purl").and_then(|value| value.as_str()),
+            Some("pkg:cargo/alpha@1.0.0")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn sbom_writes_the_document_to_a_file() {
+        let root = sbom_project("sbom-file", PERMISSIVE_ALLOWLIST);
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            root.to_str().unwrap(),
+            "sbom",
+            "--output",
+            "out/bom.json",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(out.is_empty());
+        let text = std::fs::read_to_string(root.join("out/bom.json")).expect("SBOM file");
+        let parsed = icstudio_platform::json::parse(&text).expect("strict JSON");
+        assert_eq!(
+            parsed
+                .get("metadata")
+                .and_then(|metadata| metadata.get("component"))
+                .and_then(|component| component.get("bom-ref"))
+                .and_then(|value| value.as_str()),
+            Some("pkg:cargo/icstudio@0.1.0")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn license_check_accepts_the_locked_graph_and_the_mit_project_licence() {
+        let root = sbom_project("licence-ok", PERMISSIVE_ALLOWLIST);
+        mit_project_licence(&root);
+        let (status, out, err) =
+            run_capture(&["--project-root", root.to_str().unwrap(), "license-check"]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert!(
+            out.contains("licence policy: MIT project code with a permissive dependency allowlist")
+        );
+        assert!(out.contains("locked graph: 2 packages"), "{out}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn license_check_rejects_a_disallowed_locked_crate() {
+        let root = sbom_project("licence-bad", "alpha 1.0.0 MIT\nbeta 0.2.0 GPL-3.0-only\n");
+        mit_project_licence(&root);
+        let (status, out, err) =
+            run_capture(&["--project-root", root.to_str().unwrap(), "license-check"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("beta@0.2.0"), "{err}");
+        assert!(err.contains("GPL-3.0-only"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn license_check_requires_the_mit_project_licence() {
+        let root = sbom_project("licence-project", PERMISSIVE_ALLOWLIST);
+        mit_project_licence(&root);
+        std::fs::write(root.join("LICENSE"), "All rights reserved\n").unwrap();
+        let (status, _, err) =
+            run_capture(&["--project-root", root.to_str().unwrap(), "license-check"]);
+        assert_eq!(status, 1);
+        assert!(err.contains("workspace licence is not MIT"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 }

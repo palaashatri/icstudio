@@ -573,6 +573,8 @@ pub struct Branch {
     pub resistance: f64,
     /// Signed current from `from` to `to`, in amperes.
     pub current_a: f64,
+    /// Conductor width perpendicular to the current direction, in metres.
+    pub width_m: f64,
     /// `|current| / (width * thickness)`, in A/m^2.
     pub current_density_a_per_m2: f64,
     /// `current_density / limit`; above one is an electromigration violation.
@@ -631,11 +633,12 @@ impl EmirResult {
             .map(|branch| {
                 format!(
                     "{{\"from\":{},\"to\":{},\"resistance\":{},\"currentA\":{},\
-\"currentDensityAPerM2\":{},\"emRatio\":{}}}",
+\"widthM\":{},\"currentDensityAPerM2\":{},\"emRatio\":{}}}",
                     branch.from,
                     branch.to,
                     branch.resistance,
                     branch.current_a,
+                    branch.width_m,
                     branch.current_density_a_per_m2,
                     branch.em_ratio
                 )
@@ -867,6 +870,7 @@ pub fn solve_emir(
                 to: *to,
                 resistance: *resistance,
                 current_a: current,
+                width_m: *width,
                 current_density_a_per_m2: density,
                 em_ratio: density / stack.current_density_limit_a_per_m2,
             }

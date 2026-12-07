@@ -3,39 +3,61 @@ ICStudio workbench snapshot contract v1
 
 Authority
 ---------
+The Rust project kernel (`icstudio-project`) owns project state. The gpui
+workbench (`icstudio-ui`) re-exports that kernel and never owns authoritative
+engineering state. It reads an immutable `ProjectSnapshot` through
+`ProjectStore::open_snapshot` (which does not run journal recovery), and the
+snapshot's JSON form is exactly `ProjectSnapshot::summary_json()`.
 
-The Java project model owns project state. The Swing workbench MUST NOT read or parse project
-files. It receives an immutable ProjectSnapshot in-process from the transactional project
-service, and its JSON form is exactly `ProjectSnapshot.summaryJson()`.
+JSON contract
+-------------
+One line, stable key order, produced by `ProjectSnapshot::summary_json`:
 
-JSON fields
------------
+{"schemaVersion":1,"projectId":"...","name":"...","revision":N,
+ "libraries":N,"cells":N,"views":N}
 
-schemaVersion : integer, currently 1
-projectId     : 32 lowercase hexadecimal characters (128-bit persistent identity)
-name          : non-empty project name
-revision      : non-negative safe integer
-libraries     : non-negative safe integer
-cells         : non-negative safe integer
-views         : non-negative safe integer
+schemaVersion : integer, currently 1 (`PROJECT_FORMAT_VERSION`).
+                `ProjectSnapshot::new` rejects any other value with
+                `unsupported project schema version {n}`.
+projectId     : 32 lowercase hexadecimal characters (128-bit persistent
+                identity).
+name          : project name, 1..=128 bytes of ASCII [A-Za-z0-9_-.], JSON
+                escaped (`"`, `\`, LF, CR, TAB, and ISO controls as \uXXXX).
+revision      : non-negative unsigned 64-bit integer, decimal.
+libraries     : number of libraries in the snapshot.
+cells         : total cells across libraries.
+views         : total views across cells.
 
-No additional fields are accepted by the M1 workbench. The snapshot is immutable.
+The snapshot is immutable and carries exactly these seven keys; no additional
+fields are emitted. The same summary also has a human-readable companion,
+`status_line`: `{name} · rev {revision} · {libraries} libraries · {cells}
+cells · {views} views` (U+00B7 separators).
 
-Security boundary
------------------
+Surfaces and equivalence gate
+-----------------------------
+The same summary is exposed by:
+1. the CLI (`icstudio project show`, and create/add-* after a commit);
+2. the gpui workbench inspector and the `--headless` summary;
+3. MCP `project.inspect` (as both text and structuredContent) and the
+   `icstudio://project/revision/<revision>` resource.
 
-- The workbench holds presentation state only: selection, scroll position, and layout.
-- It has no filesystem, subprocess, project mutation, or MCP privilege.
-- It binds a snapshot read-only; it cannot change the authoritative project.
-- Native rendering is confined to the Skia scene surface; Swing owns windowing and focus.
+`rust/icstudio-ui/tests/surface_equivalence.rs` asserts that CLI and UI
+summaries are byte-identical, that MCP structuredContent carries the UI
+summary, and that all three agree on the revision.
 
-Equivalence gate
-----------------
+Boundary
+--------
+- The workbench keeps presentation state separately from the snapshot:
+  selection, canvas and viewport state, DRC marker browser, cross-probe and
+  last error.
+- The snapshot is read-only. Edits (schematics, layouts) go through the same
+  Rust kernel stores and revision-checked services as the CLI and MCP; they
+  never mutate the snapshot value.
+- Rendering is gpui + gpui-kit.
 
-For the same project revision, all of these payloads MUST agree:
-
-1. `icstudio project show --path ...` (CLI)
-2. The Swing inspector's displayed name, project ID, revision, and hierarchy counts
-3. MCP `project.inspect` structured content
-
-`SurfaceEquivalenceTest` enforces this gate in `java/icstudio-conformance`.
+History: v1, 2026-12-08 - corrected from the retired Java/Swing workbench
+contract to the Rust/gpui implementation (ADR-0002). Fields verified against
+rust/icstudio-project/src/lib.rs (`ProjectSnapshot::summary_json`,
+`status_line`), rust/icstudio-ui/src/project.rs, workbench.rs, and
+rust/icstudio-ui/tests/surface_equivalence.rs; the old Swing/Skia security
+claims and the `java/icstudio-conformance` gate were removed.

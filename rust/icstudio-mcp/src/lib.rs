@@ -16,6 +16,7 @@ mod layout;
 mod lvs;
 mod pex;
 pub mod recipe;
+mod reliability;
 pub mod request;
 mod results;
 mod thermal;
@@ -129,6 +130,8 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"emir.solve\",\"title\":\"Solve layout EM/IR\",\
 \"description\":\"Extract the resistive network of a stored layout, solve static IR drop for one net with an ideal supply pad and a load current, and return a bounded summary (max IR drop, worst electromigration ratio, at most 32 violated branches and 64 sampled nodes, dissipated power, residual); persist stores the full result under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"supplyNet\":{\"type\":\"string\",\"description\":\"Extracted net to solve (default: the first net)\"},\"supplyVoltage\":{\"type\":\"number\",\"default\":1.8,\"description\":\"Supply pad voltage in volts\"},\"loadCurrentA\":{\"type\":\"number\",\"default\":0.001,\"description\":\"Load current drawn at the net's last node, in amperes\"},\"currentDensityLimitAPerUm2\":{\"type\":\"number\",\"default\":0.01,\"description\":\"Electromigration current-density limit in A per square micrometre\"},\"temperatureK\":{\"type\":\"number\",\"default\":300.15,\"description\":\"Operating temperature in kelvin\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full result under <activeProject>/.icstudio/emir and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"reliability.solve\",\"title\":\"Solve layout reliability\",\"description\":\"Drive HCI and BTI aging from the layout EM/IR branch currents and thermal temperature (or a supplied temperature or mission profile), and return a bounded summary: at most 16 sampled devices, the worst threshold shift and lifetime over all devices, HCI and BTI damage fractions, and the maximum temperature; persist stores the full result under the active project.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"temperatureK\":{\"type\":\"number\",\"description\":\"Uniform temperature in kelvin (default: the steady thermal solve)\"},\"supplyVoltage\":{\"type\":\"number\",\"default\":1.8,\"description\":\"Gate and supply voltage in volts\"},\"stressTimeS\":{\"type\":\"number\",\"default\":3600,\"description\":\"Stress time in seconds\"},\"vthLimitMv\":{\"type\":\"number\",\"default\":50,\"description\":\"Threshold-voltage shift limit in millivolts\"},\"profile\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"minItems\":4,\"maxItems\":4},\"description\":\"Mission profile segments [timeS, temperatureK, vgs, vds] with strictly increasing cumulative end times\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full result under <activeProject>/.icstudio/reliability and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -489,7 +492,8 @@ impl McpServer {
             }
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
-            | "digital.simulate" | "em.extract" | "thermal.solve" | "emir.solve" => {
+            | "digital.simulate" | "em.extract" | "thermal.solve" | "emir.solve"
+            | "reliability.solve" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -508,6 +512,7 @@ impl McpServer {
                     "em.extract" => self.em_extract_tool(id, &arguments),
                     "thermal.solve" => self.thermal_solve_tool(id, &arguments),
                     "emir.solve" => self.emir_solve_tool(id, &arguments),
+                    "reliability.solve" => self.reliability_solve_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

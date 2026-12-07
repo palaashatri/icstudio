@@ -97,6 +97,11 @@
 //! shape into a resistor, [`solve_emir`] solves one net's static voltage drop
 //! and electromigration ratios, [`EmirSolver`] drives the whole layout, and
 //! [`black_mttf`] estimates the electromigration lifetime.
+//!
+//! Reliability and aging continue the same chain: [`ReliabilitySolver`] applies
+//! the empirical HCI and BTI power laws to device stress points (with mission
+//! profile integration), and [`from_thermal_and_emir`] maps solved EM/IR
+//! branches to stress points at the local thermal temperature.
 
 mod annotate;
 mod deck;
@@ -107,6 +112,7 @@ mod linalg;
 mod mesh;
 mod mom;
 mod reduce;
+mod reliability;
 mod report;
 mod thermal;
 
@@ -125,6 +131,11 @@ pub use extract::{FlatRect, extract, flatten_rectangles};
 pub use mesh::{MAX_CELLS, Mesh};
 pub use mom::{MomProblem, MomSolution, Panel, solve_mom};
 pub use reduce::{ReducedModel, reduce};
+pub use reliability::{
+    BtiModel, DEFAULT_THRESHOLD_V, DeviceKind, DeviceReport, DeviceStress, HciModel,
+    REFERENCE_CHANNEL_CONDUCTANCE_S, ReliabilityParameters, ReliabilityResult, ReliabilitySolver,
+    from_emir, from_thermal_and_emir, temperature_at,
+};
 pub use report::{MAX_SUMMARY_NETS, NetParasitic, PexResult};
 pub use thermal::{
     HeatSource, MAX_SAMPLED_FIELDS, MAX_THERMAL_NODES, MAX_TRANSIENT_STEPS, ThermalGrid,

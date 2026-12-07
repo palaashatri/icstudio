@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="376" height="96" viewBox="0 0 376 96">
+  <desc>Rendered from the deterministic draw-list golden; not a live screenshot of the ICStudio workbench.</desc>
+  <rect x="0" y="0" width="376" height="96" fill="#f7f7f8"/>
+  <text x="0" y="12" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#1a1a1a">schematic divider · 2 instances · 2 wires</text>
+  <polyline points="184,60 195,60" fill="none" stroke="#71717a" stroke-width="1"/>
+  <polyline points="216,60 195,60" fill="none" stroke="#71717a" stroke-width="1"/>
+  <rect x="24" y="24" width="160" height="72" fill="#ffffff"/>
+  <text x="32" y="44" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#1a1a1a">R1</text>
+  <text x="32" y="62" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#1a1a1a">primitive:resistor 1k</text>
+  <circle cx="24" cy="60" r="4" fill="#2563eb"/>
+  <circle cx="184" cy="60" r="4" fill="#2563eb"/>
+  <rect x="216" y="24" width="160" height="72" fill="#ffffff"/>
+  <text x="224" y="44" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#1a1a1a">R2</text>
+  <text x="224" y="62" font-family="system-ui, -apple-system, sans-serif" font-size="12" fill="#1a1a1a">primitive:resistor 2k</text>
+  <circle cx="216" cy="60" r="4" fill="#2563eb"/>
+  <circle cx="376" cy="60" r="4" fill="#2563eb"/>
+</svg>

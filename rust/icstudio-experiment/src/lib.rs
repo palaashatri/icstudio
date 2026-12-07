@@ -6,10 +6,14 @@
 
 pub mod corners;
 pub mod montecarlo;
+pub mod optimize;
 pub mod summary;
 
 pub use corners::{Corner, run_corners, run_corners_checked};
 pub use montecarlo::{Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, Variation};
+pub use optimize::{
+    OptimizeOptions, OptimizeResult, Parameters, YieldResult, minimize, sensitivity, yield_estimate,
+};
 pub use summary::Summary;
 
 /// One planned analysis run.

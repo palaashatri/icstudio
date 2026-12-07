@@ -10,9 +10,10 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
 use gpui_kit::{
-    AppContext, ClickEvent, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, Role, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
-    Window, div,
+    AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
+    Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
+    Window, canvas as paint_canvas, div, point, quad, size,
 };
 use icstudio_drc::{DrcReport, Violation};
 use icstudio_project::{
@@ -20,10 +21,15 @@ use icstudio_project::{
 };
 use icstudio_results::ResultSet;
 use icstudio_schematic::{
-    Instance, Master, PatchOp, Schematic, SchematicError, SchematicPatch, SchematicStore,
+    DeviceKind, Instance, Master, PatchOp, Schematic, SchematicError, SchematicPatch,
+    SchematicStore,
 };
 use icstudio_spice::{SimulationRequest, SimulationSummary};
 
+use crate::design_system::{
+    self as ds, LIGHT_PALETTE as palette, METRICS as metrics, RADII as radii, SPACING as space,
+    TYPOGRAPHY as type_, ink, wash,
+};
 use crate::draw_list::layer_color;
 use crate::layout_edit::{LayoutOperation, apply_layout_operation as edit_layout};
 use crate::layout_scene::{
@@ -38,15 +44,9 @@ use crate::waveform_view::{PLOT_PADDING, WaveformPoint, WaveformView};
 
 /// Placeholder text shown in the empty engineering canvas.
 pub const CANVAS_PLACEHOLDER: &str =
-    "Engineering canvas \u{2014} open a schematic, layout, or results to render here";
+    "Open a schematic, layout, or result set to render it on this canvas";
 /// Title of the application.
 pub const APP_TITLE: &str = "ICStudio";
-/// Fixed width of the layout canvas viewport, in pixels.
-pub const LAYOUT_CANVAS_WIDTH: f32 = 520.0;
-/// Fixed height of the layout canvas viewport, in pixels.
-pub const LAYOUT_CANVAS_HEIGHT: f32 = 360.0;
-/// Margin kept around fitted layout content.
-const LAYOUT_PADDING: f32 = 12.0;
 /// Maximum DRC markers listed and overlaid by the marker browser.
 pub const MAX_DRC_MARKERS: usize = 200;
 /// Directory of persisted DRC reports under a project root.
@@ -83,14 +83,420 @@ struct Selection {
     id: ObjectId,
 }
 
-/// Schematic canvas state: the laid-out scene plus the selected instance.
+/// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
-    selected: Option<String>,
+    /// Every selected instance, by name (shift-click adds, plain click
+    /// replaces). A `BTreeSet` keeps the inspector deterministic.
+    selected: BTreeSet<String>,
     /// Editable store binding; `None` for a read-only schematic.
     session: Option<SchematicSession>,
     /// Last simulation summary, kept for the inspector and pin annotations.
     simulation: Option<SimulationSummary>,
+}
+
+impl SchematicCanvas {
+    /// The selected instance when exactly one is selected.
+    fn selected_one(&self) -> Option<&str> {
+        if self.selected.len() == 1 {
+            self.selected.iter().next().map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `name` is selected.
+    fn is_selected(&self, name: &str) -> bool {
+        self.selected.contains(name)
+    }
+
+    /// Replaces the selection with one instance.
+    fn select_only(&mut self, name: &str) {
+        self.selected.clear();
+        self.selected.insert(name.to_string());
+    }
+
+    /// Adds or removes one instance from the selection (shift-click).
+    fn toggle_selected(&mut self, name: &str) {
+        if !self.selected.remove(name) {
+            self.selected.insert(name.to_string());
+        }
+    }
+}
+
+/// A tab of the left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    /// Project/design hierarchy, layout cell tree, and layers.
+    Hierarchy,
+    /// Waveform signals of the loaded result set.
+    Signals,
+    /// DRC marker rows of the loaded report.
+    Markers,
+}
+
+impl SidebarTab {
+    /// Tabs in display order.
+    const ALL: [SidebarTab; 3] = [
+        SidebarTab::Hierarchy,
+        SidebarTab::Signals,
+        SidebarTab::Markers,
+    ];
+
+    /// Visible tab text.
+    fn label(self) -> &'static str {
+        match self {
+            SidebarTab::Hierarchy => "Hierarchy",
+            SidebarTab::Signals => "Signals",
+            SidebarTab::Markers => "Markers",
+        }
+    }
+
+    /// Stable element id of the tab button.
+    fn id(self) -> &'static str {
+        match self {
+            SidebarTab::Hierarchy => "sidebar-tab-hierarchy",
+            SidebarTab::Signals => "sidebar-tab-signals",
+            SidebarTab::Markers => "sidebar-tab-markers",
+        }
+    }
+}
+
+/// Zoom and pan of a canvas, applied to scene coordinates at paint time.
+///
+/// Scene coordinates are the deterministic layout produced by
+/// [`SchematicScene`]; the viewport is a pure view transform, so it never
+/// touches the authoritative schematic or layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CanvasViewport {
+    /// Scale factor; 1.0 is the scene's natural size.
+    zoom: f32,
+    /// Canvas-pixel offset of scene origin, horizontal.
+    pan_x: f32,
+    /// Canvas-pixel offset of scene origin, vertical.
+    pan_y: f32,
+}
+
+impl Default for CanvasViewport {
+    fn default() -> Self {
+        CanvasViewport {
+            zoom: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+        }
+    }
+}
+
+impl CanvasViewport {
+    /// Maps a scene point to canvas pixels.
+    fn map(&self, x: f32, y: f32) -> (f32, f32) {
+        (x * self.zoom + self.pan_x, y * self.zoom + self.pan_y)
+    }
+
+    /// Maps a scene length to canvas pixels.
+    fn map_len(&self, value: f32) -> f32 {
+        value * self.zoom
+    }
+
+    /// Maps a canvas pixel back to scene coordinates.
+    fn unmap(&self, x: f32, y: f32) -> (f32, f32) {
+        ((x - self.pan_x) / self.zoom, (y - self.pan_y) / self.zoom)
+    }
+
+    /// Multiplies the zoom, clamped to the design-system limits.
+    fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(ds::zoom::MIN, ds::zoom::MAX);
+    }
+
+    /// Translates the scene inside the canvas.
+    fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.pan_x += dx;
+        self.pan_y += dy;
+    }
+
+    /// Zoom as a whole percentage for the status bar.
+    fn percent(&self) -> u32 {
+        (self.zoom * 100.0).round() as u32
+    }
+}
+
+/// An in-progress rubber-band rectangle in scene coordinates.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Marquee {
+    start: (f32, f32),
+    current: (f32, f32),
+}
+
+impl Marquee {
+    /// Normalised rectangle: origin, width, height.
+    fn rect(&self) -> (f32, f32, f32, f32) {
+        let x = self.start.0.min(self.current.0);
+        let y = self.start.1.min(self.current.1);
+        (
+            x,
+            y,
+            (self.start.0 - self.current.0).abs(),
+            (self.start.1 - self.current.1).abs(),
+        )
+    }
+
+    /// Whether a scene rectangle intersects the band.
+    fn intersects(&self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        let (bx, by, bw, bh) = self.rect();
+        x < bx + bw && x + width > bx && y < by + bh && y + height > by
+    }
+}
+
+/// One device offered by the schematic palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DevicePalette {
+    /// Two-terminal resistor.
+    Resistor,
+    /// Two-terminal capacitor.
+    Capacitor,
+    /// Two-terminal voltage source (second terminal grounded).
+    VoltageSource,
+    /// Four-terminal MOSFET.
+    Mosfet,
+    /// Subcircuit instance.
+    Subcircuit,
+}
+
+impl DevicePalette {
+    /// Palette entries in display order.
+    const ALL: [DevicePalette; 5] = [
+        DevicePalette::Resistor,
+        DevicePalette::Capacitor,
+        DevicePalette::VoltageSource,
+        DevicePalette::Mosfet,
+        DevicePalette::Subcircuit,
+    ];
+
+    /// Short glyph shown on the palette button.
+    fn glyph(self) -> &'static str {
+        match self {
+            DevicePalette::Resistor => "R",
+            DevicePalette::Capacitor => "C",
+            DevicePalette::VoltageSource => "V",
+            DevicePalette::Mosfet => "M",
+            DevicePalette::Subcircuit => "X",
+        }
+    }
+
+    /// Accessible name of the palette button.
+    fn label(self) -> &'static str {
+        match self {
+            DevicePalette::Resistor => "Place resistor",
+            DevicePalette::Capacitor => "Place capacitor",
+            DevicePalette::VoltageSource => "Place voltage source",
+            DevicePalette::Mosfet => "Place MOSFET",
+            DevicePalette::Subcircuit => "Place subcircuit",
+        }
+    }
+
+    /// Stable element id of the palette button.
+    fn id(self) -> &'static str {
+        match self {
+            DevicePalette::Resistor => "palette-r",
+            DevicePalette::Capacitor => "palette-c",
+            DevicePalette::VoltageSource => "palette-v",
+            DevicePalette::Mosfet => "palette-mos",
+            DevicePalette::Subcircuit => "palette-subckt",
+        }
+    }
+
+    /// Instance-name prefix of the device class.
+    fn prefix(self) -> &'static str {
+        match self {
+            DevicePalette::Resistor => "R",
+            DevicePalette::Capacitor => "C",
+            DevicePalette::VoltageSource => "V",
+            DevicePalette::Mosfet => "M",
+            DevicePalette::Subcircuit => "X",
+        }
+    }
+
+    /// Master of a newly placed instance.
+    fn master(self) -> Master {
+        match self {
+            DevicePalette::Resistor => Master::Primitive(DeviceKind::Resistor),
+            DevicePalette::Capacitor => Master::Primitive(DeviceKind::Capacitor),
+            DevicePalette::VoltageSource => Master::Primitive(DeviceKind::VoltageSource),
+            DevicePalette::Mosfet => Master::Primitive(DeviceKind::Mosfet),
+            DevicePalette::Subcircuit => Master::Subcircuit("inv".to_string()),
+        }
+    }
+
+    /// Terminal nets of a newly placed instance.
+    ///
+    /// Nets are named after the instance so a fresh device never connects to
+    /// anything by accident; the pin-to-pin wire tool then merges nets on
+    /// purpose. The voltage source's negative terminal is the shared ground.
+    fn terminals(self, name: &str) -> Vec<String> {
+        match self {
+            DevicePalette::Resistor | DevicePalette::Capacitor => {
+                vec![format!("{name}_1"), format!("{name}_2")]
+            }
+            DevicePalette::VoltageSource => vec![format!("{name}_p"), "0".to_string()],
+            DevicePalette::Mosfet => vec![
+                format!("{name}_d"),
+                format!("{name}_g"),
+                format!("{name}_s"),
+                format!("{name}_b"),
+            ],
+            DevicePalette::Subcircuit => vec![format!("{name}_a"), format!("{name}_y")],
+        }
+    }
+
+    /// Model or value of a newly placed instance.
+    fn model(self) -> &'static str {
+        match self {
+            DevicePalette::Resistor => "1k",
+            DevicePalette::Capacitor => "1p",
+            DevicePalette::VoltageSource => "1",
+            DevicePalette::Mosfet => "nmos",
+            DevicePalette::Subcircuit => "inv",
+        }
+    }
+}
+
+/// Top-level menus of the shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    /// Project and application commands.
+    File,
+    /// Editing commands.
+    Edit,
+    /// View and zoom commands.
+    View,
+    /// Simulation commands.
+    Simulate,
+    /// Documentation.
+    Help,
+}
+
+impl Menu {
+    /// Menus in display order.
+    const ALL: [Menu; 5] = [
+        Menu::File,
+        Menu::Edit,
+        Menu::View,
+        Menu::Simulate,
+        Menu::Help,
+    ];
+
+    /// Visible menu text.
+    fn label(self) -> &'static str {
+        match self {
+            Menu::File => "File",
+            Menu::Edit => "Edit",
+            Menu::View => "View",
+            Menu::Simulate => "Simulate",
+            Menu::Help => "Help",
+        }
+    }
+
+    /// Stable element id of the menu button.
+    fn id(self) -> &'static str {
+        match self {
+            Menu::File => "menu-file",
+            Menu::Edit => "menu-edit",
+            Menu::View => "menu-view",
+            Menu::Simulate => "menu-simulate",
+            Menu::Help => "menu-help",
+        }
+    }
+
+    /// Commands listed under this menu.
+    fn items(self) -> &'static [MenuAction] {
+        match self {
+            Menu::File => &[MenuAction::OpenProject],
+            Menu::Edit => &[MenuAction::Undo, MenuAction::Redo, MenuAction::Delete],
+            Menu::View => &[
+                MenuAction::ZoomIn,
+                MenuAction::ZoomOut,
+                MenuAction::ZoomFit,
+                MenuAction::CycleSidebar,
+            ],
+            Menu::Simulate => &[MenuAction::Simulate],
+            Menu::Help => &[MenuAction::ShowHelp],
+        }
+    }
+}
+
+/// One command in a menu or the shortcut sheet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    /// Open a project (the dialog is not wired yet).
+    OpenProject,
+    /// Undo the last committed edit.
+    Undo,
+    /// Redo the next committed edit.
+    Redo,
+    /// Delete the current selection.
+    Delete,
+    /// Zoom in.
+    ZoomIn,
+    /// Zoom out.
+    ZoomOut,
+    /// Reset to the fitted view.
+    ZoomFit,
+    /// Rotate the left sidebar tab.
+    CycleSidebar,
+    /// Run the opened schematic.
+    Simulate,
+    /// Show the keyboard shortcut sheet.
+    ShowHelp,
+}
+
+impl MenuAction {
+    /// Visible command text.
+    fn label(self) -> &'static str {
+        match self {
+            MenuAction::OpenProject => "Open project\u{2026}",
+            MenuAction::Undo => "Undo",
+            MenuAction::Redo => "Redo",
+            MenuAction::Delete => "Delete selection",
+            MenuAction::ZoomIn => "Zoom in",
+            MenuAction::ZoomOut => "Zoom out",
+            MenuAction::ZoomFit => "Fit to view",
+            MenuAction::CycleSidebar => "Next sidebar tab",
+            MenuAction::Simulate => "Run operating point",
+            MenuAction::ShowHelp => "Keyboard shortcuts",
+        }
+    }
+
+    /// Shortcut hint shown beside the command.
+    fn shortcut(self) -> &'static str {
+        match self {
+            MenuAction::OpenProject => "",
+            MenuAction::Undo => "\u{2318}Z",
+            MenuAction::Redo => "\u{21E7}\u{2318}Z",
+            MenuAction::Delete => "\u{232B}",
+            MenuAction::ZoomIn => "+",
+            MenuAction::ZoomOut => "-",
+            MenuAction::ZoomFit => "0",
+            MenuAction::CycleSidebar => "",
+            MenuAction::Simulate => "\u{2318}\u{21A9}",
+            MenuAction::ShowHelp => "?",
+        }
+    }
+
+    /// Stable element id of the menu row.
+    fn id(self) -> &'static str {
+        match self {
+            MenuAction::OpenProject => "menu-item-open-project",
+            MenuAction::Undo => "menu-item-undo",
+            MenuAction::Redo => "menu-item-redo",
+            MenuAction::Delete => "menu-item-delete",
+            MenuAction::ZoomIn => "menu-item-zoom-in",
+            MenuAction::ZoomOut => "menu-item-zoom-out",
+            MenuAction::ZoomFit => "menu-item-zoom-fit",
+            MenuAction::CycleSidebar => "menu-item-cycle-sidebar",
+            MenuAction::Simulate => "menu-item-simulate",
+            MenuAction::ShowHelp => "menu-item-help",
+        }
+    }
 }
 
 /// Live editing session over one durable schematic.
@@ -133,6 +539,29 @@ pub struct Workbench {
     last_error: Option<String>,
     /// Last cross-probe derived from a canvas selection.
     cross_probe: Option<CrossProbe>,
+    /// Active left-sidebar tab.
+    sidebar_tab: SidebarTab,
+    /// Zoom/pan of the schematic canvas.
+    viewport: CanvasViewport,
+    /// Last canvas position in canvas-local pixels; the palette places there.
+    last_canvas_position: Option<(f32, f32)>,
+    /// First pin of a pending wire connection: (instance, pin index).
+    pending_pin: Option<(String, usize)>,
+    /// Whether the keyboard-shortcut overlay is open.
+    help_open: bool,
+    /// Open top-level menu, if any.
+    open_menu: Option<Menu>,
+    /// Rubber-band selection in progress.
+    marquee: Option<Marquee>,
+    /// In-memory undo/redo snapshots of the editable schematic.
+    schematic_undo: Vec<Schematic>,
+    schematic_redo: Vec<Schematic>,
+    /// Focus handle of the workbench shell, for keyboard shortcuts.
+    focus: Option<FocusHandle>,
+    /// Last laid-out canvas size in pixels, updated every render.
+    canvas_size: (f32, f32),
+    /// Whether the next render should fit the schematic to its bounds.
+    needs_fit: bool,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -182,6 +611,10 @@ struct LayoutCanvas {
     scene: LayoutScene,
     /// Kept across edits so the canvas does not jump after every save.
     viewport: Viewport,
+    /// The fitted viewport at zoom 100%, kept so zoom/pan can be reapplied.
+    fit: Viewport,
+    /// Current zoom relative to the fitted view.
+    zoom: f32,
     selected: Option<ShapeKey>,
     /// Editable store binding; `None` for a read-only layout.
     session: Option<LayoutSession>,
@@ -262,6 +695,30 @@ impl Workbench {
             drc: None,
             last_error: None,
             cross_probe: None,
+            sidebar_tab: SidebarTab::Hierarchy,
+            viewport: CanvasViewport::default(),
+            last_canvas_position: None,
+            pending_pin: None,
+            help_open: false,
+            open_menu: None,
+            marquee: None,
+            schematic_undo: Vec::new(),
+            schematic_redo: Vec::new(),
+            focus: None,
+            canvas_size: (metrics.canvas_width, metrics.canvas_height),
+            needs_fit: false,
+        }
+    }
+
+    /// Focus handle of the shell, created on first render (it needs a context).
+    fn ensure_focus(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus.get_or_insert_with(|| cx.focus_handle()).clone()
+    }
+
+    /// Gives the shell keyboard focus so shortcut keys reach it.
+    fn focus_shell(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.focus.as_ref() {
+            focus.focus(window, cx);
         }
     }
 
@@ -269,10 +726,11 @@ impl Workbench {
     pub fn with_schematic(mut self, schematic: Schematic) -> Self {
         self.schematic = Some(SchematicCanvas {
             scene: SchematicScene::layout(&schematic),
-            selected: None,
+            selected: BTreeSet::new(),
             session: None,
             simulation: None,
         });
+        self.needs_fit = true;
         self
     }
 
@@ -290,7 +748,7 @@ impl Workbench {
     fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
         self.schematic = Some(SchematicCanvas {
             scene: SchematicScene::layout(&schematic),
-            selected: None,
+            selected: BTreeSet::new(),
             session: Some(SchematicSession {
                 root: root.to_path_buf(),
                 name: name.to_string(),
@@ -300,6 +758,7 @@ impl Workbench {
             }),
             simulation: None,
         });
+        self.needs_fit = true;
         self.last_error = None;
     }
 
@@ -331,6 +790,8 @@ impl Workbench {
         self.layout = Some(LayoutCanvas {
             scene: LayoutScene::build(&layout, &layout.top, viewport),
             viewport,
+            fit: viewport,
+            zoom: 1.0,
             selected: None,
             session: Some(LayoutSession {
                 root: root.to_path_buf(),
@@ -363,6 +824,8 @@ impl Workbench {
             report,
             selected: None,
         });
+        // The marker browser is the reason the report was loaded.
+        self.sidebar_tab = SidebarTab::Markers;
         Ok(())
     }
 
@@ -733,6 +1196,11 @@ impl Workbench {
     /// store accepted the save; a failed patch or stale revision leaves both
     /// memory and disk untouched and records the error for the inspector.
     fn apply_patch(&mut self, operations: Vec<PatchOp>) -> Result<(), SchematicError> {
+        let previous = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| session.schematic.clone());
         let outcome = match self
             .schematic
             .as_mut()
@@ -745,21 +1213,11 @@ impl Workbench {
         };
         match outcome {
             Ok(saved) => {
-                if let Some(canvas) = self.schematic.as_mut() {
-                    canvas.scene = SchematicScene::layout(&saved);
-                    let selected_is_gone = canvas
-                        .selected
-                        .as_deref()
-                        .is_some_and(|name| canvas.scene.instance(name).is_none());
-                    if selected_is_gone {
-                        canvas.selected = None;
-                    }
-                    if let Some(session) = canvas.session.as_mut() {
-                        session.revision = saved.revision();
-                        session.schematic = saved;
-                    }
+                if let Some(previous) = previous {
+                    self.schematic_undo.push(previous);
+                    self.schematic_redo.clear();
                 }
-                self.last_error = None;
+                self.adopt_schematic_state(saved);
                 Ok(())
             }
             Err(error) => {
@@ -767,6 +1225,22 @@ impl Workbench {
                 Err(error)
             }
         }
+    }
+
+    /// Adopts a schematic the store accepted: memory, scene, and selection.
+    fn adopt_schematic_state(&mut self, saved: Schematic) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.scene = SchematicScene::layout(&saved);
+            // A removed or renamed instance must not stay selected.
+            canvas
+                .selected
+                .retain(|name| canvas.scene.instance(name).is_some());
+            if let Some(session) = canvas.session.as_mut() {
+                session.revision = saved.revision();
+                session.schematic = saved;
+            }
+        }
+        self.last_error = None;
     }
 
     fn schematic_in_session(&self) -> Option<&Schematic> {
@@ -777,8 +1251,17 @@ impl Workbench {
             .map(|session| &session.schematic)
     }
 
+    /// The single selected instance, when exactly one is selected.
     fn selected_instance_name(&self) -> Option<String> {
-        self.schematic.as_ref()?.selected.clone()
+        self.schematic.as_ref()?.selected_one().map(str::to_string)
+    }
+
+    /// Every selected schematic instance, in deterministic name order.
+    fn selected_instance_names(&self) -> Vec<String> {
+        self.schematic
+            .as_ref()
+            .map(|canvas| canvas.selected.iter().cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Runs the opened schematic with a fixed operating-point analysis.
@@ -920,11 +1403,463 @@ impl Workbench {
     }
 
     fn remove_selected(&mut self) {
-        match self.selected_instance_name() {
-            Some(name) => {
-                let _ = self.remove_instance(&name);
+        let names = self.selected_instance_names();
+        match names.as_slice() {
+            [] => self.last_error = Some("no instance selected".to_string()),
+            [name] => {
+                let _ = self.remove_instance(name);
             }
-            None => self.last_error = Some("no instance selected".to_string()),
+            names => {
+                // One atomic patch: either every selected instance is removed
+                // or none is.
+                let operations = names
+                    .iter()
+                    .map(PatchOp::remove_instance)
+                    .collect::<Result<Vec<_>, _>>();
+                match operations {
+                    Ok(operations) => {
+                        let _ = self.apply_patch(operations);
+                    }
+                    Err(error) => self.last_error = Some(error.to_string()),
+                }
+            }
+        }
+    }
+
+    // --- Direct manipulation ---
+
+    /// First free `<prefix><n>` instance name in the open schematic.
+    fn next_instance_name(&self, prefix: &str) -> String {
+        let existing = self.schematic_in_session();
+        for index in 1.. {
+            let name = format!("{prefix}{index}");
+            let taken = existing.is_some_and(|schematic| schematic.instances().contains_key(&name));
+            if !taken {
+                return name;
+            }
+        }
+        unreachable!("an unbounded index always finds a free name")
+    }
+
+    /// Places a palette device through the revision-checked patch path and
+    /// anchors it at the last canvas position.
+    ///
+    /// The schematic IR stores connectivity, not coordinates, so "place here"
+    /// is a view-level anchor: after the store accepts the new instance the
+    /// canvas pans so the instance sits where the user last clicked.
+    fn place_device(&mut self, device: DevicePalette) {
+        let name = self.next_instance_name(device.prefix());
+        let instance = match Instance::from_parts(
+            name.as_str(),
+            device.master(),
+            device.terminals(&name),
+            device.model(),
+            BTreeMap::new(),
+        ) {
+            Ok(instance) => instance,
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                return;
+            }
+        };
+        if self.add_instance(instance).is_ok() {
+            if let Some(canvas) = self.schematic.as_mut() {
+                canvas.select_only(&name);
+            }
+            self.anchor_instance(&name);
+        }
+    }
+
+    /// Pans the schematic canvas so `name` sits at the last canvas position.
+    ///
+    /// The stored position is canvas-local pixels, so the instance's top-left
+    /// lands exactly under the last click at any zoom.
+    fn anchor_instance(&mut self, name: &str) {
+        let Some((local_x, local_y)) = self.last_canvas_position else {
+            return;
+        };
+        let Some(rect) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.scene.instance(name))
+            .map(SceneInstance::rect)
+        else {
+            return;
+        };
+        self.viewport.pan_x = local_x - rect.x * self.viewport.zoom;
+        self.viewport.pan_y = local_y - rect.y * self.viewport.zoom;
+    }
+
+    /// Applies a click on an instance to the selection set.
+    fn select_instance(&mut self, name: &str, shift: bool) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            if shift {
+                canvas.toggle_selected(name);
+            } else {
+                canvas.select_only(name);
+            }
+        }
+        self.probe_schematic_instance(name);
+    }
+
+    /// Click on a pin: the first sets the pending wire end, the second
+    /// connects the two terminals into one net.
+    fn pin_clicked(&mut self, instance: &str, index: usize) {
+        match self.pending_pin.take() {
+            None => self.pending_pin = Some((instance.to_string(), index)),
+            Some(first) if first == (instance.to_string(), index) => {}
+            Some(first) => self.connect_pins(first, (instance.to_string(), index)),
+        }
+    }
+
+    /// Merges two pins onto one net through an atomic remove/add patch.
+    ///
+    /// The patch vocabulary has no set-terminal operation, so the target
+    /// instance is rebuilt with the source pin's net and both operations are
+    /// applied as one patch: both succeed or neither does.
+    fn connect_pins(&mut self, from: (String, usize), to: (String, usize)) {
+        let outcome = (|| -> Result<(), String> {
+            let session = self
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .ok_or_else(|| no_schematic().to_string())?;
+            let source = session
+                .schematic
+                .instances()
+                .get(&from.0)
+                .ok_or_else(|| format!("instance '{}' does not exist", from.0))?;
+            let net = source
+                .terminals()
+                .get(from.1)
+                .ok_or_else(|| format!("pin {} of '{}' does not exist", from.1, from.0))?
+                .clone();
+            let target = session
+                .schematic
+                .instances()
+                .get(&to.0)
+                .ok_or_else(|| format!("instance '{}' does not exist", to.0))?;
+            let mut terminals = target.terminals().to_vec();
+            let terminal = terminals
+                .get_mut(to.1)
+                .ok_or_else(|| format!("pin {} of '{}' does not exist", to.1, to.0))?;
+            if *terminal == net {
+                return Ok(());
+            }
+            *terminal = net;
+            let rebuilt = Instance::from_parts(
+                target.name(),
+                target.master().clone(),
+                terminals,
+                target.model_or_value(),
+                target.parameters().clone(),
+            )
+            .map_err(|error| error.to_string())?;
+            let operations = vec![
+                PatchOp::remove_instance(&to.0).map_err(|error| error.to_string())?,
+                PatchOp::AddInstance(rebuilt),
+            ];
+            self.apply_patch(operations)
+                .map_err(|error| error.to_string())
+        })();
+        if let Err(message) = outcome {
+            self.last_error = Some(message);
+        }
+    }
+
+    /// Delete key: the selected layout shape, else every selected instance.
+    fn delete_selection(&mut self) {
+        if self.selected_shape_key().is_some() {
+            self.remove_selected_shape();
+        } else {
+            self.remove_selected();
+        }
+    }
+
+    /// Arrow-key nudge.
+    ///
+    /// A selected layout shape has real geometry, so it moves through the
+    /// revision-checked `MoveShape` operation. Schematic instances have no
+    /// stored coordinates in the IR, so there the arrows pan the canvas.
+    fn nudge(&mut self, dx: i64, dy: i64) {
+        if let Some(key) = self.selected_shape_key() {
+            let step = ds::NUDGE_DBU;
+            let _ = self.commit_layout_operation(LayoutOperation::MoveShape {
+                instance_path: key.instance_path().to_vec(),
+                shape_index: key.shape_index(),
+                dx: dx * step,
+                dy: dy * step,
+            });
+            return;
+        }
+        self.pan_by(dx as f32 * ds::zoom::PAN, dy as f32 * ds::zoom::PAN);
+    }
+
+    /// Pans every open canvas by canvas pixels.
+    fn pan_by(&mut self, dx: f32, dy: f32) {
+        self.viewport.pan_by(dx, dy);
+        if let Some(layout) = self.layout.as_mut() {
+            Self::pan_layout(layout, dx, dy);
+        }
+    }
+
+    fn pan_layout(layout: &mut LayoutCanvas, dx: f32, dy: f32) {
+        layout.viewport.offset_x += dx;
+        layout.viewport.offset_y += dy;
+        if let Some(session) = layout.session.as_ref() {
+            layout.scene =
+                LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+        }
+    }
+
+    /// Zooms every open canvas around its centre.
+    fn zoom(&mut self, factor: f32) {
+        self.viewport.zoom_by(factor);
+        if let Some(layout) = self.layout.as_mut() {
+            Self::zoom_layout(layout, factor);
+        }
+    }
+
+    fn zoom_layout(layout: &mut LayoutCanvas, factor: f32) {
+        let zoom = (layout.zoom * factor).clamp(ds::zoom::MIN, ds::zoom::MAX);
+        let factor = zoom / layout.zoom;
+        layout.zoom = zoom;
+        let center_x = layout.viewport.width / 2.0;
+        let center_y = layout.viewport.height / 2.0;
+        let world_x = (center_x - layout.viewport.offset_x) / layout.viewport.scale;
+        let world_y = (center_y - layout.viewport.offset_y) / layout.viewport.scale;
+        layout.viewport.scale *= factor;
+        layout.viewport.offset_x = center_x - world_x * layout.viewport.scale;
+        layout.viewport.offset_y = center_y - world_y * layout.viewport.scale;
+        if let Some(session) = layout.session.as_ref() {
+            layout.scene =
+                LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+        }
+    }
+
+    /// Fits the schematic scene into the canvas, centred with padding.
+    fn fit_schematic(&mut self) {
+        let Some(bounds) = self.schematic.as_ref().map(|canvas| canvas.scene.bounds()) else {
+            return;
+        };
+        let (width, height) = self.canvas_size;
+        let padding = space.xxl;
+        let available_width = (width - 2.0 * padding).max(1.0);
+        let available_height = (height - 2.0 * padding).max(1.0);
+        let span_x = bounds.width.max(1.0);
+        let span_y = bounds.height.max(1.0);
+        let zoom = (available_width / span_x)
+            .min(available_height / span_y)
+            .clamp(ds::zoom::MIN, ds::zoom::MAX);
+        self.viewport = CanvasViewport {
+            zoom,
+            pan_x: (width - span_x * zoom) / 2.0 - bounds.x * zoom,
+            pan_y: (height - span_y * zoom) / 2.0 - bounds.y * zoom,
+        };
+    }
+
+    /// Resets every open canvas to its fitted view.
+    fn zoom_fit(&mut self) {
+        if self.schematic.is_some() {
+            self.fit_schematic();
+        } else {
+            self.viewport = CanvasViewport::default();
+        }
+        if let Some(layout) = self.layout.as_mut() {
+            layout.zoom = 1.0;
+            layout.viewport = layout.fit;
+            if let Some(session) = layout.session.as_ref() {
+                layout.scene =
+                    LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+            }
+        }
+    }
+
+    /// Zoom percentage shown in the status bar.
+    fn zoom_percent(&self) -> u32 {
+        if self.schematic.is_some() {
+            self.viewport.percent()
+        } else if let Some(layout) = self.layout.as_ref() {
+            (layout.zoom * 100.0).round() as u32
+        } else {
+            100
+        }
+    }
+
+    /// Window-space origin of the centre canvas.
+    ///
+    /// The shell is a fixed column (title, menu, toolbar) over a fixed row
+    /// (sidebar, canvas, inspector), so the origin is exact token arithmetic.
+    fn canvas_origin() -> (f32, f32) {
+        (
+            metrics.sidebar_width,
+            metrics.title_bar_height + metrics.menu_bar_height + metrics.toolbar_height,
+        )
+    }
+
+    /// Converts a window position to canvas-local pixels.
+    fn canvas_local(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> (f32, f32) {
+        let (origin_x, origin_y) = Self::canvas_origin();
+        (
+            f32::from(position.x) - origin_x,
+            f32::from(position.y) - origin_y,
+        )
+    }
+
+    /// Converts a window position to schematic scene coordinates.
+    fn canvas_to_scene(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> (f32, f32) {
+        let (x, y) = self.canvas_local(position);
+        self.viewport.unmap(x, y)
+    }
+
+    /// Undo: the durable layout history when a layout is open, else the
+    /// in-memory schematic history saved through the revision-checked store.
+    fn undo(&mut self) {
+        if self.layout.is_some() {
+            let _ = self.undo_layout();
+        } else {
+            let _ = self.undo_schematic();
+        }
+    }
+
+    /// Redo, symmetric with [`Workbench::undo`].
+    fn redo(&mut self) {
+        if self.layout.is_some() {
+            let _ = self.redo_layout();
+        } else {
+            let _ = self.redo_schematic();
+        }
+    }
+
+    fn undo_schematic(&mut self) -> Result<(), String> {
+        self.step_schematic_history(true)
+    }
+
+    fn redo_schematic(&mut self) -> Result<(), String> {
+        self.step_schematic_history(false)
+    }
+
+    /// Moves one snapshot between the undo and redo stacks by saving it as a
+    /// new revision of the store (never by rewriting an old revision).
+    fn step_schematic_history(&mut self, undo: bool) -> Result<(), String> {
+        let (source, destination) = if undo {
+            (&mut self.schematic_undo, &mut self.schematic_redo)
+        } else {
+            (&mut self.schematic_redo, &mut self.schematic_undo)
+        };
+        let Some(snapshot) = source.pop() else {
+            let message = if undo {
+                "nothing to undo"
+            } else {
+                "nothing to redo"
+            }
+            .to_string();
+            self.last_error = Some(message.clone());
+            return Err(message);
+        };
+        let outcome = match self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+        {
+            Some(session) => SchematicStore::save(&session.root, session.revision, &snapshot)
+                .map(|saved| (saved, session.schematic.clone())),
+            None => Err(no_schematic()),
+        };
+        match outcome {
+            Ok((saved, current)) => {
+                destination.push(current);
+                self.adopt_schematic_state(saved);
+                Ok(())
+            }
+            Err(error) => {
+                source.push(snapshot);
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Keyboard shortcuts of the shell.
+    ///
+    /// Only runs when the shell itself holds focus, so typing in an input
+    /// field never triggers canvas commands.
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window))
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        let command = modifiers.control || modifiers.platform;
+        match key {
+            "z" | "Z" if command => {
+                if modifiers.shift {
+                    self.redo();
+                } else {
+                    self.undo();
+                }
+            }
+            "y" | "Y" if command => self.redo(),
+            "=" | "+" => self.zoom(ds::zoom::STEP),
+            "-" | "_" => self.zoom(1.0 / ds::zoom::STEP),
+            "0" => self.zoom_fit(),
+            "delete" | "backspace" => self.delete_selection(),
+            "escape" => {
+                if self.open_menu.is_some() {
+                    self.open_menu = None;
+                } else if self.pending_pin.is_some() {
+                    self.pending_pin = None;
+                } else if self.marquee.is_some() {
+                    self.marquee = None;
+                } else if self.help_open {
+                    self.help_open = false;
+                } else if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.selected.clear();
+                }
+            }
+            "left" => self.nudge(-1, 0),
+            "right" => self.nudge(1, 0),
+            "up" => self.nudge(0, -1),
+            "down" => self.nudge(0, 1),
+            "?" => self.help_open = !self.help_open,
+            "/" if modifiers.shift => self.help_open = !self.help_open,
+            "enter" if command => self.simulate_open_schematic(),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    /// Runs one menu command.
+    fn menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::OpenProject => {
+                // Real open-project dialog lands with project-service wiring (ADR-0002).
+            }
+            MenuAction::Undo => self.undo(),
+            MenuAction::Redo => self.redo(),
+            MenuAction::Delete => self.delete_selection(),
+            MenuAction::ZoomIn => self.zoom(ds::zoom::STEP),
+            MenuAction::ZoomOut => self.zoom(1.0 / ds::zoom::STEP),
+            MenuAction::ZoomFit => self.zoom_fit(),
+            MenuAction::CycleSidebar => {
+                self.sidebar_tab = match self.sidebar_tab {
+                    SidebarTab::Hierarchy => SidebarTab::Signals,
+                    SidebarTab::Signals => SidebarTab::Markers,
+                    SidebarTab::Markers => SidebarTab::Hierarchy,
+                };
+            }
+            MenuAction::Simulate => self.simulate_open_schematic(),
+            MenuAction::ShowHelp => self.help_open = true,
         }
     }
 
@@ -935,6 +1870,8 @@ impl Workbench {
     /// shown.
     pub fn with_results(mut self, results: ResultSet) -> Self {
         self.waveform = Some(WaveformView::new(results));
+        // The signal list lives in the Signals tab; open it with the results.
+        self.sidebar_tab = SidebarTab::Signals;
         self
     }
 
@@ -956,6 +1893,35 @@ impl Workbench {
         match &self.snapshot {
             Some(snapshot) => snapshot.status_line().into(),
             None => "no project opened".into(),
+        }
+    }
+
+    /// Status-bar description of the current selection.
+    fn selection_text(&self) -> SharedString {
+        let instances = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.selected.len())
+            .unwrap_or(0);
+        if instances > 1 {
+            return format!("{instances} instances selected").into();
+        }
+        match &self.selection {
+            Some(selection) => format!("{}: {}", selection.kind.label(), selection.name).into(),
+            None if instances == 1 => "1 instance selected".into(),
+            None => "no selection".into(),
+        }
+    }
+
+    /// Status-bar description of the solver.
+    fn solver_text(&self) -> SharedString {
+        match self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.simulation.as_ref())
+        {
+            Some(simulation) => format!("solver: {} done", simulation.analysis()).into(),
+            None => "solver: idle".into(),
         }
     }
 }
@@ -1020,11 +1986,11 @@ fn fitted_layout_viewport(layout: &Layout) -> Viewport {
     match layout_bounds(layout, &layout.top) {
         Some(bounds) => Viewport::fit(
             bounds,
-            LAYOUT_CANVAS_WIDTH,
-            LAYOUT_CANVAS_HEIGHT,
-            LAYOUT_PADDING,
+            metrics.canvas_width,
+            metrics.canvas_height,
+            metrics.canvas_padding,
         ),
-        None => Viewport::identity(LAYOUT_CANVAS_WIDTH, LAYOUT_CANVAS_HEIGHT),
+        None => Viewport::identity(metrics.canvas_width, metrics.canvas_height),
     }
 }
 
@@ -1049,174 +2015,1003 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_form(window, cx);
         self.ensure_layout_form(window, cx);
+        let focus = self.ensure_focus(cx);
+        let window_size = window.bounds().size;
+        self.canvas_size = (
+            (f32::from(window_size.width) - metrics.sidebar_width - metrics.inspector_width)
+                .max(metrics.canvas_width),
+            (f32::from(window_size.height)
+                - metrics.title_bar_height
+                - metrics.menu_bar_height
+                - metrics.toolbar_height
+                - metrics.status_bar_height)
+                .max(metrics.canvas_height),
+        );
+        if self.needs_fit {
+            self.needs_fit = false;
+            self.fit_schematic();
+        }
         let status = self.status_text();
         let project_label: SharedString = match (&self.snapshot, &self.project_root) {
             (Some(s), _) => s.name.clone().into(),
             (None, Some(p)) => format!("(no project at {})", p.display()).into(),
             (None, None) => "(no project)".into(),
         };
+        let revision: SharedString = match &self.snapshot {
+            Some(snapshot) => format!("rev {}", snapshot.revision.to_unsigned_string()).into(),
+            None => "rev \u{2014}".into(),
+        };
+        let selection = self.selection_text();
+        let solver = self.solver_text();
+        let zoom = self.zoom_percent();
+        let editable_schematic = self
+            .schematic
+            .as_ref()
+            .is_some_and(|canvas| canvas.session.is_some());
+        let drc_count = self.drc.as_ref().map(|drc| drc.report.violations.len());
 
-        div()
+        let mut root = div()
+            .id("workbench")
+            .role(Role::Application)
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(gpui_kit::rgb(0xf7f7f8))
-            .text_color(gpui_kit::rgb(0x1a1a1a))
-            // Title bar
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p_2()
-                    .bg(gpui_kit::rgb(0xe8e8ea))
-                    .child(Label::new(APP_TITLE))
-                    .child(Label::new(project_label)),
-            )
-            // Body: sidebar | canvas | inspector
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_grow(1.0)
-                    .child(sidebar(
-                        self.snapshot.as_ref(),
-                        self.selection.as_ref(),
-                        self.layout.as_ref(),
-                        self.drc.as_ref(),
-                        cx,
-                    ))
-                    .child(canvas(
-                        self.schematic.as_mut(),
-                        self.layout.as_mut(),
-                        self.waveform.as_ref(),
-                        self.drc.as_ref(),
-                        self.cross_probe.as_ref(),
-                        cx,
-                    ))
-                    .child(inspector(
-                        InspectorPanels {
-                            snapshot: self.snapshot.as_ref(),
-                            selection: self.selection.as_ref(),
-                            schematic: self.schematic.as_mut(),
-                            layout: self.layout.as_mut(),
-                            waveform: self.waveform.as_ref(),
-                            drc: self.drc.as_ref(),
-                            cross_probe: self.cross_probe.as_ref(),
-                            last_error: self.last_error.as_deref(),
-                        },
-                        cx,
-                    )),
-            )
-            // Status bar
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .p_1()
-                    .bg(gpui_kit::rgb(0xe8e8ea))
-                    .child(
-                        div()
-                            .id("status")
-                            .role(Role::Status)
-                            .test_support()
-                            .aria_label(status.clone())
-                            .child(status),
-                    )
-                    .child(
-                        Button::new("open-project")
-                            .label("Open project\u{2026}")
-                            .on_click(|_, _, _| {
-                                // Real open-project dialog lands with project-service wiring (ADR-0002).
-                            }),
-                    ),
-            )
+            .bg(ink(palette.surface))
+            .text_color(ink(palette.text))
+            .text_size(gpui_kit::px(type_.body))
+            .track_focus(&focus)
+            .on_key_down(cx.listener(
+                |this: &mut Workbench,
+                 event: &KeyDownEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.handle_key_down(event, window, cx);
+                },
+            ))
+            .child(title_bar(project_label.clone(), revision.clone()))
+            .child(menu_bar(self.open_menu, cx))
+            .child(toolbar(editable_schematic, drc_count, zoom, cx));
+
+        root = root.child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_grow(1.0)
+                .min_h(gpui_kit::px(space.zero))
+                .child(sidebar(
+                    SidebarPanels {
+                        tab: self.sidebar_tab,
+                        snapshot: self.snapshot.as_ref(),
+                        selection: self.selection.as_ref(),
+                        layout: self.layout.as_ref(),
+                        drc: self.drc.as_ref(),
+                        waveform: self.waveform.as_ref(),
+                    },
+                    cx,
+                ))
+                .child(canvas(
+                    CanvasPanels {
+                        schematic: self.schematic.as_mut(),
+                        layout: self.layout.as_mut(),
+                        waveform: self.waveform.as_ref(),
+                        drc: self.drc.as_ref(),
+                        probe: self.cross_probe.as_ref(),
+                        viewport: self.viewport,
+                        marquee: self.marquee,
+                        pending_pin: self.pending_pin.as_ref(),
+                    },
+                    cx,
+                ))
+                .child(inspector(
+                    InspectorPanels {
+                        snapshot: self.snapshot.as_ref(),
+                        selection: self.selection.as_ref(),
+                        schematic: self.schematic.as_mut(),
+                        layout: self.layout.as_mut(),
+                        waveform: self.waveform.as_ref(),
+                        drc: self.drc.as_ref(),
+                        cross_probe: self.cross_probe.as_ref(),
+                        last_error: self.last_error.as_deref(),
+                        pending_pin: self.pending_pin.as_ref(),
+                    },
+                    cx,
+                )),
+        );
+
+        root = root.child(status_bar(
+            status,
+            project_label,
+            revision,
+            selection,
+            solver,
+            zoom,
+        ));
+
+        if let Some(menu) = self.open_menu {
+            root = root.child(menu_dropdown(menu, cx));
+        }
+        if self.help_open {
+            root = root.child(help_overlay(cx));
+        }
+        root
     }
 }
 
-/// Project hierarchy (libraries -> cells -> views) plus the open layout's cell
-/// tree, in `BTreeMap` (lexicographic) then walk order so rows are deterministic.
-fn sidebar(
-    snapshot: Option<&ProjectSnapshot>,
-    selection: Option<&Selection>,
-    layout: Option<&LayoutCanvas>,
-    drc: Option<&DrcMarkers>,
-    cx: &mut Context<Workbench>,
+/// Title bar: product identity on the left, project context on the right.
+fn title_bar(project: SharedString, revision: SharedString) -> impl IntoElement {
+    div()
+        .id("title-bar")
+        .role(Role::Banner)
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(gpui_kit::px(metrics.title_bar_height))
+        .px(gpui_kit::px(space.lg))
+        .bg(ink(palette.panel))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.md))
+                .child(
+                    // Wordmark tile: a solid accent square, not a cloned logo.
+                    div()
+                        .w(gpui_kit::px(metrics.icon))
+                        .h(gpui_kit::px(metrics.icon))
+                        .rounded(gpui_kit::px(radii.sm))
+                        .bg(ink(palette.accent)),
+                )
+                .child(
+                    Label::new(APP_TITLE)
+                        .id("title-app")
+                        .font_weight(type_.weight_semibold.into())
+                        .text_size(gpui_kit::px(type_.title)),
+                )
+                .child(
+                    Label::new("EDA workbench")
+                        .id("title-subtitle")
+                        .text_color(ink(palette.muted))
+                        .text_size(gpui_kit::px(type_.label)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.md))
+                .child(
+                    Label::new(project)
+                        .id("title-project")
+                        .text_color(ink(palette.muted))
+                        .text_size(gpui_kit::px(type_.label)),
+                )
+                .child(chip(revision, "title-revision", false)),
+        )
+}
+
+/// One small pill of contextual text (revision, counts, solver state).
+fn chip(
+    text: impl Into<SharedString>,
+    id: impl Into<gpui_kit::ElementId>,
+    emphasised: bool,
 ) -> impl IntoElement {
+    let text = text.into();
+    div()
+        .id(id.into())
+        .test_support()
+        .aria_label(text.clone())
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.row_height_compact))
+        .px(gpui_kit::px(space.sm))
+        .rounded(gpui_kit::px(radii.full))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if emphasised {
+            palette.accent
+        } else {
+            palette.border
+        }))
+        .bg(ink(if emphasised {
+            palette.accent_soft
+        } else {
+            palette.panel_raised
+        }))
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(if emphasised {
+            palette.accent
+        } else {
+            palette.muted
+        }))
+        .child(text)
+}
+
+/// Menu strip: one focusable trigger per top-level menu.
+fn menu_bar(open: Option<Menu>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut bar = div()
+        .id("menu-bar")
+        .role(Role::MenuBar)
+        .aria_label("Application menu")
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(gpui_kit::px(metrics.menu_bar_height))
+        .px(gpui_kit::px(space.lg))
+        .gap(gpui_kit::px(space.xs))
+        .bg(ink(palette.panel))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border));
+
+    for menu in Menu::ALL {
+        let is_open = open == Some(menu);
+        let item = div()
+            .id(menu.id())
+            .test_support()
+            .role(Role::Button)
+            .aria_label(menu.label())
+            .aria_expanded(is_open)
+            .w(gpui_kit::px(metrics.menu_item_width))
+            .h(gpui_kit::px(metrics.menu_bar_height - space.xs))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(gpui_kit::px(radii.md))
+            .cursor_pointer()
+            .text_size(gpui_kit::px(type_.label))
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.open_menu = if this.open_menu == Some(menu) {
+                        None
+                    } else {
+                        Some(menu)
+                    };
+                    cx.notify();
+                },
+            ))
+            .child(menu.label());
+        bar = bar.child(if is_open {
+            item.bg(ink(palette.accent_soft))
+                .text_color(ink(palette.accent))
+        } else {
+            item.hover(|style| style.bg(ink(palette.hover)))
+        });
+    }
+    bar
+}
+
+/// Dropdown of the open menu, anchored under its trigger.
+fn menu_dropdown(menu: Menu, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let index = Menu::ALL
+        .iter()
+        .position(|candidate| *candidate == menu)
+        .unwrap_or(0) as f32;
+    let left = space.lg + index * (metrics.menu_item_width + space.xs);
     let mut panel = div()
+        .id("menu-dropdown")
+        .role(Role::Menu)
+        .aria_label(menu.label())
+        .absolute()
+        .top(gpui_kit::px(
+            metrics.title_bar_height + metrics.menu_bar_height,
+        ))
+        .left(gpui_kit::px(left))
+        .w(gpui_kit::px(metrics.sidebar_width))
         .flex()
         .flex_col()
-        .w(gpui_kit::px(240.))
-        .p_2()
-        .gap_1()
-        .bg(gpui_kit::rgb(0xefeff1))
-        .child(Label::new("Project"));
+        .p(gpui_kit::px(space.xs))
+        .gap(gpui_kit::px(space.hairline))
+        .bg(ink(palette.panel_raised))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .rounded(gpui_kit::px(radii.lg));
 
-    match snapshot {
-        Some(snapshot) => {
-            let counts = snapshot.hierarchy_counts();
-            panel = panel.child(Label::new(format!(
-                "{} libraries \u{00b7} {} cells \u{00b7} {} views",
-                counts.libraries, counts.cells, counts.views
-            )));
-
-            let is_selected = |kind: SelectionKind, id: ObjectId| {
-                selection.is_some_and(|s| s.kind == kind && s.id == id)
-            };
-
-            for library in snapshot.libraries.values() {
-                panel = panel.child(hierarchy_row(
-                    cx,
-                    Selection {
-                        kind: SelectionKind::Library,
-                        name: library.name.clone(),
-                        id: library.id,
+    for action in menu.items() {
+        let action = *action;
+        panel = panel.child(
+            div()
+                .id(action.id())
+                .test_support()
+                .role(Role::MenuItem)
+                .aria_label(action.label())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .h(gpui_kit::px(metrics.row_height))
+                .px(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .cursor_pointer()
+                .hover(|style| style.bg(ink(palette.hover)))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.open_menu = None;
+                        this.menu_action(action);
+                        cx.notify();
                     },
-                    library.name.clone(),
-                    0,
-                    is_selected(SelectionKind::Library, library.id),
-                ));
-                for cell in library.cells.values() {
-                    panel = panel.child(hierarchy_row(
-                        cx,
-                        Selection {
-                            kind: SelectionKind::Cell,
-                            name: cell.name.clone(),
-                            id: cell.id,
-                        },
-                        format!("{}/{}", library.name, cell.name),
-                        1,
-                        is_selected(SelectionKind::Cell, cell.id),
-                    ));
-                    for view in cell.views.values() {
-                        panel = panel.child(hierarchy_row(
-                            cx,
-                            Selection {
-                                kind: SelectionKind::View,
-                                name: view.name.clone(),
-                                id: view.id,
-                            },
-                            format!("{}/{}/{}", library.name, cell.name, view.name),
-                            2,
-                            is_selected(SelectionKind::View, view.id),
-                        ));
-                    }
-                }
-            }
-        }
-        None => panel = panel.child(Label::new("no project opened")),
-    }
-
-    if let Some(layout) = layout {
-        panel = panel.child(layout_tree(layout));
-    }
-    if let Some(drc) = drc {
-        panel = panel.child(drc_marker_list(drc, cx));
+                ))
+                .child(
+                    Label::new(action.label())
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.text)),
+                )
+                .child(
+                    Label::new(action.shortcut())
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.faint)),
+                ),
+        );
     }
     panel
+}
+
+/// Vertical hairline between toolbar groups.
+fn toolbar_separator() -> impl IntoElement {
+    div()
+        .w(gpui_kit::px(space.hairline))
+        .h(gpui_kit::px(metrics.toolbar_separator))
+        .bg(ink(palette.border))
+}
+
+/// Action toolbar: grouped project, edit, simulate, marker, palette, and
+/// zoom commands. Every control is a real gpui-kit [`Button`].
+fn toolbar(
+    editable_schematic: bool,
+    drc_count: Option<usize>,
+    zoom: u32,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let drc_label = match drc_count {
+        Some(count) => format!("DRC {count}"),
+        None => "DRC \u{2014}".to_string(),
+    };
+    let mut bar = div()
+        .id("toolbar")
+        .test_support()
+        .role(Role::Toolbar)
+        .aria_label("Workbench actions")
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(gpui_kit::px(metrics.toolbar_height))
+        .px(gpui_kit::px(space.md))
+        .gap(gpui_kit::px(space.xs))
+        .bg(ink(palette.panel))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border));
+
+    // Project group.
+    bar = bar
+        .child(
+            Button::new("open-project")
+                .label("Open")
+                .compact()
+                .tooltip("Open a project")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.menu_action(MenuAction::OpenProject);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(toolbar_separator())
+        // Edit group.
+        .child(
+            Button::new("toolbar-undo")
+                .label("Undo")
+                .compact()
+                .tooltip("Undo the last committed edit")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.undo();
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("toolbar-redo")
+                .label("Redo")
+                .compact()
+                .tooltip("Redo the next committed edit")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.redo();
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(toolbar_separator())
+        // Simulate group.
+        .child(
+            Button::new("toolbar-simulate")
+                .label("Simulate")
+                .compact()
+                .tooltip("Run the opened schematic")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.menu_action(MenuAction::Simulate);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(toolbar_separator())
+        // Marker group.
+        .child(
+            Button::new("toolbar-drc")
+                .label(drc_label)
+                .compact()
+                .tooltip("Show DRC markers")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.sidebar_tab = SidebarTab::Markers;
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            // No LVS report is loaded by this shell yet, so this is state,
+            // not a button that would pretend to do something.
+            div()
+                .id("toolbar-lvs")
+                .test_support()
+                .role(Role::Status)
+                .aria_label("LVS: no report loaded")
+                .flex()
+                .items_center()
+                .h(gpui_kit::px(metrics.row_height))
+                .px(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.border))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.faint))
+                .child("LVS \u{2014}"),
+        )
+        .child(toolbar_separator());
+
+    // Device palette.
+    bar = bar.child(
+        div()
+            .id("device-palette")
+            .role(Role::Toolbar)
+            .aria_label("Device palette")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.hairline))
+            .child(
+                Label::new("Place")
+                    .id("palette-label")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted))
+                    .pr(gpui_kit::px(space.xs)),
+            ),
+    );
+    for device in DevicePalette::ALL {
+        bar = bar.child(
+            Button::new(device.id())
+                .label(device.glyph())
+                .compact()
+                .tooltip(device.label())
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.place_device(device);
+                        cx.notify();
+                    },
+                )),
+        );
+    }
+    if !editable_schematic {
+        bar = bar.child(
+            Label::new("no editable schematic")
+                .id("palette-hint")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.faint))
+                .pl(gpui_kit::px(space.xs)),
+        );
+    }
+
+    // Right side: zoom and help.
+    bar = bar
+        .child(div().flex_grow(1.0))
+        .child(
+            Button::new("zoom-out")
+                .label("\u{2212}")
+                .compact()
+                .tooltip("Zoom out")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.zoom(1.0 / ds::zoom::STEP);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Label::new(format!("{zoom}%"))
+                .id("toolbar-zoom")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            Button::new("zoom-in")
+                .label("+")
+                .compact()
+                .tooltip("Zoom in")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.zoom(ds::zoom::STEP);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("zoom-fit")
+                .label("Fit")
+                .compact()
+                .tooltip("Fit the design to the canvas")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.zoom_fit();
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(toolbar_separator())
+        .child(
+            Button::new("help-toggle")
+                .label("?")
+                .compact()
+                .tooltip("Keyboard shortcuts")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.help_open = !this.help_open;
+                        cx.notify();
+                    },
+                )),
+        );
+    bar
+}
+
+/// Bottom status bar: document status, project, revision, selection, solver,
+/// and the canvas zoom percentage.
+fn status_bar(
+    status: SharedString,
+    project: SharedString,
+    revision: SharedString,
+    selection: SharedString,
+    solver: SharedString,
+    zoom: u32,
+) -> impl IntoElement {
+    div()
+        .id("status-bar")
+        .test_support()
+        .role(Role::ContentInfo)
+        .aria_label("Status bar")
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .h(gpui_kit::px(metrics.status_bar_height))
+        .px(gpui_kit::px(space.md))
+        .gap(gpui_kit::px(space.md))
+        .bg(ink(palette.panel))
+        .border_t(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(
+            div()
+                .id("status")
+                .role(Role::Status)
+                .test_support()
+                .aria_label(status.clone())
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted))
+                .child(status),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.md))
+                .child(status_item("status-project", project))
+                .child(status_divider())
+                .child(status_item("status-revision", revision))
+                .child(status_divider())
+                .child(status_item("status-selection", selection))
+                .child(status_divider())
+                .child(status_item("status-solver", solver))
+                .child(status_divider())
+                .child(status_item("status-zoom", format!("zoom {zoom}%"))),
+        )
+}
+
+/// One labelled status-bar figure.
+fn status_item(id: &'static str, text: impl Into<SharedString>) -> impl IntoElement {
+    Label::new(text)
+        .id(id)
+        .text_size(gpui_kit::px(type_.label))
+        .text_color(ink(palette.muted))
+}
+
+/// Short rule between status-bar figures.
+fn status_divider() -> impl IntoElement {
+    div()
+        .w(gpui_kit::px(space.hairline))
+        .h(gpui_kit::px(space.md))
+        .bg(ink(palette.border))
+}
+
+/// Small empty-state block with a title and a helpful sentence.
+fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Group)
+        .aria_label(format!("{title}. {detail}"))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(gpui_kit::px(space.sm))
+        .size_full()
+        .child(
+            div()
+                .w(gpui_kit::px(metrics.palette_button))
+                .h(gpui_kit::px(metrics.palette_button))
+                .rounded(gpui_kit::px(radii.lg))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.border_strong))
+                .bg(ink(palette.panel)),
+        )
+        .child(
+            Label::new(title)
+                .font_weight(type_.weight_semibold.into())
+                .text_size(gpui_kit::px(type_.title))
+                .text_color(ink(palette.text)),
+        )
+        .child(
+            Label::new(detail)
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        )
+}
+
+/// Modal keyboard-shortcut sheet.
+fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
+    let shortcuts: [(&str, &str); 8] = [
+        ("+ / \u{2212}", "Zoom in / out"),
+        ("0", "Fit design to view"),
+        ("Arrow keys", "Pan canvas / nudge selected shape"),
+        ("\u{232B}", "Delete selection"),
+        ("\u{2318}Z / \u{21E7}\u{2318}Z", "Undo / redo"),
+        ("\u{2318}\u{21A9}", "Run operating point"),
+        ("Esc", "Cancel probe, band, or this sheet"),
+        ("?", "Toggle this sheet"),
+    ];
+    let mut rows = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    for (index, (keys, description)) in shortcuts.into_iter().enumerate() {
+        rows = rows.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(gpui_kit::px(space.lg))
+                .h(gpui_kit::px(metrics.row_height))
+                .child(
+                    Label::new(description)
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.text)),
+                )
+                .child(chip(keys, format!("help-key-{index}"), true)),
+        );
+    }
+
+    div()
+        .id("help-overlay")
+        .test_support()
+        .role(Role::Dialog)
+        .aria_label("Keyboard shortcuts")
+        .absolute()
+        .top(gpui_kit::px(space.zero))
+        .left(gpui_kit::px(space.zero))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(wash(palette.scrim, ds::alpha::SCRIM))
+        .child(
+            div()
+                .id("help-sheet")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.md))
+                .w(gpui_kit::px(metrics.dialog_width))
+                .p(gpui_kit::px(space.xl))
+                .bg(ink(palette.panel_raised))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.border_strong))
+                .rounded(gpui_kit::px(radii.xl))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            Label::new("Keyboard shortcuts")
+                                .font_weight(type_.weight_semibold.into())
+                                .text_size(gpui_kit::px(type_.heading)),
+                        )
+                        .child(Button::new("help-close").label("Close").compact().on_click(
+                            cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.help_open = false;
+                                    cx.notify();
+                                },
+                            ),
+                        )),
+                )
+                .child(rows),
+        )
+}
+
+/// Borrowed panels the left sidebar renders.
+struct SidebarPanels<'a> {
+    tab: SidebarTab,
+    snapshot: Option<&'a ProjectSnapshot>,
+    selection: Option<&'a Selection>,
+    layout: Option<&'a LayoutCanvas>,
+    drc: Option<&'a DrcMarkers>,
+    waveform: Option<&'a WaveformView>,
+}
+
+/// Left browser: tabbed panes for the project hierarchy, waveform signals,
+/// and DRC markers.
+fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let SidebarPanels {
+        tab,
+        snapshot,
+        selection,
+        layout,
+        drc,
+        waveform,
+    } = panels;
+
+    // Substitution: gpui-kit's TabBar is styled by the gpui-component theme
+    // palette, while ICStudio owns its tokens (ADR-0002). The tab strip is
+    // therefore primitives with Role::Tab and aria-selected, keeping the same
+    // keyboard semantics (tab_index) without importing a second visual system.
+    let mut tabs = div()
+        .id("sidebar-tabs")
+        .test_support()
+        .role(Role::TabList)
+        .aria_label("Browser tabs")
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(gpui_kit::px(space.hairline))
+        .px(gpui_kit::px(space.md))
+        .pt(gpui_kit::px(space.sm))
+        .h(gpui_kit::px(metrics.tab_height + space.sm))
+        .bg(ink(palette.panel))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border));
+
+    for candidate in SidebarTab::ALL {
+        let selected = candidate == tab;
+        let item = div()
+            .id(candidate.id())
+            .test_support()
+            .role(Role::Tab)
+            .aria_label(candidate.label())
+            .aria_selected(selected)
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .h(gpui_kit::px(metrics.tab_height))
+            .px(gpui_kit::px(space.md))
+            .rounded_t(gpui_kit::px(radii.md))
+            .border(gpui_kit::px(space.hairline))
+            .cursor_pointer()
+            .text_size(gpui_kit::px(type_.label))
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.sidebar_tab = candidate;
+                    cx.notify();
+                },
+            ))
+            .child(candidate.label());
+        tabs = tabs.child(if selected {
+            item.bg(ink(palette.panel_raised))
+                .border_color(ink(palette.border))
+                .text_color(ink(palette.accent))
+                .font_weight(type_.weight_semibold.into())
+        } else {
+            item.border_color(ink(palette.panel))
+                .text_color(ink(palette.muted))
+                .hover(|style| style.bg(ink(palette.hover)))
+        });
+    }
+
+    let mut content = div()
+        .id("sidebar-content")
+        .flex()
+        .flex_col()
+        .flex_grow(1.0)
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .overflow_y_scroll();
+
+    match tab {
+        SidebarTab::Hierarchy => {
+            content = content.child(section_header("Project"));
+            match snapshot {
+                Some(snapshot) => {
+                    let counts = snapshot.hierarchy_counts();
+                    content = content.child(
+                        Label::new(format!(
+                            "{} libraries \u{00b7} {} cells \u{00b7} {} views",
+                            counts.libraries, counts.cells, counts.views
+                        ))
+                        .id("hierarchy-counts")
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                    );
+
+                    let is_selected = |kind: SelectionKind, id: ObjectId| {
+                        selection.is_some_and(|s| s.kind == kind && s.id == id)
+                    };
+
+                    for library in snapshot.libraries.values() {
+                        content = content.child(hierarchy_row(
+                            cx,
+                            Selection {
+                                kind: SelectionKind::Library,
+                                name: library.name.clone(),
+                                id: library.id,
+                            },
+                            library.name.clone(),
+                            0,
+                            is_selected(SelectionKind::Library, library.id),
+                        ));
+                        for cell in library.cells.values() {
+                            content = content.child(hierarchy_row(
+                                cx,
+                                Selection {
+                                    kind: SelectionKind::Cell,
+                                    name: cell.name.clone(),
+                                    id: cell.id,
+                                },
+                                format!("{}/{}", library.name, cell.name),
+                                1,
+                                is_selected(SelectionKind::Cell, cell.id),
+                            ));
+                            for view in cell.views.values() {
+                                content = content.child(hierarchy_row(
+                                    cx,
+                                    Selection {
+                                        kind: SelectionKind::View,
+                                        name: view.name.clone(),
+                                        id: view.id,
+                                    },
+                                    format!("{}/{}/{}", library.name, cell.name, view.name),
+                                    2,
+                                    is_selected(SelectionKind::View, view.id),
+                                ));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    content = content.child(empty_state(
+                        "sidebar-hierarchy-empty",
+                        "No project open",
+                        "Open a project to browse its libraries, cells, and views.",
+                    ));
+                }
+            }
+            if let Some(layout) = layout {
+                content = content.child(layout_tree(layout));
+            }
+        }
+        SidebarTab::Signals => match waveform {
+            Some(view) => {
+                content = content.child(waveform_signal_list(view, cx));
+            }
+            None => {
+                content = content.child(empty_state(
+                    "sidebar-signals-empty",
+                    "No results loaded",
+                    "Open a result set to list and toggle its signals here.",
+                ));
+            }
+        },
+        SidebarTab::Markers => {
+            if let Some(drc) = drc {
+                content = content.child(drc_marker_list(drc, cx));
+            } else {
+                content = content.child(empty_state(
+                    "sidebar-markers-empty",
+                    "No DRC report loaded",
+                    "Open a persisted DRC report to review its markers here.",
+                ));
+            }
+        }
+    }
+
+    div()
+        .id("sidebar")
+        .role(Role::Navigation)
+        .aria_label("Design browser")
+        .flex()
+        .flex_col()
+        .w(gpui_kit::px(metrics.sidebar_width))
+        .h_full()
+        .bg(ink(palette.panel))
+        .border_r(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(tabs)
+        .child(content)
+}
+
+/// Uppercase-ish section label used by the sidebar and inspector.
+fn section_header(title: &'static str) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.section_header_height))
+        .text_size(gpui_kit::px(type_.caption))
+        .font_weight(type_.weight_semibold.into())
+        .text_color(ink(palette.muted))
+        .child(title)
 }
 
 /// Cell tree of the open layout: one row per cell occurrence with the direct
@@ -1225,9 +3020,9 @@ fn layout_tree(canvas: &LayoutCanvas) -> impl IntoElement {
     let mut panel = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .mt_2()
-        .child(Label::new("Layout"));
+        .gap(gpui_kit::px(space.hairline))
+        .mt(gpui_kit::px(space.md))
+        .child(section_header("Layout"));
 
     for row in canvas.scene.instances() {
         let row_id = format!("layout-tree-{}", row.path_text());
@@ -1250,12 +3045,30 @@ fn layout_tree(canvas: &LayoutCanvas) -> impl IntoElement {
                 .test_support()
                 .role(Role::TreeItem)
                 .aria_label(text.clone())
+                .aria_level(row.depth() + 1)
+                .tab_index(0)
                 .flex()
                 .flex_row()
                 .items_center()
-                .h(gpui_kit::px(20.))
-                .pl(gpui_kit::px(4.0 + row.depth() as f32 * 12.0))
-                .child(Label::new(text).id(format!("{row_id}-label"))),
+                .gap(gpui_kit::px(space.xs))
+                .h(gpui_kit::px(metrics.row_height_compact))
+                .pl(gpui_kit::px(space.xs + row.depth() as f32 * space.lg))
+                .pr(gpui_kit::px(space.xs))
+                .rounded(gpui_kit::px(radii.sm))
+                .child(
+                    // Hierarchy depth marker: a small square per occurrence.
+                    div()
+                        .w(gpui_kit::px(space.xs))
+                        .h(gpui_kit::px(space.xs))
+                        .rounded(gpui_kit::px(radii.sm))
+                        .bg(ink(palette.border_strong)),
+                )
+                .child(
+                    Label::new(text)
+                        .id(format!("{row_id}-label"))
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.muted)),
+                ),
         );
     }
 
@@ -1266,10 +3079,20 @@ fn layout_tree(canvas: &LayoutCanvas) -> impl IntoElement {
         .map(|(layer, datatype)| format!("{layer}/{datatype}"))
         .collect::<Vec<_>>()
         .join(", ");
-    panel = panel.child(Label::new(format!("layers: {layers}")).id("layout-layers"));
+    panel = panel.child(
+        Label::new(format!("layers: {layers}"))
+            .id("layout-layers")
+            .mt(gpui_kit::px(space.xs))
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+    );
     if canvas.scene.truncated() {
-        panel =
-            panel.child(Label::new(format!("depth limit: {MAX_DEPTH}")).id("layout-depth-limit"));
+        panel = panel.child(
+            Label::new(format!("depth limit: {MAX_DEPTH}"))
+                .id("layout-depth-limit")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.warning)),
+        );
     }
     panel
 }
@@ -1283,11 +3106,20 @@ fn drc_marker_list(drc: &DrcMarkers, cx: &mut Context<Workbench>) -> impl IntoEl
     let mut panel = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .mt_2()
-        .child(Label::new("DRC markers"))
-        .child(Label::new(format!("run: {}", drc.run_id)).id("drc-run"))
-        .child(Label::new(format!("layout: {}", drc.report.layout)).id("drc-report-layout"));
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("DRC markers"))
+        .child(
+            Label::new(format!("run: {}", drc.run_id))
+                .id("drc-run")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            Label::new(format!("layout: {}", drc.report.layout))
+                .id("drc-report-layout")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        );
 
     for (index, violation) in drc
         .report
@@ -1304,6 +3136,7 @@ fn drc_marker_list(drc: &DrcMarkers, cx: &mut Context<Workbench>) -> impl IntoEl
             .role(Role::ListItem)
             .aria_label(text.clone())
             .aria_selected(selected)
+            .tab_index(0)
             .on_click(cx.listener(
                 move |this: &mut Workbench,
                       _: &ClickEvent,
@@ -1318,15 +3151,28 @@ fn drc_marker_list(drc: &DrcMarkers, cx: &mut Context<Workbench>) -> impl IntoEl
             .flex()
             .flex_row()
             .items_center()
-            .h(gpui_kit::px(20.))
-            .px_1()
-            .rounded_md()
+            .gap(gpui_kit::px(space.xs))
+            .h(gpui_kit::px(metrics.row_height))
+            .px(gpui_kit::px(space.xs))
+            .rounded(gpui_kit::px(radii.md))
             .cursor_pointer()
-            .child(Label::new(text).id(format!("drc-marker-row-{index}-label")));
+            .child(
+                div()
+                    .w(gpui_kit::px(space.xs))
+                    .h(gpui_kit::px(space.xs))
+                    .rounded(gpui_kit::px(radii.full))
+                    .bg(ink(palette.error)),
+            )
+            .child(
+                Label::new(text)
+                    .id(format!("drc-marker-row-{index}-label"))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.text)),
+            );
         row = if selected {
-            row.bg(gpui_kit::rgb(0xdbeafe))
+            row.bg(ink(palette.selection))
         } else {
-            row.hover(|style| style.bg(gpui_kit::rgb(0xe4e4e7)))
+            row.hover(|style| style.bg(ink(palette.hover)))
         };
         panel = panel.child(row);
     }
@@ -1337,7 +3183,9 @@ fn drc_marker_list(drc: &DrcMarkers, cx: &mut Context<Workbench>) -> impl IntoEl
                 "showing first {MAX_DRC_MARKERS} of {} markers",
                 drc.report.violations.len()
             ))
-            .id("drc-marker-cap"),
+            .id("drc-marker-cap")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
         );
     }
     panel
@@ -1360,67 +3208,156 @@ fn hierarchy_row(
         },
     );
 
+    let kind_color = match selection.kind {
+        SelectionKind::Library => palette.accent,
+        SelectionKind::Cell => palette.success,
+        SelectionKind::View => palette.muted,
+    };
     let mut row = div()
         .id(row_id.clone())
         .test_support()
         .role(Role::TreeItem)
         .aria_label(display.clone())
         .aria_selected(is_selected)
+        .aria_level(depth + 1)
+        .tab_index(0)
         .on_click(on_click)
         .flex()
         .flex_row()
         .items_center()
-        .h(gpui_kit::px(22.))
-        .pl(gpui_kit::px(8.0 + depth as f32 * 14.0))
-        .pr_2()
-        .rounded_md()
+        .gap(gpui_kit::px(space.sm))
+        .h(gpui_kit::px(metrics.row_height))
+        .pl(gpui_kit::px(space.xs + depth as f32 * space.lg))
+        .pr(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
         .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .child(
+            div()
+                .w(gpui_kit::px(space.xs))
+                .h(gpui_kit::px(space.xs))
+                .rounded(gpui_kit::px(radii.sm))
+                .bg(ink(kind_color)),
+        )
         .child(Label::new(display).id(format!("{row_id}-label")));
 
     if is_selected {
-        row = row.bg(gpui_kit::rgb(0xdbeafe));
+        row = row.bg(ink(palette.selection)).text_color(ink(palette.text));
     } else {
-        row = row.hover(|style| style.bg(gpui_kit::rgb(0xe4e4e7)));
+        row = row
+            .text_color(ink(palette.text))
+            .hover(|style| style.bg(ink(palette.hover)));
     }
     row
 }
 
+/// Borrowed canvases the centre region renders.
+struct CanvasPanels<'a> {
+    schematic: Option<&'a mut SchematicCanvas>,
+    layout: Option<&'a mut LayoutCanvas>,
+    waveform: Option<&'a WaveformView>,
+    drc: Option<&'a DrcMarkers>,
+    probe: Option<&'a CrossProbe>,
+    viewport: CanvasViewport,
+    marquee: Option<Marquee>,
+    pending_pin: Option<&'a (String, usize)>,
+}
+
 /// Centre canvas: the open layout and/or schematic, else the DRC
-/// explanation, else the waveform panel, else the placeholder.
+/// explanation, else the waveform panel, else the empty state.
 ///
 /// When both a schematic and a layout are open they render side by side, so a
 /// cross-probe can be seen in both views at once.
-fn canvas(
-    schematic: Option<&mut SchematicCanvas>,
-    layout: Option<&mut LayoutCanvas>,
-    waveform: Option<&WaveformView>,
-    drc: Option<&DrcMarkers>,
-    probe: Option<&CrossProbe>,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
+fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let CanvasPanels {
+        schematic,
+        layout,
+        waveform,
+        drc,
+        probe,
+        viewport,
+        marquee,
+        pending_pin,
+    } = panels;
+
     let area = div()
+        .id("canvas-area")
+        .test_support()
+        .role(Role::Main)
+        .aria_label("Engineering canvas")
         .flex_grow(1.0)
         .relative()
         .overflow_hidden()
-        .border_l_1()
-        .border_r_1()
-        .border_color(gpui_kit::rgb(0xd4d4d8))
-        .bg(gpui_kit::rgb(0xffffff));
+        .bg(ds::canvas_background())
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 event: &MouseDownEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.focus_shell(window, cx);
+                    this.last_canvas_position = Some(this.canvas_local(event.position));
+                    cx.notify();
+                },
+            ),
+        )
+        .on_scroll(cx.listener(
+            |this: &mut Workbench,
+             event: &ScrollEvent,
+             _: &mut Window,
+             cx: &mut Context<Workbench>| {
+                let delta = match event.delta {
+                    gpui_kit::ScrollDelta::Lines(lines) => lines.y,
+                    gpui_kit::ScrollDelta::Pixels(pixels) => {
+                        f32::from(pixels.y) / metrics.canvas_height
+                    }
+                };
+                if delta > 0.0 {
+                    this.zoom(ds::zoom::STEP);
+                } else if delta < 0.0 {
+                    this.zoom(1.0 / ds::zoom::STEP);
+                }
+                cx.notify();
+            },
+        ))
+        .child(engineering_grid(viewport, cx));
 
-    match (schematic, layout) {
+    let mut area = match (schematic, layout) {
         (schematic, Some(layout)) => {
-            let mut row = div().flex().flex_row().items_start();
+            let mut row = div().flex().flex_row().items_start().size_full();
             if let Some(schematic) = schematic {
                 let column = div()
                     .relative()
                     .flex_grow(1.0)
-                    .h(gpui_kit::px(LAYOUT_CANVAS_HEIGHT));
-                row = row.child(schematic_content(column, schematic, probe, cx));
+                    .h(gpui_kit::px(metrics.canvas_height));
+                row = row.child(schematic_content(
+                    column,
+                    schematic,
+                    probe,
+                    viewport,
+                    pending_pin,
+                    cx,
+                ));
             }
             row = row.child(layout_canvas(layout, drc, probe, cx));
             area.child(row)
         }
-        (Some(schematic), None) => schematic_content(area, schematic, probe, cx),
+        (Some(schematic), None) => {
+            let layer = div()
+                .absolute()
+                .top(gpui_kit::px(space.zero))
+                .left(gpui_kit::px(space.zero))
+                .size_full();
+            area.child(schematic_content(
+                layer,
+                schematic,
+                probe,
+                viewport,
+                pending_pin,
+                cx,
+            ))
+        }
         (None, None) => {
             if let Some(drc) = drc {
                 // The marker list is still usable without a canvas to overlay.
@@ -1429,18 +3366,197 @@ fn canvas(
                         "DRC report '{}' for layout '{}' \u{2014} no layout is open; open a layout to see markers",
                         drc.run_id, drc.report.layout
                     ))
-                    .id("drc-canvas-empty"),
+                    .id("drc-canvas-empty")
+                    .text_size(gpui_kit::px(type_.label))
+                    .text_color(ink(palette.muted)),
                 )
             } else if let Some(waveform) = waveform {
-                area.flex().flex_row().child(waveform_panel(waveform, cx))
+                area.child(waveform_panel(waveform))
             } else {
-                area.flex()
-                    .items_center()
-                    .justify_center()
-                    .child(Label::new(CANVAS_PLACEHOLDER))
+                area.child(empty_state(
+                    "canvas-empty",
+                    "No design open",
+                    CANVAS_PLACEHOLDER,
+                ))
             }
         }
+    };
+
+    if let Some(marquee) = marquee {
+        area = area.child(marquee_overlay(viewport, marquee));
     }
+    area
+}
+
+/// Engineering grid behind canvas content.
+///
+/// It is the bottom layer, so it is also the rubber-band surface: clicks on
+/// real content hit the content first. Grid lines track the viewport, so
+/// zooming and panning move the paper with the drawing.
+fn engineering_grid(viewport: CanvasViewport, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let step = metrics.grid_step * viewport.zoom;
+    let pan = (viewport.pan_x, viewport.pan_y);
+    let major_every = metrics.grid_major_every;
+    div()
+        .id("canvas-grid")
+        .test_support()
+        .aria_label("Canvas grid")
+        .absolute()
+        .top(gpui_kit::px(space.zero))
+        .left(gpui_kit::px(space.zero))
+        .size_full()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 event: &MouseDownEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    let position = this.canvas_to_scene(event.position);
+                    this.marquee = Some(Marquee {
+                        start: position,
+                        current: position,
+                    });
+                    cx.notify();
+                },
+            ),
+        )
+        .on_mouse_move(cx.listener(
+            |this: &mut Workbench,
+             event: &MouseMoveEvent,
+             _: &mut Window,
+             cx: &mut Context<Workbench>| {
+                let position = this.canvas_to_scene(event.position);
+                if let Some(marquee) = this.marquee.as_mut() {
+                    marquee.current = position;
+                    cx.notify();
+                }
+            },
+        ))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 event: &MouseUpEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    if let Some(marquee) = this.marquee.take() {
+                        let (_, _, width, height) = marquee.rect();
+                        let dragged = width > space.half || height > space.half;
+                        if let Some(canvas) = this.schematic.as_mut()
+                            && dragged
+                        {
+                            let names: Vec<String> = canvas
+                                .scene
+                                .instances()
+                                .iter()
+                                .filter(|instance| {
+                                    let rect = instance.rect();
+                                    marquee.intersects(rect.x, rect.y, rect.width, rect.height)
+                                })
+                                .map(|instance| instance.name().to_string())
+                                .collect();
+                            if event.modifiers.shift {
+                                canvas.selected.extend(names);
+                            } else {
+                                canvas.selected = names.into_iter().collect();
+                            }
+                        }
+                    }
+                    cx.notify();
+                },
+            ),
+        )
+        .child(
+            paint_canvas(
+                |bounds, _, _| bounds,
+                move |bounds, canvas_bounds, window, _| {
+                    let _ = canvas_bounds;
+                    paint_grid(bounds, step, pan, major_every, window);
+                },
+            )
+            .absolute()
+            .top(gpui_kit::px(space.zero))
+            .left(gpui_kit::px(space.zero))
+            .size_full(),
+        )
+}
+
+/// Paints minor and major grid rules across `bounds`.
+fn paint_grid(
+    bounds: Bounds<gpui_kit::Pixels>,
+    step: f32,
+    pan: (f32, f32),
+    major_every: u32,
+    window: &mut Window,
+) {
+    // Below a couple of pixels the grid is noise, not structure.
+    if !step.is_finite() || step < space.half {
+        return;
+    }
+    let major = step * major_every as f32;
+    let right = bounds.origin.x + bounds.size.width;
+    let bottom = bounds.origin.y + bounds.size.height;
+    let mut x = bounds.origin.x + gpui_kit::px(pan.0.rem_euclid(step));
+    while x <= right {
+        let index = ((f32::from(x - bounds.origin.x) - pan.0) / step).round() as i64;
+        let color = if index.rem_euclid(i64::from(major_every)) == 0 {
+            palette.grid_major
+        } else {
+            palette.grid_minor
+        };
+        window.paint_quad(quad(
+            Bounds::new(
+                point(x, bounds.origin.y),
+                size(gpui_kit::px(space.hairline), bounds.size.height),
+            ),
+            gpui_kit::Corners::default(),
+            ink(color),
+            gpui_kit::Edges::default(),
+            wash(color, 0),
+            gpui_kit::BorderStyle::Solid,
+        ));
+        x += gpui_kit::px(step);
+    }
+    let mut y = bounds.origin.y + gpui_kit::px(pan.1.rem_euclid(step));
+    while y <= bottom {
+        let index = ((f32::from(y - bounds.origin.y) - pan.1) / step).round() as i64;
+        let color = if index.rem_euclid(i64::from(major_every)) == 0 {
+            palette.grid_major
+        } else {
+            palette.grid_minor
+        };
+        window.paint_quad(quad(
+            Bounds::new(
+                point(bounds.origin.x, y),
+                size(bounds.size.width, gpui_kit::px(space.hairline)),
+            ),
+            gpui_kit::Corners::default(),
+            ink(color),
+            gpui_kit::Edges::default(),
+            wash(color, 0),
+            gpui_kit::BorderStyle::Solid,
+        ));
+        y += gpui_kit::px(step);
+    }
+    let _ = major;
+}
+
+/// Rubber-band rectangle over the canvas.
+fn marquee_overlay(viewport: CanvasViewport, marquee: Marquee) -> impl IntoElement {
+    let (x, y, width, height) = marquee.rect();
+    let (left, top) = viewport.map(x, y);
+    div()
+        .id("canvas-marquee")
+        .test_support()
+        .absolute()
+        .left(gpui_kit::px(left))
+        .top(gpui_kit::px(top))
+        .w(gpui_kit::px(viewport.map_len(width).max(space.hairline)))
+        .h(gpui_kit::px(viewport.map_len(height).max(space.hairline)))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.accent))
+        .bg(wash(palette.accent, ds::alpha::FAINT))
 }
 
 /// Paints the schematic into `area`: wires first so instance boxes paint over
@@ -1449,16 +3565,25 @@ fn schematic_content(
     mut area: gpui_kit::Div,
     schematic: &mut SchematicCanvas,
     probe: Option<&CrossProbe>,
+    viewport: CanvasViewport,
+    pending_pin: Option<&(String, usize)>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     for (index, wire) in schematic.scene.wires().iter().enumerate() {
         let probed = probe.is_some_and(|probe| probe.labels.contains(wire.net()));
-        area = area.child(wire_segment(wire, index, probed, cx));
+        area = area.child(wire_segment(wire, index, probed, viewport, cx));
     }
     for instance in schematic.scene.instances() {
-        let selected = schematic.selected.as_deref() == Some(instance.name());
+        let selected = schematic.is_selected(instance.name());
         let probed = probe.is_some_and(|probe| probe.instances.contains(instance.name()));
-        area = area.child(instance_box(instance, selected, probed, cx));
+        area = area.child(instance_box(
+            instance,
+            selected,
+            probed,
+            viewport,
+            pending_pin,
+            cx,
+        ));
     }
     area
 }
@@ -1474,12 +3599,14 @@ fn layout_canvas(
     let mut area = div()
         .id("layout-canvas")
         .test_support()
+        .role(Role::Group)
+        .aria_label("Layout canvas")
         .relative()
-        .w(gpui_kit::px(LAYOUT_CANVAS_WIDTH))
-        .h(gpui_kit::px(LAYOUT_CANVAS_HEIGHT))
-        .bg(gpui_kit::rgb(0xffffff))
-        .border_1()
-        .border_color(gpui_kit::rgb(0xd4d4d8));
+        .w(gpui_kit::px(metrics.canvas_width))
+        .h(gpui_kit::px(metrics.canvas_height))
+        .bg(ink(palette.canvas))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border));
 
     let selected = canvas.selected.clone();
     for (index, shape) in canvas.scene.shapes().iter().enumerate() {
@@ -1539,16 +3666,21 @@ fn drc_marker_overlay(
         .absolute()
         .left(gpui_kit::px(rect.x))
         .top(gpui_kit::px(rect.y))
-        .w(gpui_kit::px(rect.width.max(1.0)))
-        .h(gpui_kit::px(rect.height.max(1.0)))
-        .border_2()
-        .border_color(if selected {
-            gpui_kit::rgb(0xf59e0b)
+        .w(gpui_kit::px(rect.width.max(space.hairline)))
+        .h(gpui_kit::px(rect.height.max(space.hairline)))
+        .border(gpui_kit::px(space.hairline * metrics.stroke_strong))
+        .border_color(ink(if selected {
+            palette.warning
         } else {
-            gpui_kit::rgb(0xdc2626)
-        })
-        .bg(gpui_kit::rgba(
-            (0xdc2626 << 8) | if selected { 0x66 } else { 0x22 },
+            palette.marker
+        }))
+        .bg(wash(
+            palette.marker,
+            if selected {
+                ds::alpha::WASH
+            } else {
+                ds::alpha::LIGHT
+            },
         ))
 }
 
@@ -1565,7 +3697,11 @@ fn layout_shape(
     let color = layer_color(shape.layer(), shape.datatype());
     let key = shape.key();
     let on_click = cx.listener(
-        move |this: &mut Workbench, _: &ClickEvent, _: &mut Window, cx: &mut Context<Workbench>| {
+        move |this: &mut Workbench,
+              _: &ClickEvent,
+              window: &mut Window,
+              cx: &mut Context<Workbench>| {
+            this.focus_shell(window, cx);
             if let Some(canvas) = this.layout.as_mut() {
                 canvas.selected = Some(key.clone());
             }
@@ -1575,8 +3711,8 @@ fn layout_shape(
     );
 
     let fill = match shape.geometry() {
-        SceneGeometry::Rect(_) => gpui_kit::rgba((color << 8) | 0x66),
-        _ => gpui_kit::rgba((color << 8) | 0x22),
+        SceneGeometry::Rect(_) => wash(color, ds::alpha::WASH),
+        _ => wash(color, ds::alpha::LIGHT),
     };
     let label = if cross_probed {
         format!("{} \u{b7} cross-probe", shape.describe())
@@ -1589,51 +3725,47 @@ fn layout_shape(
         .role(Role::ListItem)
         .aria_label(label)
         .aria_selected(selected)
+        .tab_index(0)
         .on_click(on_click)
         .absolute()
         .left(gpui_kit::px(bbox.x))
         .top(gpui_kit::px(bbox.y))
-        .w(gpui_kit::px(bbox.width.max(1.0)))
-        .h(gpui_kit::px(bbox.height.max(1.0)))
+        .w(gpui_kit::px(bbox.width.max(space.hairline)))
+        .h(gpui_kit::px(bbox.height.max(space.hairline)))
         .cursor_pointer()
-        .border_1()
-        .border_color(if selected {
-            gpui_kit::rgb(0xdc2626)
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if selected {
+            palette.selection_border
         } else {
-            gpui_kit::rgb(color)
-        })
+            color
+        }))
         .bg(fill);
     if cross_probed && !selected {
         // Visible cross-probe highlight: amber border over an amber wash.
         element = element
-            .border_2()
-            .border_color(gpui_kit::rgb(0xf59e0b))
-            .bg(gpui_kit::rgba((0xf59e0b << 8) | 0x33));
+            .border(gpui_kit::px(space.hairline * metrics.stroke_strong))
+            .border_color(ink(palette.probe))
+            .bg(wash(palette.probe, ds::alpha::TINT));
     }
     element
 }
 
-/// Plot size reserved by the waveform panel, in canvas units.
-const WAVEFORM_WIDTH: f32 = 520.0;
-const WAVEFORM_HEIGHT: f32 = 320.0;
-
 /// One colour per visible signal, cycled deterministically.
-const WAVEFORM_COLORS: [u32; 6] = [0x2563eb, 0xdc2626, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2];
-
 fn waveform_color(index: usize) -> u32 {
-    WAVEFORM_COLORS[index % WAVEFORM_COLORS.len()]
+    ds::WAVEFORM_COLORS[index % ds::WAVEFORM_COLORS.len()]
 }
 
-/// Waveform panel: the plotted signals beside the signal list.
-fn waveform_panel(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+/// Waveform panel: the plotted signals in the centre canvas.
+///
+/// The signal list lives in the sidebar's Signals tab, so the plot keeps the
+/// full canvas width.
+fn waveform_panel(view: &WaveformView) -> impl IntoElement {
     div()
         .flex()
-        .flex_row()
-        .items_start()
-        .gap_3()
-        .p_3()
+        .flex_col()
+        .gap(gpui_kit::px(space.md))
+        .p(gpui_kit::px(space.lg))
         .child(waveform_plot(view))
-        .child(waveform_signal_list(view, cx))
 }
 
 /// Axes, legend, and one staircase polyline per visible signal.
@@ -1642,16 +3774,20 @@ fn waveform_panel(view: &WaveformView, cx: &mut Context<Workbench>) -> impl Into
 /// horizontal join, so a diagonal polyline is drawn as connected div segments
 /// (this gpui-kit version has no rotated div transform).
 fn waveform_plot(view: &WaveformView) -> impl IntoElement {
-    let plotted = view.plot_rect(WAVEFORM_WIDTH, WAVEFORM_HEIGHT);
+    let width = metrics.waveform_width;
+    let height = metrics.waveform_height;
+    let plotted = view.plot_rect(width, height);
     let mut plot = div()
         .id("waveform-plot")
         .test_support()
+        .role(Role::Group)
+        .aria_label("Waveform plot")
         .relative()
-        .w(gpui_kit::px(WAVEFORM_WIDTH))
-        .h(gpui_kit::px(WAVEFORM_HEIGHT))
-        .bg(gpui_kit::rgb(0xffffff))
-        .border_1()
-        .border_color(gpui_kit::rgb(0xd4d4d8));
+        .w(gpui_kit::px(width))
+        .h(gpui_kit::px(height))
+        .bg(ink(palette.canvas))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border));
 
     plot = plot
         .child(
@@ -1660,10 +3796,10 @@ fn waveform_plot(view: &WaveformView) -> impl IntoElement {
                 .test_support()
                 .absolute()
                 .left(gpui_kit::px(PLOT_PADDING))
-                .top(gpui_kit::px(WAVEFORM_HEIGHT - PLOT_PADDING))
-                .w(gpui_kit::px(WAVEFORM_WIDTH - 2.0 * PLOT_PADDING))
-                .h(gpui_kit::px(1.0))
-                .bg(gpui_kit::rgb(0x71717a)),
+                .top(gpui_kit::px(height - PLOT_PADDING))
+                .w(gpui_kit::px(width - 2.0 * PLOT_PADDING))
+                .h(gpui_kit::px(space.hairline))
+                .bg(ink(palette.border_strong)),
         )
         .child(
             div()
@@ -1672,19 +3808,36 @@ fn waveform_plot(view: &WaveformView) -> impl IntoElement {
                 .absolute()
                 .left(gpui_kit::px(PLOT_PADDING))
                 .top(gpui_kit::px(PLOT_PADDING))
-                .w(gpui_kit::px(1.0))
-                .h(gpui_kit::px(WAVEFORM_HEIGHT - 2.0 * PLOT_PADDING))
-                .bg(gpui_kit::rgb(0x71717a)),
+                .w(gpui_kit::px(space.hairline))
+                .h(gpui_kit::px(height - 2.0 * PLOT_PADDING))
+                .bg(ink(palette.border_strong)),
         );
 
     // Legend: one entry per visible signal; hidden signals leave no entry.
     for (index, name) in view.visible().iter().enumerate() {
         plot = plot.child(
-            Label::new(*name)
-                .id(format!("waveform-legend-{name}"))
+            div()
                 .absolute()
-                .left(gpui_kit::px(PLOT_PADDING + 6.0))
-                .top(gpui_kit::px(PLOT_PADDING + 6.0 + index as f32 * 16.0)),
+                .left(gpui_kit::px(PLOT_PADDING + space.sm))
+                .top(gpui_kit::px(
+                    PLOT_PADDING + space.sm + index as f32 * space.xl,
+                ))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    div()
+                        .w(gpui_kit::px(space.md))
+                        .h(gpui_kit::px(space.hairline * metrics.stroke_strong))
+                        .bg(ink(waveform_color(index))),
+                )
+                .child(
+                    Label::new(*name)
+                        .id(format!("waveform-legend-{name}"))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                ),
         );
     }
 
@@ -1703,9 +3856,9 @@ fn waveform_plot(view: &WaveformView) -> impl IntoElement {
                         .absolute()
                         .left(gpui_kit::px(a.x))
                         .top(gpui_kit::px(a.y.min(b.y)))
-                        .w(gpui_kit::px(1.5))
-                        .h(gpui_kit::px((b.y - a.y).abs().max(1.0)))
-                        .bg(gpui_kit::rgb(color)),
+                        .w(gpui_kit::px(space.half + space.hairline / 2.0))
+                        .h(gpui_kit::px((b.y - a.y).abs().max(space.hairline)))
+                        .bg(ink(color)),
                 )
                 .child(
                     div()
@@ -1714,9 +3867,9 @@ fn waveform_plot(view: &WaveformView) -> impl IntoElement {
                         .absolute()
                         .left(gpui_kit::px(a.x.min(b.x)))
                         .top(gpui_kit::px(b.y))
-                        .w(gpui_kit::px((b.x - a.x).abs().max(1.0)))
-                        .h(gpui_kit::px(1.0))
-                        .bg(gpui_kit::rgb(color)),
+                        .w(gpui_kit::px((b.x - a.x).abs().max(space.hairline)))
+                        .h(gpui_kit::px(space.hairline))
+                        .bg(ink(color)),
                 );
         }
     }
@@ -1729,12 +3882,12 @@ fn waveform_dot(name: &str, point: WaveformPoint, color: u32) -> impl IntoElemen
         .id(format!("waveform-dot-{name}-0"))
         .test_support()
         .absolute()
-        .left(gpui_kit::px(point.x - 1.0))
-        .top(gpui_kit::px(point.y - 1.0))
-        .w(gpui_kit::px(2.0))
-        .h(gpui_kit::px(2.0))
-        .rounded_full()
-        .bg(gpui_kit::rgb(color))
+        .left(gpui_kit::px(point.x - space.hairline))
+        .top(gpui_kit::px(point.y - space.hairline))
+        .w(gpui_kit::px(space.half))
+        .h(gpui_kit::px(space.half))
+        .rounded(gpui_kit::px(radii.full))
+        .bg(ink(color))
 }
 
 /// Clickable signal list: a visibility toggle and a selection row per signal.
@@ -1742,13 +3895,19 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
     let mut list = div()
         .flex()
         .flex_col()
-        .w(gpui_kit::px(220.0))
-        .gap_1()
-        .child(Label::new("Signals"));
+        .w_full()
+        .gap(gpui_kit::px(space.hairline))
+        .child(section_header("Signals"));
 
     for name in view.signals() {
         let visible = view.is_visible(name);
         let selected = view.selected() == Some(name);
+        let color = waveform_color(
+            view.signals()
+                .iter()
+                .position(|candidate| *candidate == name)
+                .unwrap_or(0),
+        );
 
         let toggle_name = name.to_string();
         let toggle = div()
@@ -1772,44 +3931,65 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
                     cx.notify();
                 },
             ))
-            .w(gpui_kit::px(12.0))
-            .h(gpui_kit::px(12.0))
-            .rounded_sm()
-            .border_1()
-            .border_color(gpui_kit::rgb(0x71717a))
-            .cursor_pointer()
-            .bg(if visible {
-                gpui_kit::rgb(0x2563eb)
+            .w(gpui_kit::px(space.lg))
+            .h(gpui_kit::px(space.lg))
+            .rounded(gpui_kit::px(radii.sm))
+            .border(gpui_kit::px(space.hairline))
+            .border_color(ink(if visible {
+                palette.accent
             } else {
-                gpui_kit::rgb(0xffffff)
-            });
+                palette.border_strong
+            }))
+            .cursor_pointer()
+            .bg(ink(if visible {
+                palette.accent
+            } else {
+                palette.panel_raised
+            }));
 
         let select_name = name.to_string();
-        list = list.child(
-            div()
-                .id(format!("waveform-select-{name}"))
-                .test_support()
-                .role(Role::ListItem)
-                .aria_selected(selected)
-                .on_click(cx.listener(
-                    move |this: &mut Workbench,
-                          _: &ClickEvent,
-                          _: &mut Window,
-                          cx: &mut Context<Workbench>| {
-                        if let Some(waveform) = this.waveform.as_mut() {
-                            waveform.select(&select_name);
-                        }
-                        cx.notify();
-                    },
-                ))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .child(toggle)
-                .child(Label::new(name.to_string()).id(format!("waveform-signal-{name}"))),
-        );
+        let row = div()
+            .id(format!("waveform-select-{name}"))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(name.to_string())
+            .aria_selected(selected)
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    if let Some(waveform) = this.waveform.as_mut() {
+                        waveform.select(&select_name);
+                    }
+                    cx.notify();
+                },
+            ))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.sm))
+            .h(gpui_kit::px(metrics.row_height))
+            .px(gpui_kit::px(space.xs))
+            .rounded(gpui_kit::px(radii.md))
+            .cursor_pointer()
+            .child(toggle)
+            .child(
+                div()
+                    .w(gpui_kit::px(space.md))
+                    .h(gpui_kit::px(space.hairline * metrics.stroke_strong))
+                    .bg(ink(color)),
+            )
+            .child(
+                Label::new(name.to_string())
+                    .id(format!("waveform-signal-{name}"))
+                    .text_size(gpui_kit::px(type_.label)),
+            );
+        list = list.child(if selected {
+            row.bg(ink(palette.selection))
+        } else {
+            row.hover(|style| style.bg(ink(palette.hover)))
+        });
     }
     list
 }
@@ -1819,10 +3999,13 @@ fn wire_segment(
     wire: &WireSegment,
     index: usize,
     cross_probed: bool,
+    viewport: CanvasViewport,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let from = wire.from();
     let to = wire.to();
+    let (from_x, from_y) = viewport.map(from.x, from.y);
+    let (to_x, to_y) = viewport.map(to.x, to.y);
     let net = wire.net().to_string();
     div()
         .id(format!("schematic-wire-{}-{index}", wire.net()))
@@ -1841,15 +4024,15 @@ fn wire_segment(
             },
         ))
         .absolute()
-        .left(gpui_kit::px(from.x.min(to.x)))
-        .top(gpui_kit::px(from.y.min(to.y)))
-        .w(gpui_kit::px((to.x - from.x).abs().max(1.0)))
-        .h(gpui_kit::px((to.y - from.y).abs().max(1.0)))
-        .bg(if cross_probed {
-            gpui_kit::rgb(0xf59e0b)
+        .left(gpui_kit::px(from_x.min(to_x)))
+        .top(gpui_kit::px(from_y.min(to_y)))
+        .w(gpui_kit::px((to_x - from_x).abs().max(space.hairline)))
+        .h(gpui_kit::px((to_y - from_y).abs().max(space.hairline)))
+        .bg(ink(if cross_probed {
+            palette.probe
         } else {
-            gpui_kit::rgb(0x71717a)
-        })
+            palette.wire
+        }))
 }
 
 /// One absolutely positioned, clickable instance box with pin dots.
@@ -1857,10 +4040,13 @@ fn instance_box(
     instance: &SceneInstance,
     selected: bool,
     cross_probed: bool,
+    viewport: CanvasViewport,
+    pending_pin: Option<&(String, usize)>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let name = instance.name().to_string();
     let rect = instance.rect();
+    let (left, top) = viewport.map(rect.x, rect.y);
     let subtitle = if instance.model().is_empty() {
         instance.master().to_string()
     } else {
@@ -1868,11 +4054,12 @@ fn instance_box(
     };
     let click_name = name.clone();
     let on_click = cx.listener(
-        move |this: &mut Workbench, _: &ClickEvent, _: &mut Window, cx: &mut Context<Workbench>| {
-            if let Some(schematic) = this.schematic.as_mut() {
-                schematic.selected = Some(click_name.clone());
-            }
-            this.probe_schematic_instance(&click_name);
+        move |this: &mut Workbench,
+              event: &ClickEvent,
+              window: &mut Window,
+              cx: &mut Context<Workbench>| {
+            this.focus_shell(window, cx);
+            this.select_instance(&click_name, event.modifiers().shift);
             cx.notify();
         },
     );
@@ -1888,71 +4075,127 @@ fn instance_box(
         .role(Role::ListItem)
         .aria_label(label)
         .aria_selected(selected)
+        .tab_index(0)
         .on_click(on_click)
         .absolute()
-        .left(gpui_kit::px(rect.x))
-        .top(gpui_kit::px(rect.y))
-        .w(gpui_kit::px(rect.width))
-        .h(gpui_kit::px(rect.height))
-        .rounded_md()
-        .border_1()
+        .left(gpui_kit::px(left))
+        .top(gpui_kit::px(top))
+        .w(gpui_kit::px(viewport.map_len(rect.width)))
+        .h(gpui_kit::px(viewport.map_len(rect.height)))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
         .cursor_pointer()
-        .bg(if selected {
-            gpui_kit::rgb(0xdbeafe)
+        .bg(ink(if selected {
+            palette.selection
         } else if cross_probed {
-            gpui_kit::rgb(0xfef3c7)
+            palette.probe_soft
         } else {
-            gpui_kit::rgb(0xffffff)
-        })
-        .border_color(if selected {
-            gpui_kit::rgb(0x2563eb)
+            palette.device_fill
+        }))
+        .border_color(ink(if selected {
+            palette.selection_border
         } else if cross_probed {
-            gpui_kit::rgb(0xf59e0b)
+            palette.probe
         } else {
-            gpui_kit::rgb(0xa1a1aa)
-        })
-        .hover(|style| style.bg(gpui_kit::rgb(0xf4f4f5)))
+            palette.border_strong
+        }))
+        .hover(|style| style.bg(ink(palette.hover)))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .p_2()
-                .child(Label::new(name.clone()).id(format!("schematic-instance-{name}-title")))
-                .child(Label::new(subtitle).id(format!("schematic-instance-{name}-model"))),
+                .gap(gpui_kit::px(space.hairline))
+                .p(gpui_kit::px(space.xs))
+                .overflow_hidden()
+                .child(
+                    Label::new(name.clone())
+                        .id(format!("schematic-instance-{name}-title"))
+                        .font_weight(type_.weight_semibold.into())
+                        .text_size(gpui_kit::px(type_.label)),
+                )
+                .child(
+                    Label::new(subtitle)
+                        .id(format!("schematic-instance-{name}-model"))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                ),
         );
 
     for pin in instance.pins() {
-        card = card.child(pin_dot(instance, pin));
+        card = card.child(pin_dot(instance, pin, viewport, pending_pin, cx));
         if let Some(annotation) = pin.annotation() {
-            card = card.child(pin_annotation(instance, pin, annotation));
+            card = card.child(pin_annotation(instance, pin, annotation, viewport));
         }
     }
     card
 }
 
 /// A terminal pin dot, positioned inside its instance box.
-fn pin_dot(instance: &SceneInstance, pin: &ScenePin) -> impl IntoElement {
+///
+/// Clicking a pin arms it; clicking a second pin connects both terminals onto
+/// one net through the revision-checked patch path.
+fn pin_dot(
+    instance: &SceneInstance,
+    pin: &ScenePin,
+    viewport: CanvasViewport,
+    pending_pin: Option<&(String, usize)>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     let rect = instance.rect();
+    let (pin_x, pin_y) = viewport.map(pin.position().x, pin.position().y);
+    let (box_x, box_y) = viewport.map(rect.x, rect.y);
+    let index = pin.index();
+    let pending =
+        pending_pin.is_some_and(|(name, armed)| name == instance.name() && *armed == index);
+    let instance_name = instance.name().to_string();
     div()
-        .id(format!("schematic-pin-{}-{}", instance.name(), pin.index()))
+        .id(format!("schematic-pin-{}-{}", instance.name(), index))
         .test_support()
-        .aria_label(format!("{} terminal {}", pin.terminal(), pin.index()))
+        .role(Role::Button)
+        .aria_label(format!("{} terminal {}", pin.terminal(), index))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.focus_shell(window, cx);
+                this.pin_clicked(&instance_name, index);
+                cx.notify();
+            },
+        ))
         .absolute()
-        .left(gpui_kit::px(pin.position().x - rect.x - PIN_RADIUS))
-        .top(gpui_kit::px(pin.position().y - rect.y - PIN_RADIUS))
+        .left(gpui_kit::px(pin_x - box_x - PIN_RADIUS))
+        .top(gpui_kit::px(pin_y - box_y - PIN_RADIUS))
         .w(gpui_kit::px(PIN_RADIUS * 2.0))
         .h(gpui_kit::px(PIN_RADIUS * 2.0))
-        .rounded_full()
-        .bg(gpui_kit::rgb(0x2563eb))
+        .rounded(gpui_kit::px(radii.full))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if pending {
+            palette.panel_raised
+        } else {
+            palette.pin
+        }))
+        .cursor_pointer()
+        .bg(ink(if pending {
+            palette.warning
+        } else {
+            palette.pin
+        }))
 }
 
 /// A pin's voltage annotation (`<net> <volts>`), beside its pin dot.
-fn pin_annotation(instance: &SceneInstance, pin: &ScenePin, text: &str) -> impl IntoElement {
+fn pin_annotation(
+    instance: &SceneInstance,
+    pin: &ScenePin,
+    text: &str,
+    viewport: CanvasViewport,
+) -> impl IntoElement {
     let rect = instance.rect();
+    let (pin_x, pin_y) = viewport.map(pin.position().x, pin.position().y);
+    let (box_x, box_y) = viewport.map(rect.x, rect.y);
     let x = match pin.side() {
-        PinSide::Left => pin.position().x - rect.x + PIN_RADIUS * 2.0 + 2.0,
-        PinSide::Right => pin.position().x - rect.x - 64.0,
+        PinSide::Left => pin_x - box_x + PIN_RADIUS * 2.0 + space.half,
+        PinSide::Right => pin_x - box_x - metrics.pin_annotation_width,
     };
     Label::new(text.to_string())
         .id(format!(
@@ -1962,7 +4205,9 @@ fn pin_annotation(instance: &SceneInstance, pin: &ScenePin, text: &str) -> impl 
         ))
         .absolute()
         .left(gpui_kit::px(x))
-        .top(gpui_kit::px(pin.position().y - rect.y - 6.0))
+        .top(gpui_kit::px(pin_y - box_y - space.sm))
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(palette.muted))
 }
 
 /// Borrowed panels the inspector renders.
@@ -1975,6 +4220,7 @@ struct InspectorPanels<'a> {
     drc: Option<&'a DrcMarkers>,
     cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
+    pending_pin: Option<&'a (String, usize)>,
 }
 
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -1987,275 +4233,386 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         drc,
         cross_probe,
         last_error,
+        pending_pin,
     } = panels;
+    let mut schematic = schematic;
+    let mut layout = layout;
+
     let mut panel = div()
+        .id("inspector")
+        .role(Role::Complementary)
+        .aria_label("Inspector")
         .flex()
         .flex_col()
-        .w(gpui_kit::px(240.))
-        .p_2()
-        .gap_1()
-        .bg(gpui_kit::rgb(0xefeff1))
-        .child(Label::new("Inspector"));
+        .w(gpui_kit::px(metrics.inspector_width))
+        .h_full()
+        .bg(ink(palette.panel))
+        .border_l(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .overflow_y_scroll();
 
+    if let Some(error) = last_error {
+        panel = panel.child(
+            div()
+                .m(gpui_kit::px(space.md))
+                .p(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.error))
+                .bg(wash(palette.error, ds::alpha::FAINT))
+                .child(
+                    Label::new(format!("error: {error}"))
+                        .id("inspector-error")
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.error)),
+                ),
+        );
+    }
+
+    // --- Properties ---
+    let mut properties = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
     match snapshot {
         Some(snapshot) => {
-            panel = panel
-                .child(Label::new(format!("name: {}", snapshot.name)).id("inspector-project-name"))
-                .child(
-                    Label::new(format!(
-                        "revision: {}",
-                        snapshot.revision.to_unsigned_string()
-                    ))
-                    .id("inspector-revision"),
-                )
-                .child(
-                    Label::new(format!("schemaVersion: {}", snapshot.schema_version))
-                        .id("inspector-schema"),
-                );
-
+            properties = properties
+                .child(info_row(
+                    "inspector-project-name",
+                    format!("name: {}", snapshot.name),
+                ))
+                .child(info_row(
+                    "inspector-revision",
+                    format!("revision: {}", snapshot.revision.to_unsigned_string()),
+                ))
+                .child(info_row(
+                    "inspector-schema",
+                    format!("schemaVersion: {}", snapshot.schema_version),
+                ));
             match selection {
                 Some(selected) => {
-                    panel = panel
-                        .child(
-                            Label::new(format!("kind: {}", selected.kind.label()))
-                                .id("inspector-kind"),
-                        )
-                        .child(Label::new(format!("name: {}", selected.name)).id("inspector-name"))
-                        .child(
-                            Label::new(format!("id: {}", selected.id.to_hex())).id("inspector-id"),
-                        );
+                    properties = properties
+                        .child(info_row(
+                            "inspector-kind",
+                            format!("kind: {}", selected.kind.label()),
+                        ))
+                        .child(info_row(
+                            "inspector-name",
+                            format!("name: {}", selected.name),
+                        ))
+                        .child(info_row(
+                            "inspector-id",
+                            format!("id: {}", selected.id.to_hex()),
+                        ));
                 }
                 None => {
-                    panel = panel.child(Label::new("selection: none").id("inspector-selection"));
+                    properties =
+                        properties.child(info_row("inspector-selection", "selection: none"));
                 }
             }
         }
         None => {
-            panel = panel.child(Label::new("nothing selected"));
+            properties = properties.child(info_row("inspector-project-none", "nothing selected"));
         }
     }
 
-    if let Some(schematic) = schematic {
-        panel = panel.child(
-            Label::new(format!("schematic: {}", schematic.scene.name()))
-                .id("inspector-schematic-name"),
-        );
-        match schematic
+    if let Some(canvas) = schematic.as_deref_mut() {
+        properties = properties.child(info_row(
+            "inspector-schematic-name",
+            format!("schematic: {}", canvas.scene.name()),
+        ));
+        if canvas.selected.len() > 1 {
+            properties = properties.child(info_row(
+                "inspector-multi-selection",
+                format!("{} instances selected", canvas.selected.len()),
+            ));
+            for name in &canvas.selected {
+                properties = properties.child(info_row(
+                    format!("inspector-multi-{name}"),
+                    format!("\u{00b7} {name}"),
+                ));
+            }
+        } else if let Some(instance) = canvas
             .selected
-            .as_deref()
-            .and_then(|name| schematic.scene.instance(name))
+            .iter()
+            .next()
+            .and_then(|name| canvas.scene.instance(name))
         {
-            Some(instance) => {
-                let terminals = instance
-                    .pins()
+            let terminals = instance
+                .pins()
+                .iter()
+                .map(ScenePin::terminal)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let parameters = if instance.parameters().is_empty() {
+                "none".to_string()
+            } else {
+                instance
+                    .parameters()
                     .iter()
-                    .map(ScenePin::terminal)
+                    .map(|(key, value)| format!("{key}={value}"))
                     .collect::<Vec<_>>()
-                    .join(", ");
-                let parameters = if instance.parameters().is_empty() {
-                    "none".to_string()
-                } else {
-                    instance
-                        .parameters()
-                        .iter()
-                        .map(|(key, value)| format!("{key}={value}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let model = if instance.model().is_empty() {
-                    "\u{2014}"
-                } else {
-                    instance.model()
-                };
-                panel = panel
-                    .child(
-                        Label::new(format!("name: {}", instance.name()))
-                            .id("inspector-instance-name"),
-                    )
-                    .child(
-                        Label::new(format!("master: {}", instance.master()))
-                            .id("inspector-instance-master"),
-                    )
-                    .child(Label::new(format!("model: {model}")).id("inspector-instance-model"))
-                    .child(
-                        Label::new(format!("terminals: {terminals}"))
-                            .id("inspector-instance-terminals"),
-                    )
-                    .child(
-                        Label::new(format!("parameters: {parameters}"))
-                            .id("inspector-instance-parameters"),
-                    );
-            }
-            None => {
-                panel = panel.child(Label::new("instance: none").id("inspector-instance-none"));
-            }
-        }
-        if let Some(simulation) = schematic.simulation.as_ref() {
-            panel = panel
-                .child(
-                    Label::new(format!("run: {}", simulation.run_id()))
-                        .id("inspector-simulate-run"),
-                )
-                .child(
-                    Label::new(format!("analysis: {}", simulation.analysis()))
-                        .id("inspector-simulate-analysis"),
-                );
-            for (net, voltage) in simulation.node_voltages() {
-                panel = panel.child(
-                    Label::new(format!("{net} = {}", voltage_text(*voltage)))
-                        .id(format!("inspector-net-{net}")),
-                );
-            }
-        }
-        if schematic.session.is_some() {
-            panel = panel.child(schematic_editor(schematic, cx));
+                    .join(", ")
+            };
+            let model = if instance.model().is_empty() {
+                "\u{2014}"
+            } else {
+                instance.model()
+            };
+            properties = properties
+                .child(info_row(
+                    "inspector-instance-name",
+                    format!("name: {}", instance.name()),
+                ))
+                .child(info_row(
+                    "inspector-instance-master",
+                    format!("master: {}", instance.master()),
+                ))
+                .child(info_row(
+                    "inspector-instance-model",
+                    format!("model: {model}"),
+                ))
+                .child(info_row(
+                    "inspector-instance-terminals",
+                    format!("terminals: {terminals}"),
+                ))
+                .child(info_row(
+                    "inspector-instance-parameters",
+                    format!("parameters: {parameters}"),
+                ));
+        } else {
+            properties = properties.child(info_row("inspector-instance-none", "instance: none"));
         }
     }
 
-    if let Some(layout) = layout {
-        panel = panel.child(
-            Label::new(format!("layout: {}", layout.scene.top())).id("inspector-layout-name"),
-        );
-        if let Some(session) = layout.session.as_ref() {
-            panel = panel
-                .child(
-                    Label::new(format!("revision: {}", session.revision))
-                        .id("inspector-layout-revision"),
-                )
-                .child(Label::new(format!("store: {}", session.name)).id("inspector-layout-store"));
+    if let Some(canvas) = layout.as_deref_mut() {
+        properties = properties.child(info_row(
+            "inspector-layout-name",
+            format!("layout: {}", canvas.scene.top()),
+        ));
+        if let Some(session) = canvas.session.as_ref() {
+            properties = properties
+                .child(info_row(
+                    "inspector-layout-revision",
+                    format!("revision: {}", session.revision),
+                ))
+                .child(info_row(
+                    "inspector-layout-store",
+                    format!("store: {}", session.name),
+                ));
         }
-        match layout
+        match canvas
             .selected
             .as_ref()
-            .and_then(|key| layout.scene.shape(key))
+            .and_then(|key| canvas.scene.shape(key))
         {
             Some(shape) => {
                 let bbox = shape.bbox();
-                panel = panel
-                    .child(
-                        Label::new(format!("cell: {}", shape.cell_path_text()))
-                            .id("inspector-shape-cell"),
-                    )
-                    .child(
-                        Label::new(format!("layer: {}/{}", shape.layer(), shape.datatype()))
-                            .id("inspector-shape-layer"),
-                    )
-                    .child(
-                        Label::new(format!("geometry: {}", shape.geometry_text()))
-                            .id("inspector-shape-geometry"),
-                    )
-                    .child(
-                        Label::new(format!(
+                properties = properties
+                    .child(info_row(
+                        "inspector-shape-cell",
+                        format!("cell: {}", shape.cell_path_text()),
+                    ))
+                    .child(info_row(
+                        "inspector-shape-layer",
+                        format!("layer: {}/{}", shape.layer(), shape.datatype()),
+                    ))
+                    .child(info_row(
+                        "inspector-shape-geometry",
+                        format!("geometry: {}", shape.geometry_text()),
+                    ))
+                    .child(info_row(
+                        "inspector-shape-bbox",
+                        format!(
                             "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
                             bbox.x, bbox.y, bbox.width, bbox.height
-                        ))
-                        .id("inspector-shape-bbox"),
-                    );
+                        ),
+                    ));
             }
             None => {
-                panel = panel.child(Label::new("shape: none").id("inspector-shape-none"));
+                properties = properties.child(info_row("inspector-shape-none", "shape: none"));
             }
-        }
-        if layout.session.is_some() {
-            panel = panel.child(layout_editor(layout, cx));
         }
     }
 
+    panel = panel.child(inspector_section("Properties", properties));
+
+    // --- Cross-probe ---
+    if cross_probe.is_some() || pending_pin.is_some() {
+        let mut probe = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        if let Some(cross_probe) = cross_probe {
+            probe = probe.child(info_row("inspector-cross-probe", cross_probe.describe()));
+        }
+        if let Some((instance, index)) = pending_pin {
+            probe = probe.child(info_row(
+                "inspector-pending-pin",
+                format!("wire: {instance}.{index} \u{2192} click a target pin (Esc cancels)"),
+            ));
+        }
+        panel = panel.child(inspector_section("Cross-probe", probe));
+    }
+
+    // --- Simulation ---
+    let mut simulation = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+    let mut has_simulation = false;
+    if let Some(canvas) = schematic.as_deref_mut()
+        && let Some(summary) = canvas.simulation.as_ref()
+    {
+        has_simulation = true;
+        simulation = simulation
+            .child(info_row(
+                "inspector-simulate-run",
+                format!("run: {}", summary.run_id()),
+            ))
+            .child(info_row(
+                "inspector-simulate-analysis",
+                format!("analysis: {}", summary.analysis()),
+            ));
+        for (net, voltage) in summary.node_voltages() {
+            simulation = simulation.child(info_row(
+                format!("inspector-net-{net}"),
+                format!("{net} = {}", voltage_text(*voltage)),
+            ));
+        }
+    }
+    if let Some(view) = waveform {
+        has_simulation = true;
+        simulation = simulation
+            .child(info_row(
+                "inspector-waveform-run",
+                format!("results: {}", view.results().manifest().run_id),
+            ))
+            .child(info_row(
+                "inspector-waveform-signals",
+                format!("signals: {}", view.signals().len()),
+            ));
+        match view
+            .selected()
+            .and_then(|name| view.stats(name).map(|stats| (name, stats)))
+        {
+            Some((name, stats)) => {
+                simulation = simulation
+                    .child(info_row(
+                        "inspector-waveform-signal",
+                        format!("signal: {name}"),
+                    ))
+                    .child(info_row(
+                        "inspector-waveform-min",
+                        format!("min: {}", metric(stats.min)),
+                    ))
+                    .child(info_row(
+                        "inspector-waveform-max",
+                        format!("max: {}", metric(stats.max)),
+                    ))
+                    .child(info_row(
+                        "inspector-waveform-mean",
+                        format!("mean: {}", metric(stats.mean)),
+                    ))
+                    .child(info_row(
+                        "inspector-waveform-rms",
+                        format!("rms: {}", metric(stats.rms)),
+                    ))
+                    .child(info_row(
+                        "inspector-waveform-samples",
+                        format!("samples: {}", stats.samples),
+                    ));
+            }
+            None => {
+                simulation =
+                    simulation.child(info_row("inspector-waveform-signal", "signal: none"));
+            }
+        }
+    }
+    if has_simulation {
+        panel = panel.child(inspector_section("Simulation", simulation));
+    }
+
+    // --- Markers ---
     if let Some(drc) = drc {
-        panel = panel
-            .child(Label::new(format!("DRC run: {}", drc.run_id)).id("inspector-drc-run"))
-            .child(
-                Label::new(format!("report layout: {}", drc.report.layout))
-                    .id("inspector-drc-layout"),
-            )
-            .child(
-                Label::new(format!("violations: {}", drc.report.violations.len()))
-                    .id("inspector-drc-count"),
-            );
+        let mut markers = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        markers = markers
+            .child(info_row(
+                "inspector-drc-run",
+                format!("DRC run: {}", drc.run_id),
+            ))
+            .child(info_row(
+                "inspector-drc-layout",
+                format!("report layout: {}", drc.report.layout),
+            ))
+            .child(info_row(
+                "inspector-drc-count",
+                format!("violations: {}", drc.report.violations.len()),
+            ));
         match drc
             .selected
             .and_then(|index| drc.report.violations.get(index))
         {
             Some(violation) => {
-                panel = panel
-                    .child(Label::new(format!("rule: {}", violation.rule)).id("inspector-drc-rule"))
-                    .child(
-                        Label::new(format!("kind: {}", violation.kind.as_str()))
-                            .id("inspector-drc-kind"),
-                    )
-                    .child(Label::new(format!("cell: {}", violation.cell)).id("inspector-drc-cell"))
-                    .child(
-                        Label::new(format!("marker: {}", marker_text(&violation.marker)))
-                            .id("inspector-drc-marker"),
-                    )
-                    .child(
-                        Label::new(format!("layers: {}", violation_layers(violation)))
-                            .id("inspector-drc-layers"),
-                    )
-                    .child(
-                        Label::new(format!("message: {}", violation.message))
-                            .id("inspector-drc-message"),
-                    );
+                markers = markers
+                    .child(info_row(
+                        "inspector-drc-rule",
+                        format!("rule: {}", violation.rule),
+                    ))
+                    .child(info_row(
+                        "inspector-drc-kind",
+                        format!("kind: {}", violation.kind.as_str()),
+                    ))
+                    .child(info_row(
+                        "inspector-drc-cell",
+                        format!("cell: {}", violation.cell),
+                    ))
+                    .child(info_row(
+                        "inspector-drc-marker",
+                        format!("marker: {}", marker_text(&violation.marker)),
+                    ))
+                    .child(info_row(
+                        "inspector-drc-layers",
+                        format!("layers: {}", violation_layers(violation)),
+                    ))
+                    .child(info_row(
+                        "inspector-drc-message",
+                        format!("message: {}", violation.message),
+                    ));
             }
             None => {
-                panel = panel.child(Label::new("marker: none").id("inspector-drc-none"));
+                markers = markers.child(info_row("inspector-drc-none", "marker: none"));
             }
         }
+        panel = panel.child(inspector_section("Markers", markers));
     }
 
-    if let Some(probe) = cross_probe {
-        panel = panel.child(Label::new(probe.describe()).id("inspector-cross-probe"));
+    // --- Editing forms ---
+    if let Some(canvas) = schematic
+        && canvas.session.is_some()
+    {
+        panel = panel.child(schematic_editor(canvas, cx));
     }
-
-    if let Some(error) = last_error {
-        panel = panel.child(Label::new(format!("error: {error}")).id("inspector-error"));
-    }
-
-    if let Some(waveform) = waveform {
-        panel = panel
-            .child(
-                Label::new(format!("results: {}", waveform.results().manifest().run_id))
-                    .id("inspector-waveform-run"),
-            )
-            .child(
-                Label::new(format!("signals: {}", waveform.signals().len()))
-                    .id("inspector-waveform-signals"),
-            );
-        match waveform
-            .selected()
-            .and_then(|name| waveform.stats(name).map(|stats| (name, stats)))
-        {
-            Some((name, stats)) => {
-                panel = panel
-                    .child(Label::new(format!("signal: {name}")).id("inspector-waveform-signal"))
-                    .child(
-                        Label::new(format!("min: {}", metric(stats.min)))
-                            .id("inspector-waveform-min"),
-                    )
-                    .child(
-                        Label::new(format!("max: {}", metric(stats.max)))
-                            .id("inspector-waveform-max"),
-                    )
-                    .child(
-                        Label::new(format!("mean: {}", metric(stats.mean)))
-                            .id("inspector-waveform-mean"),
-                    )
-                    .child(
-                        Label::new(format!("rms: {}", metric(stats.rms)))
-                            .id("inspector-waveform-rms"),
-                    )
-                    .child(
-                        Label::new(format!("samples: {}", stats.samples))
-                            .id("inspector-waveform-samples"),
-                    );
-            }
-            None => {
-                panel = panel.child(Label::new("signal: none").id("inspector-waveform-signal"));
-            }
-        }
+    if let Some(canvas) = layout
+        && canvas.session.is_some()
+    {
+        panel = panel.child(layout_editor(canvas, cx));
     }
 
     panel
+}
+
+/// One metadata line in the inspector.
+fn info_row(id: impl Into<gpui_kit::ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
+    Label::new(text)
+        .id(id.into())
+        .text_size(gpui_kit::px(type_.label))
+        .text_color(ink(palette.text))
+}
+
+/// A titled inspector section with a hairline rule below it.
+fn inspector_section(title: &'static str, body: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .px(gpui_kit::px(space.md))
+        .py(gpui_kit::px(space.xs))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(section_header(title))
+        .child(body)
 }
 
 /// Editing controls for the opened schematic: add form, remove, parameters.
@@ -2270,18 +4627,29 @@ fn schematic_editor(
     let mut section = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .mt_2()
-        .child(Label::new("Schematic edit"));
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(section_header("Schematic edit"));
 
     let Some(session) = schematic.session.as_ref() else {
-        return section.child(Label::new("read-only").id("inspector-schematic-readonly"));
+        return section.child(
+            Label::new("read-only")
+                .id("inspector-schematic-readonly")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        );
     };
-    section = section.child(
-        Label::new(format!("revision: {}", session.revision)).id("inspector-schematic-revision"),
-    );
+    section = section.child(info_row(
+        "inspector-schematic-revision",
+        format!("revision: {}", session.revision),
+    ));
     section = section
-        .child(Label::new(format!("store: {}", session.name)).id("inspector-schematic-store"))
+        .child(info_row(
+            "inspector-schematic-store",
+            format!("store: {}", session.name),
+        ))
         .child(
             // Fixed operating-point analysis with the shared default packages;
             // the summary is kept in the canvas, not persisted to the store.
@@ -2300,26 +4668,18 @@ fn schematic_editor(
     let Some(form) = session.form.as_ref() else {
         return section;
     };
-    let selected = schematic.selected.clone();
+    let selected = schematic.selected_one().map(str::to_string);
 
     section = section
-        .child(Label::new("Add instance"))
-        .child(text_field("add-instance-name", "name", &form.add_name))
-        .child(text_field(
-            "add-instance-master",
-            "master",
-            &form.add_master,
-        ))
-        .child(text_field(
-            "add-instance-terminals",
-            "terminals",
-            &form.add_terminals,
-        ))
-        .child(text_field(
-            "add-instance-model",
-            "model/value",
-            &form.add_model,
-        ))
+        .child(section_header("Add instance"))
+        .child(field_row([
+            text_field("add-instance-name", "name", &form.add_name),
+            text_field("add-instance-master", "master", &form.add_master),
+        ]))
+        .child(field_row([
+            text_field("add-instance-terminals", "terminals", &form.add_terminals),
+            text_field("add-instance-model", "model/value", &form.add_model),
+        ]))
         .child(
             Button::new("add-instance-apply")
                 .label("Add")
@@ -2350,16 +4710,10 @@ fn schematic_editor(
     if let Some(selected) = selected {
         section = section
             .child(Label::new(format!("editing: {selected}")).id("inspector-editing"))
-            .child(text_field(
-                "parameter-key",
-                "parameter",
-                &form.parameter_key,
-            ))
-            .child(text_field(
-                "parameter-value",
-                "value",
-                &form.parameter_value,
-            ))
+            .child(field_row([
+                text_field("parameter-key", "parameter", &form.parameter_key),
+                text_field("parameter-value", "value", &form.parameter_value),
+            ]))
             .child(
                 Button::new("set-parameter-apply")
                     .label("Set parameter")
@@ -2399,12 +4753,19 @@ fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl
     let section = div()
         .flex()
         .flex_col()
-        .gap_1()
-        .mt_2()
-        .child(Label::new("Layout edit"));
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(section_header("Layout edit"));
 
     let Some(session) = canvas.session.as_ref() else {
-        return section.child(Label::new("read-only").id("inspector-layout-readonly"));
+        return section.child(
+            Label::new("read-only")
+                .id("inspector-layout-readonly")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        );
     };
     let Some(form) = session.form.as_ref() else {
         return section;
@@ -2416,7 +4777,7 @@ fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl
             div()
                 .flex()
                 .flex_row()
-                .gap_1()
+                .gap(gpui_kit::px(space.xs))
                 .child(
                     Button::new("undo-layout")
                         .label("Undo")
@@ -2444,13 +4805,24 @@ fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl
                         )),
                 ),
         )
-        .child(Label::new(format!("Add rectangle to {top}")).id("add-rect-title"))
-        .child(text_field("add-rect-layer", "layer", &form.layer))
-        .child(text_field("add-rect-datatype", "datatype", &form.datatype))
-        .child(text_field("add-rect-x", "x", &form.x))
-        .child(text_field("add-rect-y", "y", &form.y))
-        .child(text_field("add-rect-w", "w", &form.width))
-        .child(text_field("add-rect-h", "h", &form.height))
+        .child(
+            Label::new(format!("Add rectangle to {top}"))
+                .id("add-rect-title")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        )
+        .child(field_row([
+            text_field("add-rect-layer", "layer", &form.layer),
+            text_field("add-rect-datatype", "datatype", &form.datatype),
+        ]))
+        .child(field_row([
+            text_field("add-rect-x", "x", &form.x),
+            text_field("add-rect-y", "y", &form.y),
+        ]))
+        .child(field_row([
+            text_field("add-rect-w", "w", &form.width),
+            text_field("add-rect-h", "h", &form.height),
+        ]))
         .child(
             Button::new("add-rect-apply")
                 .label("Add rectangle")
@@ -2464,9 +4836,16 @@ fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl
                     },
                 )),
         )
-        .child(Label::new("Move selected").id("move-selected-label"))
-        .child(text_field("move-dx", "dx", &form.dx))
-        .child(text_field("move-dy", "dy", &form.dy))
+        .child(
+            Label::new("Move selected")
+                .id("move-selected-label")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        )
+        .child(field_row([
+            text_field("move-dx", "dx", &form.dx),
+            text_field("move-dy", "dy", &form.dy),
+        ]))
         .child(
             Button::new("move-selected")
                 .label("Move selected")
@@ -2495,6 +4874,19 @@ fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl
         )
 }
 
+/// One horizontal group of equally sized form fields.
+fn field_row(fields: impl IntoIterator<Item = impl IntoElement>) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(gpui_kit::px(space.sm));
+    for field in fields {
+        row = row.child(field);
+    }
+    row
+}
+
 /// One labelled text field bound to an input state.
 fn text_field(
     id: &'static str,
@@ -2504,11 +4896,17 @@ fn text_field(
     div()
         .flex()
         .flex_col()
-        .gap_1()
-        .child(Label::new(label).id(format!("{id}-label")))
+        .flex_grow(1.0)
+        .gap(gpui_kit::px(space.hairline))
+        .child(
+            Label::new(label)
+                .id(format!("{id}-label"))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
         .child(
             div()
-                .h(gpui_kit::px(26.))
+                .h(gpui_kit::px(metrics.field_height))
                 .child(Input::new(state).id(id).aria_label(label)),
         )
 }
@@ -2570,7 +4968,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
-                        size: size(px(800.), px(600.)),
+                        size: size(px(ds::window::COMPACT.0), px(ds::window::COMPACT.1)),
                     })),
                     ..Default::default()
                 },
@@ -2601,7 +4999,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
-                        size: size(px(800.), px(600.)),
+                        size: size(px(ds::window::COMPACT.0), px(ds::window::COMPACT.1)),
                     })),
                     ..Default::default()
                 },
@@ -2693,7 +5091,7 @@ mod tests {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
                         // Wide enough for two instance boxes beside both panels.
-                        size: size(px(1200.), px(800.)),
+                        size: size(px(ds::window::MEDIUM.0), px(ds::window::MEDIUM.1)),
                     })),
                     ..Default::default()
                 },
@@ -2788,7 +5186,7 @@ mod tests {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
                         // Wide enough for the plot and the signal list.
-                        size: size(px(1400.), px(900.)),
+                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
                     })),
                     ..Default::default()
                 },
@@ -2927,7 +5325,7 @@ mod tests {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
                         // Tall and wide enough for the canvas and every form field.
-                        size: size(px(1400.), px(1000.)),
+                        size: size(px(ds::window::EDITOR.0), px(ds::window::EDITOR.1)),
                     })),
                     ..Default::default()
                 },
@@ -3967,6 +6365,288 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 .to_string();
             assert!(r1.contains("cross-probe"), "{r1}");
             assert!(r2.contains("cross-probe"), "{r2}");
+        })
+        .unwrap();
+    }
+
+    // --- Design system and direct manipulation ---
+
+    /// Opens an editable amp fixture and returns its temp root and window.
+    fn editable_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+        (root, window)
+    }
+
+    #[gpui_kit::test]
+    fn design_tokens_and_shell_chrome_render_headless(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(None, None)),
+            )
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // The canvas region paints the canvas token (the only headless
+            // assertion gpui-kit supports: it snapshots semantics, not pixels).
+            assert_eq!(ds::canvas_background(), ink(palette.canvas));
+            assert_ne!(ds::canvas_background(), ink(palette.panel));
+
+            // Shell chrome: toolbar, tabbed sidebar, and status bar.
+            assert!(window.find("toolbar").visible());
+            assert_eq!(window.find("toolbar").role(), Some(Role::Toolbar));
+            assert!(window.find("sidebar-tabs").visible());
+            assert_eq!(window.find("sidebar-tab-hierarchy").selected(), Some(true));
+            assert!(window.find("sidebar-tab-signals").visible());
+            assert!(window.find("sidebar-tab-markers").visible());
+            assert!(window.find("status-bar").visible());
+            assert_eq!(window.find("status-zoom").value(), Some("zoom 100%"));
+
+            // Empty state with clear copy when no project is open.
+            assert!(window.find("canvas-empty").visible());
+            assert!(window.find("sidebar-hierarchy-empty").visible());
+
+            // Tab switching and the keyboard-shortcut overlay are real.
+            window.click("sidebar-tab-signals", cx);
+            assert!(window.find("sidebar-signals-empty").visible());
+            window.click("help-toggle", cx);
+            assert!(window.find("help-sheet").visible());
+            window.click("help-close", cx);
+            assert!(window.try_find("help-sheet").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn palette_places_a_device_at_the_last_canvas_position(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Click the canvas, then place a resistor from the palette.
+            let grid = window.find("canvas-grid").bounds();
+            let click = grid.origin + point(grid.size.width / 2.0, grid.size.height / 2.0);
+            window.click("canvas-grid", cx);
+            assert!(window.try_find("schematic-instance-R2").is_none());
+            window.click("palette-r", cx);
+
+            // The new instance is saved, selected, and anchored at the click.
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.find("schematic-instance-R2").visible());
+            let placed = window.find("schematic-instance-R2").bounds();
+            assert!(
+                (placed.origin.x - click.x).abs() < px(space.md)
+                    && (placed.origin.y - click.y).abs() < px(space.md),
+                "placed at {:?}, expected the click at {click:?}",
+                placed.origin
+            );
+            assert_eq!(window.find("schematic-instance-R2").selected(), Some(true));
+            assert_eq!(
+                window.find("inspector-instance-name").value(),
+                Some("name: R2")
+            );
+
+            // The in-memory history saves through the store: undo drops the
+            // placed device at a new revision, redo puts it back.
+            window.click("toolbar-undo", cx);
+            assert!(window.try_find("schematic-instance-R2").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            window.click("toolbar-redo", cx);
+            assert!(window.find("schematic-instance-R2").visible());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+        })
+        .unwrap();
+
+        let stored = stored(root.path(), 4);
+        assert!(stored.instances().contains_key("R2"));
+        assert_eq!(stored.instances()["R2"].terminals(), ["R2_1", "R2_2"]);
+    }
+
+    #[gpui_kit::test]
+    fn pin_to_pin_wiring_merges_nets_through_the_patch_path(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Arm M1's first pin, then connect it to R1's first pin.
+            window.click("schematic-pin-M1-0", cx);
+            assert_eq!(
+                window
+                    .find("inspector-pending-pin")
+                    .value()
+                    .expect("pending wire hint"),
+                "wire: M1.0 \u{2192} click a target pin (Esc cancels)"
+            );
+            window.click("schematic-pin-R1-0", cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        // The store holds the merged net: both pins now name M1's net.
+        let stored = stored(root.path(), 2);
+        assert_eq!(
+            stored.instances()["R1"].terminals()[0],
+            stored.instances()["M1"].terminals()[0]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn shift_click_multi_selects_and_delete_removes_all(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("schematic-instance-M1", cx);
+            window.click_with_modifiers(
+                "schematic-instance-R1",
+                gpui_kit::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(window.find("schematic-instance-M1").selected(), Some(true));
+            assert_eq!(window.find("schematic-instance-R1").selected(), Some(true));
+            assert_eq!(
+                window.find("inspector-multi-selection").value(),
+                Some("2 instances selected")
+            );
+
+            // Delete removes both in one revision-checked patch.
+            window.press("delete", cx);
+            assert!(window.try_find("schematic-instance-M1").is_none());
+            assert!(window.try_find("schematic-instance-R1").is_none());
+        })
+        .unwrap();
+
+        let stored = stored(root.path(), 2);
+        assert!(stored.instances().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn rubber_band_selects_instances_inside_the_band(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Band from just outside M1 to just outside R1, in window
+            // coordinates so it holds at any fitted zoom.
+            let m1 = window.find("schematic-instance-M1").bounds();
+            let r1 = window.find("schematic-instance-R1").bounds();
+            let from = point(m1.origin.x - px(space.md), m1.origin.y - px(space.md));
+            let to = point(
+                r1.origin.x + r1.size.width + px(space.md),
+                r1.origin.y + r1.size.height + px(space.md),
+            );
+            window.drag(from, to, cx);
+
+            assert_eq!(window.find("schematic-instance-M1").selected(), Some(true));
+            assert_eq!(window.find("schematic-instance-R1").selected(), Some(true));
+            assert_eq!(
+                window.find("inspector-multi-selection").value(),
+                Some("2 instances selected")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn arrow_nudge_moves_a_layout_shape_through_the_store(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("layout-shape-0", cx);
+            window.press("right", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        let stored = stored_layout(root.path(), 2);
+        assert_eq!(
+            stored.cells["TOP"].shapes[0].geometry,
+            Geometry::Rectangle(LayoutRect::new(110, 100, 310, 200).unwrap())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn zoom_buttons_and_arrow_pan_update_the_canvas_state(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The schematic opens fitted to the scene bounds.
+            let fitted = window
+                .find("status-zoom")
+                .value()
+                .expect("zoom figure")
+                .to_string();
+            let percent = |window: &Window| -> u32 {
+                window
+                    .find("status-zoom")
+                    .value()
+                    .expect("zoom figure")
+                    .trim_start_matches("zoom ")
+                    .trim_end_matches('%')
+                    .parse()
+                    .expect("numeric zoom")
+            };
+            let initial = percent(window);
+            let before = window.find("schematic-instance-M1").bounds();
+
+            window.click("zoom-in", cx);
+            assert!(percent(window) > initial);
+            let zoomed = window.find("schematic-instance-M1").bounds();
+            assert!(zoomed.size.width > before.size.width);
+
+            // Refocus the shell (the button took focus), then pan.
+            window.click("schematic-instance-M1", cx);
+            window.press("right", cx);
+            let panned = window.find("schematic-instance-M1").bounds();
+            assert!(panned.origin.x > zoomed.origin.x);
+
+            window.click("zoom-fit", cx);
+            assert_eq!(window.find("status-zoom").value(), Some(fitted.as_str()));
         })
         .unwrap();
     }

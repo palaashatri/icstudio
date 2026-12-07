@@ -8,6 +8,33 @@ Authoritative documents:
 - [`AGENTS.md`](AGENTS.md) - commands, rules and workflow for coding agents;
 - [`.project/decisions/ADR-0002-rust-gpui-pivot.toml`](.project/decisions/ADR-0002-rust-gpui-pivot.toml) - the Rust + gpui + gpui-kit stack decision.
 
+## Visuals
+
+The gpui workbench running on macOS with the recorded oracle demo project opened:
+
+![ICStudio workbench window](assets/preview/icstudio-workbench.png)
+
+*Real screenshot, not a rendering: `screencapture -l <window id>` of the `icstudio-ui` window started with `--project <oracle demo copy>` (3164x2346 px). The workbench is early: the centre canvas shows its placeholder until a schematic or layout is opened.*
+
+The schematic and layout canvases, painted from the deterministic draw-list goldens:
+
+| Schematic scene | Layout scene |
+|---|---|
+| ![Schematic draw list](assets/preview/schematic_scene.svg) | ![Layout draw list](assets/preview/layout_scene.svg) |
+
+*These two are renderings, not live screenshots: `assets/render_golden.py` paints `rust/icstudio-ui/tests/golden/{schematic_scene,layout_scene}.json` into SVG at the recorded coordinates, colours and text.*
+
+### Run it yourself
+
+```bash
+cd rust
+cargo run -p icstudio-ui -- --project <project-root>            # desktop workbench
+cargo run -p icstudio-ui -- --headless --project <project-root>
+cargo test -p icstudio-ui                                      # scenes, goldens, workbench
+```
+
+A project root is a directory containing `.icstudio/project.icst`; `rust/oracle/project/expected-final.icst` is the recorded demo snapshot. Regenerate the SVG previews from the repository root with `python3 assets/render_golden.py`.
+
 ## Current implementation state
 
 ICStudio is **pre-alpha**. Live truth is **0/100** (`.project/truth.json`) and **no milestone has been re-earned**: milestone credit requires cross-platform CI evidence and accepted Rust checkpoints.

@@ -4,6 +4,7 @@
 //! gpui-kit presentation layer. Neither owns authoritative engineering state.
 
 pub mod cross_probe;
+pub mod design_system;
 pub mod draw_list;
 pub mod layout_edit;
 pub mod layout_scene;

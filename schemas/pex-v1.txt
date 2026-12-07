@@ -1,0 +1,91 @@
+ICStudio PEX extraction-deck and report format, version 1
+=========================================================
+
+Part A - extraction deck (text, version 1)
+------------------------------------------
+
+Encoding: UTF-8 text, TAB-separated fields, one directive per line. CRLF is
+tolerated on read (the CR is stripped). Blank or whitespace-only lines are
+ignored. Every error is prefixed with the 1-based line number:
+`line {n}: {message}`.
+
+Grammar
+-------
+ICSTUDIO_PEX<TAB>1
+conductor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>SHEET_OHMS<TAB>AREA_CAP_FF_PER_UM2
+contact<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+label<TAB>NAME<TAB>LAYER<TAB>DATATYPE
+coupling<TAB>LAYER_A<TAB>LAYER_B<TAB>FF_PER_UM2
+
+- The header must be the first non-blank line, with exactly 2 fields; the
+  version is a decimal u32 and must be 1. A second header line is an explicit
+  error.
+- LAYER / DATATYPE are decimal 0..=65535.
+- Names are non-empty printable ASCII without whitespace (every byte in
+  0x21..=0x7E) and are unique across all directives.
+- A layer/datatype pair may be bound to only one directive: a flattened shape
+  is exactly one of conductor, contact, or label.
+- SHEET_OHMS (ohms per square), AREA_CAP_FF_PER_UM2, and FF_PER_UM2 are
+  decimal f64 values that must be finite and non-negative.
+- LAYER_A and LAYER_B must name conductor bindings declared earlier in the
+  same deck (a contact or label binding is not a coupling layer).
+- Repeated coupling declarations between the same layer pair are each kept;
+  extraction adds them together.
+
+Ordering: bindings keep source order; a (layer, datatype) index resolves them;
+couplings keep source order.
+
+Documented deck errors
+----------------------
+- `missing ICSTUDIO_PEX header`
+- `duplicate ICSTUDIO_PEX header`
+- `ICSTUDIO_PEX header must have 2 fields, found {n}`
+- `invalid deck version '{value}'; expected 1`
+- `unsupported deck version {n}; expected 1`
+- `unknown directive '{directive}'; expected conductor, contact, label, or coupling`
+- `conductor directive must have 6 fields, found {n}`
+- `{role} directive must have 4 fields, found {n}`
+- `coupling directive must have 4 fields, found {n}`
+- `{role} name must not be empty`
+- `{role} name '{name}' must be printable ASCII without whitespace`
+- `duplicate layer name '{name}'`
+- `layer/datatype {layer}/{datatype} is already bound to {role} '{name}'`
+- `unknown layer '{name}'`
+- `invalid layer number '{text}'; expected 0..=65535`
+- `invalid datatype '{text}'; expected 0..=65535`
+- `invalid sheet resistance '{text}'; expected a number`
+- `sheet resistance must be finite, found '{text}'`
+- `sheet resistance must be non-negative, found '{text}'`
+- `invalid area capacitance '{text}'; expected a number`
+- `area capacitance must be finite, found '{text}'`
+- `area capacitance must be non-negative, found '{text}'`
+- `invalid coupling capacitance '{text}'; expected a number`
+- `coupling capacitance must be finite, found '{text}'`
+- `coupling capacitance must be non-negative, found '{text}'`
+
+Part B - persisted report (JSON)
+-------------------------------
+
+Path: `<project>/.icstudio/pex/<runId>/report.json`, written by the MCP
+`pex.run` tool when persistence is requested. When a schematic is supplied,
+`<runId>/backannotated.spice` also holds the canonical SPICE text of the
+back-annotated netlist.
+
+Shape (stable key order, one line; numbers use Rust shortest round-trip
+formatting):
+{"layout":"...","nets":N,"totalResistance":F,"totalGroundCapacitance":F,
+ "totalCoupling":F,
+ "perNet":[{"net":"...","resistance":F,"groundCapacitance":F,
+            "couplingCount":N,"coupling":{"otherNet":F,...},"shapes":N}],
+ "conflicts":["..."]}
+
+`coupling` is symmetric (each pair is listed under both nets); totalCoupling
+counts each unordered pair once. The bounded summary form (used by the MCP
+tool, at most 16 nets) drops the coupling map and shape count from each
+per-net entry:
+{"layout":"...","nets":N,"totalResistance":F,"totalGroundCapacitance":F,
+ "totalCoupling":F,
+ "perNet":[{"net":"...","resistance":F,"groundCapacitance":F,"couplingCount":N}]}
+
+History: v1, 2026-12-08 - new contract documented from
+rust/icstudio-pex/src/deck.rs, report.rs, and lib.rs.

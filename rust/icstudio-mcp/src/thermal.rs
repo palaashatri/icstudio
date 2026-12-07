@@ -17,9 +17,12 @@
 //! `<layout>-thermal-<8 hex>` over the stored layout bytes and the inputs, so
 //! repeated calls are deterministic.
 
-use icstudio_pex::{HeatSource, ThermalLayer, ThermalSolver, ThermalStack, flatten_rectangles};
+use icstudio_pex::{
+    FlatRect, HeatSource, ThermalLayer, ThermalResult, ThermalSolver, ThermalStack,
+    flatten_rectangles,
+};
 use icstudio_platform::json::{JsonValue, escape};
-use icstudio_project::LayoutStore;
+use icstudio_project::{Layout, LayoutStore};
 use icstudio_spice::significant;
 
 use crate::results::sample_indices;
@@ -172,6 +175,79 @@ fn transient_spec(arguments: &JsonValue) -> Result<Option<TransientSpec>, String
 /// does not produce on success) render as `null`.
 fn number(value: f64) -> String {
     significant(value, 6).unwrap_or_else(|_| "null".to_string())
+}
+
+/// Steady temperature field of flattened layout shapes with the documented
+/// default stack and heat sources.
+///
+/// Every shape with positive area becomes one planar heat source at the top
+/// of a single default silicon layer, dissipating `power_density_w_per_um2`
+/// times its area; the lateral mesh targets [`LATERAL_DIVISIONS`] intervals
+/// per axis. This is the construction `thermal.solve` uses with its default
+/// arguments, shared with the reliability surface.
+pub(crate) fn layout_temperature(
+    layout: &Layout,
+    shapes: &[FlatRect],
+    power_density_w_per_um2: f64,
+) -> Result<ThermalResult, String> {
+    let um_per_dbu = layout.dbu_in_meters * 1e6;
+    if !um_per_dbu.is_finite() || um_per_dbu <= 0.0 {
+        return Err(format!(
+            "layout has an invalid database unit {}",
+            layout.dbu_in_meters
+        ));
+    }
+    let thickness = DEFAULT_THICKNESS_UM / um_per_dbu;
+    if !thickness.is_finite() || thickness < 1.0 {
+        return Err(
+            "default stack thickness is below one database unit of this layout".to_string(),
+        );
+    }
+    let top = thickness.round() as i64;
+    let stack = ThermalStack::new(
+        vec![ThermalLayer {
+            z_bottom: 0,
+            z_top: top,
+            conductivity_w_per_mk: DEFAULT_CONDUCTIVITY_W_PER_MK,
+            volumetric_heat_capacity_j_per_m3k: DEFAULT_HEAT_CAPACITY_J_PER_M3K,
+        }],
+        DEFAULT_AMBIENT_K,
+        DEFAULT_CONVECTION_W_PER_M2K,
+    )
+    .map_err(|error| error.0)?;
+
+    let mut sources = Vec::new();
+    let mut min_x = i64::MAX;
+    let mut min_y = i64::MAX;
+    let mut max_x = i64::MIN;
+    let mut max_y = i64::MIN;
+    for shape in shapes {
+        let width = shape.rect.max_x - shape.rect.min_x;
+        let height = shape.rect.max_y - shape.rect.min_y;
+        if width <= 0 || height <= 0 {
+            continue;
+        }
+        let area_um2 = width as f64 * um_per_dbu * height as f64 * um_per_dbu;
+        sources.push(
+            HeatSource::new(shape.rect, top, power_density_w_per_um2 * area_um2)
+                .map_err(|error| error.0)?,
+        );
+        min_x = min_x.min(shape.rect.min_x);
+        min_y = min_y.min(shape.rect.min_y);
+        max_x = max_x.max(shape.rect.max_x);
+        max_y = max_y.max(shape.rect.max_y);
+    }
+    if sources.is_empty() {
+        return Err("layout has no area".to_string());
+    }
+    let spacing_x = ((max_x - min_x) / LATERAL_DIVISIONS).max(1);
+    let spacing_y = ((max_y - min_y) / LATERAL_DIVISIONS).max(1);
+    let solver = ThermalSolver {
+        spacing: (spacing_x, spacing_y),
+        unit_in_meters: layout.dbu_in_meters,
+        ..ThermalSolver::default()
+    };
+    solver.steady(&stack, &sources).map_err(|error| error.0)
 }
 
 impl McpServer {
