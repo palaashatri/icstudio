@@ -21,8 +21,9 @@ use icstudio_project::{
 };
 use icstudio_results::ResultSet;
 use icstudio_schematic::{
-    DeviceKind, Instance, Master, PatchOp, Schematic, SchematicError, SchematicPatch,
-    SchematicStore,
+    DeviceKind, Instance, Master, PatchOp, PinBinding, PinDirection, PinShape, Schematic,
+    SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch,
+    SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore,
 };
 use icstudio_spice::{SimulationRequest, SimulationSummary};
 
@@ -40,6 +41,10 @@ use crate::project::{ObjectId, ProjectSnapshot};
 use crate::schematic_scene::{
     PIN_RADIUS, PinSide, SceneInstance, ScenePin, SchematicScene, WireSegment, voltage_text,
 };
+use crate::symbol_scene::{
+    ScenePin as SymbolScenePin, SceneShape as SymbolSceneShape, SceneShapeKind, SymbolElement,
+    SymbolScene,
+};
 use crate::waveform_view::{PLOT_PADDING, WaveformPoint, WaveformView};
 use crate::workspace::{Activity, Dock, PanelKind, Workspace, WorkspaceFile};
 
@@ -54,6 +59,8 @@ pub const MAX_DRC_MARKERS: usize = 200;
 const DRC_DIRECTORY: &str = ".icstudio/drc";
 /// File name of a persisted DRC report.
 const DRC_REPORT_FILE: &str = "report.json";
+/// Length of a pin created from the symbol editor form, in database units.
+const DEFAULT_SYMBOL_PIN_LENGTH: i64 = 100;
 
 /// What a hierarchy row points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1019,6 +1026,8 @@ pub struct Workbench {
     selection: Option<Selection>,
     schematic: Option<SchematicCanvas>,
     layout: Option<LayoutCanvas>,
+    /// Open symbol editor; independent of the schematic it can bind against.
+    symbol: Option<SymbolCanvas>,
     waveform: Option<WaveformView>,
     /// Loaded DRC marker browser; independent of whether a layout is open.
     drc: Option<DrcMarkers>,
@@ -1162,6 +1171,45 @@ struct LayoutForm {
     dy: Entity<InputState>,
 }
 
+/// Symbol canvas state: the laid-out scene, selection, and editing session.
+struct SymbolCanvas {
+    scene: SymbolScene,
+    /// Selected pin or shape, by index into the symbol.
+    selected: Option<SymbolElement>,
+    /// Editable store binding; `None` for a read-only symbol.
+    session: Option<SymbolSession>,
+    /// Last binding attempt: the ordered pin-to-terminal mapping or the
+    /// mismatch message.
+    binding: Option<Result<PinBinding, String>>,
+}
+
+/// Live editing session over one durable symbol.
+///
+/// The store is authoritative: `revision` is the revision last read or saved,
+/// and every edit is committed with it as the expected revision before the
+/// in-memory symbol and scene change.
+struct SymbolSession {
+    root: PathBuf,
+    name: String,
+    revision: u64,
+    symbol: Symbol,
+    form: Option<SymbolForm>,
+}
+
+/// Text fields backing the symbol editing forms.
+struct SymbolForm {
+    pin_name: Entity<InputState>,
+    pin_direction: Entity<InputState>,
+    pin_x: Entity<InputState>,
+    pin_y: Entity<InputState>,
+    move_dx: Entity<InputState>,
+    move_dy: Entity<InputState>,
+    rect_x1: Entity<InputState>,
+    rect_y1: Entity<InputState>,
+    rect_x2: Entity<InputState>,
+    rect_y2: Entity<InputState>,
+}
+
 /// One loaded DRC marker browser: the persisted report plus the selected row.
 struct DrcMarkers {
     run_id: String,
@@ -1208,6 +1256,7 @@ impl Workbench {
             selection: None,
             schematic: None,
             layout: None,
+            symbol: None,
             waveform: None,
             drc: None,
             last_error: None,
@@ -1336,6 +1385,338 @@ impl Workbench {
             }),
         });
         self.last_error = None;
+    }
+
+    // --- Symbol editor ---
+
+    /// Opens a durable symbol from a project root for editing.
+    ///
+    /// Reads through [`SymbolStore::open`] and remembers the root, name and
+    /// stored revision, so later edits are revision-checked saves.
+    pub fn open_symbol(root: &Path, name: &str) -> Result<Self, SymbolError> {
+        let symbol = SymbolStore::open(root, name)?;
+        let mut workbench = Self::new(None, Some(root.to_path_buf()));
+        workbench.install_symbol(root, name, symbol);
+        Ok(workbench)
+    }
+
+    /// Attaches a durable symbol to this workbench, keeping any open
+    /// schematic so the symbol can be bound to one of its instances.
+    pub fn with_symbol(mut self, root: &Path, name: &str) -> Result<Self, SymbolError> {
+        let symbol = SymbolStore::open(root, name)?;
+        self.install_symbol(root, name, symbol);
+        Ok(self)
+    }
+
+    fn install_symbol(&mut self, root: &Path, name: &str, symbol: Symbol) {
+        self.symbol = Some(SymbolCanvas {
+            scene: SymbolScene::layout(&symbol),
+            selected: None,
+            session: Some(SymbolSession {
+                root: root.to_path_buf(),
+                name: name.to_string(),
+                revision: symbol.revision(),
+                symbol,
+                form: None,
+            }),
+            binding: None,
+        });
+        self.last_error = None;
+    }
+
+    /// Commits a symbol patch through the revision-checked store.
+    ///
+    /// The patch is applied to a clone and saved with the session revision as
+    /// the expected revision; the in-memory symbol, scene and revision only
+    /// change after the store accepted it. A rejected patch or stale revision
+    /// leaves both memory and disk untouched and records the error for the
+    /// inspector.
+    fn commit_symbol_patch(&mut self, operations: Vec<SymbolPatchOp>) -> Result<(), SymbolError> {
+        let clear_selection = operations.iter().any(|operation| {
+            matches!(
+                operation,
+                SymbolPatchOp::RemovePin(_) | SymbolPatchOp::RemoveShape(_)
+            )
+        });
+        let Some(session) = self
+            .symbol
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+        else {
+            let error = SymbolError("no editable symbol is open".to_string());
+            self.last_error = Some(error.to_string());
+            return Err(error);
+        };
+        let outcome = SymbolPatch::new(operations)
+            .apply(&session.symbol)
+            .and_then(|next| SymbolStore::save(&session.root, session.revision, &next));
+        match outcome {
+            Ok(saved) => {
+                self.adopt_symbol_state(saved, clear_selection);
+                Ok(())
+            }
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Adopts a symbol the store accepted: memory, scene, selection, binding.
+    fn adopt_symbol_state(&mut self, saved: Symbol, clear_selection: bool) {
+        if let Some(canvas) = self.symbol.as_mut() {
+            canvas.scene = SymbolScene::layout(&saved);
+            // The pin-to-terminal mapping describes the previous pin list.
+            canvas.binding = None;
+            canvas.selected = if clear_selection {
+                None
+            } else {
+                match canvas.selected {
+                    Some(SymbolElement::Pin(index)) if index >= saved.pins().len() => None,
+                    Some(SymbolElement::Shape(index)) if index >= saved.graphics().len() => None,
+                    selected => selected,
+                }
+            };
+            if let Some(session) = canvas.session.as_mut() {
+                session.revision = saved.revision();
+                session.symbol = saved;
+            }
+        }
+        self.last_error = None;
+    }
+
+    /// The symbol held by the editing session.
+    fn symbol_in_session(&self) -> Option<&Symbol> {
+        self.symbol
+            .as_ref()?
+            .session
+            .as_ref()
+            .map(|session| &session.symbol)
+    }
+
+    /// The single selected symbol pin, by declaration index.
+    fn selected_symbol_pin_index(&self) -> Option<usize> {
+        match self.symbol.as_ref()?.selected? {
+            SymbolElement::Pin(index) => Some(index),
+            SymbolElement::Shape(_) => None,
+        }
+    }
+
+    /// The single selected symbol shape, by drawing index.
+    fn selected_symbol_shape_index(&self) -> Option<usize> {
+        match self.symbol.as_ref()?.selected? {
+            SymbolElement::Shape(index) => Some(index),
+            SymbolElement::Pin(_) => None,
+        }
+    }
+
+    /// Creates the symbol editing form on first render.
+    fn ensure_symbol_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .symbol
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+        else {
+            return;
+        };
+        if session.form.is_none() {
+            session.form = Some(SymbolForm {
+                pin_name: cx.new(|cx| InputState::new(window, cx)),
+                pin_direction: cx.new(|cx| InputState::new(window, cx)),
+                pin_x: cx.new(|cx| InputState::new(window, cx)),
+                pin_y: cx.new(|cx| InputState::new(window, cx)),
+                move_dx: cx.new(|cx| InputState::new(window, cx)),
+                move_dy: cx.new(|cx| InputState::new(window, cx)),
+                rect_x1: cx.new(|cx| InputState::new(window, cx)),
+                rect_y1: cx.new(|cx| InputState::new(window, cx)),
+                rect_x2: cx.new(|cx| InputState::new(window, cx)),
+                rect_y2: cx.new(|cx| InputState::new(window, cx)),
+            });
+        }
+    }
+
+    fn symbol_form(&self) -> Option<&SymbolForm> {
+        self.symbol.as_ref()?.session.as_ref()?.form.as_ref()
+    }
+
+    /// Clears the form fields after a successful edit; a failure is recorded
+    /// for the inspector and leaves the fields as typed.
+    fn finish_symbol_form(
+        &mut self,
+        outcome: Result<(), SymbolError>,
+        states: impl IntoIterator<Item = Entity<InputState>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match outcome {
+            Ok(()) => {
+                for state in states {
+                    state.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+            }
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
+    /// Reads the add-pin form and appends the pin.
+    fn apply_add_pin_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.symbol_form() else {
+            return;
+        };
+        let name = form.pin_name.read(cx).value().to_string();
+        let direction = form.pin_direction.read(cx).value().to_string();
+        let x = form.pin_x.read(cx).value().to_string();
+        let y = form.pin_y.read(cx).value().to_string();
+        let states = [
+            form.pin_name.clone(),
+            form.pin_direction.clone(),
+            form.pin_x.clone(),
+            form.pin_y.clone(),
+        ];
+        let outcome = (|| -> Result<(), SymbolError> {
+            let direction = PinDirection::parse(direction.trim())?;
+            let x = parse_i64("x", &x).map_err(SymbolError)?;
+            let y = parse_i64("y", &y).map_err(SymbolError)?;
+            let pin = SymbolPin::new(
+                name.trim(),
+                direction,
+                (x, y),
+                DEFAULT_SYMBOL_PIN_LENGTH,
+                PinShape::Line,
+            )?;
+            self.commit_symbol_patch(vec![SymbolPatchOp::add_pin(pin)])
+        })();
+        self.finish_symbol_form(outcome, states, window, cx);
+    }
+
+    /// Reads the move form and translates the selected pin.
+    fn apply_move_symbol_pin_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.selected_symbol_pin_index() else {
+            self.last_error = Some("no pin selected".to_string());
+            return;
+        };
+        let Some((name, position)) = self.symbol_in_session().and_then(|symbol| {
+            symbol
+                .pins()
+                .get(index)
+                .map(|pin| (pin.name().to_string(), pin.position()))
+        }) else {
+            self.last_error = Some(format!("pin {index} does not exist"));
+            return;
+        };
+        let Some((dx, dy)) = self.symbol_form().map(|form| {
+            (
+                form.move_dx.read(cx).value().to_string(),
+                form.move_dy.read(cx).value().to_string(),
+            )
+        }) else {
+            return;
+        };
+        let outcome = (|| -> Result<(), SymbolError> {
+            let dx = parse_i64("dx", &dx).map_err(SymbolError)?;
+            let dy = parse_i64("dy", &dy).map_err(SymbolError)?;
+            let next = (
+                position
+                    .0
+                    .checked_add(dx)
+                    .ok_or_else(|| SymbolError("x overflows i64".to_string()))?,
+                position
+                    .1
+                    .checked_add(dy)
+                    .ok_or_else(|| SymbolError("y overflows i64".to_string()))?,
+            );
+            let operation = SymbolPatchOp::move_pin(name.clone(), next)?;
+            self.commit_symbol_patch(vec![operation])
+        })();
+        if let Err(error) = outcome {
+            self.last_error = Some(error.to_string());
+        }
+    }
+
+    /// Reads the rectangle form and appends an outline rectangle.
+    fn apply_add_symbol_rect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.symbol_form() else {
+            return;
+        };
+        let x1 = form.rect_x1.read(cx).value().to_string();
+        let y1 = form.rect_y1.read(cx).value().to_string();
+        let x2 = form.rect_x2.read(cx).value().to_string();
+        let y2 = form.rect_y2.read(cx).value().to_string();
+        let states = [
+            form.rect_x1.clone(),
+            form.rect_y1.clone(),
+            form.rect_x2.clone(),
+            form.rect_y2.clone(),
+        ];
+        let outcome = (|| -> Result<(), SymbolError> {
+            let a = (
+                parse_i64("x1", &x1).map_err(SymbolError)?,
+                parse_i64("y1", &y1).map_err(SymbolError)?,
+            );
+            let b = (
+                parse_i64("x2", &x2).map_err(SymbolError)?,
+                parse_i64("y2", &y2).map_err(SymbolError)?,
+            );
+            self.commit_symbol_patch(vec![SymbolPatchOp::add_shape(SymbolShape::Rect {
+                a,
+                b,
+                filled: false,
+            })])
+        })();
+        self.finish_symbol_form(outcome, states, window, cx);
+    }
+
+    /// Removes the selected pin through the revision-checked store.
+    fn remove_selected_symbol_pin(&mut self) {
+        let Some(index) = self.selected_symbol_pin_index() else {
+            self.last_error = Some("no pin selected".to_string());
+            return;
+        };
+        let Some(name) = self
+            .symbol_in_session()
+            .and_then(|symbol| symbol.pins().get(index))
+            .map(|pin| pin.name().to_string())
+        else {
+            self.last_error = Some(format!("pin {index} does not exist"));
+            return;
+        };
+        match SymbolPatchOp::remove_pin(name) {
+            Ok(operation) => {
+                let _ = self.commit_symbol_patch(vec![operation]);
+            }
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
+    /// Removes the selected shape through the revision-checked store.
+    fn remove_selected_symbol_shape(&mut self) {
+        let Some(index) = self.selected_symbol_shape_index() else {
+            self.last_error = Some("no shape selected".to_string());
+            return;
+        };
+        let _ = self.commit_symbol_patch(vec![SymbolPatchOp::remove_shape(index)]);
+    }
+
+    /// Binds the opened symbol's pins to the selected schematic instance and
+    /// records the ordered mapping or the mismatch message.
+    fn bind_symbol_to_selected_instance(&mut self) {
+        let result = (|| -> Result<PinBinding, String> {
+            let instance = self
+                .selected_instance_name()
+                .ok_or_else(|| "no schematic instance selected".to_string())?;
+            let schematic = self
+                .schematic_in_session()
+                .ok_or_else(|| "no editable schematic is open".to_string())?;
+            let symbol = self
+                .symbol_in_session()
+                .ok_or_else(|| "no editable symbol is open".to_string())?;
+            schematic
+                .bind_symbol(symbol, &instance)
+                .map_err(|error| error.to_string())
+        })();
+        if let Some(canvas) = self.symbol.as_mut() {
+            canvas.binding = Some(result);
+        }
     }
 
     /// Opens a persisted DRC report into a fresh workbench.
@@ -3040,6 +3421,7 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_form(window, cx);
         self.ensure_layout_form(window, cx);
+        self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
         let focus = self.ensure_focus(cx);
         let window_size = window.bounds().size;
@@ -3131,6 +3513,7 @@ impl Render for Workbench {
                 CanvasPanels {
                     schematic: self.schematic.as_ref(),
                     layout: self.layout.as_ref(),
+                    symbol: self.symbol.as_ref(),
                     waveform: self.waveform.as_ref(),
                     drc: self.drc.as_ref(),
                     probe: self.cross_probe.as_ref(),
@@ -4646,6 +5029,7 @@ fn dock_content(
                     selection: workbench.selection.as_ref(),
                     schematic: workbench.schematic.as_ref(),
                     layout: workbench.layout.as_ref(),
+                    symbol: workbench.symbol.as_ref(),
                     waveform: workbench.waveform.as_ref(),
                     drc: workbench.drc.as_ref(),
                     cross_probe: workbench.cross_probe.as_ref(),
@@ -5205,6 +5589,7 @@ fn hierarchy_row(
 struct CanvasPanels<'a> {
     schematic: Option<&'a SchematicCanvas>,
     layout: Option<&'a LayoutCanvas>,
+    symbol: Option<&'a SymbolCanvas>,
     waveform: Option<&'a WaveformView>,
     drc: Option<&'a DrcMarkers>,
     probe: Option<&'a CrossProbe>,
@@ -5225,6 +5610,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
     let CanvasPanels {
         schematic,
         layout,
+        symbol,
         waveform,
         drc,
         probe,
@@ -5301,65 +5687,54 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         CanvasMode::Wire | CanvasMode::Measure | CanvasMode::Probe => area.cursor_crosshair(),
     };
 
-    let mut area = match (schematic, layout) {
-        (schematic, Some(layout)) => {
-            let mut row = div().flex().flex_row().items_start().size_full();
-            if let Some(schematic) = schematic {
-                let column = div()
-                    .relative()
-                    .flex_grow(1.0)
-                    .h(gpui_kit::px(metrics.canvas_height));
-                row = row.child(schematic_content(
-                    column,
-                    schematic,
-                    probe,
-                    viewport,
-                    pending_pin,
-                    highlights,
-                    cx,
-                ));
-            }
-            row = row.child(layout_canvas(layout, drc, probe, highlights, cx));
-            area.child(row)
-        }
-        (Some(schematic), None) => {
-            let layer = div()
-                .absolute()
-                .top(gpui_kit::px(space.zero))
-                .left(gpui_kit::px(space.zero))
-                .size_full();
-            area.child(schematic_content(
-                layer,
-                schematic,
-                probe,
-                viewport,
-                pending_pin,
-                highlights,
-                cx,
+    let mut row = div().flex().flex_row().items_start().size_full();
+    let mut has_canvas = false;
+    if let Some(schematic) = schematic {
+        has_canvas = true;
+        let column = div()
+            .relative()
+            .flex_grow(1.0)
+            .h(gpui_kit::px(metrics.canvas_height));
+        row = row.child(schematic_content(
+            column,
+            schematic,
+            probe,
+            viewport,
+            pending_pin,
+            highlights,
+            cx,
+        ));
+    }
+    if let Some(layout) = layout {
+        has_canvas = true;
+        row = row.child(layout_canvas(layout, drc, probe, highlights, cx));
+    }
+    if let Some(symbol) = symbol {
+        has_canvas = true;
+        row = row.child(symbol_canvas(symbol, cx));
+    }
+
+    let mut area = if has_canvas {
+        area.child(row)
+    } else if let Some(drc) = drc {
+        // The marker list is still usable without a canvas to overlay.
+        area.flex().items_center().justify_center().child(
+            Label::new(format!(
+                "DRC report '{}' for layout '{}' \u{2014} no layout is open; open a layout to see markers",
+                drc.run_id, drc.report.layout
             ))
-        }
-        (None, None) => {
-            if let Some(drc) = drc {
-                // The marker list is still usable without a canvas to overlay.
-                area.flex().items_center().justify_center().child(
-                    Label::new(format!(
-                        "DRC report '{}' for layout '{}' \u{2014} no layout is open; open a layout to see markers",
-                        drc.run_id, drc.report.layout
-                    ))
-                    .id("drc-canvas-empty")
-                    .text_size(gpui_kit::px(type_.label))
-                    .text_color(ink(palette.muted)),
-                )
-            } else if let Some(waveform) = waveform {
-                area.child(waveform_panel(waveform))
-            } else {
-                area.child(empty_state(
-                    "canvas-empty",
-                    "No design open",
-                    CANVAS_PLACEHOLDER,
-                ))
-            }
-        }
+            .id("drc-canvas-empty")
+            .text_size(gpui_kit::px(type_.label))
+            .text_color(ink(palette.muted)),
+        )
+    } else if let Some(waveform) = waveform {
+        area.child(waveform_panel(waveform))
+    } else {
+        area.child(empty_state(
+            "canvas-empty",
+            "No design open",
+            CANVAS_PLACEHOLDER,
+        ))
     };
 
     if let Some(marquee) = marquee {
@@ -5818,6 +6193,217 @@ fn layout_shape(
 /// One colour per visible signal, cycled deterministically.
 fn waveform_color(index: usize) -> u32 {
     ds::WAVEFORM_COLORS[index % ds::WAVEFORM_COLORS.len()]
+}
+
+/// Symbol editor canvas: clickable pin stubs and shapes painted from the pure
+/// [`SymbolScene`].
+fn symbol_canvas(canvas: &SymbolCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut area = div()
+        .id("symbol-canvas")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Symbol canvas")
+        .relative()
+        .w(gpui_kit::px(metrics.canvas_width))
+        .h(gpui_kit::px(metrics.canvas_height))
+        .bg(ink(palette.canvas))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .overflow_hidden();
+
+    // Shapes first, pins on top: the same order hit testing resolves.
+    for shape in canvas.scene.shapes() {
+        let selected = canvas.selected == Some(SymbolElement::Shape(shape.index()));
+        area = area.child(symbol_shape_element(shape, selected, cx));
+    }
+    for pin in canvas.scene.pins() {
+        let selected = canvas.selected == Some(SymbolElement::Pin(pin.index()));
+        area = area.child(symbol_pin_element(pin, selected, cx));
+    }
+    area
+}
+
+/// One clickable pin: a stub from anchor to body end, its direction glyph,
+/// the shape decoration, and the pin label.
+fn symbol_pin_element(
+    pin: &SymbolScenePin,
+    selected: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let index = pin.index();
+    let hit = pin.hit_rect();
+    let anchor = pin.anchor();
+    let endpoint = pin.endpoint();
+    let stub_left = anchor.x.min(endpoint.x) - hit.x;
+    let stub_top = anchor.y - hit.y;
+    let stub_width = (endpoint.x - anchor.x).abs().max(space.hairline);
+    let glyph_left = pin.glyph_position().x - hit.x;
+    let glyph_top = pin.glyph_position().y - hit.y;
+    let decoration_left = pin.decoration_position().x - hit.x;
+    let decoration_top = pin.decoration_position().y - hit.y;
+    let label_left = pin.label_position().x - hit.x;
+    let label_top = pin.label_position().y - hit.y;
+    let stroke = if selected {
+        palette.selection_border
+    } else {
+        palette.pin
+    };
+
+    let mut element = div()
+        .id(format!("symbol-pin-{index}"))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!(
+            "pin {} {} {}",
+            pin.name(),
+            pin.direction().text(),
+            pin.shape().text()
+        ))
+        .aria_selected(selected)
+        .tab_index(0)
+        .cursor_pointer()
+        .absolute()
+        .left(gpui_kit::px(hit.x))
+        .top(gpui_kit::px(hit.y))
+        .w(gpui_kit::px(hit.width.max(space.hairline)))
+        .h(gpui_kit::px(hit.height.max(space.hairline)))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.focus_shell(window, cx);
+                if let Some(canvas) = this.symbol.as_mut() {
+                    canvas.selected = Some(SymbolElement::Pin(index));
+                }
+                cx.notify();
+            },
+        ))
+        .child(
+            div()
+                .absolute()
+                .left(gpui_kit::px(stub_left))
+                .top(gpui_kit::px(stub_top))
+                .w(gpui_kit::px(stub_width))
+                .h(gpui_kit::px(space.hairline))
+                .bg(ink(stroke)),
+        )
+        .child(
+            Label::new(pin.glyph())
+                .id(format!("symbol-pin-glyph-{index}"))
+                .absolute()
+                .left(gpui_kit::px(glyph_left))
+                .top(gpui_kit::px(glyph_top))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            Label::new(pin.label().to_string())
+                .id(format!("symbol-pin-label-{index}"))
+                .absolute()
+                .left(gpui_kit::px(label_left))
+                .top(gpui_kit::px(label_top))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.text)),
+        );
+    if !pin.decoration().is_empty() {
+        element = element.child(
+            Label::new(pin.decoration())
+                .id(format!("symbol-pin-decoration-{index}"))
+                .absolute()
+                .left(gpui_kit::px(decoration_left))
+                .top(gpui_kit::px(decoration_top))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        );
+    }
+    if selected {
+        element = element
+            .border(gpui_kit::px(space.hairline))
+            .border_color(ink(palette.selection_border))
+            .bg(wash(palette.accent, ds::alpha::FAINT));
+    }
+    element
+}
+
+/// One clickable graphic shape.
+fn symbol_shape_element(
+    shape: &SymbolSceneShape,
+    selected: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let index = shape.index();
+    let bounds = shape.bounds();
+    let mut element = div()
+        .id(format!("symbol-shape-{index}"))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(shape.description().to_string())
+        .aria_selected(selected)
+        .tab_index(0)
+        .cursor_pointer()
+        .absolute()
+        .left(gpui_kit::px(bounds.x))
+        .top(gpui_kit::px(bounds.y))
+        .w(gpui_kit::px(bounds.width.max(space.hairline)))
+        .h(gpui_kit::px(bounds.height.max(space.hairline)))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.focus_shell(window, cx);
+                if let Some(canvas) = this.symbol.as_mut() {
+                    canvas.selected = Some(SymbolElement::Shape(index));
+                }
+                cx.notify();
+            },
+        ));
+    let stroke = if selected {
+        palette.selection_border
+    } else {
+        palette.border_strong
+    };
+    element = match shape.kind() {
+        SceneShapeKind::Line { a, b } => {
+            if a.y == b.y || a.x == b.x {
+                element.bg(ink(if selected { stroke } else { palette.wire }))
+            } else {
+                element
+                    .border(gpui_kit::px(space.hairline))
+                    .border_color(ink(stroke))
+                    .bg(wash(palette.wire, ds::alpha::FAINT))
+            }
+        }
+        SceneShapeKind::Rect { filled, .. } => element
+            .border(gpui_kit::px(space.hairline))
+            .border_color(ink(stroke))
+            .bg(wash(
+                palette.accent,
+                if *filled {
+                    ds::alpha::WASH
+                } else {
+                    ds::alpha::FAINT
+                },
+            )),
+        SceneShapeKind::Circle { .. } => element
+            .rounded(gpui_kit::px(radii.full))
+            .border(gpui_kit::px(space.hairline))
+            .border_color(ink(stroke))
+            .bg(wash(palette.accent, ds::alpha::FAINT)),
+        SceneShapeKind::Text { text, .. } => element.child(
+            Label::new(text.clone())
+                .id(format!("symbol-shape-text-{index}"))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(stroke)),
+        ),
+    };
+    if selected {
+        element = element
+            .border(gpui_kit::px(space.hairline * metrics.stroke_strong))
+            .border_color(ink(palette.selection_border));
+    }
+    element
 }
 
 /// Waveform panel: the plotted signals in the centre canvas.
@@ -6344,6 +6930,7 @@ struct InspectorPanels<'a> {
     selection: Option<&'a Selection>,
     schematic: Option<&'a SchematicCanvas>,
     layout: Option<&'a LayoutCanvas>,
+    symbol: Option<&'a SymbolCanvas>,
     waveform: Option<&'a WaveformView>,
     drc: Option<&'a DrcMarkers>,
     cross_probe: Option<&'a CrossProbe>,
@@ -6358,6 +6945,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         selection,
         schematic,
         layout,
+        symbol,
         waveform,
         drc,
         cross_probe,
@@ -6598,6 +7186,109 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         }
     }
 
+    if let Some(canvas) = symbol.as_ref() {
+        properties = properties.child(info_row(
+            "inspector-symbol-name",
+            format!("symbol: {}", canvas.scene.name()),
+        ));
+        if let Some(session) = canvas.session.as_ref() {
+            properties = properties
+                .child(info_row(
+                    "inspector-symbol-revision",
+                    format!("revision: {}", session.revision),
+                ))
+                .child(info_row(
+                    "inspector-symbol-store",
+                    format!("store: {}", session.name),
+                ));
+        }
+        match canvas.selected {
+            Some(SymbolElement::Pin(index)) => match canvas.scene.pin(index) {
+                Some(pin) => {
+                    properties = properties
+                        .child(info_row(
+                            "inspector-symbol-pin-name",
+                            format!("pin: {}", pin.name()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-direction",
+                            format!("direction: {}", pin.direction().text()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-position",
+                            format!(
+                                "position: ({}, {})",
+                                pin.grid_position().0,
+                                pin.grid_position().1
+                            ),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-length",
+                            format!("length: {}", pin.length()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-pin-shape",
+                            format!("shape: {}", pin.shape().text()),
+                        ));
+                }
+                None => {
+                    properties =
+                        properties.child(info_row("inspector-symbol-pin-none", "pin: none"));
+                }
+            },
+            Some(SymbolElement::Shape(index)) => match canvas.scene.shape(index) {
+                Some(shape) => {
+                    let bounds = shape.bounds();
+                    properties = properties
+                        .child(info_row(
+                            "inspector-symbol-shape",
+                            format!("shape: {}", shape.description()),
+                        ))
+                        .child(info_row(
+                            "inspector-symbol-shape-bbox",
+                            format!(
+                                "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
+                                bounds.x, bounds.y, bounds.width, bounds.height
+                            ),
+                        ));
+                }
+                None => {
+                    properties =
+                        properties.child(info_row("inspector-symbol-shape-none", "shape: none"));
+                }
+            },
+            None => {
+                properties = properties.child(info_row(
+                    "inspector-symbol-selection",
+                    "symbol selection: none",
+                ));
+            }
+        }
+        match canvas.binding.as_ref() {
+            Some(Ok(binding)) => {
+                properties = properties.child(info_row(
+                    "inspector-binding-summary",
+                    format!("binding: {} pin(s)", binding.len()),
+                ));
+                for (index, assignment) in binding.assignments().iter().enumerate() {
+                    properties = properties.child(info_row(
+                        format!("inspector-binding-{index}"),
+                        format!("{} \u{2192} {}", assignment.pin(), assignment.terminal()),
+                    ));
+                }
+            }
+            Some(Err(message)) => {
+                properties = properties.child(
+                    Label::new(format!("binding error: {message}"))
+                        .id("inspector-binding-error")
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.error)),
+                );
+            }
+            None => {}
+        }
+    }
+
     // --- Highlights ---
     if !highlights.is_empty() {
         let mut nets = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
@@ -6790,6 +7481,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         && canvas.session.is_some()
     {
         panel = panel.child(layout_editor(canvas, cx));
+    }
+    if let Some(canvas) = symbol
+        && canvas.session.is_some()
+    {
+        panel = panel.child(symbol_editor(canvas, cx));
     }
 
     panel
@@ -7067,6 +7763,171 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
                      _: &mut Window,
                      cx: &mut Context<Workbench>| {
                         this.remove_selected_shape();
+                        cx.notify();
+                    },
+                )),
+        )
+}
+
+/// Editing controls for the opened symbol: add/move/remove pin, add/remove
+/// rectangle, and bind to the selected schematic instance.
+///
+/// The forms are real gpui-kit [`Input`] fields bound to the session's
+/// [`InputState`]s; every button reads them and runs the corresponding
+/// revision-checked workbench action.
+fn symbol_editor(canvas: &SymbolCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let section = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(section_header("Symbol edit"));
+
+    let Some(session) = canvas.session.as_ref() else {
+        return section.child(
+            Label::new("read-only")
+                .id("inspector-symbol-readonly")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        );
+    };
+    let Some(form) = session.form.as_ref() else {
+        return section;
+    };
+    let selected_pin = match canvas.selected {
+        Some(SymbolElement::Pin(index)) => session
+            .symbol
+            .pins()
+            .get(index)
+            .map(|pin| pin.name().to_string()),
+        _ => None,
+    };
+    let selected_shape = match canvas.selected {
+        Some(SymbolElement::Shape(index)) => Some(index),
+        _ => None,
+    };
+
+    section
+        .child(
+            Button::new("symbol-bind")
+                .label("Bind to selected instance")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.bind_symbol_to_selected_instance();
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Label::new("Add pin")
+                .id("add-symbol-pin-title")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        )
+        .child(field_row([
+            text_field("symbol-pin-name", "name", &form.pin_name),
+            text_field("symbol-pin-direction", "direction", &form.pin_direction),
+        ]))
+        .child(field_row([
+            text_field("symbol-pin-x", "x", &form.pin_x),
+            text_field("symbol-pin-y", "y", &form.pin_y),
+        ]))
+        .child(
+            Button::new("symbol-add-pin")
+                .label("Add pin")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_add_pin_form(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Label::new(match &selected_pin {
+                Some(name) => format!("Move selected pin ({name})"),
+                None => "Move selected pin".to_string(),
+            })
+            .id("move-symbol-pin-title")
+            .text_size(gpui_kit::px(type_.label))
+            .text_color(ink(palette.muted)),
+        )
+        .child(field_row([
+            text_field("symbol-move-dx", "dx", &form.move_dx),
+            text_field("symbol-move-dy", "dy", &form.move_dy),
+        ]))
+        .child(
+            Button::new("symbol-move-pin")
+                .label("Move pin")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_move_symbol_pin_form(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("symbol-remove-pin")
+                .label("Remove pin")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.remove_selected_symbol_pin();
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Label::new(match selected_shape {
+                Some(index) => format!("Add rectangle (shape {index} selected)"),
+                None => "Add rectangle".to_string(),
+            })
+            .id("add-symbol-rect-title")
+            .text_size(gpui_kit::px(type_.label))
+            .text_color(ink(palette.muted)),
+        )
+        .child(field_row([
+            text_field("symbol-rect-x1", "x1", &form.rect_x1),
+            text_field("symbol-rect-y1", "y1", &form.rect_y1),
+        ]))
+        .child(field_row([
+            text_field("symbol-rect-x2", "x2", &form.rect_x2),
+            text_field("symbol-rect-y2", "y2", &form.rect_y2),
+        ]))
+        .child(
+            Button::new("symbol-add-rect")
+                .label("Add rectangle")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_add_symbol_rect_form(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("symbol-remove-shape")
+                .label("Remove shape")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.remove_selected_symbol_shape();
                         cx.notify();
                     },
                 )),
@@ -7450,7 +8311,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use icstudio_schematic::{
-        DeviceKind, Instance, PatchOp, Schematic, SchematicPatch, SchematicStore,
+        DeviceKind, Instance, PatchOp, PinDirection, PinShape, Schematic, SchematicPatch,
+        SchematicStore, Symbol, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore,
     };
 
     static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -8156,6 +9018,370 @@ mod tests {
                 Geometry::Rectangle(LayoutRect::new(100, 100, 300, 200).unwrap()),
                 "the rejected move must not reach the disk"
             );
+        })
+        .unwrap();
+    }
+
+    // --- Editable symbol through the revision-checked store ---
+
+    /// Two pins (A input, Y output/inverted) and one outline rectangle.
+    fn fixture_symbol() -> Symbol {
+        Symbol::new("inv_sym")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 0), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new(
+                    "Y",
+                    PinDirection::Output,
+                    (0, -100),
+                    100,
+                    PinShape::Inverted,
+                )
+                .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(SymbolShape::Rect {
+                a: (150, -150),
+                b: (250, 50),
+                filled: false,
+            })
+            .expect("rect")
+    }
+
+    /// Saves the symbol fixture at revision 1 and returns its temp root.
+    fn root_with_symbol_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let saved = SymbolStore::save(root.path(), 0, &fixture_symbol()).expect("save symbol");
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    fn stored_symbol(root: &Path, expected_revision: u64) -> Symbol {
+        let symbol = SymbolStore::open(root, "inv_sym").expect("reopen symbol");
+        assert_eq!(
+            symbol.revision(),
+            expected_revision,
+            "durable revision after reopen"
+        );
+        symbol
+    }
+
+    #[gpui_kit::test]
+    fn opens_symbol_from_the_store_and_selects_pins_and_shapes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_symbol_fixture();
+        let workbench = Workbench::open_symbol(root.path(), "inv_sym").expect("open symbol");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Pins are stubs with a direction glyph and a label; the
+            // rectangle is a shape.
+            assert!(window.find("symbol-pin-0").visible());
+            assert!(window.find("symbol-pin-1").visible());
+            assert_eq!(window.find("symbol-pin-label-0").value(), Some("A"));
+            assert_eq!(window.find("symbol-pin-label-1").value(), Some("Y"));
+            assert_eq!(window.find("symbol-pin-glyph-0").value(), Some("\u{2192}"));
+            assert!(window.find("symbol-shape-0").visible());
+
+            // Store identity in the inspector.
+            assert_eq!(
+                window.find("inspector-symbol-name").value(),
+                Some("symbol: inv_sym")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-store").value(),
+                Some("store: inv_sym")
+            );
+            assert!(window.find("inspector-symbol-selection").visible());
+
+            // Click a pin: it is selected and inspected.
+            window.click("symbol-pin-0", cx);
+            assert_eq!(
+                window.find("inspector-symbol-pin-name").value(),
+                Some("pin: A")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-pin-direction").value(),
+                Some("direction: input")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-pin-position").value(),
+                Some("position: (0, 0)")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-pin-length").value(),
+                Some("length: 100")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-pin-shape").value(),
+                Some("shape: line")
+            );
+
+            // Click the rectangle: shape details replace the pin details.
+            window.click("symbol-shape-0", cx);
+            let shape = window
+                .find("inspector-symbol-shape")
+                .value()
+                .expect("shape label")
+                .to_string();
+            assert!(
+                shape.starts_with("shape: rect (150,-150)-(250,50)"),
+                "{shape}"
+            );
+        })
+        .unwrap();
+        // Opening and selecting do not change the stored revision.
+        stored_symbol(root.path(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn adds_moves_and_removes_a_pin_through_the_store(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_symbol_fixture();
+        let workbench = Workbench::open_symbol(root.path(), "inv_sym").expect("open symbol");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The first frame created the form states; the second paints them.
+            window.render_frame(cx);
+
+            type_into(window, cx, "symbol-pin-name", "B");
+            type_into(window, cx, "symbol-pin-direction", "input");
+            type_into(window, cx, "symbol-pin-x", "100");
+            type_into(window, cx, "symbol-pin-y", "100");
+            window.click("symbol-add-pin", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 2")
+            );
+            let added = stored_symbol(root.path(), 2);
+            assert_eq!(added.pins()[2].name(), "B");
+            assert_eq!(added.pins()[2].position(), (100, 100));
+
+            // Select the new pin and move it by (+50, -50).
+            window.render_frame(cx);
+            window.click("symbol-pin-2", cx);
+            type_into(window, cx, "symbol-move-dx", "50");
+            type_into(window, cx, "symbol-move-dy", "-50");
+            window.click("symbol-move-pin", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(
+                stored_symbol(root.path(), 3).pins()[2].position(),
+                (150, 50)
+            );
+
+            // Remove the selected pin again.
+            window.click("symbol-remove-pin", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 4")
+            );
+            let removed = stored_symbol(root.path(), 4);
+            assert_eq!(removed.pins().len(), 2);
+            assert!(!removed.pins().iter().any(|pin| pin.name() == "B"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn adds_and_removes_a_rectangle_shape(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_symbol_fixture();
+        let workbench = Workbench::open_symbol(root.path(), "inv_sym").expect("open symbol");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "symbol-rect-x1", "-50");
+            type_into(window, cx, "symbol-rect-y1", "-200");
+            type_into(window, cx, "symbol-rect-x2", "100");
+            type_into(window, cx, "symbol-rect-y2", "-100");
+            window.click("symbol-add-rect", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 2")
+            );
+            let added = stored_symbol(root.path(), 2);
+            assert_eq!(added.graphics().len(), 2);
+            assert_eq!(
+                added.graphics()[1],
+                SymbolShape::Rect {
+                    a: (-50, -200),
+                    b: (100, -100),
+                    filled: false,
+                }
+            );
+
+            // Select the new shape on the canvas and remove it.
+            window.render_frame(cx);
+            window.click("symbol-shape-1", cx);
+            window.click("symbol-remove-shape", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(stored_symbol(root.path(), 3).graphics().len(), 1);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stale_symbol_revision_is_rejected_without_overwriting_the_newer_file(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_symbol_fixture();
+
+        // The workbench reads revision 1 first...
+        let workbench = Workbench::open_symbol(root.path(), "inv_sym").expect("open symbol");
+
+        // ...then another writer advances the file behind its back.
+        let external = SymbolPatch::new(vec![
+            SymbolPatchOp::move_pin("A", (50, 0)).expect("external op"),
+        ])
+        .apply(&SymbolStore::open(root.path(), "inv_sym").expect("open"))
+        .expect("external patch");
+        let bumped = SymbolStore::save(root.path(), 1, &external).expect("external save");
+        assert_eq!(bumped.revision(), 2);
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("symbol-pin-0", cx);
+            type_into(window, cx, "symbol-move-dx", "100");
+            type_into(window, cx, "symbol-move-dy", "0");
+            window.click("symbol-move-pin", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("revision conflict: expected 1, current 2"),
+                "unexpected error: {error}"
+            );
+            // In-memory state did not advance.
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-pin-position").value(),
+                Some("position: (0, 0)")
+            );
+
+            // The newer file on disk was not overwritten.
+            let on_disk = stored_symbol(root.path(), 2);
+            assert_eq!(on_disk.pins()[0].position(), (50, 0));
+        })
+        .unwrap();
+    }
+
+    /// Stores the symbol fixture and a schematic with one subcircuit
+    /// instance `X1` of it carrying `terminals`.
+    fn root_with_binding_fixture(terminals: Vec<String>) -> TempRoot {
+        let root = TempRoot::new();
+        SymbolStore::save(root.path(), 0, &fixture_symbol()).expect("save symbol");
+        let schematic = Schematic::new("amp")
+            .expect("schematic")
+            .with_instance(Instance::subcircuit("X1", "inv_sym", terminals).expect("X1 instance"))
+            .expect("add X1");
+        SchematicStore::save(root.path(), 0, &schematic).expect("save schematic");
+        root
+    }
+
+    #[gpui_kit::test]
+    fn binds_symbol_pins_to_the_selected_instance(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_binding_fixture(vec!["in".to_string(), "out".to_string()]);
+        let workbench = Workbench::open_schematic(root.path(), "amp")
+            .expect("open schematic")
+            .with_symbol(root.path(), "inv_sym")
+            .expect("open symbol");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Both canvases render: the schematic instance and the symbol.
+            assert!(window.find("schematic-instance-X1").visible());
+            assert!(window.find("symbol-pin-0").visible());
+
+            window.click("schematic-instance-X1", cx);
+            window.click("symbol-bind", cx);
+
+            assert!(window.try_find("inspector-binding-error").is_none());
+            assert_eq!(
+                window.find("inspector-binding-summary").value(),
+                Some("binding: 2 pin(s)")
+            );
+            assert_eq!(
+                window.find("inspector-binding-0").value(),
+                Some("A \u{2192} in")
+            );
+            assert_eq!(
+                window.find("inspector-binding-1").value(),
+                Some("Y \u{2192} out")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn binding_mismatch_reports_the_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_binding_fixture(vec![
+            "in".to_string(),
+            "out".to_string(),
+            "extra".to_string(),
+        ]);
+        let workbench = Workbench::open_schematic(root.path(), "amp")
+            .expect("open schematic")
+            .with_symbol(root.path(), "inv_sym")
+            .expect("open symbol");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("schematic-instance-X1", cx);
+            window.click("symbol-bind", cx);
+
+            let error = window
+                .find("inspector-binding-error")
+                .value()
+                .expect("binding error label")
+                .to_string();
+            assert!(
+                error.contains("has 3 terminals but symbol 'inv_sym' has 2 pins"),
+                "unexpected error: {error}"
+            );
+            assert!(window.try_find("inspector-binding-summary").is_none());
         })
         .unwrap();
     }
