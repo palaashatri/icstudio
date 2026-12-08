@@ -1,8 +1,18 @@
-//! Connectivity contract types: a named electrical net and the terminals it joins.
+//! Connectivity contract types: a named electrical net and the terminals it
+//! joins, plus PDK-free electrical rule checks (ERC) and antenna-ratio checks.
 //!
-//! This crate is a contract only. Electrical rule checks and netlisting are not
-//! implemented, so no capability is claimed beyond holding and validating these
-//! values. Rust port of `dev.icstudio.connectivity`.
+//! Netlisting lives in `icstudio-schematic`; this crate holds and validates
+//! the connectivity values and checks them against caller-supplied pin
+//! directions. Rust port of `dev.icstudio.connectivity`.
+
+mod erc;
+mod pins;
+
+pub use erc::{
+    AntennaAreas, ErcNetlist, ErcReport, ErcRule, ErcRules, ErcSeverity, ErcViolation, Marker,
+    Port, check,
+};
+pub use pins::{DevicePin, PinDirection, PinMap};
 
 /// A device pin reference: an instance name and one of its terminal names.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
