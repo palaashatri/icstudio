@@ -742,7 +742,9 @@ impl Circuit {
         let mut iterations = 0;
         // 1. Direct Newton at the nominal gmin.
         let direct =
-            self.newton_with_accuracy(initial.clone(), None, 1.0, GMIN, accuracy, |_, _| Ok(()));
+            self.newton_with_accuracy(initial.clone(), None, 1.0, GMIN, accuracy, None, |_, _| {
+                Ok(())
+            });
         iterations += direct.iterations;
         if let Ok(solution) = direct.solution {
             return Ok((solution.x(), iterations));
@@ -753,8 +755,15 @@ impl Circuit {
         let mut gmin = GMIN_START;
         let mut stepped = false;
         while gmin > GMIN {
-            let attempt =
-                self.newton_with_accuracy(x.clone(), None, 1.0, gmin, accuracy, |_, _| Ok(()));
+            let attempt = self.newton_with_accuracy(
+                x.clone(),
+                None,
+                1.0,
+                gmin,
+                accuracy,
+                None,
+                |_, _| Ok(()),
+            );
             iterations += attempt.iterations;
             match attempt.solution {
                 Ok(solution) => {
@@ -768,8 +777,15 @@ impl Circuit {
         if stepped {
             // Finish at the nominal gmin so the extra shunt does not bias the
             // reported solution.
-            let attempt =
-                self.newton_with_accuracy(x.clone(), None, 1.0, GMIN, accuracy, |_, _| Ok(()));
+            let attempt = self.newton_with_accuracy(
+                x.clone(),
+                None,
+                1.0,
+                GMIN,
+                accuracy,
+                None,
+                |_, _| Ok(()),
+            );
             iterations += attempt.iterations;
             if let Ok(solution) = attempt.solution {
                 return Ok((solution.x(), iterations));
@@ -779,7 +795,8 @@ impl Circuit {
         let mut x = initial;
         for step in 1..=20 {
             let scale = step as f64 / 20.0;
-            let attempt = self.newton_with_accuracy(x, None, scale, GMIN, accuracy, |_, _| Ok(()));
+            let attempt =
+                self.newton_with_accuracy(x, None, scale, GMIN, accuracy, None, |_, _| Ok(()));
             iterations += attempt.iterations;
             match attempt.solution {
                 Ok(solution) => x = solution.x(),
@@ -857,7 +874,7 @@ impl Circuit {
         }
         let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
         self.stamp_linear(&mut system, None, 1.0);
-        self.stamp_nonlinear(&mut system, &x, None, None)?;
+        self.stamp_nonlinear(&mut system, &x, None, None, None)?;
         for node in 1..self.node_names.len() {
             system.add_g(node, 0, GMIN);
         }
@@ -1055,7 +1072,13 @@ impl Circuit {
                         .iter()
                         .map(|&node| operating_point.voltage_at(node))
                         .collect();
-                    let evaluation = verilog_a_evaluation(module, parameters, &values)?;
+                    // AC linearizes at the operating point: dynamic branches
+                    // are open (the subset has no j omega companion stamp).
+                    let options = veriloga::EvalOptions {
+                        dynamics: veriloga::DynamicsMode::OperatingPoint,
+                        ..veriloga::EvalOptions::default()
+                    };
+                    let evaluation = verilog_a_evaluation(module, parameters, &values, &options)?;
                     for ((positive, negative), derivatives) in &evaluation.jacobian {
                         let a = terminals[*positive];
                         let b = terminals[*negative];
@@ -1255,6 +1278,10 @@ impl Circuit {
             return Err(invalid("transient step count is out of range"));
         }
         let mut x_prev = self.operating_point()?.x();
+        // Verilog-A dynamic-operator state at the operating point: ddt starts
+        // from the operating-point charge, idt from zero.
+        let initial = vec![None; self.elements.len()];
+        let mut committed = self.verilog_a_dynamics(&x_prev, &initial, None)?;
         let mut times = vec![0.0];
         let mut traces: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for name in &self.node_names {
@@ -1267,10 +1294,19 @@ impl Circuit {
 
         for step in 1..=steps {
             let time = step as f64 * time_step;
-            let solution = self.newton(x_prev.clone(), Some(time), 1.0, |system, iter| {
-                self.stamp_transient_companions(system, &x_prev, time_step, iter)
-            })?;
+            let transient = VerilogATransient {
+                time_step,
+                committed: &committed,
+            };
+            let solution = self.newton(
+                x_prev.clone(),
+                Some(time),
+                1.0,
+                Some(&transient),
+                |system, iter| self.stamp_transient_companions(system, &x_prev, time_step, iter),
+            )?;
             x_prev = solution.x();
+            committed = self.verilog_a_dynamics(&x_prev, &committed, Some(time_step))?;
             times.push(time);
             for (index, name) in self.node_names.iter().enumerate() {
                 let value = if index == 0 { 0.0 } else { x_prev[index - 1] };
@@ -1332,6 +1368,7 @@ impl Circuit {
         initial: Vec<f64>,
         source_time: Option<f64>,
         source_scale: f64,
+        transient: Option<&VerilogATransient<'_>>,
         extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
     ) -> Result<Solution, SimError> {
         self.newton_with_accuracy(
@@ -1340,6 +1377,7 @@ impl Circuit {
             source_scale,
             GMIN,
             AccuracyMode::default(),
+            transient,
             extra,
         )
         .solution
@@ -1355,6 +1393,7 @@ impl Circuit {
     /// unbounded extrapolation. A step is accepted when every unknown meets the
     /// mode's tolerances (node voltages against `vntol`, branch currents
     /// against `abstol`, both plus `reltol * |value|`).
+    #[allow(clippy::too_many_arguments)]
     fn newton_with_accuracy(
         &self,
         initial: Vec<f64>,
@@ -1362,6 +1401,7 @@ impl Circuit {
         source_scale: f64,
         gmin: f64,
         accuracy: AccuracyMode,
+        transient: Option<&VerilogATransient<'_>>,
         extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
     ) -> NewtonAttempt {
         let settings = accuracy.settings();
@@ -1383,6 +1423,7 @@ impl Circuit {
                 &x,
                 last_evaluated.as_deref(),
                 Some(&mut verilog_a_history),
+                transient,
             ) {
                 return NewtonAttempt {
                     solution: Err(error),
@@ -1426,6 +1467,7 @@ impl Circuit {
                     source_scale,
                     gmin,
                     &settings,
+                    transient,
                     &extra,
                     iteration,
                 );
@@ -1534,12 +1576,16 @@ impl Circuit {
         source_scale: f64,
         gmin: f64,
         settings: &AccuracySettings,
+        transient: Option<&VerilogATransient<'_>>,
         extra: &impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
         iteration: usize,
     ) -> bool {
         let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
         self.stamp_linear(&mut system, source_time, source_scale);
-        if self.stamp_nonlinear(&mut system, x, None, None).is_err() {
+        if self
+            .stamp_nonlinear(&mut system, x, None, None, transient)
+            .is_err()
+        {
             return false;
         }
         if extra(&mut system, iteration).is_err() {
@@ -1583,6 +1629,7 @@ impl Circuit {
         x: &[f64],
         previous: Option<&[f64]>,
         verilog_a_history: Option<&mut [Option<Vec<f64>>]>,
+        transient: Option<&VerilogATransient<'_>>,
     ) -> Result<(), SimError> {
         let nodes = self.node_names.len();
         let terminal_voltages =
@@ -1677,7 +1724,9 @@ impl Circuit {
                         }
                         *slot = Some(values.clone());
                     }
-                    let evaluation = verilog_a_evaluation(module, parameters, &values)?;
+                    let empty = BTreeMap::new();
+                    let options = verilog_a_options(transient, element_index, &empty);
+                    let evaluation = verilog_a_evaluation(module, parameters, &values, &options)?;
                     for ((positive, negative), current) in &evaluation.currents {
                         let a = terminals[*positive];
                         let b = terminals[*negative];
@@ -1715,6 +1764,55 @@ impl Circuit {
         }
         Ok(())
     }
+
+    /// Dynamic-operator state of every Verilog-A element at the solution `x`.
+    ///
+    /// With `time_step = None` this is the operating-point state: the charge
+    /// of every `ddt` operand and a zero integral for `idt`. With a step size
+    /// it is the backward-Euler state at `x`: the operand for `ddt` and
+    /// `previous + h X` for `idt`. Committing the result at an accepted point
+    /// is the state for the next step.
+    fn verilog_a_dynamics(
+        &self,
+        x: &[f64],
+        committed: &[Option<BTreeMap<veriloga::Position, f64>>],
+        time_step: Option<f64>,
+    ) -> Result<Vec<Option<BTreeMap<veriloga::Position, f64>>>, SimError> {
+        let nodes = self.node_names.len();
+        let mut next = committed.to_vec();
+        let empty = BTreeMap::new();
+        for (index, element) in self.elements.iter().enumerate() {
+            let Element::VerilogA {
+                module,
+                terminals,
+                parameters,
+                ..
+            } = element
+            else {
+                continue;
+            };
+            let values: Vec<f64> = terminals
+                .iter()
+                .map(|&node| node_voltage(x, nodes, node))
+                .collect();
+            let previous = committed[index].as_ref().unwrap_or(&empty);
+            let dynamics = match time_step {
+                Some(time_step) => veriloga::DynamicsMode::Transient {
+                    time_step,
+                    previous,
+                },
+                None => veriloga::DynamicsMode::OperatingPoint,
+            };
+            let options = veriloga::EvalOptions {
+                temperature_k: icstudio_models::NOMINAL_TEMPERATURE_K,
+                initial_step: time_step.is_none(),
+                dynamics,
+            };
+            let evaluation = verilog_a_evaluation(module, parameters, &values, &options)?;
+            next[index] = Some(evaluation.dynamics);
+        }
+        Ok(next)
+    }
 }
 
 /// Evaluates one Verilog-A instance at the given per-terminal voltages.
@@ -1722,6 +1820,7 @@ fn verilog_a_evaluation(
     module: &veriloga::Module,
     parameters: &BTreeMap<String, f64>,
     values: &[f64],
+    options: &veriloga::EvalOptions<'_>,
 ) -> Result<veriloga::Evaluation, SimError> {
     let node_voltages: BTreeMap<String, f64> = module
         .terminals
@@ -1730,8 +1829,41 @@ fn verilog_a_evaluation(
         .zip(values.iter().copied())
         .collect();
     module
-        .evaluate_with_jacobian(&node_voltages, parameters)
+        .evaluate_with_jacobian_and_options(&node_voltages, parameters, options)
         .map_err(|error| SimError(format!("Verilog-A module '{}': {error}", module.name)))
+}
+
+/// Verilog-A dynamic state of one transient step: the backward-Euler step
+/// size and the operator values committed at the previous accepted point.
+///
+/// Without this context an evaluation is an operating-point one: dynamic
+/// branches are open and `@(initial_step)` runs.
+struct VerilogATransient<'a> {
+    time_step: f64,
+    committed: &'a [Option<BTreeMap<veriloga::Position, f64>>],
+}
+
+/// Evaluation options for one Verilog-A element of a circuit.
+fn verilog_a_options<'a>(
+    transient: Option<&'a VerilogATransient<'_>>,
+    element_index: usize,
+    empty: &'a BTreeMap<veriloga::Position, f64>,
+) -> veriloga::EvalOptions<'a> {
+    match transient {
+        Some(state) => veriloga::EvalOptions {
+            temperature_k: icstudio_models::NOMINAL_TEMPERATURE_K,
+            initial_step: false,
+            dynamics: veriloga::DynamicsMode::Transient {
+                time_step: state.time_step,
+                previous: state.committed[element_index].as_ref().unwrap_or(empty),
+            },
+        },
+        None => veriloga::EvalOptions {
+            temperature_k: icstudio_models::NOMINAL_TEMPERATURE_K,
+            initial_step: true,
+            dynamics: veriloga::DynamicsMode::OperatingPoint,
+        },
+    }
 }
 
 /// Frequencies of a logarithmic AC sweep, always including both endpoints

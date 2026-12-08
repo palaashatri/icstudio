@@ -7,8 +7,9 @@
 //! model, and no PMOS polarity handling (it describes an n-channel device; the
 //! caller mirrors the bias for a p-channel device). It exists so the reference
 //! experiment engine has a modern-style MOS card with DIBL, body effect,
-//! subthreshold conduction, velocity saturation, and channel-length
-//! modulation, implemented from public literature.
+//! subthreshold conduction, velocity saturation, channel-length modulation,
+//! temperature dependence, mobility degradation, and series resistance,
+//! implemented from public literature.
 //!
 //! # Device-model packages
 //!
@@ -52,6 +53,37 @@
 //!    linear-to-saturation interpolation; it is continuous with a continuous
 //!    first derivative at `x = 1`. `LAMBDA` adds the saturation-region output
 //!    conductance.
+//!
+//! 4. **Temperature dependence** (linear threshold shift, power-law mobility),
+//!    with `TNOM = 300.15 K` ([`NOMINAL_TEMPERATURE_K`]):
+//!
+//!    `Vth(T) = Vth(TNOM) + KT1 (T - TNOM)`, `mu(T) = U0 (T / TNOM)^UTE`.
+//!
+//!    `KT1` is in V/K (negative lowers the threshold as the device heats, the
+//!    silicon trend) and `UTE` is the mobility temperature exponent (negative
+//!    lowers the mobility). Both factors are exactly one at `T = TNOM`, so a
+//!    card at the nominal temperature is unchanged by these parameters.
+//!
+//! 5. **Mobility degradation** from a `UA`-style coefficient:
+//!
+//!    `mu_eff = mu(T) / (1 + UA Vgsteff / TOXE)`, `UA` in m/V.
+//!
+//!    The gate field pulls the carrier sheet against the oxide, so the
+//!    effective mobility falls as the overdrive rises; `UA = 0` disables it.
+//!
+//! 6. **Series resistance** `RDS` (ohms, drain plus source): the terminal
+//!    current solves the implicit relation
+//!
+//!    `Id = I_int(Vgs - Id RDS / 2, Vds - Id RDS, Vbs - Id RDS / 2)`
+//!
+//!    by bisection (the intrinsic current is monotone in `Id`, so the root is
+//!    unique). The source end rises by half the drop, which reduces both the
+//!    gate overdrive and the intrinsic drain-source voltage.
+//!
+//! 7. **Output resistance**: in saturation with `ETA0 = 0` and `RDS = 0` the
+//!    channel-length-modulation factor gives `gds = LAMBDA Id / (1 + LAMBDA
+//!    Vds)`, so `ro = 1 / gds = (1 + LAMBDA Vds) / (LAMBDA Id)`, the textbook
+//!    saturation output resistance.
 //!
 //! The model is symmetric under drain/source exchange: for `Vds < 0` the
 //! roles are swapped (`Vgs' = Vgs - Vds`, `Vds' = -Vds`, `Vbs' = Vbs - Vds`)
@@ -178,6 +210,19 @@ pub struct Bsim4Subset {
     pub phi: f64,
     /// Device temperature in K.
     pub temperature_k: f64,
+    /// Linear threshold-temperature coefficient in V/K (BSIM4's `KT1`
+    /// concept): `Vth(T) = Vth(TNOM) + KT1 (T - TNOM)`.
+    pub kt1: f64,
+    /// Mobility temperature exponent (BSIM4's `UTE` concept):
+    /// `mu(T) = U0 (T / TNOM)^UTE`.
+    pub ute: f64,
+    /// Mobility degradation coefficient in m/V (BSIM4's `UA` concept):
+    /// `mu_eff = mu(T) / (1 + UA Vgsteff / TOXE)`.
+    pub ua: f64,
+    /// Series resistance in ohms shared by the drain and source (the `RDS`
+    /// concept): the terminal current solves
+    /// `Id = I_int(Vgs - Id RDS/2, Vds - Id RDS, Vbs - Id RDS/2)`.
+    pub rds: f64,
 }
 
 impl Default for Bsim4Subset {
@@ -195,6 +240,10 @@ impl Default for Bsim4Subset {
             toxe: 2.0e-9,
             phi: 0.6,
             temperature_k: NOMINAL_TEMPERATURE_K,
+            kt1: -1.0e-3,
+            ute: -1.5,
+            ua: 0.0,
+            rds: 0.0,
         }
     }
 }
@@ -233,6 +282,10 @@ impl Bsim4Subset {
             ("TOXE", self.toxe),
             ("PHI", self.phi),
             ("TEMP", self.temperature_k),
+            ("KT1", self.kt1),
+            ("UTE", self.ute),
+            ("UA", self.ua),
+            ("RDS", self.rds),
         ];
         for (name, value) in finite {
             if !value.is_finite() {
@@ -261,17 +314,38 @@ impl Bsim4Subset {
                 "BSIM4 subset VSAT, LAMBDA, and ETA0 must not be negative",
             ));
         }
+        if self.ua < 0.0 || self.rds < 0.0 {
+            return Err(invalid_error(
+                "BSIM4 subset UA and RDS must not be negative",
+            ));
+        }
         Ok(())
     }
 
-    /// Threshold voltage at `(Vds, Vbs)` including body effect and DIBL (V).
+    /// Threshold voltage at `(Vds, Vbs)` including body effect, DIBL, and the
+    /// linear temperature shift (V).
     ///
+    /// `Vth = VTH0 + KT1 (T - TNOM) + K1 (sqrt(PHI - Vbs) - sqrt(PHI)) - ETA0 Vds`.
     /// `PHI - Vbs` is floored at 1 mV so a strong forward body bias stays
     /// finite instead of producing a complex square root.
     pub fn threshold_voltage(&self, vds: f64, vbs: f64) -> f64 {
         let phi = self.phi.max(0.0);
         let argument = (phi - vbs).max(BODY_ARGUMENT_FLOOR);
-        self.vth0 + self.k1 * (argument.sqrt() - phi.sqrt()) - self.eta0 * vds
+        let temperature_shift = self.kt1 * (self.temperature_k - NOMINAL_TEMPERATURE_K);
+        self.vth0 + temperature_shift + self.k1 * (argument.sqrt() - phi.sqrt()) - self.eta0 * vds
+    }
+
+    /// Effective carrier mobility in m^2/(V s) at a given `Vgsteff`.
+    ///
+    /// `mu_eff = U0 (T / TNOM)^UTE / (1 + UA Vgsteff / TOXE)`, with `U0`
+    /// converted from BSIM4's cm^2/(V s) to SI. The temperature factor is the
+    /// documented power law and the second factor the `UA`-style mobility
+    /// degradation; both are exactly one at `T = TNOM`, `UA = 0`.
+    pub fn effective_mobility(&self, vgsteff: f64) -> f64 {
+        let temperature_ratio = (self.temperature_k / NOMINAL_TEMPERATURE_K).max(1.0e-6);
+        let mobility_temperature = self.u0 * temperature_ratio.powf(self.ute);
+        let degradation = 1.0 + self.ua.max(0.0) * vgsteff.max(0.0) / self.toxe.max(1.0e-30);
+        (mobility_temperature * 1.0e-4).max(0.0) / degradation.max(1.0e-3)
     }
 
     /// Drain-to-source current in A for `(Vgs, Vds, Vbs)` (n-channel).
@@ -314,9 +388,17 @@ impl Bsim4Subset {
         if vgsteff <= 0.0 {
             return 0.0;
         }
-        let u0_si = (self.u0 * 1.0e-4).max(1.0e-12);
-        let beta = u0_si * self.oxide_capacitance() * self.width / self.length;
-        let esat_length = ((2.0 * self.vsat / u0_si) * self.length).max(VDSAT_FLOOR);
+        let intrinsic = self.intrinsic_current(vgsteff, vds);
+        self.with_series_resistance(vgs, vds, vbs, intrinsic)
+    }
+
+    /// Current of the intrinsic channel at a given effective overdrive and
+    /// drain-source voltage (A): the drift expression with the effective
+    /// mobility, velocity saturation, and channel-length modulation.
+    fn intrinsic_current(&self, vgsteff: f64, vds: f64) -> f64 {
+        let mobility = self.effective_mobility(vgsteff).max(1.0e-12);
+        let beta = mobility * self.oxide_capacitance() * self.width / self.length;
+        let esat_length = ((2.0 * self.vsat / mobility) * self.length).max(VDSAT_FLOOR);
         let vdsat = (vgsteff * esat_length / (vgsteff + esat_length)).max(VDSAT_FLOOR);
         let ratio = vds / vdsat;
         let shaping = if ratio >= 1.0 {
@@ -326,6 +408,43 @@ impl Bsim4Subset {
         };
         let saturation = 0.5 * beta * vgsteff * vgsteff / (1.0 + vgsteff / esat_length);
         saturation * shaping * (1.0 + self.lambda * vds)
+    }
+
+    /// Applies the series resistance to the intrinsic current by solving
+    /// `Id = I_int(Vgs - Id RDS/2, Vds - Id RDS, Vbs - Id RDS/2)` by bisection.
+    ///
+    /// The bracket is `[0, I_int(Vgs, Vds, Vbs)]`: the intrinsic current falls
+    /// as the internal biases fall, so the residual is monotone and the root
+    /// is unique. `RDS = 0` returns the intrinsic current unchanged. The inner
+    /// evaluation uses a copy of the card with `RDS = 0`, so the solve does
+    /// not recurse.
+    fn with_series_resistance(&self, vgs: f64, vds: f64, vbs: f64, intrinsic: f64) -> f64 {
+        if self.rds <= 0.0 || intrinsic <= 0.0 {
+            return intrinsic;
+        }
+        let resistance = self.rds;
+        let internal = Bsim4Subset { rds: 0.0, ..*self };
+        let residual = |current: f64| {
+            internal.drain_current(
+                vgs - 0.5 * current * resistance,
+                vds - current * resistance,
+                vbs - 0.5 * current * resistance,
+            ) - current
+        };
+        let mut low = 0.0;
+        let mut high = intrinsic;
+        for _ in 0..80 {
+            let middle = 0.5 * (low + high);
+            if residual(middle) > 0.0 {
+                low = middle;
+            } else {
+                high = middle;
+            }
+            if high - low <= 1.0e-15 * high.max(1.0e-30) {
+                break;
+            }
+        }
+        0.5 * (low + high)
     }
 }
 

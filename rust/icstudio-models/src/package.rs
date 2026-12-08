@@ -182,6 +182,10 @@ impl DeviceModelPackage {
                     toxe: 2.0e-9,
                     phi: 0.6,
                     temperature_k: crate::NOMINAL_TEMPERATURE_K,
+                    kt1: -1.0e-3,
+                    ute: -1.5,
+                    ua: 0.0,
+                    rds: 0.0,
                 }),
             )]),
         }

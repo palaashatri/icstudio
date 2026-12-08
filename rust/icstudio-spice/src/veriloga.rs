@@ -4,19 +4,21 @@
 //! This is a clean-room implementation of a documented subset of the public
 //! Verilog-AMS LRM concepts (no proprietary model code). It is deliberately
 //! small: a behavioural analog block that contributes branch currents from
-//! terminal voltages and parameters, with no dynamic operators, no events, and
-//! no digital constructs.
+//! terminal voltages and parameters, with backward-Euler companion models for
+//! `ddt`/`idt`, one event (`@(initial_step)`), and no digital constructs.
 //!
 //! # Supported subset
 //!
 //! ```text
 //! module NAME(terminal, ...);
 //!   parameter real NAME = NUMBER;
+//!   parameter real NAME = NUMBER from [low:high];
 //!   analog begin
 //!     real local;
 //!     real local = expression;
 //!     local = expression;
 //!     if (expression) statement else statement
+//!     @(initial_step) statement
 //!     I(a, b) <+ expression;
 //!   end
 //! endmodule
@@ -26,8 +28,34 @@
 //! [`crate::netlist::parse_spice_value`]), references to parameters and local
 //! variables, `V(a)`/`V(a,b)` terminal-voltage probes (`V(a)` is `V(a)` minus
 //! ground, which is fixed at 0 V), unary `- + !`, binary `+ - * / < <= > >= ==
-//! != && ||`, parentheses, and the functions `exp, ln, sqrt, sin, cos, tanh,
-//! pow, min, max, abs`. `&&` and `||` short-circuit.
+//! != && ||`, parentheses, the functions `exp, ln, sqrt, sin, cos, tanh, pow,
+//! min, max, abs`, the dynamic operators `ddt`/`idt`, and the constants
+//! `$temperature` (kelvin) and `$vt` (thermal voltage `k T / q`). `&&` and
+//! `||` short-circuit.
+//!
+//! # Dynamic operators (transient only)
+//!
+//! `ddt(expr)` is the time derivative of `expr` and `idt(expr)` its time
+//! integral. During a transient analysis they are discretized with the
+//! engine's backward-Euler companion model, exactly like a native capacitor:
+//!
+//! ```text
+//! ddt(X):  I_n = (X(V_n) - X(V_{n-1})) / h        dI/dV = (dX/dV) / h
+//! idt(X):  I_n = I_{n-1} + h X(V_n)               dI/dV = h dX/dV
+//! ```
+//!
+//! `h` is the time step and the subscript `n-1` the last accepted time point.
+//! The Newton linearization is a conductance (`dX/dV / h` or `h dX/dV`) in
+//! parallel with the equivalent current source, the same charge-based stamp
+//! as [`crate::Element::Capacitor`] and [`crate::Element::Inductor`]. The
+//! integral `idt` starts at zero and `ddt` starts from the charge of the
+//! operating point.
+//!
+//! A direct evaluation without a transient context ([`EvalOptions::default`],
+//! used by [`Module::evaluate`]) rejects `ddt`/`idt` with an explicit error:
+//! they have no meaning in DC or AC. The circuit engine's operating point
+//! treats a dynamic branch as open (`ddt`/`idt` contribute no DC current), and
+//! AC analysis linearizes at that operating point without a `j omega` stamp.
 //!
 //! A contribution `I(a,b) <+ expr;` is the current in amperes flowing from
 //! terminal `a` to terminal `b` through the branch; the engine injects `-I` at
@@ -35,13 +63,22 @@
 //! module: two contributions to the same (unordered) branch are rejected
 //! rather than summed, so the branch current is unambiguous.
 //!
+//! `@(initial_step) statement` runs its body only at the initial step of an
+//! analysis: the operating point (and, in this bounded subset, every
+//! memoryless operating-point evaluation, since the front end keeps no state
+//! between evaluations other than the dynamic-operator values). A parameter
+//! range `from [low:high]` is inclusive and checked for the default and for
+//! every override, with the parameter named in the error; the bounds are
+//! numeric literals (no expressions).
+//!
 //! # Deliberately unsupported
 //!
-//! Loops (`for`, `while`, `repeat`, `forever`), `case`, `ddt`/`idt`, arrays,
-//! string literals, system functions (`$...`), event control (`@`), delays
-//! (`#`), voltage contributions (`V(a,b) <+ ...`), branch-current probes
-//! `I(...)` inside expressions, ternary `?:`, and bitwise operators are
-//! rejected with an explicit error naming the construct.
+//! Loops (`for`, `while`, `repeat`, `forever`), `case`, arrays, string
+//! literals, system functions other than `$temperature`/`$vt`, events other
+//! than `@(initial_step)`, delays (`#`), voltage contributions
+//! (`V(a,b) <+ ...`), branch-current probes `I(...)` inside expressions,
+//! ternary `?:`, and bitwise operators are rejected with an explicit error
+//! naming the construct.
 //!
 //! # Error model
 //!
@@ -59,6 +96,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+
+use icstudio_models::{BOLTZMANN_CONSTANT, ELECTRON_CHARGE, NOMINAL_TEMPERATURE_K};
 
 /// A 1-based source position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -577,11 +616,14 @@ pub struct Module {
     pub position: Position,
 }
 
-/// One `parameter real NAME = NUMBER;` declaration.
+/// One `parameter real NAME = NUMBER;` declaration, optionally with an
+/// inclusive `from [low:high]` range.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Parameter {
     pub name: String,
     pub default: f64,
+    /// Inclusive `from [low:high]` bounds, if declared.
+    pub range: Option<(f64, f64)>,
     pub position: Position,
 }
 
@@ -616,6 +658,8 @@ pub enum StatementKind {
         negative: String,
         value: Expression,
     },
+    /// `@(initial_step) statement`: the body runs only at the initial step.
+    InitialStep(Box<Statement>),
     /// A lone `;`.
     Empty,
 }
@@ -655,6 +699,14 @@ pub enum ExpressionKind {
         function: Function,
         arguments: Vec<Expression>,
     },
+    /// `ddt(expression)`: time derivative, transient only.
+    Ddt(Box<Expression>),
+    /// `idt(expression)`: time integral, transient only.
+    Idt(Box<Expression>),
+    /// `$temperature` in kelvin.
+    Temperature,
+    /// `$vt`, the thermal voltage `k T / q` in volts.
+    ThermalVoltage,
 }
 
 /// Unary operators of the bounded subset.
@@ -933,17 +985,8 @@ impl Parser {
         })
     }
 
-    fn parameter(&mut self) -> Result<Parameter, VerilogAError> {
-        let position = self.position();
-        self.advance(); // 'parameter'
-        if !self.eat_identifier("real") {
-            let found = self.current().kind.describe();
-            return Err(self.error(format!(
-                "only 'real' parameters are supported, found {found}"
-            )));
-        }
-        let name = self.identifier("a parameter name")?;
-        self.expect(TokenKind::Equals, "'=' in the parameter declaration")?;
+    /// A numeric literal with an optional leading sign.
+    fn signed_number(&mut self, what: &str) -> Result<f64, VerilogAError> {
         let mut sign = 1.0;
         match self.current().kind {
             TokenKind::Minus => {
@@ -955,22 +998,60 @@ impl Parser {
             }
             _ => {}
         }
-        let default = match self.current().kind {
+        match self.current().kind {
             TokenKind::Number(value) => {
                 self.advance();
-                sign * value
+                Ok(sign * value)
             }
             _ => {
                 let found = self.current().kind.describe();
-                return Err(self.error(format!(
-                    "expected a numeric default for parameter '{name}', found {found}"
-                )));
+                Err(self.error(format!("expected {what}, found {found}")))
             }
+        }
+    }
+
+    fn parameter(&mut self) -> Result<Parameter, VerilogAError> {
+        let position = self.position();
+        self.advance(); // 'parameter'
+        if !self.eat_identifier("real") {
+            let found = self.current().kind.describe();
+            return Err(self.error(format!(
+                "only 'real' parameters are supported, found {found}"
+            )));
+        }
+        let name = self.identifier("a parameter name")?;
+        self.expect(TokenKind::Equals, "'=' in the parameter declaration")?;
+        let default = self.signed_number(&format!("a numeric default for parameter '{name}'"))?;
+        let range = if self.eat_identifier("from") {
+            self.expect(TokenKind::LeftBracket, "'[' after 'from'")?;
+            let low = self.signed_number("the lower range bound")?;
+            self.expect(TokenKind::Colon, "':' in the parameter range")?;
+            let high = self.signed_number("the upper range bound")?;
+            match self.current().kind {
+                TokenKind::RightBracket => {
+                    self.advance();
+                }
+                TokenKind::RightParen => {
+                    return Err(self.error(
+                        "open parameter ranges are not supported; use the inclusive 'from [low:high]'",
+                    ));
+                }
+                _ => {
+                    let found = self.current().kind.describe();
+                    return Err(self.error(format!(
+                        "expected ']' after the parameter range, found {found}"
+                    )));
+                }
+            }
+            Some((low, high))
+        } else {
+            None
         };
         self.expect(TokenKind::Semicolon, "';' after the parameter declaration")?;
         Ok(Parameter {
             name,
             default,
+            range,
             position,
         })
     }
@@ -985,6 +1066,7 @@ impl Parser {
                     position,
                 })
             }
+            TokenKind::At => self.initial_step(position),
             TokenKind::Identifier(name) => match name.as_str() {
                 "begin" => self.block(position),
                 "real" => self.real_declaration(position),
@@ -1084,6 +1166,23 @@ impl Parser {
                 then_branch,
                 else_branch,
             },
+            position,
+        })
+    }
+
+    fn initial_step(&mut self, position: Position) -> Result<Statement, VerilogAError> {
+        self.advance(); // '@'
+        self.expect(TokenKind::LeftParen, "'(' after '@'")?;
+        let event = self.identifier("an event name after '@('")?;
+        if event != "initial_step" {
+            return Err(self.error(format!(
+                "only @(initial_step) is supported, found @({event})"
+            )));
+        }
+        self.expect(TokenKind::RightParen, "')' after the event name")?;
+        let body = Box::new(self.statement()?);
+        Ok(Statement {
+            kind: StatementKind::InitialStep(body),
             position,
         })
     }
@@ -1296,9 +1395,33 @@ impl Parser {
             }
             TokenKind::LeftBrace => Err(self
                 .error("concatenation '{...}' is not supported in the bounded Verilog-A subset")),
-            TokenKind::Dollar => Err(self.error(
-                "system functions ('$...') are not supported in the bounded Verilog-A subset",
-            )),
+            TokenKind::Dollar => {
+                self.advance();
+                match self.current().kind.clone() {
+                    TokenKind::Identifier(name) => {
+                        self.advance();
+                        match name.as_str() {
+                            "temperature" => Ok(Expression {
+                                kind: ExpressionKind::Temperature,
+                                position,
+                            }),
+                            "vt" => Ok(Expression {
+                                kind: ExpressionKind::ThermalVoltage,
+                                position,
+                            }),
+                            other => Err(self.error(format!(
+                                "unsupported system function '${other}'; the bounded subset has $temperature and $vt"
+                            ))),
+                        }
+                    }
+                    _ => {
+                        let found = self.current().kind.describe();
+                        Err(self.error(format!(
+                            "expected a system-function name after '$', found {found}"
+                        )))
+                    }
+                }
+            }
             TokenKind::LeftBracket => {
                 Err(self.error("arrays are not supported in the bounded Verilog-A subset"))
             }
@@ -1353,10 +1476,14 @@ impl Parser {
             ));
         }
         if name == "ddt" || name == "idt" {
-            return Err(VerilogAError::new(
-                format!("'{name}' is not supported: the bounded subset has no dynamic operators"),
-                position,
-            ));
+            let argument = self.expression()?;
+            self.expect(TokenKind::RightParen, "')' after the ddt/idt argument")?;
+            let kind = if name == "ddt" {
+                ExpressionKind::Ddt(Box::new(argument))
+            } else {
+                ExpressionKind::Idt(Box::new(argument))
+            };
+            return Ok(Expression { kind, position });
         }
         let Some(function) = Function::parse(&name) else {
             return Err(VerilogAError::new(
@@ -1468,6 +1595,26 @@ impl Module {
                     parameter.position,
                 ));
             }
+            if let Some((low, high)) = parameter.range {
+                if !low.is_finite() || !high.is_finite() || low > high {
+                    return Err(VerilogAError::new(
+                        format!(
+                            "parameter '{}' has an invalid range [{low}:{high}]",
+                            parameter.name
+                        ),
+                        parameter.position,
+                    ));
+                }
+                if parameter.default < low || parameter.default > high {
+                    return Err(VerilogAError::new(
+                        format!(
+                            "parameter '{}' default {} is outside its declared range [{low}:{high}]",
+                            parameter.name, parameter.default
+                        ),
+                        parameter.position,
+                    ));
+                }
+            }
         }
         let mut locals = BTreeSet::new();
         self.collect_locals(&self.analog, &mut locals)?;
@@ -1529,6 +1676,7 @@ impl Module {
                     self.collect_locals(else_branch, locals)?;
                 }
             }
+            StatementKind::InitialStep(body) => self.collect_locals(body, locals)?,
             _ => {}
         }
         Ok(())
@@ -1628,6 +1776,7 @@ impl Validator<'_> {
                 );
                 self.expression(value)?;
             }
+            StatementKind::InitialStep(body) => self.statement(body)?,
             StatementKind::Empty => {}
         }
         Ok(())
@@ -1689,6 +1838,8 @@ impl Validator<'_> {
                 }
                 Ok(())
             }
+            ExpressionKind::Ddt(operand) | ExpressionKind::Idt(operand) => self.expression(operand),
+            ExpressionKind::Temperature | ExpressionKind::ThermalVoltage => Ok(()),
         }
     }
 }
@@ -1709,14 +1860,82 @@ pub const FD_RELATIVE_STEP: f64 = 1e-6;
 /// Voltage scale (in volts) that floors the finite-difference step near 0 V.
 pub const FD_VOLTAGE_SCALE: f64 = 1.0;
 
+/// Temperature (K) used by [`EvalOptions::default`]: the reference engine's
+/// nominal 300.15 K.
+pub const DEFAULT_TEMPERATURE_K: f64 = NOMINAL_TEMPERATURE_K;
+
+/// How the dynamic operators `ddt`/`idt` are evaluated.
+///
+/// A direct evaluation ([`EvalOptions::default`]) is [`DynamicsMode::Disabled`]:
+/// a dynamic operator has no meaning without a time step and is an error.
+/// The circuit engine selects [`DynamicsMode::OperatingPoint`] for its
+/// operating point (the branch is open) and [`DynamicsMode::Transient`] for
+/// each backward-Euler step.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum DynamicsMode<'a> {
+    /// DC or AC: evaluating a dynamic operator is an error.
+    #[default]
+    Disabled,
+    /// Operating point: dynamic branches are open. `ddt` records its operand
+    /// (the initial charge) and `idt` records a zero integral.
+    OperatingPoint,
+    /// One backward-Euler transient step, with the operator values committed
+    /// at the previous accepted time point.
+    Transient {
+        /// Step size in seconds.
+        time_step: f64,
+        /// Previous operator value keyed by the operator's source position.
+        previous: &'a BTreeMap<Position, f64>,
+    },
+}
+
+/// Options for one evaluation: temperature, initial-step flag, and dynamic
+/// operator handling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EvalOptions<'a> {
+    /// Device temperature in kelvin (`$temperature`; `$vt = k T / q`).
+    pub temperature_k: f64,
+    /// Whether `@(initial_step)` blocks run.
+    pub initial_step: bool,
+    /// Dynamic-operator mode (DC/AC, operating point, or transient step).
+    pub dynamics: DynamicsMode<'a>,
+}
+
+impl Default for EvalOptions<'_> {
+    fn default() -> Self {
+        EvalOptions {
+            temperature_k: DEFAULT_TEMPERATURE_K,
+            initial_step: true,
+            dynamics: DynamicsMode::Disabled,
+        }
+    }
+}
+
+impl EvalOptions<'_> {
+    /// Thermal voltage `k T / q` at the option temperature (V).
+    pub fn thermal_voltage(&self) -> f64 {
+        BOLTZMANN_CONSTANT * self.temperature_k / ELECTRON_CHARGE
+    }
+}
+
+/// Branch currents keyed by `(positive, negative)` terminal index.
+type BranchCurrents = BTreeMap<(usize, usize), f64>;
+/// Dynamic-operator values keyed by source position.
+type Dynamics = BTreeMap<Position, f64>;
+
 /// Branch currents and their voltage derivatives at one bias point.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Evaluation {
     /// Branch current in amperes, keyed by `(positive, negative)` terminal
     /// indices into [`Module::terminals`].
-    pub currents: BTreeMap<(usize, usize), f64>,
+    pub currents: BranchCurrents,
     /// `jacobian[branch][terminal]` is `dI_branch / dV_terminal` in siemens.
     pub jacobian: BTreeMap<(usize, usize), Vec<f64>>,
+    /// Value of every dynamic operator reached during the evaluation, keyed by
+    /// its source position: the charge `X` for `ddt`, the integral for `idt`.
+    /// Committing this map at an accepted time point is the state for the next
+    /// step.
+    pub dynamics: Dynamics,
 }
 
 impl Module {
@@ -1733,10 +1952,22 @@ impl Module {
         node_voltages: &BTreeMap<String, f64>,
         parameters: &BTreeMap<String, f64>,
     ) -> Result<BTreeMap<(usize, usize), f64>, VerilogAError> {
+        self.evaluate_with_options(node_voltages, parameters, &EvalOptions::default())
+    }
+
+    /// [`Module::evaluate`] under explicit [`EvalOptions`] (temperature,
+    /// initial-step flag, and dynamic-operator mode).
+    pub fn evaluate_with_options(
+        &self,
+        node_voltages: &BTreeMap<String, f64>,
+        parameters: &BTreeMap<String, f64>,
+        options: &EvalOptions<'_>,
+    ) -> Result<BTreeMap<(usize, usize), f64>, VerilogAError> {
         self.validate()?;
         let voltages = self.terminal_voltages(node_voltages)?;
         let parameters = self.parameter_values(parameters)?;
-        self.evaluate_voltages(&voltages, &parameters)
+        self.evaluate_voltages(&voltages, &parameters, options)
+            .map(|(currents, _)| currents)
     }
 
     /// [`Module::evaluate`] plus the Jacobian `dI/dV` of every branch with
@@ -1751,10 +1982,23 @@ impl Module {
         node_voltages: &BTreeMap<String, f64>,
         parameters: &BTreeMap<String, f64>,
     ) -> Result<Evaluation, VerilogAError> {
+        self.evaluate_with_jacobian_and_options(node_voltages, parameters, &EvalOptions::default())
+    }
+
+    /// [`Module::evaluate_with_jacobian`] under explicit [`EvalOptions`].
+    ///
+    /// The returned [`Evaluation::dynamics`] belongs to the base point; the
+    /// perturbed Jacobian evaluations discard theirs.
+    pub fn evaluate_with_jacobian_and_options(
+        &self,
+        node_voltages: &BTreeMap<String, f64>,
+        parameters: &BTreeMap<String, f64>,
+        options: &EvalOptions<'_>,
+    ) -> Result<Evaluation, VerilogAError> {
         self.validate()?;
         let voltages = self.terminal_voltages(node_voltages)?;
         let parameters = self.parameter_values(parameters)?;
-        let currents = self.evaluate_voltages(&voltages, &parameters)?;
+        let (currents, dynamics) = self.evaluate_voltages(&voltages, &parameters, options)?;
         let mut jacobian: BTreeMap<(usize, usize), Vec<f64>> = currents
             .keys()
             .map(|branch| (*branch, vec![0.0; self.terminals.len()]))
@@ -1766,20 +2010,22 @@ impl Module {
             forward[terminal] += step;
             backward[terminal] -= step;
             let name = &self.terminals[terminal];
-            let forward_currents =
-                self.evaluate_voltages(&forward, &parameters)
-                    .map_err(|error| {
-                        error.with_context(&format!(
-                            "while evaluating the Jacobian for terminal '{name}'"
-                        ))
-                    })?;
-            let backward_currents =
-                self.evaluate_voltages(&backward, &parameters)
-                    .map_err(|error| {
-                        error.with_context(&format!(
-                            "while evaluating the Jacobian for terminal '{name}'"
-                        ))
-                    })?;
+            let forward_currents = self
+                .evaluate_voltages(&forward, &parameters, options)
+                .map_err(|error| {
+                    error.with_context(&format!(
+                        "while evaluating the Jacobian for terminal '{name}'"
+                    ))
+                })?
+                .0;
+            let backward_currents = self
+                .evaluate_voltages(&backward, &parameters, options)
+                .map_err(|error| {
+                    error.with_context(&format!(
+                        "while evaluating the Jacobian for terminal '{name}'"
+                    ))
+                })?
+                .0;
             for (branch, row) in jacobian.iter_mut() {
                 let forward = forward_currents.get(branch).copied().unwrap_or(0.0);
                 let backward = backward_currents.get(branch).copied().unwrap_or(0.0);
@@ -1792,7 +2038,11 @@ impl Module {
                 row[terminal] = derivative;
             }
         }
-        Ok(Evaluation { currents, jacobian })
+        Ok(Evaluation {
+            currents,
+            jacobian,
+            dynamics,
+        })
     }
 
     fn terminal_voltages(
@@ -1841,6 +2091,17 @@ impl Module {
             }
             values.insert(name.clone(), *value);
         }
+        for parameter in &self.parameters {
+            if let Some((low, high)) = parameter.range {
+                let value = values[&parameter.name];
+                if value < low || value > high {
+                    return Err(VerilogAError::without_position(format!(
+                        "parameter '{}' = {value} is outside its declared range [{low}:{high}]",
+                        parameter.name
+                    )));
+                }
+            }
+        }
         Ok(values)
     }
 
@@ -1848,16 +2109,21 @@ impl Module {
         &self,
         voltages: &[f64],
         parameters: &BTreeMap<String, f64>,
-    ) -> Result<BTreeMap<(usize, usize), f64>, VerilogAError> {
+        options: &EvalOptions<'_>,
+    ) -> Result<(BranchCurrents, Dynamics), VerilogAError> {
         let mut evaluator = Evaluator {
             module: self,
             voltages,
             parameters,
+            temperature_k: options.temperature_k,
+            initial_step: options.initial_step,
+            dynamics_mode: options.dynamics,
             locals: BTreeMap::new(),
             currents: BTreeMap::new(),
+            dynamics: BTreeMap::new(),
         };
         evaluator.statement(&self.analog)?;
-        Ok(evaluator.currents)
+        Ok((evaluator.currents, evaluator.dynamics))
     }
 }
 
@@ -1865,8 +2131,12 @@ struct Evaluator<'a> {
     module: &'a Module,
     voltages: &'a [f64],
     parameters: &'a BTreeMap<String, f64>,
+    temperature_k: f64,
+    initial_step: bool,
+    dynamics_mode: DynamicsMode<'a>,
     locals: BTreeMap<String, f64>,
     currents: BTreeMap<(usize, usize), f64>,
+    dynamics: BTreeMap<Position, f64>,
 }
 
 fn boolean(value: bool) -> f64 {
@@ -1930,12 +2200,17 @@ impl Evaluator<'_> {
                     ));
                 }
             }
+            StatementKind::InitialStep(body) => {
+                if self.initial_step {
+                    self.statement(body)?;
+                }
+            }
             StatementKind::Empty => {}
         }
         Ok(())
     }
 
-    fn expression(&self, expression: &Expression) -> Result<f64, VerilogAError> {
+    fn expression(&mut self, expression: &Expression) -> Result<f64, VerilogAError> {
         let value = match &expression.kind {
             ExpressionKind::Number(value) => *value,
             ExpressionKind::Variable(name) => {
@@ -2022,6 +2297,72 @@ impl Evaluator<'_> {
                     Function::Abs => values[0].abs(),
                 }
             }
+            ExpressionKind::Ddt(operand) => {
+                let value = self.expression(operand)?;
+                match self.dynamics_mode {
+                    DynamicsMode::Disabled => {
+                        return Err(VerilogAError::new(
+                            "ddt(...) requires a transient analysis; it has no meaning in DC or AC",
+                            expression.position,
+                        ));
+                    }
+                    DynamicsMode::OperatingPoint => {
+                        // Open branch: the operand is the initial charge.
+                        self.dynamics.insert(expression.position, value);
+                        0.0
+                    }
+                    DynamicsMode::Transient {
+                        time_step,
+                        previous,
+                    } => {
+                        if !(time_step.is_finite() && time_step > 0.0) {
+                            return Err(VerilogAError::new(
+                                format!(
+                                    "ddt(...) needs a positive finite time step, got {time_step}"
+                                ),
+                                expression.position,
+                            ));
+                        }
+                        let previous = previous.get(&expression.position).copied().unwrap_or(0.0);
+                        self.dynamics.insert(expression.position, value);
+                        (value - previous) / time_step
+                    }
+                }
+            }
+            ExpressionKind::Idt(operand) => match self.dynamics_mode {
+                DynamicsMode::Disabled => {
+                    return Err(VerilogAError::new(
+                        "idt(...) requires a transient analysis; it has no meaning in DC or AC",
+                        expression.position,
+                    ));
+                }
+                DynamicsMode::OperatingPoint => {
+                    // Open branch with a zero initial integral; the argument is
+                    // not evaluated at the operating point.
+                    self.dynamics.insert(expression.position, 0.0);
+                    0.0
+                }
+                DynamicsMode::Transient {
+                    time_step,
+                    previous,
+                } => {
+                    if !(time_step.is_finite() && time_step > 0.0) {
+                        return Err(VerilogAError::new(
+                            format!("idt(...) needs a positive finite time step, got {time_step}"),
+                            expression.position,
+                        ));
+                    }
+                    let value = self.expression(operand)?;
+                    let previous = previous.get(&expression.position).copied().unwrap_or(0.0);
+                    let integral = previous + time_step * value;
+                    self.dynamics.insert(expression.position, integral);
+                    integral
+                }
+            },
+            ExpressionKind::Temperature => self.temperature_k,
+            ExpressionKind::ThermalVoltage => {
+                BOLTZMANN_CONSTANT * self.temperature_k / ELECTRON_CHARGE
+            }
         };
         if value.is_finite() {
             Ok(value)
@@ -2054,10 +2395,18 @@ impl Module {
         out.push_str(");\n");
         for parameter in &self.parameters {
             out.push_str(&format!(
-                "  parameter real {} = {};\n",
+                "  parameter real {} = {}",
                 parameter.name,
                 format_number(parameter.default)
             ));
+            if let Some((low, high)) = parameter.range {
+                out.push_str(&format!(
+                    " from [{}:{}]",
+                    format_number(low),
+                    format_number(high)
+                ));
+            }
+            out.push_str(";\n");
         }
         out.push_str("  analog begin\n");
         write_block_body(&self.analog, 2, &mut out);
@@ -2130,6 +2479,11 @@ fn write_statement(statement: &Statement, indent: usize, out: &mut String) {
             write_expression(value, out);
             out.push_str(";\n");
         }
+        StatementKind::InitialStep(body) => {
+            out.push_str(&format!("{pad}@(initial_step) begin\n"));
+            write_block_body(body, indent + 1, out);
+            out.push_str(&format!("{pad}end\n"));
+        }
         StatementKind::Empty => out.push_str(&format!("{pad};\n")),
     }
 }
@@ -2180,6 +2534,18 @@ fn write_expression(expression: &Expression, out: &mut String) {
             }
             out.push(')');
         }
+        ExpressionKind::Ddt(operand) => {
+            out.push_str("ddt(");
+            write_expression(operand, out);
+            out.push(')');
+        }
+        ExpressionKind::Idt(operand) => {
+            out.push_str("idt(");
+            write_expression(operand, out);
+            out.push(')');
+        }
+        ExpressionKind::Temperature => out.push_str("$temperature"),
+        ExpressionKind::ThermalVoltage => out.push_str("$vt"),
     }
 }
 
@@ -2297,12 +2663,16 @@ endmodule
                 "case statements",
             ),
             (
-                "module m(a,b); analog I(a,b) <+ ddt(V(a,b)); endmodule",
-                "'ddt'",
+                "module m(a,b); analog I(a,b) <+ ddt(V(a,b), V(a,b)); endmodule",
+                "expected ')' after the ddt/idt argument",
             ),
             (
-                "module m(a,b); analog I(a,b) <+ idt(V(a,b)); endmodule",
-                "'idt'",
+                "module m(a,b); analog I(a,b) <+ $random; endmodule",
+                "unsupported system function '$random'",
+            ),
+            (
+                "module m(a,b); analog begin @(cross(V(a,b))) I(a,b) <+ 1; end endmodule",
+                "only @(initial_step) is supported",
             ),
             (
                 "module m(a,b); analog begin real x[3]; end endmodule",
@@ -2339,10 +2709,6 @@ endmodule
             (
                 "module m(a,b); analog I(a,b) <+ 2 ** 3; endmodule",
                 "power operator",
-            ),
-            (
-                "module m(a,b); analog I(a,b) <+ $temperature; endmodule",
-                "system functions",
             ),
             (
                 "module m(a,b); analog I(a,b) <+ exp(V(a,b), V(a,b)); endmodule",
@@ -2557,5 +2923,229 @@ endmodule
             .evaluate_with_jacobian(&voltages, &BTreeMap::new())
             .unwrap();
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn parses_dynamics_temperature_and_initial_step() {
+        let module = parse(
+            "\
+module m(p, n);
+  parameter real c = 1n from [1p:1u];
+  analog begin
+    real q;
+    @(initial_step) q = 0;
+    I(p,n) <+ ddt(c * V(p,n)) + idt(V(p,n)) + $temperature + $vt;
+  end
+endmodule
+",
+        );
+        module.validate().unwrap();
+        assert_eq!(module.parameters[0].range, Some((1e-12, 1e-6)));
+        let canonical = module.to_source();
+        assert_eq!(canonical, parse(&canonical).to_source());
+    }
+
+    #[test]
+    fn parameter_ranges_are_validated() {
+        let module = parse(
+            "module m(a,b); parameter real r = 1k from [100:10k]; analog I(a,b) <+ r; endmodule",
+        );
+        module.validate().unwrap();
+
+        let error = validate_error(
+            "module m(a,b); parameter real r = 1k from [2k:5k]; analog I(a,b) <+ r; endmodule",
+        );
+        assert!(
+            error.message().contains("parameter 'r'"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("outside its declared range"),
+            "{}",
+            error.message()
+        );
+
+        let error = validate_error(
+            "module m(a,b); parameter real r = 1 from [5:2]; analog I(a,b) <+ r; endmodule",
+        );
+        assert!(
+            error.message().contains("invalid range"),
+            "{}",
+            error.message()
+        );
+
+        // An override is checked against the range and names the parameter.
+        let module = parse(
+            "module m(a,b); parameter real r = 1k from [100:2k]; analog I(a,b) <+ r; endmodule",
+        );
+        let mut voltages = BTreeMap::new();
+        voltages.insert("a".to_string(), 0.0);
+        voltages.insert("b".to_string(), 0.0);
+        let mut parameters = BTreeMap::new();
+        parameters.insert("r".to_string(), 3e3);
+        let error = module.evaluate(&voltages, &parameters).unwrap_err();
+        assert!(
+            error.message().contains("parameter 'r' = 3000"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            error.message().contains("[100:2000]"),
+            "{}",
+            error.message()
+        );
+    }
+
+    #[test]
+    fn temperature_and_vt_are_the_documented_constants() {
+        let module = parse("module m(p,n); analog I(p,n) <+ $temperature + $vt; endmodule");
+        let mut voltages = BTreeMap::new();
+        voltages.insert("p".to_string(), 0.0);
+        voltages.insert("n".to_string(), 0.0);
+        let current = module.evaluate(&voltages, &BTreeMap::new()).unwrap()[&(0, 1)];
+        let expected =
+            NOMINAL_TEMPERATURE_K + BOLTZMANN_CONSTANT * NOMINAL_TEMPERATURE_K / ELECTRON_CHARGE;
+        assert!(
+            (current - expected).abs() <= expected * 1e-12,
+            "$temperature + $vt = {current}, expected {expected}"
+        );
+
+        let options = EvalOptions {
+            temperature_k: 350.0,
+            ..EvalOptions::default()
+        };
+        let hot = module
+            .evaluate_with_options(&voltages, &BTreeMap::new(), &options)
+            .unwrap()[&(0, 1)];
+        let expected_hot = 350.0 + BOLTZMANN_CONSTANT * 350.0 / ELECTRON_CHARGE;
+        assert!(
+            (hot - expected_hot).abs() <= expected_hot * 1e-12,
+            "hot $temperature + $vt = {hot}, expected {expected_hot}"
+        );
+    }
+
+    #[test]
+    fn initial_step_body_runs_only_at_the_initial_step() {
+        let module = parse(
+            "\
+module m(p,n);
+  analog begin
+    real x = 2.0;
+    @(initial_step) x = 5.0;
+    I(p,n) <+ x * V(p,n);
+  end
+endmodule
+",
+        );
+        let mut voltages = BTreeMap::new();
+        voltages.insert("p".to_string(), 1.0);
+        voltages.insert("n".to_string(), 0.0);
+        let initial = module.evaluate(&voltages, &BTreeMap::new()).unwrap()[&(0, 1)];
+        assert!((initial - 5.0).abs() <= 1e-12, "initial step: {initial}");
+        let options = EvalOptions {
+            initial_step: false,
+            ..EvalOptions::default()
+        };
+        let later = module
+            .evaluate_with_options(&voltages, &BTreeMap::new(), &options)
+            .unwrap()[&(0, 1)];
+        assert!((later - 2.0).abs() <= 1e-12, "later step: {later}");
+    }
+
+    #[test]
+    fn ddt_and_idt_error_without_a_transient_context() {
+        for operator in ["ddt", "idt"] {
+            let module = parse(&format!(
+                "module m(p,n); analog I(p,n) <+ {operator}(V(p,n)); endmodule"
+            ));
+            let mut voltages = BTreeMap::new();
+            voltages.insert("p".to_string(), 1.0);
+            voltages.insert("n".to_string(), 0.0);
+            let error = module.evaluate(&voltages, &BTreeMap::new()).unwrap_err();
+            assert!(error.message().contains(operator), "{}", error.message());
+            assert!(error.message().contains("transient"), "{}", error.message());
+            assert!(error.message().contains("DC or AC"), "{}", error.message());
+        }
+    }
+
+    #[test]
+    fn ddt_and_idt_use_backward_euler_companions() {
+        let mut voltages = BTreeMap::new();
+        voltages.insert("p".to_string(), 2.0);
+        voltages.insert("n".to_string(), 0.0);
+        let empty = BTreeMap::new();
+
+        // ddt: I = (X(V) - X_prev) / h and dI/dV = (dX/dV) / h.
+        let capacitor = parse(
+            "module m(p,n); parameter real c = 1n; analog I(p,n) <+ ddt(c * V(p,n)); endmodule",
+        );
+        let first = EvalOptions {
+            dynamics: DynamicsMode::Transient {
+                time_step: 1e-6,
+                previous: &empty,
+            },
+            ..EvalOptions::default()
+        };
+        let evaluation = capacitor
+            .evaluate_with_jacobian_and_options(&voltages, &BTreeMap::new(), &first)
+            .unwrap();
+        let current = evaluation.currents[&(0, 1)];
+        assert!(
+            (current - 2e-3).abs() <= 2e-3 * 1e-12,
+            "ddt current {current}"
+        );
+        let conductance = evaluation.jacobian[&(0, 1)][0];
+        assert!(
+            (conductance - 1e-3).abs() <= 1e-3 * 1e-5,
+            "ddt conductance {conductance}"
+        );
+        let committed = evaluation.dynamics.clone();
+        assert_eq!(committed.len(), 1);
+        let charge = *committed.values().next().unwrap();
+        assert!((charge - 2e-9).abs() <= 2e-9 * 1e-12, "ddt charge {charge}");
+
+        // The same voltage on the next step carries no current.
+        let second = EvalOptions {
+            dynamics: DynamicsMode::Transient {
+                time_step: 1e-6,
+                previous: &committed,
+            },
+            ..EvalOptions::default()
+        };
+        let next = capacitor
+            .evaluate_with_options(&voltages, &BTreeMap::new(), &second)
+            .unwrap()[&(0, 1)];
+        assert!(next.abs() <= 1e-18, "ddt steady current {next}");
+
+        // idt: I = I_prev + h X(V): a constant 2 V input ramps by 2 uA per
+        // microsecond.
+        let integrator = parse("module m(p,n); analog I(p,n) <+ idt(V(p,n)); endmodule");
+        let first = EvalOptions {
+            dynamics: DynamicsMode::Transient {
+                time_step: 1e-6,
+                previous: &empty,
+            },
+            ..EvalOptions::default()
+        };
+        let evaluation = integrator
+            .evaluate_with_jacobian_and_options(&voltages, &BTreeMap::new(), &first)
+            .unwrap();
+        assert!((evaluation.currents[&(0, 1)] - 2e-6).abs() <= 2e-6 * 1e-12);
+        let committed = evaluation.dynamics.clone();
+        let second = EvalOptions {
+            dynamics: DynamicsMode::Transient {
+                time_step: 1e-6,
+                previous: &committed,
+            },
+            ..EvalOptions::default()
+        };
+        let next = integrator
+            .evaluate_with_options(&voltages, &BTreeMap::new(), &second)
+            .unwrap()[&(0, 1)];
+        assert!(
+            (next - 4e-6).abs() <= 4e-6 * 1e-12,
+            "idt second step {next}"
+        );
     }
 }

@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use crate::digital::{DigitalCircuit, DigitalSimulator, DigitalTrace, Logic};
-use crate::{Circuit, Element, SimError, TransientSolution};
+use crate::{Circuit, Element, SimError, TransientSolution, VerilogATransient};
 
 /// Event cap used by [`ams_cosim`].
 pub const AMS_MAX_EVENTS: usize = 1_000_000;
@@ -215,6 +215,9 @@ pub fn ams_cosim_with_cap(
     apply_d2a(&mut circuit, bridges, &d2a_sources, &simulator);
 
     let mut x_prev = circuit.operating_point()?.x();
+    // Verilog-A dynamic-operator state at the operating point.
+    let initial = vec![None; circuit.elements().len()];
+    let mut committed = circuit.verilog_a_dynamics(&x_prev, &initial, None)?;
     let mut times = vec![0.0];
     let mut traces: BTreeMap<String, Vec<f64>> = circuit
         .node_names()
@@ -230,10 +233,21 @@ pub fn ams_cosim_with_cap(
     let mut sync_points = 0usize;
     for step in 1..=steps {
         let time = step as f64 * time_step;
-        let solution = circuit.newton(x_prev.clone(), Some(time), 1.0, |system, iteration| {
-            circuit.stamp_transient_companions(system, &x_prev, time_step, iteration)
-        })?;
+        let transient = VerilogATransient {
+            time_step,
+            committed: &committed,
+        };
+        let solution = circuit.newton(
+            x_prev.clone(),
+            Some(time),
+            1.0,
+            Some(&transient),
+            |system, iteration| {
+                circuit.stamp_transient_companions(system, &x_prev, time_step, iteration)
+            },
+        )?;
         x_prev = solution.x();
+        committed = circuit.verilog_a_dynamics(&x_prev, &committed, Some(time_step))?;
         times.push(time);
         for (index, name) in circuit.node_names().iter().enumerate() {
             let value = if index == 0 { 0.0 } else { x_prev[index - 1] };

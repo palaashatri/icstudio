@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Circuit, SimError, invalid};
+use crate::{Circuit, SimError, VerilogATransient, invalid};
 
 /// Tolerances and bounds for [`Circuit::transient_adaptive`].
 ///
@@ -190,6 +190,10 @@ impl Circuit {
     ) -> Result<AdaptiveTransientSolution, SimError> {
         options.validate(initial_step, stop_time)?;
         let mut x_prev = self.operating_point()?.x();
+        // Verilog-A dynamic-operator state at the operating point: ddt starts
+        // from the operating-point charge, idt from zero.
+        let initial = vec![None; self.elements().len()];
+        let mut committed = self.verilog_a_dynamics(&x_prev, &initial, None)?;
         let mut x_prevprev: Option<Vec<f64>> = None;
         let mut t_prev = 0.0;
         let mut t_prevprev: Option<f64> = None;
@@ -224,9 +228,17 @@ impl Circuit {
                 t_prev + step
             };
             let h = target - t_prev;
-            let attempt = self.newton(x_prev.clone(), Some(target), 1.0, |system, iteration| {
-                self.stamp_transient_companions(system, &x_prev, h, iteration)
-            });
+            let transient = VerilogATransient {
+                time_step: h,
+                committed: &committed,
+            };
+            let attempt = self.newton(
+                x_prev.clone(),
+                Some(target),
+                1.0,
+                Some(&transient),
+                |system, iteration| self.stamp_transient_companions(system, &x_prev, h, iteration),
+            );
             let solution = match attempt {
                 Ok(solution) => solution,
                 Err(error) => {
@@ -267,6 +279,7 @@ impl Circuit {
             max_step_used = max_step_used.max(h);
             t_prevprev = Some(t_prev);
             x_prevprev = Some(std::mem::replace(&mut x_prev, x_next));
+            committed = self.verilog_a_dynamics(&x_prev, &committed, Some(h))?;
             t_prev = target;
             times.push(target);
             for (index, name) in self.node_names().iter().enumerate() {

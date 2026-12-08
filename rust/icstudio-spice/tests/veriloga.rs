@@ -211,6 +211,112 @@ fn invalid_modules_and_connections_are_rejected() {
     );
 }
 
+const CAPACITOR: &str = "\
+module va_capacitor(p, n);
+  parameter real c = 1n;
+  analog begin
+    I(p,n) <+ ddt(c * V(p,n));
+  end
+endmodule
+";
+
+const INTEGRATOR: &str = "\
+module va_integrator(p, n);
+  analog begin
+    I(p,n) <+ idt(V(p,n));
+  end
+endmodule
+";
+
+/// 1 V step through 1 k into 1 nF (`tau = 1 us`), with either a native
+/// capacitor or the behavioural `ddt` capacitor.
+fn rc_circuit(behavioural: bool) -> Circuit {
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_pulse("V1", input, ground, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0);
+    circuit.resistor("R1", input, output, 1e3);
+    if behavioural {
+        let module = module(CAPACITOR);
+        circuit
+            .verilog_a(
+                "CVA",
+                &module,
+                &[(0, output), (1, ground)],
+                &BTreeMap::new(),
+            )
+            .unwrap();
+    } else {
+        circuit.capacitor("C1", output, ground, 1e-9);
+    }
+    circuit
+}
+
+#[test]
+fn verilog_a_capacitor_matches_a_native_capacitor_in_transient() {
+    let step = 1e-8;
+    let native = rc_circuit(false).transient(step, 1e-6).unwrap();
+    let behavioural = rc_circuit(true).transient(step, 1e-6).unwrap();
+    let native = native.trace("out").unwrap();
+    let behavioural = behavioural.trace("out").unwrap();
+    assert_eq!(native.len(), behavioural.len());
+    let mut worst: f64 = 0.0;
+    for (a, b) in native.iter().zip(behavioural) {
+        worst = worst.max((a - b).abs() / a.abs().max(b.abs()).max(1e-12));
+    }
+    assert!(worst < 1e-6, "worst relative difference {worst}");
+    // And it is the backward-Euler RC step, v_k = 1 - (1/(1 + h/tau))^k.
+    let ratio = 1.0 / (1.0 + step / 1e-6);
+    for (index, value) in behavioural.iter().enumerate() {
+        let expected = 1.0 - ratio.powi(index as i32);
+        assert!(
+            (value - expected).abs() <= expected.abs().max(1e-12) * 1e-6,
+            "step {index}: {value} vs {expected}"
+        );
+    }
+}
+
+#[test]
+fn verilog_a_integrator_matches_an_analytic_ramp() {
+    let module = module(INTEGRATOR);
+    let step = 1e-6;
+    let stop = 10.0 * step;
+    let resistance = 1000.0;
+    // V1 drives `in`; the integrator spans in -> out and `out` leaks to
+    // ground through R. With I = integral(V_in - V_out dt) and V_out = R I the
+    // node follows dV/dt = R (V_in - V), whose backward-Euler solution is
+    // V_n = 1 - (1 / (1 + h R))^n: a ramp V ~ R t early on.
+    let mut circuit = Circuit::new();
+    let input = circuit.node("in");
+    let output = circuit.node("out");
+    let ground = circuit.ground();
+    circuit.voltage_source("V1", input, ground, 1.0);
+    circuit
+        .verilog_a("IVA", &module, &[(0, input), (1, output)], &BTreeMap::new())
+        .unwrap();
+    circuit.resistor("R1", output, ground, resistance);
+
+    let result = circuit.transient(step, stop).unwrap();
+    let trace = result.trace("out").unwrap();
+    assert_eq!(trace.len(), 11);
+    let ratio = 1.0 / (1.0 + step * resistance);
+    for (index, value) in trace.iter().enumerate() {
+        let expected = 1.0 - ratio.powi(index as i32);
+        assert!(
+            (value - expected).abs() <= expected.abs().max(1e-12) * 1e-6,
+            "step {index}: {value} vs analytic {expected}"
+        );
+    }
+    // Early on this is the ramp V = R t (within the 0.5% leak at n = 10).
+    let tenth = trace[10];
+    let ramp = resistance * 10.0 * step;
+    assert!(
+        (tenth - ramp).abs() / ramp < 0.01,
+        "early ramp {tenth} vs {ramp}"
+    );
+}
+
 #[test]
 fn the_stamp_is_deterministic() {
     let module = module(DIODE);
