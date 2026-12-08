@@ -9,8 +9,9 @@
 //! bounded: a Shockley diode, a Level-1 (Shichman-Hodges) MOSFET, and the
 //! clean-room BSIM4-class subset from `icstudio-models`.
 //!
-//! The engine is a reference implementation. Production device models and
-//! Verilog-A arrive in later milestones.
+//! The engine is a reference implementation. A bounded Verilog-A behavioural
+//! subset is provided by [`veriloga`] ([`Circuit::verilog_a`]); full compact
+//! models and the complete Verilog-A language arrive in later milestones.
 //!
 //! External ngspice/Xyce engines are available through [`oracle`] as optional,
 //! process-isolated corroboration only: the native engine here is authoritative
@@ -29,6 +30,7 @@ pub mod noise;
 pub mod oracle;
 pub mod rf;
 pub mod simulate;
+pub mod veriloga;
 
 pub use accuracy::{AccuracyMode, AccuracySettings};
 pub use adaptive::{AdaptiveOptions, AdaptiveTransientSolution};
@@ -54,6 +56,10 @@ pub use simulate::{
     UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS, build_run_manifest, device_model_package,
     device_package, load_circuit, mosfet_model, results_root, run_identity, run_simulation,
     run_simulation_with_accuracy, schematic_library, significant,
+};
+pub use veriloga::{
+    Evaluation as VerilogAEvaluation, Module as VerilogAModule, VerilogAError,
+    parse_module as parse_verilog_a,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -90,6 +96,11 @@ const GMIN_START: f64 = 1e-3;
 /// Largest gate-source or drain-source voltage change one Newton iteration may
 /// present to a MOSFET (fetlim-style limiting), in volts.
 const FETLIM_MAX_STEP: f64 = 0.5;
+/// Largest per-iteration move of a Verilog-A terminal voltage during Newton
+/// limiting, in volts. The evaluation point is tracked per instance, so a
+/// stiff exponential is never evaluated far beyond its previously accepted
+/// point.
+const VERILOG_A_MAX_STEP: f64 = 0.5;
 
 fn invalid(message: impl Into<String>) -> SimError {
     SimError(message.into())
@@ -261,6 +272,19 @@ pub enum Element {
         bulk: usize,
         card: Bsim4Subset,
     },
+    /// A Verilog-A module instance evaluated by the bounded front end in
+    /// [`crate::veriloga`].
+    ///
+    /// `terminals[i]` is the circuit node connected to module terminal `i`,
+    /// in the module's declaration order, and `parameters` overrides declared
+    /// parameter defaults. Contributions are stamped as a nonlinear
+    /// current-plus-conductance element at every Newton iteration.
+    VerilogA {
+        name: String,
+        terminals: Vec<usize>,
+        parameters: BTreeMap<String, f64>,
+        module: veriloga::Module,
+    },
 }
 
 impl Element {
@@ -273,7 +297,8 @@ impl Element {
             | Element::CurrentSource { name, .. }
             | Element::Diode { name, .. }
             | Element::Mosfet { name, .. }
-            | Element::Bsim4Mosfet { name, .. } => name,
+            | Element::Bsim4Mosfet { name, .. }
+            | Element::VerilogA { name, .. } => name,
         }
     }
 
@@ -566,6 +591,82 @@ impl Circuit {
         })
     }
 
+    /// Adds a Verilog-A module instance evaluated by the bounded front end.
+    ///
+    /// `terminals` maps module terminals to circuit nodes as
+    /// `(terminal index, circuit node index)` pairs: every terminal of
+    /// `module` must appear exactly once, and the node indices must already
+    /// exist in the circuit. `parameters` overrides declared parameter
+    /// defaults; unknown names and non-finite values are rejected. The module
+    /// itself is validated first (see [`veriloga::Module::validate`]).
+    ///
+    /// The instance is a memoryless nonlinear element: its branch currents and
+    /// Jacobian are stamped at every Newton iteration of operating-point,
+    /// DC-sweep, and transient analyses, and it is linearised the same way for
+    /// AC analysis.
+    pub fn verilog_a(
+        &mut self,
+        instance_name: &str,
+        module: &veriloga::Module,
+        terminals: &[(usize, usize)],
+        parameters: &BTreeMap<String, f64>,
+    ) -> Result<&mut Self, SimError> {
+        module
+            .validate()
+            .map_err(|error| SimError(format!("Verilog-A module '{}': {error}", module.name)))?;
+        if instance_name.is_empty() {
+            return Err(invalid("a Verilog-A instance needs a name"));
+        }
+        let mut mapping = vec![usize::MAX; module.terminals.len()];
+        for &(terminal, node) in terminals {
+            if terminal >= mapping.len() {
+                return Err(invalid(format!(
+                    "instance '{instance_name}' connects unknown terminal index {terminal}; module '{}' has {} terminal(s)",
+                    module.name,
+                    module.terminals.len()
+                )));
+            }
+            if mapping[terminal] != usize::MAX {
+                return Err(invalid(format!(
+                    "instance '{instance_name}' connects terminal '{}' more than once",
+                    module.terminals[terminal]
+                )));
+            }
+            if node >= self.node_names.len() {
+                return Err(invalid(format!(
+                    "instance '{instance_name}' references unknown circuit node index {node}"
+                )));
+            }
+            mapping[terminal] = node;
+        }
+        if let Some(terminal) = mapping.iter().position(|&node| node == usize::MAX) {
+            return Err(invalid(format!(
+                "instance '{instance_name}' does not connect terminal '{}'",
+                module.terminals[terminal]
+            )));
+        }
+        for (name, value) in parameters {
+            if module.parameter_default(name).is_none() {
+                return Err(invalid(format!(
+                    "instance '{instance_name}' sets unknown parameter '{name}' of module '{}'",
+                    module.name
+                )));
+            }
+            if !value.is_finite() {
+                return Err(invalid(format!(
+                    "instance '{instance_name}' sets parameter '{name}' to a non-finite value {value}"
+                )));
+            }
+        }
+        self.push(Element::VerilogA {
+            name: instance_name.to_string(),
+            terminals: mapping,
+            parameters: parameters.clone(),
+            module: module.clone(),
+        });
+        Ok(self)
+    }
+
     fn push(&mut self, element: Element) -> &mut Self {
         self.elements.push(element);
         self
@@ -754,7 +855,7 @@ impl Circuit {
         }
         let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
         self.stamp_linear(&mut system, None, 1.0);
-        self.stamp_nonlinear(&mut system, &x, None);
+        self.stamp_nonlinear(&mut system, &x, None, None)?;
         for node in 1..self.node_names.len() {
             system.add_g(node, 0, GMIN);
         }
@@ -806,7 +907,7 @@ impl Circuit {
         if !frequency.is_finite() || frequency <= 0.0 {
             return Err(invalid("AC frequency must be positive"));
         }
-        let matrix = self.complex_matrix(frequency, operating_point);
+        let matrix = self.complex_matrix(frequency, operating_point)?;
         let rhs = self.ac_rhs();
         let x = solve_complex(&matrix, &rhs)?;
         let mut node_voltages = BTreeMap::new();
@@ -824,8 +925,13 @@ impl Circuit {
     ///
     /// Independent sources are stamped with their branch topology but no
     /// excitation, so the same matrix serves every right-hand side of an AC or
-    /// noise analysis.
-    fn complex_matrix(&self, frequency: f64, operating_point: &Solution) -> Matrix<Complex> {
+    /// noise analysis. A Verilog-A instance contributes its small-signal
+    /// Jacobian conductances at the operating point.
+    fn complex_matrix(
+        &self,
+        frequency: f64,
+        operating_point: &Solution,
+    ) -> Result<Matrix<Complex>, SimError> {
         let omega = 2.0 * std::f64::consts::PI * frequency;
         let size = self.unknowns();
         let nodes = self.node_names.len();
@@ -937,9 +1043,38 @@ impl Circuit {
                         point.gmb,
                     );
                 }
+                Element::VerilogA {
+                    module,
+                    terminals,
+                    parameters,
+                    ..
+                } => {
+                    let values: Vec<f64> = terminals
+                        .iter()
+                        .map(|&node| operating_point.voltage_at(node))
+                        .collect();
+                    let evaluation = verilog_a_evaluation(module, parameters, &values)?;
+                    for ((positive, negative), derivatives) in &evaluation.jacobian {
+                        let a = terminals[*positive];
+                        let b = terminals[*negative];
+                        for (terminal, derivative) in derivatives.iter().enumerate() {
+                            let column = terminals[terminal];
+                            if column == 0 {
+                                continue;
+                            }
+                            let value = Complex::real(*derivative);
+                            if a > 0 && a < nodes {
+                                matrix.add(a - 1, column - 1, value);
+                            }
+                            if b > 0 && b < nodes {
+                                matrix.add(b - 1, column - 1, -value);
+                            }
+                        }
+                    }
+                }
             }
         }
-        matrix
+        Ok(matrix)
     }
 
     /// AC right-hand side from every independent source's stored phasor.
@@ -1237,10 +1372,21 @@ impl Circuit {
         }
         let mut x = initial;
         let mut last_evaluated: Option<Vec<f64>> = None;
+        let mut verilog_a_history: Vec<Option<Vec<f64>>> = vec![None; self.elements.len()];
         for iteration in 0..settings.max_iterations {
             let mut system = RealSystem::new(size, self.node_names.len());
             self.stamp_linear(&mut system, source_time, source_scale);
-            self.stamp_nonlinear(&mut system, &x, last_evaluated.as_deref());
+            if let Err(error) = self.stamp_nonlinear(
+                &mut system,
+                &x,
+                last_evaluated.as_deref(),
+                Some(&mut verilog_a_history),
+            ) {
+                return NewtonAttempt {
+                    solution: Err(error),
+                    iterations: iteration,
+                };
+            }
             if let Err(error) = extra(&mut system, iteration) {
                 return NewtonAttempt {
                     solution: Err(error),
@@ -1363,7 +1509,10 @@ impl Circuit {
                     system.add_i(*positive, value);
                     system.add_i(*negative, -value);
                 }
-                Element::Diode { .. } | Element::Mosfet { .. } | Element::Bsim4Mosfet { .. } => {}
+                Element::Diode { .. }
+                | Element::Mosfet { .. }
+                | Element::Bsim4Mosfet { .. }
+                | Element::VerilogA { .. } => {}
             }
         }
     }
@@ -1388,7 +1537,9 @@ impl Circuit {
     ) -> bool {
         let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
         self.stamp_linear(&mut system, source_time, source_scale);
-        self.stamp_nonlinear(&mut system, x, None);
+        if self.stamp_nonlinear(&mut system, x, None, None).is_err() {
+            return false;
+        }
         if extra(&mut system, iteration).is_err() {
             return false;
         }
@@ -1418,7 +1569,19 @@ impl Circuit {
     /// are first passed through [`fetlim`], the standard SPICE per-iteration
     /// clamp on gate-source and drain-source changes. The device and its
     /// derivatives are then evaluated consistently at the limited bias.
-    fn stamp_nonlinear(&self, system: &mut RealSystem, x: &[f64], previous: Option<&[f64]>) {
+    ///
+    /// Verilog-A instances are limited the same way: `verilog_a_history`
+    /// tracks the last evaluation point per element, and each terminal voltage
+    /// may move at most [`VERILOG_A_MAX_STEP`] from it, so a stiff exponential
+    /// is never evaluated far beyond its accepted point. Passing `None` (the
+    /// residual and KCL checks) evaluates unlimited at `x`.
+    fn stamp_nonlinear(
+        &self,
+        system: &mut RealSystem,
+        x: &[f64],
+        previous: Option<&[f64]>,
+        verilog_a_history: Option<&mut [Option<Vec<f64>>]>,
+    ) -> Result<(), SimError> {
         let nodes = self.node_names.len();
         let terminal_voltages =
             |values: &[f64], drain: usize, gate: usize, source: usize, bulk: usize| {
@@ -1429,7 +1592,8 @@ impl Circuit {
                     node_voltage(values, nodes, bulk),
                 )
             };
-        for element in &self.elements {
+        let mut verilog_a_history = verilog_a_history;
+        for (element_index, element) in self.elements.iter().enumerate() {
             match element {
                 Element::Diode {
                     anode,
@@ -1488,10 +1652,84 @@ impl Circuit {
                         system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
                     );
                 }
+                Element::VerilogA {
+                    module,
+                    terminals,
+                    parameters,
+                    ..
+                } => {
+                    let mut values: Vec<f64> = terminals
+                        .iter()
+                        .map(|&node| node_voltage(x, nodes, node))
+                        .collect();
+                    if let Some(history) = verilog_a_history.as_deref_mut() {
+                        let slot = &mut history[element_index];
+                        if let Some(previous_values) = slot.as_deref() {
+                            for (value, previous_value) in
+                                values.iter_mut().zip(previous_values.iter())
+                            {
+                                *value = *previous_value
+                                    + (*value - *previous_value)
+                                        .clamp(-VERILOG_A_MAX_STEP, VERILOG_A_MAX_STEP);
+                            }
+                        }
+                        *slot = Some(values.clone());
+                    }
+                    let evaluation = verilog_a_evaluation(module, parameters, &values)?;
+                    for ((positive, negative), current) in &evaluation.currents {
+                        let a = terminals[*positive];
+                        let b = terminals[*negative];
+                        let derivatives = evaluation
+                            .jacobian
+                            .get(&(*positive, *negative))
+                            .ok_or_else(|| {
+                                invalid(format!(
+                                    "Verilog-A module '{}' has no Jacobian row for branch ({positive},{negative})",
+                                    module.name
+                                ))
+                            })?;
+                        let mut equivalent = *current;
+                        for (terminal, derivative) in derivatives.iter().enumerate() {
+                            equivalent -= derivative * values[terminal];
+                        }
+                        for (terminal, derivative) in derivatives.iter().enumerate() {
+                            let column = terminals[terminal];
+                            if column == 0 {
+                                continue;
+                            }
+                            if a > 0 && a < nodes {
+                                system.matrix.add(a - 1, column - 1, *derivative);
+                            }
+                            if b > 0 && b < nodes {
+                                system.matrix.add(b - 1, column - 1, -derivative);
+                            }
+                        }
+                        system.add_i(a, -equivalent);
+                        system.add_i(b, equivalent);
+                    }
+                }
                 _ => {}
             }
         }
+        Ok(())
     }
+}
+
+/// Evaluates one Verilog-A instance at the given per-terminal voltages.
+fn verilog_a_evaluation(
+    module: &veriloga::Module,
+    parameters: &BTreeMap<String, f64>,
+    values: &[f64],
+) -> Result<veriloga::Evaluation, SimError> {
+    let node_voltages: BTreeMap<String, f64> = module
+        .terminals
+        .iter()
+        .cloned()
+        .zip(values.iter().copied())
+        .collect();
+    module
+        .evaluate_with_jacobian(&node_voltages, parameters)
+        .map_err(|error| SimError(format!("Verilog-A module '{}': {error}", module.name)))
 }
 
 /// Frequencies of a logarithmic AC sweep, always including both endpoints

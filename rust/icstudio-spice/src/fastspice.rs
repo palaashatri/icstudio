@@ -247,6 +247,9 @@ fn element_terminals(index: usize, element: &Element) -> Vec<Unknown> {
             bulk,
             ..
         } => vec![node(*drain), node(*gate), node(*source), node(*bulk)],
+        Element::VerilogA { terminals, .. } => {
+            terminals.iter().map(|&terminal| node(terminal)).collect()
+        }
     }
 }
 
@@ -269,6 +272,9 @@ fn element_base(element: &Element) -> String {
             ..
         } => format!("M:{width}:{length}:{model:?}"),
         Element::Bsim4Mosfet { card, .. } => format!("B:{card:?}"),
+        Element::VerilogA {
+            module, parameters, ..
+        } => format!("VA:{}:{parameters:?}", module.to_source()),
     }
 }
 
@@ -606,19 +612,19 @@ impl Circuit {
     }
 
     /// Full linearised MNA system at `x` with sources scaled by `scale`.
-    fn full_system(&self, x: &[f64], scale: f64) -> RealSystem {
+    fn full_system(&self, x: &[f64], scale: f64) -> Result<RealSystem, SimError> {
         let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
         self.stamp_linear(&mut system, None, scale);
-        self.stamp_nonlinear(&mut system, x, None);
+        self.stamp_nonlinear(&mut system, x, None, None)?;
         for node in 1..self.node_names.len() {
             system.add_g(node, 0, GMIN);
         }
-        system
+        Ok(system)
     }
 
     /// Infinity norm of `A(x) x - b` (mixed volts/amperes).
-    fn max_residual(&self, x: &[f64], scale: f64) -> f64 {
-        let system = self.full_system(x, scale);
+    fn max_residual(&self, x: &[f64], scale: f64) -> Result<f64, SimError> {
+        let system = self.full_system(x, scale)?;
         let mut maximum = 0.0f64;
         for row in 0..x.len() {
             let mut sum = 0.0;
@@ -627,7 +633,7 @@ impl Circuit {
             }
             maximum = maximum.max((sum - system.rhs[row]).abs());
         }
-        maximum
+        Ok(maximum)
     }
 
     /// Block Gauss-Seidel sweeps until the global update meets `accuracy`.
@@ -674,7 +680,18 @@ impl Circuit {
                     }
                 }
             }
-            let max_residual = self.max_residual(&x, scale);
+            let max_residual = match self.max_residual(&x, scale) {
+                Ok(residual) => residual,
+                Err(error) => {
+                    return PartitionedAttempt {
+                        x,
+                        iterations: iteration,
+                        converged: false,
+                        max_residual: f64::INFINITY,
+                        error: Some(error),
+                    };
+                }
+            };
             let converged = x
                 .iter()
                 .zip(previous.iter())
@@ -692,7 +709,18 @@ impl Circuit {
                 };
             }
         }
-        let max_residual = self.max_residual(&x, scale);
+        let max_residual = match self.max_residual(&x, scale) {
+            Ok(residual) => residual,
+            Err(error) => {
+                return PartitionedAttempt {
+                    x,
+                    iterations: settings.max_iterations,
+                    converged: false,
+                    max_residual: f64::INFINITY,
+                    error: Some(error),
+                };
+            }
+        };
         PartitionedAttempt {
             x,
             iterations: settings.max_iterations,
@@ -718,7 +746,7 @@ impl Circuit {
         group: usize,
         cache: &mut [Option<CachedFactor>],
     ) -> Result<bool, SimError> {
-        let system = self.full_system(x, scale);
+        let system = self.full_system(x, scale)?;
         let fixed: Vec<bool> = layout
             .locals
             .iter()

@@ -504,6 +504,9 @@ fn element_line(
         Element::Bsim4Mosfet { name, .. } => Err(SimError(format!(
             "element '{name}' uses the clean-room BSIM4 subset, which has no external SPICE oracle card"
         ))),
+        Element::VerilogA { name, .. } => Err(SimError(format!(
+            "element '{name}' is a Verilog-A module instance, which has no external SPICE oracle card"
+        ))),
     }
 }
 

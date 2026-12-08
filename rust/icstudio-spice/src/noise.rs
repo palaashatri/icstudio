@@ -13,7 +13,8 @@
 //! # Noise sources
 //!
 //! Only resistors and MOSFETs contribute in this reference implementation;
-//! ideal sources, capacitors, inductors, and the Shockley diode are noiseless.
+//! ideal sources, capacitors, inductors, the Shockley diode, and Verilog-A
+//! instances are noiseless.
 //!
 //! - **Resistor thermal noise** (Nyquist): a current source across the
 //!   resistor with `S = 4 k T / R` (A^2/Hz).
@@ -223,7 +224,7 @@ impl Circuit {
         let mut output_density = Vec::with_capacity(frequencies.len());
         let mut input_referred = Vec::with_capacity(frequencies.len());
         for &frequency in &frequencies {
-            let matrix = self.complex_matrix(frequency, &operating_point);
+            let matrix = self.complex_matrix(frequency, &operating_point)?;
             let gain = node_value(&solve_complex(&matrix, &gain_rhs)?, output);
             let gain_squared = gain.abs_squared();
             if gain_squared <= 0.0 || !gain_squared.is_finite() {

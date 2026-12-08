@@ -174,7 +174,7 @@ impl Circuit {
         z0: f64,
         forward: bool,
     ) -> Result<(Complex, Complex), SimError> {
-        let (matrix, base) = self.port_matrix(frequency, operating_point, port1, port2, z0);
+        let (matrix, base) = self.port_matrix(frequency, operating_point, port1, port2, z0)?;
         let mut rhs = vec![Complex::ZERO; base + 2];
         let (driven_row, other_row) = if forward {
             (base, base + 1)
@@ -210,8 +210,8 @@ impl Circuit {
         port1: (usize, usize),
         port2: (usize, usize),
         z0: f64,
-    ) -> (Matrix<Complex>, usize) {
-        let base = self.complex_matrix(frequency, operating_point);
+    ) -> Result<(Matrix<Complex>, usize), SimError> {
+        let base = self.complex_matrix(frequency, operating_point)?;
         let unknowns = self.unknowns();
         let mut matrix: Matrix<Complex> = Matrix::zeros(unknowns + 2);
         for row in 0..unknowns {
@@ -233,7 +233,7 @@ impl Circuit {
             }
             matrix.add(branch, branch, Complex::real(-z0));
         }
-        (matrix, unknowns)
+        Ok((matrix, unknowns))
     }
 }
 
