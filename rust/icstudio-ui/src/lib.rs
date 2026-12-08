@@ -12,6 +12,7 @@ pub mod markers;
 pub mod project;
 pub mod review;
 pub mod schematic_scene;
+pub mod staged;
 pub mod symbol_scene;
 pub mod waveform_measure;
 pub mod waveform_view;

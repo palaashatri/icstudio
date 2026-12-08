@@ -51,6 +51,7 @@ use crate::review::{
 use crate::schematic_scene::{
     PIN_RADIUS, PinSide, SceneInstance, ScenePin, SchematicScene, WireSegment, voltage_text,
 };
+use crate::staged::{CommonField, FieldKind, StagedEdit, common_field, infer_kind};
 use crate::symbol_scene::{
     ScenePin as SymbolScenePin, SceneShape as SymbolSceneShape, SceneShapeKind, SymbolElement,
     SymbolScene,
@@ -137,6 +138,28 @@ impl SchematicCanvas {
     /// Adds or removes one instance from the selection (shift-click).
     fn toggle_selected(&mut self, name: &str) {
         self.selected.toggle(name);
+    }
+}
+
+/// One multi-edit target: several objects of one canvas kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MultiTarget {
+    /// Selected schematic instances by name.
+    Schematic(Vec<String>),
+    /// Selected layout shapes by key.
+    Layout(Vec<ShapeKey>),
+    /// Selected symbol pins by name.
+    Symbol(Vec<String>),
+}
+
+impl MultiTarget {
+    /// Visible kind text.
+    fn label(&self) -> String {
+        match self {
+            MultiTarget::Schematic(names) => format!("{} schematic instances", names.len()),
+            MultiTarget::Layout(keys) => format!("{} layout shapes", keys.len()),
+            MultiTarget::Symbol(names) => format!("{} symbol pins", names.len()),
+        }
     }
 }
 
@@ -1066,6 +1089,12 @@ pub struct Workbench {
     review_error: Option<String>,
     /// Path filter input, created on first render.
     review_path: Option<Entity<InputState>>,
+    /// Multi-edit field inputs, keyed by field key.
+    multi_inputs: BTreeMap<String, Entity<InputState>>,
+    /// Selection signature the multi-edit inputs belong to.
+    multi_signature: String,
+    /// Last multi-edit failure.
+    multi_error: Option<String>,
     /// Last schematic or layout edit failure, shown in the inspector.
     last_error: Option<String>,
     /// Last cross-probe derived from a canvas selection.
@@ -1175,10 +1204,40 @@ struct LayoutCanvas {
     /// Current zoom relative to the fitted view.
     zoom: f32,
     selected: Option<LayoutSelection>,
+    /// Additional objects selected with shift-click (ordered, deduplicated).
+    secondary: Vec<LayoutSelection>,
     /// Last click point in canvas pixels, for overlap cycling.
     last_click: Option<(f32, f32)>,
     /// Editable store binding; `None` for a read-only layout.
     session: Option<LayoutSession>,
+}
+
+impl LayoutCanvas {
+    /// Applies a click: replace, or toggle into the secondary set.
+    fn select_layout(&mut self, selection: LayoutSelection, add: bool) {
+        if add {
+            if self.selected.as_ref() == Some(&selection) {
+                return;
+            }
+            if let Some(index) = self
+                .secondary
+                .iter()
+                .position(|candidate| *candidate == selection)
+            {
+                self.secondary.remove(index);
+            } else {
+                self.secondary.push(selection);
+            }
+        } else {
+            self.selected = Some(selection);
+            self.secondary.clear();
+        }
+    }
+
+    /// Primary first, then the secondary selections.
+    fn selected_entries(&self) -> Vec<&LayoutSelection> {
+        self.selected.iter().chain(self.secondary.iter()).collect()
+    }
 }
 
 /// Live editing session over one durable layout.
@@ -1209,13 +1268,51 @@ struct LayoutForm {
 /// Symbol canvas state: the laid-out scene, selection, and editing session.
 struct SymbolCanvas {
     scene: SymbolScene,
-    /// Selected pin or shape, by index into the symbol.
+    /// Primary selected pin or shape, by index into the symbol.
     selected: Option<SymbolElement>,
+    /// Additional elements selected with shift-click (ordered, deduplicated).
+    secondary: Vec<SymbolElement>,
     /// Editable store binding; `None` for a read-only symbol.
     session: Option<SymbolSession>,
     /// Last binding attempt: the ordered pin-to-terminal mapping or the
     /// mismatch message.
     binding: Option<Result<PinBinding, String>>,
+}
+
+impl SymbolCanvas {
+    /// Whether an element is selected (primary or secondary).
+    fn is_selected(&self, element: SymbolElement) -> bool {
+        self.selected == Some(element) || self.secondary.contains(&element)
+    }
+
+    /// Applies a click: replace, or toggle into the secondary set.
+    fn select(&mut self, element: SymbolElement, add: bool) {
+        if add {
+            if self.selected == Some(element) {
+                return;
+            }
+            if let Some(index) = self
+                .secondary
+                .iter()
+                .position(|candidate| *candidate == element)
+            {
+                self.secondary.remove(index);
+            } else {
+                self.secondary.push(element);
+            }
+        } else {
+            self.selected = Some(element);
+            self.secondary.clear();
+        }
+    }
+
+    /// Primary first, then the secondary selections.
+    fn selected_elements(&self) -> Vec<SymbolElement> {
+        self.selected
+            .into_iter()
+            .chain(self.secondary.iter().copied())
+            .collect()
+    }
 }
 
 /// Live editing session over one durable symbol.
@@ -1298,6 +1395,9 @@ impl Workbench {
             review_state: ReviewState::new(),
             review_error: None,
             review_path: None,
+            multi_inputs: BTreeMap::new(),
+            multi_signature: String::new(),
+            multi_error: None,
             last_error: None,
             cross_probe: None,
             workspace: Workspace::default_layout(),
@@ -1414,6 +1514,7 @@ impl Workbench {
             fit: viewport,
             zoom: 1.0,
             selected: None,
+            secondary: Vec::new(),
             last_click: None,
             session: Some(LayoutSession {
                 root: root.to_path_buf(),
@@ -1451,6 +1552,7 @@ impl Workbench {
         self.symbol = Some(SymbolCanvas {
             scene: SymbolScene::layout(&symbol),
             selected: None,
+            secondary: Vec::new(),
             session: Some(SymbolSession {
                 root: root.to_path_buf(),
                 name: name.to_string(),
@@ -1516,6 +1618,11 @@ impl Workbench {
                     selected => selected,
                 }
             };
+            // Secondary selections may point past the new lists.
+            canvas.secondary.retain(|element| match element {
+                SymbolElement::Pin(index) => *index < saved.pins().len(),
+                SymbolElement::Shape(index) => *index < saved.graphics().len(),
+            });
             if let Some(session) = canvas.session.as_mut() {
                 session.revision = saved.revision();
                 session.symbol = saved;
@@ -1918,6 +2025,517 @@ impl Workbench {
         }
     }
 
+    /// Recreates the multi-edit inputs when the selection changes and adds one
+    /// per common field.
+    fn ensure_multi_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.multi_target() else {
+            self.multi_inputs.clear();
+            self.multi_signature.clear();
+            return;
+        };
+        let signature = format!("{target:?}");
+        if self.multi_signature != signature {
+            self.multi_signature = signature;
+            self.multi_inputs.clear();
+            self.multi_error = None;
+        }
+        for field in self.multi_fields(&target) {
+            self.multi_inputs
+                .entry(field.key)
+                .or_insert_with(|| cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    // --- Staged multi-object editing ---
+
+    /// What the multi-edit panel is editing, when several objects are
+    /// selected on one canvas (first matching canvas wins).
+    fn multi_target(&self) -> Option<MultiTarget> {
+        if let Some(canvas) = &self.schematic
+            && canvas.selected.len() > 1
+        {
+            return Some(MultiTarget::Schematic(
+                canvas.selected.iter().map(str::to_string).collect(),
+            ));
+        }
+        if let Some(canvas) = &self.layout {
+            let shapes: Vec<ShapeKey> = canvas
+                .selected_entries()
+                .iter()
+                .filter_map(|entry| match entry {
+                    LayoutSelection::Shape(key) => Some(key.clone()),
+                    LayoutSelection::Instance(_) => None,
+                })
+                .collect();
+            if shapes.len() > 1 {
+                return Some(MultiTarget::Layout(shapes));
+            }
+        }
+        if let Some(canvas) = &self.symbol {
+            let pins: Vec<String> = canvas
+                .selected_elements()
+                .iter()
+                .filter_map(|element| match element {
+                    SymbolElement::Pin(index) => {
+                        canvas.scene.pin(*index).map(|pin| pin.name().to_string())
+                    }
+                    SymbolElement::Shape(_) => None,
+                })
+                .collect();
+            if pins.len() > 1 {
+                return Some(MultiTarget::Symbol(pins));
+            }
+        }
+        None
+    }
+
+    /// Common editable fields of a multi-edit target.
+    fn multi_fields(&self, target: &MultiTarget) -> Vec<CommonField> {
+        match target {
+            MultiTarget::Schematic(names) => {
+                let Some(canvas) = self.schematic.as_ref() else {
+                    return Vec::new();
+                };
+                let instances: Vec<&SceneInstance> = names
+                    .iter()
+                    .filter_map(|name| canvas.scene.instance(name))
+                    .collect();
+                schematic_fields(&instances)
+            }
+            MultiTarget::Layout(keys) => self.layout_fields(keys),
+            MultiTarget::Symbol(names) => self.symbol_fields(names),
+        }
+    }
+
+    /// Common fields of selected layout shapes (from the durable layout).
+    fn layout_fields(&self, keys: &[ShapeKey]) -> Vec<CommonField> {
+        let Some(layout) = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| &session.layout)
+        else {
+            return Vec::new();
+        };
+        let shapes: Vec<&LayoutShape> = keys
+            .iter()
+            .filter_map(|key| crate::layout_edit::shape_at(layout, key))
+            .collect();
+        if shapes.is_empty() {
+            return Vec::new();
+        }
+        let mut fields = Vec::new();
+        if let Some(field) = common_field(
+            "layer",
+            FieldKind::Unsigned,
+            shapes.iter().map(|shape| shape.layer.to_string()),
+        ) {
+            fields.push(field);
+        }
+        if let Some(field) = common_field(
+            "datatype",
+            FieldKind::Unsigned,
+            shapes.iter().map(|shape| shape.datatype.to_string()),
+        ) {
+            fields.push(field);
+        }
+        let origins: Vec<(i64, i64)> = shapes
+            .iter()
+            .map(|shape| geometry_origin(&shape.geometry))
+            .collect();
+        if let Some(field) = common_field(
+            "x",
+            FieldKind::Integer,
+            origins.iter().map(|(x, _)| x.to_string()),
+        ) {
+            fields.push(field);
+        }
+        if let Some(field) = common_field(
+            "y",
+            FieldKind::Integer,
+            origins.iter().map(|(_, y)| y.to_string()),
+        ) {
+            fields.push(field);
+        }
+        fields
+    }
+
+    /// Common fields of selected symbol pins (from the durable symbol).
+    fn symbol_fields(&self, names: &[String]) -> Vec<CommonField> {
+        let Some(symbol) = self
+            .symbol
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| &session.symbol)
+        else {
+            return Vec::new();
+        };
+        let pins: Vec<&SymbolPin> = names.iter().filter_map(|name| symbol.pin(name)).collect();
+        if pins.is_empty() {
+            return Vec::new();
+        }
+        let mut fields = Vec::new();
+        if let Some(field) = common_field(
+            "x",
+            FieldKind::Integer,
+            pins.iter().map(|pin| pin.position().0.to_string()),
+        ) {
+            fields.push(field);
+        }
+        if let Some(field) = common_field(
+            "y",
+            FieldKind::Integer,
+            pins.iter().map(|pin| pin.position().1.to_string()),
+        ) {
+            fields.push(field);
+        }
+        fields
+    }
+
+    /// Applies every staged multi-edit field to the selection as one
+    /// revision-checked transaction.
+    fn apply_multi_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.multi_target() else {
+            return;
+        };
+        let fields = self.multi_fields(&target);
+        let mut staged = StagedEdit::new(&fields);
+        for field in &fields {
+            if let Some(input) = self.multi_inputs.get(&field.key) {
+                let text = input.read(cx).value().to_string();
+                if !text.is_empty() {
+                    staged.stage(&field.key, &text);
+                }
+            }
+        }
+        if !staged.is_valid() {
+            self.multi_error = Some(
+                staged
+                    .first_error()
+                    .unwrap_or("a field is invalid")
+                    .to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        let edits: BTreeMap<String, String> = staged
+            .staged()
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        self.commit_multi_edit(target, edits, window, cx);
+    }
+
+    /// Applies one field to every selected object (Apply to all).
+    fn apply_multi_field(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.multi_target() else {
+            return;
+        };
+        let Some(input) = self.multi_inputs.get(key) else {
+            self.multi_error = Some(format!("no editor for '{key}'"));
+            cx.notify();
+            return;
+        };
+        let kind = self
+            .multi_fields(&target)
+            .into_iter()
+            .find(|field| field.key == key)
+            .map(|field| field.kind)
+            .unwrap_or(FieldKind::Text);
+        let text = input.read(cx).value().to_string();
+        if text.is_empty() {
+            self.multi_error = Some(format!("'{key}' is empty"));
+            cx.notify();
+            return;
+        }
+        match kind.validate(&text) {
+            Ok(normalized) => {
+                let mut edits = BTreeMap::new();
+                edits.insert(key.to_string(), normalized);
+                self.commit_multi_edit(target, edits, window, cx);
+            }
+            Err(error) => {
+                self.multi_error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Commits a set of field edits to the selection and clears the editors
+    /// on success.
+    fn commit_multi_edit(
+        &mut self,
+        target: MultiTarget,
+        edits: BTreeMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edits.is_empty() {
+            self.multi_error = Some("nothing staged".to_string());
+            cx.notify();
+            return;
+        }
+        match self.apply_multi(&target, &edits) {
+            Ok(()) => {
+                self.multi_error = None;
+                for input in self.multi_inputs.values() {
+                    input.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+            }
+            Err(error) => self.multi_error = Some(error),
+        }
+        cx.notify();
+    }
+
+    /// Dispatches a multi-edit to the target's revision-checked path.
+    fn apply_multi(
+        &mut self,
+        target: &MultiTarget,
+        edits: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        match target {
+            MultiTarget::Schematic(_) => self.apply_schematic_multi(edits),
+            MultiTarget::Layout(keys) => self.apply_layout_multi(keys, edits),
+            MultiTarget::Symbol(names) => self.apply_symbol_multi(names, edits),
+        }
+    }
+
+    /// Applies edits to several layout shapes and saves them once.
+    fn apply_layout_multi(
+        &mut self,
+        keys: &[ShapeKey],
+        edits: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let operations = {
+            let session = self
+                .layout
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .ok_or_else(|| "no editable layout is open".to_string())?;
+            // Descending shape index: removals and moves never shift a later
+            // operation's index.
+            let mut keys = keys.to_vec();
+            keys.sort_by(|a, b| {
+                b.instance_path()
+                    .cmp(a.instance_path())
+                    .then(b.shape_index().cmp(&a.shape_index()))
+            });
+            let mut operations = Vec::new();
+            let mut additions = Vec::new();
+            for key in &keys {
+                let shape = crate::layout_edit::shape_at(&session.layout, key)
+                    .ok_or_else(|| format!("shape {} no longer exists", key.shape_index()))?;
+                let origin = geometry_origin(&shape.geometry);
+                let mut layer = shape.layer;
+                let mut datatype = shape.datatype;
+                let mut dx = 0;
+                let mut dy = 0;
+                for (field, value) in edits {
+                    match field.as_str() {
+                        "layer" => {
+                            layer = value
+                                .parse::<u16>()
+                                .map_err(|_| format!("'{value}' is not a layer"))?
+                        }
+                        "datatype" => {
+                            datatype = value
+                                .parse::<u16>()
+                                .map_err(|_| format!("'{value}' is not a datatype"))?
+                        }
+                        "x" => {
+                            let x = value
+                                .parse::<i64>()
+                                .map_err(|_| format!("'{value}' is not an integer"))?;
+                            dx = x - origin.0;
+                        }
+                        "y" => {
+                            let y = value
+                                .parse::<i64>()
+                                .map_err(|_| format!("'{value}' is not an integer"))?;
+                            dy = y - origin.1;
+                        }
+                        other => return Err(format!("unknown field '{other}'")),
+                    }
+                }
+                if dx != 0 || dy != 0 {
+                    operations.push(LayoutOperation::MoveShape {
+                        instance_path: key.instance_path().to_vec(),
+                        shape_index: key.shape_index(),
+                        dx,
+                        dy,
+                    });
+                }
+                if layer != shape.layer || datatype != shape.datatype {
+                    operations.push(LayoutOperation::RemoveShape {
+                        instance_path: key.instance_path().to_vec(),
+                        shape_index: key.shape_index(),
+                    });
+                    additions.push((
+                        key.instance_path().to_vec(),
+                        LayoutShape {
+                            layer,
+                            datatype,
+                            geometry: shape.geometry.clone(),
+                        },
+                    ));
+                }
+            }
+            for (instance_path, shape) in additions {
+                let cell = crate::layout_edit::cell_name_at(&session.layout, &instance_path)
+                    .ok_or_else(|| "owning cell does not exist".to_string())?;
+                operations.push(LayoutOperation::AddShape { cell, shape });
+            }
+            operations
+        };
+        self.commit_layout_operations(operations)
+    }
+
+    /// Applies edits to several symbol pins and saves them once.
+    fn apply_symbol_multi(
+        &mut self,
+        names: &[String],
+        edits: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let operations = {
+            let session = self
+                .symbol
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .ok_or_else(|| "no editable symbol is open".to_string())?;
+            let mut operations = Vec::new();
+            for name in names {
+                let pin = session
+                    .symbol
+                    .pin(name)
+                    .ok_or_else(|| format!("pin '{name}' does not exist"))?;
+                let mut x = pin.position().0;
+                let mut y = pin.position().1;
+                for (field, value) in edits {
+                    match field.as_str() {
+                        "x" => {
+                            x = value
+                                .parse::<i64>()
+                                .map_err(|_| format!("'{value}' is not an integer"))?
+                        }
+                        "y" => {
+                            y = value
+                                .parse::<i64>()
+                                .map_err(|_| format!("'{value}' is not an integer"))?
+                        }
+                        other => return Err(format!("unknown field '{other}'")),
+                    }
+                }
+                if (x, y) != pin.position() {
+                    operations.push(
+                        SymbolPatchOp::move_pin(name.clone(), (x, y))
+                            .map_err(|error| error.to_string())?,
+                    );
+                }
+            }
+            operations
+        };
+        if operations.is_empty() {
+            return Ok(());
+        }
+        self.commit_symbol_patch(operations)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Applies several layout operations to one candidate and saves once.
+    fn commit_layout_operations(&mut self, operations: Vec<LayoutOperation>) -> Result<(), String> {
+        let Some(session) = self
+            .layout
+            .as_mut()
+            .and_then(|canvas| canvas.session.as_mut())
+        else {
+            let message = "no editable layout is open".to_string();
+            self.last_error = Some(message.clone());
+            return Err(message);
+        };
+        let description = operations
+            .iter()
+            .map(LayoutOperation::describe)
+            .collect::<Vec<_>>()
+            .join("; ");
+        let outcome = operations
+            .iter()
+            .try_fold(session.layout.clone(), |layout, operation| {
+                edit_layout(&layout, operation)
+            })
+            .map_err(|error| error.to_string())
+            .and_then(|next| {
+                LayoutStore::save_at_described(&session.root, session.revision, &next, &description)
+                    .map(|revision| (next, revision))
+                    .map_err(|error| error.to_string())
+            });
+        match outcome {
+            Ok((next, revision)) => {
+                self.adopt_layout_state(next, revision, false);
+                Ok(())
+            }
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Rebuilds every selected instance with the edited fields and saves them
+    /// as ONE patch: one revision, or no change at all.
+    fn apply_schematic_multi(&mut self, edits: &BTreeMap<String, String>) -> Result<(), String> {
+        let operations = {
+            let session = self
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .ok_or_else(|| "no editable schematic is open".to_string())?;
+            let names: Vec<String> = self
+                .schematic
+                .as_ref()
+                .map(|canvas| canvas.selected.iter().map(str::to_string).collect())
+                .unwrap_or_default();
+            if names.len() < 2 {
+                return Err("select at least two instances".to_string());
+            }
+            let mut operations = Vec::new();
+            for name in &names {
+                let instance = session
+                    .schematic
+                    .instances()
+                    .get(name)
+                    .ok_or_else(|| format!("instance '{name}' does not exist"))?;
+                let mut master = instance.master().text();
+                let mut model = instance.model_or_value().to_string();
+                let mut terminals = instance.terminals().to_vec();
+                let mut parameters = instance.parameters().clone();
+                for (key, value) in edits {
+                    match key.as_str() {
+                        "master" => master = value.clone(),
+                        "model" => model = value.clone(),
+                        "terminals" => {
+                            terminals = value
+                                .split(',')
+                                .map(|terminal| terminal.trim().to_string())
+                                .collect()
+                        }
+                        other if other.starts_with("param:") => {
+                            parameters.insert(other["param:".len()..].to_string(), value.clone());
+                        }
+                        other => return Err(format!("unknown field '{other}'")),
+                    }
+                }
+                let master = Master::parse(&master).map_err(|error| error.to_string())?;
+                let rebuilt = Instance::from_parts(name, master, terminals, model, parameters)
+                    .map_err(|error| error.to_string())?;
+                operations.push(PatchOp::remove_instance(name).map_err(|error| error.to_string())?);
+                operations.push(PatchOp::AddInstance(rebuilt));
+            }
+            operations
+        };
+        self.apply_patch(operations)
+            .map_err(|error| error.to_string())
+    }
+
     // --- Review findings ---
 
     /// Loads a reviewer artifact (JSON or SARIF-like), replacing any previous
@@ -2110,6 +2728,14 @@ impl Workbench {
             {
                 canvas.selected = None;
             }
+            canvas.secondary.retain(|selection| match selection {
+                LayoutSelection::Shape(key) => canvas.scene.shape(key).is_some(),
+                LayoutSelection::Instance(path) => canvas
+                    .scene
+                    .instances()
+                    .iter()
+                    .any(|row| row.path().starts_with(path)),
+            });
         }
         self.refresh_cross_probe();
         self.last_error = None;
@@ -2243,7 +2869,7 @@ impl Workbench {
     }
 
     /// Layout selection at a click point, honouring the hierarchy policy.
-    fn cycle_layout_selection(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+    fn cycle_layout_selection(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>, add: bool) {
         let hierarchy = self.hierarchy_mode;
         let local = self.canvas_local(position);
         let x = local.0 - self.layout_canvas_left();
@@ -2281,7 +2907,9 @@ impl Workbench {
         };
         let shape = canvas.scene.shape(&key).cloned();
         let selection = shape.map(|shape| resolve_layout_selection(hierarchy, &shape));
-        canvas.selected = selection.clone();
+        if let Some(selection) = selection.clone() {
+            canvas.select_layout(selection, add);
+        }
 
         let Some(selection) = selection else {
             return;
@@ -3879,6 +4507,7 @@ impl Render for Workbench {
         self.ensure_workspace_name(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
+        self.ensure_multi_inputs(window, cx);
         self.ensure_waveform_inputs(window, cx);
         let focus = self.ensure_focus(cx);
         let window_size = window.bounds().size;
@@ -6398,6 +7027,11 @@ fn dock_content(
             ));
         }
         Some(PanelKind::Inspector) => {
+            let multi_target = workbench.multi_target();
+            let multi_fields = multi_target
+                .as_ref()
+                .map(|target| workbench.multi_fields(target))
+                .unwrap_or_default();
             content = content.child(inspector(
                 InspectorPanels {
                     snapshot: workbench.snapshot.as_ref(),
@@ -6412,6 +7046,10 @@ fn dock_content(
                     markers: &workbench.markers,
                     marker_selected: workbench.marker_selected,
                     marker_waiver_reason: workbench.marker_waiver_reason.as_ref(),
+                    multi_target,
+                    multi_fields,
+                    multi_inputs: &workbench.multi_inputs,
+                    multi_error: workbench.multi_error.as_deref(),
                     cross_probe: workbench.cross_probe.as_ref(),
                     last_error: workbench.last_error.as_deref(),
                     pending_pin: workbench.pending_pin.as_ref(),
@@ -7346,17 +7984,19 @@ fn layout_canvas(
          window: &mut Window,
          cx: &mut Context<Workbench>| {
             this.focus_shell(window, cx);
-            this.cycle_layout_selection(event.position());
+            this.cycle_layout_selection(event.position(), event.modifiers().shift);
             cx.notify();
         },
     ));
 
-    let selected = canvas.selected.clone();
     for (index, shape) in canvas.scene.shapes().iter().enumerate() {
-        let is_selected = selected.as_ref().is_some_and(|selection| match selection {
-            LayoutSelection::Shape(key) => *key == shape.key(),
-            LayoutSelection::Instance(path) => shape.instance_path().starts_with(path),
-        });
+        let is_selected = canvas
+            .selected_entries()
+            .iter()
+            .any(|selection| match selection {
+                LayoutSelection::Shape(key) => *key == shape.key(),
+                LayoutSelection::Instance(path) => shape.instance_path().starts_with(path),
+            });
         let probed = probe.is_some_and(|probe| probe.shapes.contains(&shape.key()));
         area = area.child(layout_shape(shape, index, is_selected, probed, highlights));
     }
@@ -7520,11 +8160,11 @@ fn symbol_canvas(canvas: &SymbolCanvas, cx: &mut Context<Workbench>) -> impl Int
 
     // Shapes first, pins on top: the same order hit testing resolves.
     for shape in canvas.scene.shapes() {
-        let selected = canvas.selected == Some(SymbolElement::Shape(shape.index()));
+        let selected = canvas.is_selected(SymbolElement::Shape(shape.index()));
         area = area.child(symbol_shape_element(shape, selected, cx));
     }
     for pin in canvas.scene.pins() {
-        let selected = canvas.selected == Some(SymbolElement::Pin(pin.index()));
+        let selected = canvas.is_selected(SymbolElement::Pin(pin.index()));
         area = area.child(symbol_pin_element(pin, selected, cx));
     }
     area
@@ -7576,12 +8216,13 @@ fn symbol_pin_element(
         .h(gpui_kit::px(hit.height.max(space.hairline)))
         .on_click(cx.listener(
             move |this: &mut Workbench,
-                  _: &ClickEvent,
+                  event: &ClickEvent,
                   window: &mut Window,
                   cx: &mut Context<Workbench>| {
                 this.focus_shell(window, cx);
+                let add = event.modifiers().shift;
                 if let Some(canvas) = this.symbol.as_mut() {
-                    canvas.selected = Some(SymbolElement::Pin(index));
+                    canvas.select(SymbolElement::Pin(index), add);
                 }
                 cx.notify();
             },
@@ -7656,12 +8297,13 @@ fn symbol_shape_element(
         .h(gpui_kit::px(bounds.height.max(space.hairline)))
         .on_click(cx.listener(
             move |this: &mut Workbench,
-                  _: &ClickEvent,
+                  event: &ClickEvent,
                   window: &mut Window,
                   cx: &mut Context<Workbench>| {
                 this.focus_shell(window, cx);
+                let add = event.modifiers().shift;
                 if let Some(canvas) = this.symbol.as_mut() {
-                    canvas.selected = Some(SymbolElement::Shape(index));
+                    canvas.select(SymbolElement::Shape(index), add);
                 }
                 cx.notify();
             },
@@ -8505,6 +9147,10 @@ struct InspectorPanels<'a> {
     markers: &'a MarkerDb,
     marker_selected: Option<MarkerId>,
     marker_waiver_reason: Option<&'a Entity<InputState>>,
+    multi_target: Option<MultiTarget>,
+    multi_fields: Vec<CommonField>,
+    multi_inputs: &'a BTreeMap<String, Entity<InputState>>,
+    multi_error: Option<&'a str>,
     cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
     pending_pin: Option<&'a (String, usize)>,
@@ -8525,6 +9171,10 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         markers,
         marker_selected,
         marker_waiver_reason,
+        multi_target,
+        multi_fields,
+        multi_inputs,
+        multi_error,
         cross_probe,
         last_error,
         pending_pin,
@@ -8903,6 +9553,14 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     panel = panel.child(inspector_section("Properties", properties));
+
+    // --- Staged multi-edit ---
+    if let Some(target) = multi_target.as_ref() {
+        panel = panel.child(inspector_section(
+            "Multi-edit",
+            multi_edit_panel(target, &multi_fields, multi_inputs, multi_error, cx),
+        ));
+    }
 
     // --- Cross-probe ---
     if cross_probe.is_some() || pending_pin.is_some() {
@@ -9372,6 +10030,258 @@ fn waveform_measurement_inspector(
                             },
                         )),
                 ),
+        );
+    }
+    section
+}
+
+/// Field kind shared by a set of values: a unit only when every value parses
+/// as a SPICE number, text otherwise.
+fn common_kind(values: &[String]) -> FieldKind {
+    if !values.is_empty()
+        && values
+            .iter()
+            .all(|value| infer_kind(value) == FieldKind::Unit)
+    {
+        FieldKind::Unit
+    } else {
+        FieldKind::Text
+    }
+}
+
+/// Top-left corner of a geometry in database units.
+fn geometry_origin(geometry: &Geometry) -> (i64, i64) {
+    match geometry {
+        Geometry::Rectangle(rect) => (rect.min_x, rect.min_y),
+        Geometry::Path { points, .. } | Geometry::Polygon(points) => points
+            .iter()
+            .copied()
+            .fold((i64::MAX, i64::MAX), |(x, y), (point_x, point_y)| {
+                (x.min(point_x), y.min(point_y))
+            }),
+    }
+}
+
+/// Common editable fields of selected schematic instances.
+///
+/// A field is common when every selected instance has it; a parameter appears
+/// only when every instance carries that parameter key.
+fn schematic_fields(instances: &[&SceneInstance]) -> Vec<CommonField> {
+    if instances.is_empty() {
+        return Vec::new();
+    }
+    let mut fields = Vec::new();
+
+    if let Some(field) = common_field(
+        "master",
+        FieldKind::Text,
+        instances
+            .iter()
+            .map(|instance| instance.master().to_string()),
+    ) {
+        fields.push(field);
+    }
+    let models: Vec<String> = instances
+        .iter()
+        .map(|instance| instance.model().to_string())
+        .collect();
+    if let Some(field) = common_field("model", common_kind(&models), models) {
+        fields.push(field);
+    }
+    if let Some(field) = common_field(
+        "terminals",
+        FieldKind::CommaList,
+        instances.iter().map(|instance| {
+            instance
+                .pins()
+                .iter()
+                .map(ScenePin::terminal)
+                .collect::<Vec<_>>()
+                .join(",")
+        }),
+    ) {
+        fields.push(field);
+    }
+
+    let common_keys: Vec<String> = instances
+        .iter()
+        .flat_map(|instance| instance.parameters().keys().cloned())
+        .filter(|key| {
+            instances
+                .iter()
+                .all(|instance| instance.parameters().contains_key(key))
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    for key in common_keys {
+        let values: Vec<String> = instances
+            .iter()
+            .map(|instance| instance.parameters().get(&key).cloned().unwrap_or_default())
+            .collect();
+        if let Some(field) = common_field(format!("param:{key}"), common_kind(&values), values) {
+            fields.push(field);
+        }
+    }
+    fields
+}
+
+/// Staged multi-edit panel: common fields with mixed values, per-field
+/// staging, revert, and Apply / Apply-to-all.
+fn multi_edit_panel(
+    target: &MultiTarget,
+    fields: &[CommonField],
+    inputs: &BTreeMap<String, Entity<InputState>>,
+    error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut staged = StagedEdit::new(fields);
+    for field in fields {
+        if let Some(input) = inputs.get(&field.key) {
+            let text = input.read(cx).value().to_string();
+            if !text.is_empty() {
+                staged.stage(&field.key, &text);
+            }
+        }
+    }
+
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .mt(gpui_kit::px(space.sm))
+        .child(section_header("Multi-edit"))
+        .child(info_row(
+            "multi-status",
+            format!(
+                "{} \u{00b7} {} staged{}",
+                target.label(),
+                staged.staged().len(),
+                if staged.is_valid() {
+                    ""
+                } else {
+                    " \u{00b7} invalid"
+                }
+            ),
+        ));
+
+    for field in fields {
+        let key = field.key.clone();
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline))
+            .child(info_row(
+                format!("multi-value-{}", field.key),
+                format!("{}: {}", field.key, field.value.display()),
+            ));
+        if let Some(input) = inputs.get(&field.key) {
+            let revert_key = key.clone();
+            let apply_key = key.clone();
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(gpui_kit::px(space.hairline))
+                    .child(
+                        div()
+                            .h(gpui_kit::px(metrics.field_height))
+                            .flex_grow(1.0)
+                            .child(
+                                Input::new(input)
+                                    .id(format!("multi-field-{key}"))
+                                    .aria_label(format!("{key} value")),
+                            ),
+                    )
+                    .child(
+                        Button::new(format!("multi-field-revert-{key}"))
+                            .label("Revert")
+                            .compact()
+                            .on_click(cx.listener(
+                                move |this: &mut Workbench,
+                                      _: &ClickEvent,
+                                      window: &mut Window,
+                                      cx: &mut Context<Workbench>| {
+                                    if let Some(input) = this.multi_inputs.get(&revert_key) {
+                                        input.update(cx, |state, cx| {
+                                            state.set_value("", window, cx)
+                                        });
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new(format!("multi-field-apply-{key}"))
+                            .label("Apply to all")
+                            .compact()
+                            .on_click(cx.listener(
+                                move |this: &mut Workbench,
+                                      _: &ClickEvent,
+                                      window: &mut Window,
+                                      cx: &mut Context<Workbench>| {
+                                    this.apply_multi_field(&apply_key, window, cx);
+                                },
+                            )),
+                    ),
+            );
+        }
+        if let Some(staged_field) = staged.field(&field.key)
+            && let Some(message) = staged_field.error.as_deref()
+        {
+            row = row.child(
+                Label::new(message)
+                    .id(format!("multi-field-error-{}", field.key))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.error)),
+            );
+        }
+        section = section.child(row);
+    }
+
+    section = section.child(
+        div()
+            .flex()
+            .flex_row()
+            .gap(gpui_kit::px(space.xs))
+            .child(
+                Button::new("multi-revert-all")
+                    .label("Revert all")
+                    .compact()
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            for input in this.multi_inputs.values() {
+                                input.update(cx, |state, cx| state.set_value("", window, cx));
+                            }
+                            this.multi_error = None;
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                Button::new("multi-apply")
+                    .label("Apply")
+                    .compact()
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.apply_multi_edit(window, cx);
+                        },
+                    )),
+            ),
+    );
+    if let Some(error) = error {
+        section = section.child(
+            Label::new(format!("apply: {error}"))
+                .id("multi-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
         );
     }
     section
@@ -13062,6 +13972,299 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             );
         })
         .unwrap();
+    }
+
+    // --- Staged multi-select inspector ---
+
+    /// Selects M1 and R1 (shift-click) in an editable amp window.
+    fn select_two(window: &mut Window, cx: &mut gpui_kit::App) {
+        window.click("schematic-instance-M1", cx);
+        window.click_with_modifiers(
+            "schematic-instance-R1",
+            gpui_kit::Modifiers {
+                shift: true,
+                ..Default::default()
+            },
+            cx,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn multi_selection_shows_mixed_values_and_reverts(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            select_two(window, cx);
+
+            // M1 (nmos, 4 terminals) and R1 (10k, 2 terminals) disagree.
+            assert_eq!(
+                window.find("multi-value-master").value(),
+                Some("master: mixed")
+            );
+            assert_eq!(
+                window.find("multi-value-model").value(),
+                Some("model: mixed")
+            );
+            assert_eq!(
+                window.find("multi-value-terminals").value(),
+                Some("terminals: mixed")
+            );
+            assert_eq!(
+                window.find("multi-status").value(),
+                Some("2 schematic instances \u{00b7} 0 staged")
+            );
+
+            // Stage one field...
+            window.click("multi-field-model", cx);
+            window.input("nmos2", cx);
+            window.click("multi-apply", cx);
+            assert!(window.try_find("multi-error").is_none());
+
+            // ...and the field is now shared, so staging the same text is no edit.
+            assert_eq!(
+                window.find("multi-value-model").value(),
+                Some("model: nmos2")
+            );
+
+            // Revert restores the editor to "not staged".
+            window.click("multi-field-model", cx);
+            window.input("other", cx);
+            window.click("multi-field-revert-model", cx);
+            assert_eq!(
+                window.find("multi-status").value(),
+                Some("2 schematic instances \u{00b7} 0 staged")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn multi_apply_commits_exactly_one_revision(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            select_two(window, cx);
+            window.click("multi-field-model", cx);
+            window.input("nmos2", cx);
+            window.click("multi-apply", cx);
+            assert!(window.try_find("multi-error").is_none());
+        })
+        .unwrap();
+
+        // Exactly one revision on disk, with both instances updated.
+        let stored = stored(root.path(), 2);
+        assert_eq!(stored.instances()["M1"].model_or_value(), "nmos2");
+        assert_eq!(stored.instances()["R1"].model_or_value(), "nmos2");
+        assert_eq!(stored.revision(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn multi_apply_to_all_updates_every_selected_object(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            select_two(window, cx);
+            window.click("multi-field-model", cx);
+            window.input("nmos4", cx);
+            window.click("multi-field-apply-model", cx);
+            assert!(window.try_find("multi-error").is_none());
+        })
+        .unwrap();
+
+        let stored = stored(root.path(), 2);
+        assert!(
+            stored
+                .instances()
+                .values()
+                .all(|instance| instance.model_or_value() == "nmos4"),
+            "{:?}",
+            stored.instances()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn multi_apply_rejects_invalid_input(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            select_two(window, cx);
+            window.click("multi-field-terminals", cx);
+            window.input("a,,b", cx);
+            window.click("multi-apply", cx);
+
+            let error = window
+                .find("multi-error")
+                .value()
+                .expect("validation error")
+                .to_string();
+            assert!(error.contains("empty entry"), "{error}");
+            assert_eq!(
+                window.find("multi-field-error-terminals").value(),
+                Some("list has an empty entry")
+            );
+        })
+        .unwrap();
+
+        // Nothing reached the disk.
+        let stored = stored(root.path(), 1);
+        assert_eq!(stored.instances()["M1"].terminals(), ["d", "g", "s", "b"]);
+    }
+
+    #[gpui_kit::test]
+    fn multi_apply_rejects_a_stale_revision(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            select_two(window, cx);
+
+            // Another writer advances the store behind the workbench.
+            let external = SchematicPatch::new(vec![
+                PatchOp::set_instance_parameter("M1", "w", "2u").expect("op"),
+            ])
+            .apply(&SchematicStore::open(root.path(), "amp").expect("open"))
+            .expect("external patch");
+            let bumped = SchematicStore::save(root.path(), 1, &external).expect("external save");
+            assert_eq!(bumped.revision(), 2);
+
+            window.click("multi-field-model", cx);
+            window.input("nmos9", cx);
+            window.click("multi-apply", cx);
+
+            let error = window
+                .find("multi-error")
+                .value()
+                .expect("stale error")
+                .to_string();
+            assert!(error.contains("revision conflict"), "{error}");
+        })
+        .unwrap();
+
+        // The whole transaction was rejected: the newer file survives and no
+        // instance got the staged model.
+        let on_disk = SchematicStore::open(root.path(), "amp").expect("reopen");
+        assert_eq!(on_disk.revision(), 2);
+        assert!(
+            on_disk
+                .instances()
+                .values()
+                .all(|instance| instance.model_or_value() != "nmos9")
+        );
+        assert_eq!(
+            on_disk.instances()["M1"]
+                .parameters()
+                .get("w")
+                .map(String::as_str),
+            Some("2u")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn symbol_pin_multi_edit_commits_one_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_symbol_fixture();
+        let workbench = Workbench::open_symbol(root.path(), "inv_sym").expect("open symbol");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("symbol-pin-0", cx);
+            window.click_with_modifiers(
+                "symbol-pin-1",
+                gpui_kit::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                window.find("multi-status").value(),
+                Some("2 symbol pins \u{00b7} 0 staged")
+            );
+            // A is at y=0, Y at y=-100.
+            assert_eq!(window.find("multi-value-y").value(), Some("y: mixed"));
+            // The symbol grid is 50 units: an off-grid edit is rejected...
+            window.click("multi-field-y", cx);
+            window.input("-40", cx);
+            window.click("multi-apply", cx);
+            let error = window
+                .find("multi-error")
+                .value()
+                .expect("grid error")
+                .to_string();
+            assert!(error.contains("grid"), "{error}");
+            // ...and an on-grid one commits (revert first: a rejected edit
+            // keeps its text so it can be corrected).
+            window.click("multi-field-revert-y", cx);
+            window.click("multi-field-y", cx);
+            window.input("-50", cx);
+            window.click("multi-apply", cx);
+            assert!(window.try_find("multi-error").is_none());
+        })
+        .unwrap();
+
+        let stored = stored_symbol(root.path(), 2);
+        assert_eq!(stored.pin("A").expect("A").position(), (0, -50));
+        assert_eq!(stored.pin("Y").expect("Y").position(), (0, -50));
+    }
+
+    #[gpui_kit::test]
+    fn layout_shape_multi_edit_commits_one_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-shape-0", cx);
+            window.click_with_modifiers(
+                "layout-shape-1",
+                gpui_kit::Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert_eq!(
+                window.find("multi-status").value(),
+                Some("2 layout shapes \u{00b7} 0 staged")
+            );
+            assert_eq!(
+                window.find("multi-value-layer").value(),
+                Some("layer: mixed")
+            );
+            window.click("multi-field-layer", cx);
+            window.input("9", cx);
+            window.click("multi-apply", cx);
+            assert!(window.try_find("multi-error").is_none());
+        })
+        .unwrap();
+
+        // One revision, and both shapes now sit on layer 9.
+        let stored = stored_layout(root.path(), 2);
+        let layers: Vec<u16> = stored.cells["TOP"]
+            .shapes
+            .iter()
+            .map(|shape| shape.layer)
+            .collect();
+        assert_eq!(
+            layers.iter().filter(|layer| **layer == 9).count(),
+            2,
+            "{layers:?}"
+        );
+        assert!(!layers.contains(&1) && !layers.contains(&3), "{layers:?}");
     }
 
     #[gpui_kit::test]

@@ -71,6 +71,20 @@ impl LayoutOperation {
     }
 }
 
+/// Name of the cell reached by an instance path from the top cell.
+pub fn cell_name_at(layout: &Layout, instance_path: &[String]) -> Option<String> {
+    resolve_cell(layout, instance_path).ok()
+}
+
+/// The shape addressed by a scene key, read from the durable layout.
+pub fn shape_at<'a>(
+    layout: &'a Layout,
+    key: &crate::layout_scene::ShapeKey,
+) -> Option<&'a LayoutShape> {
+    let cell = cell_name_at(layout, key.instance_path())?;
+    layout.cells.get(&cell)?.shapes.get(key.shape_index())
+}
+
 /// Applies one operation, returning the edited layout and leaving the input
 /// untouched. On error nothing is returned.
 pub fn apply_layout_operation(
