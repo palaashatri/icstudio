@@ -1,9 +1,10 @@
 //! Grid-based maze router over the M3 layout model (prototype).
 //!
-//! A deterministic single-layer Manhattan A* router for analog layout
-//! automation: it routes one net between two or more terminals inside a
-//! [`LayoutCell`] and emits [`Geometry::Path`] segments with the requested
-//! wire width.
+//! A deterministic Manhattan A* router for analog layout automation: it
+//! routes nets between their terminals inside a [`LayoutCell`] on a stack of
+//! routing layers, optionally through vias, and emits [`Geometry::Path`] wire
+//! segments with the requested wire width plus square [`Geometry::Rectangle`]
+//! via shapes. [`route_nets`] adds batch routing with rip-up and reroute.
 //!
 //! # Routing model
 //!
@@ -18,48 +19,139 @@
 //!   centerline keeps `clearance + ceil(width / 2)` DBU from solid obstacles.
 //!   The test is Euclidean on the centerline segment, which is exact for
 //!   axis-aligned wires except at diagonal corners where it is conservative.
-//! - Obstacles are the cell shapes on [`RouterOptions::layer`] (any datatype)
-//!   plus the optional existing-routing geometries. Rectangles are exact; path
-//!   segments are expanded by half their width; polygons are conservatively
-//!   treated as their bounding box.
+//! - Obstacles are the cell shapes on each routing layer (any datatype) plus
+//!   the existing routing of other nets on that layer. Rectangles are exact;
+//!   path segments are expanded by half their width; polygons are
+//!   conservatively treated as their bounding box.
+//!
+//! # Layers and vias
+//!
+//! - [`RouterOptions::layers`] is the layer stack from bottom to top. The
+//!   first entry is the *terminal layer*: terminals are checked there and the
+//!   growing routing tree starts there; other layers are reached through
+//!   vias. When `layers` is empty the legacy `layer`/`datatype` pair forms a
+//!   single-layer stack, so old callers keep their exact behaviour.
+//! - A via transition is allowed between two layers that are adjacent in the
+//!   stack and match [`ViaSpec::from_layer`]/[`ViaSpec::to_layer`] in either
+//!   direction. There is at most one via pair per configuration.
+//! - A via is the `size x size` square centred on the lattice point,
+//!   `[x - floor(size/2), x - floor(size/2) + size]` on both axes. The site is
+//!   clear when, on both connected layers, the square keeps at least
+//!   [`ViaSpec::spacing`] DBU edge-to-edge from every obstacle. `spacing` is
+//!   the via-specific clearance; wire clearance does not apply to the square.
+//! - The via square is emitted on the layer being *entered* (with that
+//!   layer's datatype) and costs [`RouterOptions::via_cost`] with no length.
+//! - Moving against a layer's [`RoutingLayer::preferred_direction`] costs one
+//!   extra unit per step. The penalty only applies when the stack has at
+//!   least two layers: with a single layer the preference is ignored, which
+//!   keeps single-layer behaviour unchanged.
+//! - A via resets the travel direction, so the step after a via is not a
+//!   bend.
 //!
 //! # Determinism
 //!
-//! Neighbors expand in the fixed order North, East, South, West. A* orders
-//! candidates by `(f, insertion sequence)`, so equal-cost states pop in the
-//! order they were first discovered; two identical runs produce identical
-//! routes.
+//! Neighbors expand in the fixed order North, East, South, West, then via
+//! transitions in ascending target-layer order. A* orders candidates by
+//! `(f, insertion sequence)`, so equal-cost states pop in the order they were
+//! first discovered; two identical runs produce identical routes.
 //!
 //! # Multi-terminal nets
 //!
 //! Terminals are connected in input order. The first leg joins `terminals[1]`
 //! to `terminals[0]`; each later terminal is connected to the nearest lattice
 //! node of the growing routing tree (Manhattan distance, ties to the smaller
-//! `y`, then the smaller `x`). This is a greedy Steiner heuristic: it reuses
-//! the tree trunk but can be suboptimal, and a leg that cannot reach the
-//! nearest tree point fails without trying farther ones.
+//! `y`, then the smaller `x`, then the smaller layer index). This is a greedy
+//! Steiner heuristic: it reuses the tree trunk but can be suboptimal, and a
+//! leg that cannot reach the nearest tree point fails without trying farther
+//! ones.
+//!
+//! # Batch routing: rip-up and reroute
+//!
+//! [`route_nets`] routes nets in ascending net-index order; a lower index has
+//! higher priority. When a net fails with [`RouterError::Unroutable`], one
+//! rip-up iteration:
+//!
+//! 1. computes the failed net's *search region*: the bounding box of its
+//!    terminals expanded by `grid + (clearance + ceil(width / 2))`;
+//! 2. picks the single lowest-priority (highest-index) routed net whose
+//!    emitted shapes' bounding boxes intersect that region;
+//! 3. rips it up, retries the failed net, then reroutes the ripped net.
+//!
+//! Iterations stop at [`RouterOptions::max_ripup_iterations`], when no net is
+//! left with an `Unroutable` failure, or when no routed net intersects the
+//! region. Terminal and option failures ([`RouterError::BlockedTerminal`],
+//! [`RouterError::OffGrid`], [`RouterError::TooFewTerminals`],
+//! [`RouterError::InvalidOptions`]) are final and never trigger rip-up.
+//!
+//! The returned solution is the best one seen: fewest unrouted nets, then
+//! shortest total wire length; ties keep the earlier solution. The
+//! `ripups`/`iterations` counters describe the whole run, not only the
+//! returned solution.
 //!
 //! # Bounded scope
 //!
-//! Single routing layer, Manhattan moves only, no vias, no rip-up or
-//! rerouting, no congestion or timing costs, no net ordering. Same-net legs
-//! may overlap earlier legs; the existing-routing set is the only cross-net
-//! obstacle. The search is unbounded in space and stops at
-//! [`RouterOptions::max_expansions`] expanded states per terminal pair, which
-//! is the documented way an unroutable net is reported.
+//! Manhattan moves only, one via pair, no cut/via layer (the via square is
+//! drawn on the entered routing layer), no via arrays, no per-terminal layer
+//! or pin shapes, no congestion or timing costs, no net reordering beyond
+//! index order, and one victim per rip-up iteration. The search is unbounded
+//! in space and stops at [`RouterOptions::max_expansions`] expanded states per
+//! terminal pair, which is the documented way an unroutable net is reported.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use crate::layout::{Geometry, LayoutCell, LayoutShape, Rect};
 
-/// Options for one [`route_net`] call.
+/// Preferred wire direction of one routing layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferredDirection {
+    /// East-west runs are preferred.
+    Horizontal,
+    /// North-south runs are preferred.
+    Vertical,
+}
+
+/// One routing layer of the stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoutingLayer {
+    /// GDSII layer number (also the layer whose cell shapes block).
+    pub layer: u16,
+    /// Datatype recorded for wire and via shapes on this layer.
+    pub datatype: u16,
+    /// Direction that costs no preference penalty.
+    pub preferred_direction: PreferredDirection,
+}
+
+/// Via connecting two layers of the stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViaSpec {
+    /// One connected layer.
+    pub from_layer: u16,
+    /// The other connected layer.
+    pub to_layer: u16,
+    /// Square side length in database units. Must be non-negative.
+    pub size: i64,
+    /// Minimum edge-to-edge distance from the via square to obstacles on
+    /// either connected layer. Must be non-negative.
+    pub spacing: i64,
+}
+
+/// Options for one [`route_net`] or [`route_nets`] call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouterOptions {
-    /// Layer the route is drawn on; also the only layer whose cell shapes block.
+    /// Legacy single-layer routing layer, used only when [`Self::layers`] is
+    /// empty.
     pub layer: u16,
-    /// Datatype recorded by [`RouteResult::shapes`].
+    /// Legacy single-layer datatype, used only when [`Self::layers`] is
+    /// empty.
     pub datatype: u16,
+    /// Layer stack from bottom to top; the first entry is the terminal
+    /// layer. Empty means the legacy single `layer`/`datatype` stack.
+    pub layers: Vec<RoutingLayer>,
+    /// Optional via connecting two adjacent layers of the stack.
+    pub via: Option<ViaSpec>,
+    /// A* cost of one via transition. Must be non-negative.
+    pub via_cost: i64,
     /// Routing lattice pitch in database units. Must be positive.
     pub grid: i64,
     /// Wire width in database units. Must be non-negative.
@@ -71,6 +163,8 @@ pub struct RouterOptions {
     pub bend_penalty: i64,
     /// Maximum number of A* states expanded per terminal pair.
     pub max_expansions: usize,
+    /// Maximum number of rip-up iterations in [`route_nets`].
+    pub max_ripup_iterations: usize,
 }
 
 impl RouterOptions {
@@ -107,39 +201,114 @@ impl RouterOptions {
                 RouterError::InvalidOptions("clearance + ceil(width / 2) overflows i64".to_string())
             })
     }
+
+    /// Validate the layer/via options and return the effective layer stack.
+    fn stack(&self) -> Result<Vec<RoutingLayer>, RouterError> {
+        let stack = if self.layers.is_empty() {
+            vec![RoutingLayer {
+                layer: self.layer,
+                datatype: self.datatype,
+                preferred_direction: PreferredDirection::Horizontal,
+            }]
+        } else {
+            self.layers.clone()
+        };
+        let mut seen: BTreeSet<u16> = BTreeSet::new();
+        for entry in &stack {
+            if !seen.insert(entry.layer) {
+                return Err(RouterError::InvalidOptions(format!(
+                    "duplicate routing layer {}",
+                    entry.layer
+                )));
+            }
+        }
+        if self.via_cost < 0 {
+            return Err(RouterError::InvalidOptions(format!(
+                "via cost must be non-negative, found {}",
+                self.via_cost
+            )));
+        }
+        if let Some(via) = &self.via {
+            if via.size < 0 {
+                return Err(RouterError::InvalidOptions(format!(
+                    "via size must be non-negative, found {}",
+                    via.size
+                )));
+            }
+            if via.spacing < 0 {
+                return Err(RouterError::InvalidOptions(format!(
+                    "via spacing must be non-negative, found {}",
+                    via.spacing
+                )));
+            }
+            if via.from_layer == via.to_layer {
+                return Err(RouterError::InvalidOptions(format!(
+                    "via must connect two different layers, found {} twice",
+                    via.from_layer
+                )));
+            }
+            for layer in [via.from_layer, via.to_layer] {
+                if !seen.contains(&layer) {
+                    return Err(RouterError::InvalidOptions(format!(
+                        "via layer {layer} is not in the routing stack"
+                    )));
+                }
+            }
+        }
+        Ok(stack)
+    }
 }
 
 /// One routed net.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteResult {
-    /// Maximal straight wire runs, each a [`Geometry::Path`] with the
-    /// requested width and only its two endpoints as points.
-    pub segments: Vec<Geometry>,
-    /// Total centerline length in database units.
+    /// Wire runs and via squares in path order, each bound to the layer and
+    /// datatype it is drawn on. A wire run is a [`Geometry::Path`] with the
+    /// requested width and only its two endpoints as points; a via is a
+    /// [`Geometry::Rectangle`] square.
+    pub segments: Vec<LayoutShape>,
+    /// Total wire centerline length in database units; vias add nothing.
     pub length: i64,
-    /// Number of direction changes inside routed legs; the junction between
-    /// two legs of a multi-terminal net is not counted.
+    /// Number of wire direction changes inside routed legs; the junction
+    /// between two legs of a multi-terminal net and a via are not counted.
     pub bends: usize,
+    /// Number of via transitions.
+    pub vias: usize,
     /// Total number of A* states expanded across all legs.
     pub expansions: usize,
 }
 
 impl RouteResult {
-    /// Bind the segments to a layer/datatype for insertion into a
+    /// The routed wire and via shapes, ready for insertion into a
     /// [`LayoutCell`].
-    pub fn shapes(&self, layer: u16, datatype: u16) -> Vec<LayoutShape> {
-        self.segments
-            .iter()
-            .map(|geometry| LayoutShape {
-                layer,
-                datatype,
-                geometry: geometry.clone(),
-            })
-            .collect()
+    pub fn shapes(&self) -> Vec<LayoutShape> {
+        self.segments.clone()
     }
 }
 
-/// Failure of [`route_net`].
+/// One net the batch router could not route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnroutedNet {
+    /// Index into the `nets` slice passed to [`route_nets`].
+    pub net_index: usize,
+    /// Why the net could not be routed.
+    pub reason: RouterError,
+}
+
+/// Result of one [`route_nets`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteBatchResult {
+    /// Successfully routed nets, keyed by net index.
+    pub routes: BTreeMap<usize, RouteResult>,
+    /// Nets left unrouted by the best solution, sorted by net index.
+    pub unrouted: Vec<UnroutedNet>,
+    /// Number of ripped-up nets over the whole run.
+    pub ripups: usize,
+    /// Number of rip-up iterations executed over the whole run.
+    pub iterations: usize,
+}
+
+/// Failure of [`route_net`] or one net of [`route_nets`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouterError {
     /// The options are outside the documented ranges.
@@ -193,13 +362,13 @@ impl std::fmt::Display for RouterError {
 
 impl std::error::Error for RouterError {}
 
-/// Route one net between two or more terminals on the routing layer of
-/// `cell`.
+/// Route one net between two or more terminals.
 ///
-/// Existing obstacles come from the cell's shapes on `options.layer`;
-/// `existing` is prior routing of other nets and is treated as an obstacle
-/// too. The result's segments are emitted from the tree connection point to
-/// the newly connected terminal.
+/// Existing obstacles come from the cell's shapes on every routing layer;
+/// `existing` is prior routing of other nets without layer information and is
+/// treated as an obstacle on the terminal layer (the first entry of the
+/// effective stack). The result's segments are emitted from the tree
+/// connection point to the newly connected terminal.
 pub fn route_net(
     cell: &LayoutCell,
     terminals: &[(i64, i64)],
@@ -207,6 +376,242 @@ pub fn route_net(
     existing: &[Geometry],
 ) -> Result<RouteResult, RouterError> {
     let margin = options.margin()?;
+    let stack = options.stack()?;
+    let mut extra: BTreeMap<u16, Vec<Rect>> = BTreeMap::new();
+    if let Some(first) = stack.first() {
+        for geometry in existing {
+            extra
+                .entry(first.layer)
+                .or_default()
+                .extend(geometry_rects(geometry));
+        }
+    }
+    route_one(cell, terminals, options, &stack, margin, &extra)
+}
+
+/// Route a batch of nets with rip-up and reroute.
+///
+/// See the module docs for the net order (ascending index, lower index is
+/// higher priority), the rip-up rule, the best-solution criterion and the
+/// bounded scope. Every net is attempted once; nets that fail with
+/// [`RouterError::Unroutable`] may trigger rip-up iterations. Invalid options
+/// leave every net unrouted with that option error.
+pub fn route_nets(
+    cell: &LayoutCell,
+    nets: &[Vec<(i64, i64)>],
+    options: &RouterOptions,
+) -> RouteBatchResult {
+    let mut outcome = RouteBatchResult {
+        routes: BTreeMap::new(),
+        unrouted: Vec::new(),
+        ripups: 0,
+        iterations: 0,
+    };
+    if nets.is_empty() {
+        return outcome;
+    }
+    let resolved = options
+        .margin()
+        .and_then(|margin| options.stack().map(|stack| (margin, stack)));
+    let (margin, stack) = match resolved {
+        Ok(value) => value,
+        Err(reason) => {
+            outcome.unrouted = (0..nets.len())
+                .map(|net_index| UnroutedNet {
+                    net_index,
+                    reason: reason.clone(),
+                })
+                .collect();
+            return outcome;
+        }
+    };
+
+    let mut router = BatchRouter {
+        cell,
+        options,
+        stack: &stack,
+        margin,
+        routes: BTreeMap::new(),
+        unrouted: BTreeMap::new(),
+    };
+    for (net_index, terminals) in nets.iter().enumerate() {
+        router.attempt(net_index, terminals);
+    }
+    let mut best = Snapshot::capture(&router.routes, &router.unrouted);
+    let mut ripups = 0usize;
+    let mut iterations = 0usize;
+    while iterations < options.max_ripup_iterations {
+        let failed = router
+            .unrouted
+            .iter()
+            .find(|(_, reason)| matches!(reason, RouterError::Unroutable { .. }))
+            .map(|(&net_index, _)| net_index);
+        let Some(failed) = failed else {
+            break;
+        };
+        let region = search_region(&nets[failed], margin, options.grid);
+        let victim = router
+            .routes
+            .iter()
+            .filter(|(_, route)| route_intersects(route, &region))
+            .map(|(&net_index, _)| net_index)
+            .max();
+        let Some(victim) = victim else {
+            break;
+        };
+        iterations += 1;
+        router.routes.remove(&victim);
+        ripups += 1;
+        router.attempt(failed, &nets[failed]);
+        router.attempt(victim, &nets[victim]);
+        let candidate = Snapshot::capture(&router.routes, &router.unrouted);
+        if candidate.is_better_than(&best) {
+            best = candidate;
+        }
+    }
+
+    outcome.routes = best.routes;
+    outcome.unrouted = best
+        .unrouted
+        .into_iter()
+        .map(|(net_index, reason)| UnroutedNet { net_index, reason })
+        .collect();
+    outcome.ripups = ripups;
+    outcome.iterations = iterations;
+    outcome
+}
+
+/// One complete batch solution kept for best-solution selection.
+struct Snapshot {
+    routes: BTreeMap<usize, RouteResult>,
+    unrouted: BTreeMap<usize, RouterError>,
+    total_length: i64,
+}
+
+impl Snapshot {
+    fn capture(
+        routes: &BTreeMap<usize, RouteResult>,
+        unrouted: &BTreeMap<usize, RouterError>,
+    ) -> Self {
+        let total_length = routes
+            .values()
+            .map(|route| route.length)
+            .fold(0i64, i64::saturating_add);
+        Snapshot {
+            routes: routes.clone(),
+            unrouted: unrouted.clone(),
+            total_length,
+        }
+    }
+
+    /// Fewest unrouted nets first, then shortest total length. Equal
+    /// solutions are not better, so the earlier one is kept.
+    fn is_better_than(&self, other: &Self) -> bool {
+        (self.unrouted.len(), self.total_length) < (other.unrouted.len(), other.total_length)
+    }
+}
+
+/// Incremental batch router state.
+struct BatchRouter<'a> {
+    cell: &'a LayoutCell,
+    options: &'a RouterOptions,
+    stack: &'a [RoutingLayer],
+    margin: i64,
+    routes: BTreeMap<usize, RouteResult>,
+    unrouted: BTreeMap<usize, RouterError>,
+}
+
+impl BatchRouter<'_> {
+    /// (Re)route one net against the current routes of all other nets,
+    /// recording success or the failure reason.
+    fn attempt(&mut self, net_index: usize, terminals: &[(i64, i64)]) {
+        let extra = self.obstacles_from_routes();
+        match route_one(
+            self.cell,
+            terminals,
+            self.options,
+            self.stack,
+            self.margin,
+            &extra,
+        ) {
+            Ok(route) => {
+                self.unrouted.remove(&net_index);
+                self.routes.insert(net_index, route);
+            }
+            Err(reason) => {
+                self.routes.remove(&net_index);
+                self.unrouted.insert(net_index, reason);
+            }
+        }
+    }
+
+    /// Solid rectangles of every routed shape, grouped by layer.
+    fn obstacles_from_routes(&self) -> BTreeMap<u16, Vec<Rect>> {
+        let mut obstacles: BTreeMap<u16, Vec<Rect>> = BTreeMap::new();
+        for route in self.routes.values() {
+            for shape in &route.segments {
+                obstacles
+                    .entry(shape.layer)
+                    .or_default()
+                    .extend(geometry_rects(&shape.geometry));
+            }
+        }
+        obstacles
+    }
+}
+
+/// Bounding box of the net's terminals expanded by the wire margin and one
+/// grid step, used to choose rip-up victims.
+fn search_region(terminals: &[(i64, i64)], margin: i64, grid: i64) -> Rect {
+    let Some(first) = terminals.first() else {
+        return Rect {
+            min_x: 0,
+            min_y: 0,
+            max_x: 0,
+            max_y: 0,
+        };
+    };
+    let mut min_x = first.0;
+    let mut max_x = first.0;
+    let mut min_y = first.1;
+    let mut max_y = first.1;
+    for point in terminals {
+        min_x = min_x.min(point.0);
+        max_x = max_x.max(point.0);
+        min_y = min_y.min(point.1);
+        max_y = max_y.max(point.1);
+    }
+    let pad = margin.saturating_add(grid);
+    Rect {
+        min_x: min_x.saturating_sub(pad),
+        min_y: min_y.saturating_sub(pad),
+        max_x: max_x.saturating_add(pad),
+        max_y: max_y.saturating_add(pad),
+    }
+}
+
+/// Whether any emitted shape of `route` overlaps `region` (bounding boxes).
+fn route_intersects(route: &RouteResult, region: &Rect) -> bool {
+    route.segments.iter().any(|shape| {
+        geometry_rects(&shape.geometry)
+            .iter()
+            .any(|rect| rects_overlap(rect, region))
+    })
+}
+
+fn rects_overlap(a: &Rect, b: &Rect) -> bool {
+    a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+/// Route one net on the given layer stack.
+fn route_one(
+    cell: &LayoutCell,
+    terminals: &[(i64, i64)],
+    options: &RouterOptions,
+    stack: &[RoutingLayer],
+    margin: i64,
+    extra: &BTreeMap<u16, Vec<Rect>>,
+) -> Result<RouteResult, RouterError> {
     if terminals.len() < 2 {
         return Err(RouterError::TooFewTerminals(terminals.len()));
     }
@@ -219,120 +624,190 @@ pub fn route_net(
         }
     }
 
-    let mut obstacles: Vec<Rect> = Vec::new();
+    let mut obstacles: BTreeMap<u16, Vec<Rect>> = BTreeMap::new();
     for shape in &cell.shapes {
-        if shape.layer == options.layer {
-            obstacles.extend(geometry_rects(&shape.geometry));
-        }
+        obstacles
+            .entry(shape.layer)
+            .or_default()
+            .extend(geometry_rects(&shape.geometry));
     }
-    for geometry in existing {
-        obstacles.extend(geometry_rects(geometry));
+    for (layer, rects) in extra {
+        obstacles.entry(*layer).or_default().extend(rects);
     }
-    for &terminal in terminals {
-        if obstacles
-            .iter()
-            .any(|rect| segment_too_close(terminal, terminal, rect, margin))
-        {
-            return Err(RouterError::BlockedTerminal { terminal });
+    let terminal_layer = stack
+        .first()
+        .expect("the effective stack always has at least one layer")
+        .layer;
+    if let Some(rects) = obstacles.get(&terminal_layer) {
+        for &terminal in terminals {
+            if rects
+                .iter()
+                .any(|rect| segment_too_close(terminal, terminal, rect, margin))
+            {
+                return Err(RouterError::BlockedTerminal { terminal });
+            }
         }
     }
 
     let search = Search {
         grid: options.grid,
         bend_penalty: options.bend_penalty,
+        via_cost: options.via_cost,
         max_expansions: options.max_expansions,
+        layers: stack,
+        via: options.via,
         obstacles: &obstacles,
         margin,
+        directional_preference: stack.len() > 1,
     };
-    let mut tree: BTreeSet<(i64, i64)> = BTreeSet::new();
-    tree.insert(terminals[0]);
-    let mut result = RouteResult {
-        segments: Vec::new(),
-        length: 0,
-        bends: 0,
-        expansions: 0,
-    };
+    let via_size = options.via.map_or(0, |via| via.size);
+    let mut tree: BTreeSet<LayeredPoint> = BTreeSet::new();
+    tree.insert((terminals[0].0, terminals[0].1, 0));
+    let mut accumulator = RouteAccumulator::new();
+    let mut expansions = 0usize;
     for &terminal in &terminals[1..] {
         let target = nearest_tree_point(&tree, terminal);
-        if target == terminal {
+        if target.0 == terminal.0 && target.1 == terminal.1 && target.2 == 0 {
             continue;
         }
-        let Some((mut points, expansions)) = search.route(terminal, target) else {
+        let Some((mut points, leg_expansions)) = search.route(terminal, target) else {
             return Err(RouterError::Unroutable {
                 from: terminal,
-                to: target,
+                to: (target.0, target.1),
                 max_expansions: options.max_expansions,
             });
         };
-        result.expansions = result.expansions.saturating_add(expansions);
+        expansions = expansions.saturating_add(leg_expansions);
         tree.extend(points.iter().copied());
         // Emit the leg from the tree connection point to the new terminal.
         points.reverse();
-        push_path_segments(
-            &points,
-            options.width,
-            &mut result.segments,
-            &mut result.length,
-            &mut result.bends,
-        );
+        accumulator.push_leg(&points, stack, options.width, via_size);
     }
-    Ok(result)
+    Ok(RouteResult {
+        segments: accumulator.segments,
+        length: accumulator.length,
+        bends: accumulator.bends,
+        vias: accumulator.vias,
+        expansions,
+    })
 }
 
 /// Nearest lattice node of the tree: minimum Manhattan distance, ties to the
-/// smaller `y`, then the smaller `x`.
-fn nearest_tree_point(tree: &BTreeSet<(i64, i64)>, point: (i64, i64)) -> (i64, i64) {
+/// smaller `y`, then the smaller `x`, then the smaller layer index.
+fn nearest_tree_point(tree: &BTreeSet<LayeredPoint>, point: (i64, i64)) -> LayeredPoint {
     tree.iter()
         .min_by_key(|candidate| {
             let distance = candidate
                 .0
                 .abs_diff(point.0)
                 .saturating_add(candidate.1.abs_diff(point.1));
-            (distance, candidate.1, candidate.0)
+            (distance, candidate.1, candidate.0, candidate.2)
         })
         .copied()
         .expect("the routing tree always contains at least one point")
 }
 
-/// Split a lattice walk into maximal straight runs and accumulate length and
-/// bends. Each run becomes a two-point [`Geometry::Path`].
-fn push_path_segments(
-    points: &[(i64, i64)],
-    width: i64,
-    segments: &mut Vec<Geometry>,
-    length: &mut i64,
-    bends: &mut usize,
-) {
-    if points.len() < 2 {
-        return;
-    }
-    let mut run_start = 0usize;
-    let mut previous = step_direction(points[0], points[1]);
-    for (index, pair) in points.windows(2).enumerate().skip(1) {
-        let current = step_direction(pair[0], pair[1]);
-        if current != previous {
-            segments.push(Geometry::Path {
-                points: vec![points[run_start], points[index]],
-                width,
-            });
-            *bends += 1;
-            run_start = index;
-            previous = current;
+/// Collects emitted wire runs and via squares for one net.
+struct RouteAccumulator {
+    segments: Vec<LayoutShape>,
+    length: i64,
+    bends: usize,
+    vias: usize,
+}
+
+impl RouteAccumulator {
+    fn new() -> Self {
+        RouteAccumulator {
+            segments: Vec::new(),
+            length: 0,
+            bends: 0,
+            vias: 0,
         }
     }
-    segments.push(Geometry::Path {
-        points: vec![points[run_start], points[points.len() - 1]],
-        width,
-    });
-    for pair in points.windows(2) {
-        let step = i64::try_from(
-            pair[0]
-                .0
-                .abs_diff(pair[1].0)
-                .saturating_add(pair[0].1.abs_diff(pair[1].1)),
-        )
-        .unwrap_or(i64::MAX);
-        *length = length.saturating_add(step);
+
+    /// Split a layered lattice walk into maximal straight wire runs (one per
+    /// layer and direction) and via squares.
+    fn push_leg(
+        &mut self,
+        points: &[LayeredPoint],
+        layers: &[RoutingLayer],
+        width: i64,
+        via_size: i64,
+    ) {
+        if points.len() < 2 {
+            return;
+        }
+        let mut run_start = 0usize;
+        let mut previous: Option<(i64, i64)> = None;
+        for (index, pair) in points.windows(2).enumerate() {
+            let (a, b) = (pair[0], pair[1]);
+            if a.2 != b.2 {
+                if index > run_start {
+                    self.push_wire(&points[run_start..=index], layers, width);
+                }
+                let entered = layers[b.2];
+                self.segments.push(LayoutShape {
+                    layer: entered.layer,
+                    datatype: entered.datatype,
+                    geometry: Geometry::Rectangle(via_rect((a.0, a.1), via_size)),
+                });
+                self.vias += 1;
+                run_start = index + 1;
+                previous = None;
+            } else {
+                let direction = step_direction((a.0, a.1), (b.0, b.1));
+                if let Some(previous) = previous
+                    && previous != direction
+                {
+                    self.push_wire(&points[run_start..=index], layers, width);
+                    self.bends += 1;
+                    run_start = index;
+                }
+                self.length = self.length.saturating_add(manhattan(a, b));
+                previous = Some(direction);
+            }
+        }
+        if run_start < points.len() - 1 {
+            self.push_wire(&points[run_start..], layers, width);
+        }
+    }
+
+    /// One straight wire run from the first to the last point of `points`.
+    fn push_wire(&mut self, points: &[LayeredPoint], layers: &[RoutingLayer], width: i64) {
+        if points.len() < 2 {
+            return;
+        }
+        let first = points[0];
+        let last = points[points.len() - 1];
+        let layer = layers[first.2];
+        self.segments.push(LayoutShape {
+            layer: layer.layer,
+            datatype: layer.datatype,
+            geometry: Geometry::Path {
+                points: vec![(first.0, first.1), (last.0, last.1)],
+                width,
+            },
+        });
+    }
+}
+
+/// Manhattan distance between two layered points in database units.
+fn manhattan(a: LayeredPoint, b: LayeredPoint) -> i64 {
+    let distance = a.0.abs_diff(b.0).saturating_add(a.1.abs_diff(b.1));
+    i64::try_from(distance).unwrap_or(i64::MAX)
+}
+
+/// Square via shape centred on `point`.
+fn via_rect(point: (i64, i64), size: i64) -> Rect {
+    let size = size.max(0);
+    let half = size / 2;
+    let min_x = point.0.saturating_sub(half);
+    let min_y = point.1.saturating_sub(half);
+    Rect {
+        min_x,
+        min_y,
+        max_x: min_x.saturating_add(size),
+        max_y: min_y.saturating_add(size),
     }
 }
 
@@ -431,17 +906,36 @@ fn segment_too_close(from: (i64, i64), to: (i64, i64), rect: &Rect, required: i6
     gap_x * gap_x + gap_y * gap_y < required * required
 }
 
+/// Whether two axis-aligned rectangles keep less than `required` DBU
+/// edge-to-edge from each other (Euclidean, in `i128`).
+fn rect_too_close(a: &Rect, b: &Rect, required: i64) -> bool {
+    let gap_x = (i128::from(b.min_x) - i128::from(a.max_x))
+        .max(i128::from(a.min_x) - i128::from(b.max_x))
+        .max(0);
+    let gap_y = (i128::from(b.min_y) - i128::from(a.max_y))
+        .max(i128::from(a.min_y) - i128::from(b.max_y))
+        .max(0);
+    let required = i128::from(required);
+    gap_x * gap_x + gap_y * gap_y < required * required
+}
+
 /// Lattice step order: North, East, South, West. Fixed for determinism.
 const STEPS: [(i64, i64); 4] = [(0, 1), (1, 0), (0, -1), (-1, 0)];
-/// Direction value of the start state, before any move.
+/// Direction value of the start state and of the state after a via.
 const NO_DIRECTION: u8 = 4;
 
-/// A* state: lattice node plus the direction used to enter it (needed for the
-/// bend penalty).
+/// A lattice point with its stack layer index.
+type LayeredPoint = (i64, i64, usize);
+/// A start-to-goal walk of layered lattice points.
+type LayeredPath = Vec<LayeredPoint>;
+
+/// A* state: lattice node, stack layer index and the direction used to enter
+/// it (needed for the bend penalty).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct State {
     x: i64,
     y: i64,
+    layer: usize,
     direction: u8,
 }
 
@@ -470,51 +964,83 @@ impl PartialOrd for Candidate {
     }
 }
 
+/// A* open set, best-cost map and predecessor map.
+struct Frontier {
+    best: BTreeMap<State, i64>,
+    came_from: BTreeMap<State, State>,
+    open: BinaryHeap<Candidate>,
+    sequence: u64,
+}
+
+impl Frontier {
+    fn new() -> Self {
+        Frontier {
+            best: BTreeMap::new(),
+            came_from: BTreeMap::new(),
+            open: BinaryHeap::new(),
+            sequence: 0,
+        }
+    }
+
+    fn relax(&mut self, from: State, next: State, cost: i64, estimate: i64) {
+        if let Some(&known) = self.best.get(&next)
+            && known <= cost
+        {
+            return;
+        }
+        self.best.insert(next, cost);
+        self.came_from.insert(next, from);
+        self.open.push(Candidate {
+            estimate: cost.saturating_add(estimate),
+            cost,
+            sequence: self.sequence,
+            state: next,
+        });
+        self.sequence += 1;
+    }
+}
+
 /// One A* configuration shared by all legs of a net.
 struct Search<'a> {
     grid: i64,
     bend_penalty: i64,
+    via_cost: i64,
     max_expansions: usize,
-    obstacles: &'a [Rect],
+    layers: &'a [RoutingLayer],
+    via: Option<ViaSpec>,
+    obstacles: &'a BTreeMap<u16, Vec<Rect>>,
     margin: i64,
+    directional_preference: bool,
 }
 
 impl Search<'_> {
-    /// Shortest path from `from` to `to` as lattice points plus the number of
-    /// expanded states, or `None` when the cap or the frontier stops it.
-    fn route(&self, from: (i64, i64), to: (i64, i64)) -> Option<(Vec<(i64, i64)>, usize)> {
-        if from == to {
-            return Some((vec![from], 0));
+    /// Cheapest path from `from` (on the terminal layer) to `to` as layered
+    /// lattice points plus the number of expanded states, or `None` when the
+    /// cap or the frontier stops it.
+    fn route(&self, from: (i64, i64), to: LayeredPoint) -> Option<(LayeredPath, usize)> {
+        if from == (to.0, to.1) && to.2 == 0 {
+            return Some((vec![(from.0, from.1, 0)], 0));
         }
         let start = State {
             x: from.0,
             y: from.1,
+            layer: 0,
             direction: NO_DIRECTION,
         };
-        let mut best: BTreeMap<State, i64> = BTreeMap::new();
-        let mut came_from: BTreeMap<State, State> = BTreeMap::new();
-        let mut open: BinaryHeap<Candidate> = BinaryHeap::new();
-        let mut sequence: u64 = 0;
-        best.insert(start, 0);
-        open.push(Candidate {
-            estimate: heuristic(from, to, self.grid),
-            cost: 0,
-            sequence,
-            state: start,
-        });
-        sequence += 1;
+        let mut frontier = Frontier::new();
+        frontier.relax(start, start, 0, heuristic(from, (to.0, to.1), self.grid));
         let mut expansions = 0usize;
-        while let Some(candidate) = open.pop() {
-            if best.get(&candidate.state).copied() != Some(candidate.cost) {
+        while let Some(candidate) = frontier.open.pop() {
+            if frontier.best.get(&candidate.state).copied() != Some(candidate.cost) {
                 continue;
             }
             expansions += 1;
             if expansions > self.max_expansions {
                 return None;
             }
-            if (candidate.state.x, candidate.state.y) == to {
-                let points = reconstruct(&came_from, candidate.state, start);
-                return Some((points, expansions));
+            let state = candidate.state;
+            if (state.x, state.y) == (to.0, to.1) && state.layer == to.2 {
+                return Some((reconstruct(&frontier.came_from, state, start), expansions));
             }
             for (index, &(dx, dy)) in STEPS.iter().enumerate() {
                 let (Some(step_x), Some(step_y)) =
@@ -522,51 +1048,110 @@ impl Search<'_> {
                 else {
                     continue;
                 };
-                let (Some(next_x), Some(next_y)) = (
-                    candidate.state.x.checked_add(step_x),
-                    candidate.state.y.checked_add(step_y),
-                ) else {
+                let (Some(next_x), Some(next_y)) =
+                    (state.x.checked_add(step_x), state.y.checked_add(step_y))
+                else {
                     continue;
                 };
-                if self.blocked((candidate.state.x, candidate.state.y), (next_x, next_y)) {
+                if self.blocked(state.layer, (state.x, state.y), (next_x, next_y)) {
                     continue;
                 }
                 let direction = index as u8;
                 let mut cost = candidate.cost.saturating_add(1);
-                if candidate.state.direction != NO_DIRECTION
-                    && candidate.state.direction != direction
-                {
+                if state.direction != NO_DIRECTION && state.direction != direction {
                     cost = cost.saturating_add(self.bend_penalty);
+                }
+                if self.directional_preference && !self.prefers(state.layer, index) {
+                    cost = cost.saturating_add(1);
                 }
                 let next = State {
                     x: next_x,
                     y: next_y,
+                    layer: state.layer,
                     direction,
                 };
-                if let Some(&known) = best.get(&next)
-                    && known <= cost
-                {
-                    continue;
-                }
-                best.insert(next, cost);
-                came_from.insert(next, candidate.state);
-                open.push(Candidate {
-                    estimate: cost.saturating_add(heuristic((next_x, next_y), to, self.grid)),
+                frontier.relax(
+                    state,
+                    next,
                     cost,
-                    sequence,
-                    state: next,
-                });
-                sequence += 1;
+                    heuristic((next_x, next_y), (to.0, to.1), self.grid),
+                );
+            }
+            if let Some(via) = self.via {
+                for other in 0..self.layers.len() {
+                    if other == state.layer
+                        || !via_connects(self.layers, via, state.layer, other)
+                        || !self.via_clear((state.x, state.y), state.layer, other)
+                    {
+                        continue;
+                    }
+                    let next = State {
+                        x: state.x,
+                        y: state.y,
+                        layer: other,
+                        direction: NO_DIRECTION,
+                    };
+                    frontier.relax(
+                        state,
+                        next,
+                        candidate.cost.saturating_add(self.via_cost),
+                        heuristic((next.x, next.y), (to.0, to.1), self.grid),
+                    );
+                }
             }
         }
         None
     }
 
-    fn blocked(&self, from: (i64, i64), to: (i64, i64)) -> bool {
-        self.obstacles
-            .iter()
-            .any(|rect| segment_too_close(from, to, rect, self.margin))
+    fn blocked(&self, layer: usize, from: (i64, i64), to: (i64, i64)) -> bool {
+        let layer = self.layers[layer].layer;
+        self.obstacles.get(&layer).is_some_and(|rects| {
+            rects
+                .iter()
+                .any(|rect| segment_too_close(from, to, rect, self.margin))
+        })
     }
+
+    /// Whether the via square at `point` keeps its spacing on both layers.
+    fn via_clear(&self, point: (i64, i64), from: usize, to: usize) -> bool {
+        let Some(via) = self.via else {
+            return false;
+        };
+        let square = via_rect(point, via.size);
+        [from, to].iter().all(|&index| {
+            let layer = self.layers[index].layer;
+            self.obstacles.get(&layer).is_none_or(|rects| {
+                rects
+                    .iter()
+                    .all(|obstacle| !rect_too_close(&square, obstacle, via.spacing))
+            })
+        })
+    }
+
+    /// Whether `step` (an index into [`STEPS`]) follows the layer's preferred
+    /// direction.
+    fn prefers(&self, layer: usize, step: usize) -> bool {
+        match self.layers[layer].preferred_direction {
+            PreferredDirection::Horizontal => !step.is_multiple_of(2),
+            PreferredDirection::Vertical => step.is_multiple_of(2),
+        }
+    }
+}
+
+/// Whether `a` and `b` are stack-adjacent layers connected by `via`.
+fn via_connects(layers: &[RoutingLayer], via: ViaSpec, a: usize, b: usize) -> bool {
+    if a.abs_diff(b) != 1 {
+        return false;
+    }
+    let stack_pair = (
+        layers[a].layer.min(layers[b].layer),
+        layers[a].layer.max(layers[b].layer),
+    );
+    let via_pair = (
+        via.from_layer.min(via.to_layer),
+        via.from_layer.max(via.to_layer),
+    );
+    stack_pair == via_pair
 }
 
 /// Admissible Manhattan heuristic in grid steps.
@@ -576,17 +1161,17 @@ fn heuristic(from: (i64, i64), to: (i64, i64), grid: i64) -> i64 {
     i64::try_from(steps).unwrap_or(i64::MAX)
 }
 
-/// Walk predecessors from the goal back to the start and return the path in
-/// start-to-goal order.
-fn reconstruct(came_from: &BTreeMap<State, State>, goal: State, start: State) -> Vec<(i64, i64)> {
-    let mut points = vec![(goal.x, goal.y)];
+/// Walk predecessors from the goal back to the start and return the layered
+/// path in start-to-goal order.
+fn reconstruct(came_from: &BTreeMap<State, State>, goal: State, start: State) -> LayeredPath {
+    let mut points = vec![(goal.x, goal.y, goal.layer)];
     let mut current = goal;
     while current != start {
         let previous = came_from
             .get(&current)
             .copied()
             .expect("every reached state except the start has a predecessor");
-        points.push((previous.x, previous.y));
+        points.push((previous.x, previous.y, previous.layer));
         current = previous;
     }
     points.reverse();
@@ -617,21 +1202,51 @@ mod tests {
         RouterOptions {
             layer: 1,
             datatype: 0,
+            layers: Vec::new(),
+            via: None,
+            via_cost: 0,
             grid: 10,
             width: 4,
             clearance: 2,
             bend_penalty: 0,
             max_expansions: 1_000_000,
+            max_ripup_iterations: 0,
         }
+    }
+
+    /// Two-layer stack (1 horizontal, 2 vertical) with a 20-DBU via.
+    fn two_layer_options() -> RouterOptions {
+        let mut options = options();
+        options.layers = vec![
+            RoutingLayer {
+                layer: 1,
+                datatype: 0,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 2,
+                datatype: 0,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+        ];
+        options.via = Some(ViaSpec {
+            from_layer: 1,
+            to_layer: 2,
+            size: 20,
+            spacing: 5,
+        });
+        options.via_cost = 50;
+        options.max_ripup_iterations = 4;
+        options
     }
 
     /// Every wire span of the result as `(from, to)` pairs, one per straight
     /// run between recorded path points.
     fn wire_pairs(result: &RouteResult) -> Vec<((i64, i64), (i64, i64))> {
         let mut pairs = Vec::new();
-        for segment in &result.segments {
-            let Geometry::Path { points, .. } = segment else {
-                panic!("router emitted a non-path segment: {segment:?}");
+        for shape in &result.segments {
+            let Geometry::Path { points, .. } = &shape.geometry else {
+                continue;
             };
             pairs.extend(points.windows(2).map(|pair| (pair[0], pair[1])));
         }
@@ -640,17 +1255,35 @@ mod tests {
 
     fn path_points(result: &RouteResult) -> Vec<(i64, i64)> {
         let mut points = Vec::new();
-        for segment in &result.segments {
+        for shape in &result.segments {
             let Geometry::Path {
                 points: segment_points,
                 ..
-            } = segment
+            } = &shape.geometry
             else {
-                panic!("router emitted a non-path segment: {segment:?}");
+                continue;
             };
             points.extend(segment_points.iter().copied());
         }
         points
+    }
+
+    fn via_rects(result: &RouteResult) -> Vec<Rect> {
+        result
+            .segments
+            .iter()
+            .filter_map(|shape| match &shape.geometry {
+                Geometry::Rectangle(rect) => Some(*rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn via_centers(result: &RouteResult, size: i64) -> Vec<(i64, i64)> {
+        via_rects(result)
+            .iter()
+            .map(|rect| (rect.min_x + size / 2, rect.min_y + size / 2))
+            .collect()
     }
 
     #[test]
@@ -658,13 +1291,18 @@ mod tests {
         let result = route_net(&empty_cell("EMPTY"), &[(0, 0), (100, 0)], &options(), &[]).unwrap();
         assert_eq!(
             result.segments,
-            vec![Geometry::Path {
-                points: vec![(0, 0), (100, 0)],
-                width: 4,
+            vec![LayoutShape {
+                layer: 1,
+                datatype: 0,
+                geometry: Geometry::Path {
+                    points: vec![(0, 0), (100, 0)],
+                    width: 4,
+                },
             }]
         );
         assert_eq!(result.length, 100);
         assert_eq!(result.bends, 0);
+        assert_eq!(result.vias, 0);
         assert!(result.expansions > 0);
     }
 
@@ -826,7 +1464,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        let shapes = result.shapes(options.layer, options.datatype);
+        let shapes = result.shapes();
         assert_eq!(shapes.len(), 2);
         for shape in &shapes {
             assert_eq!(shape.layer, 1);
@@ -849,9 +1487,13 @@ mod tests {
         let result = route_net(&cell, &[(0, 0), (100, 0)], &options(), &[]).unwrap();
         assert_eq!(
             result.segments,
-            vec![Geometry::Path {
-                points: vec![(0, 0), (100, 0)],
-                width: 4,
+            vec![LayoutShape {
+                layer: 1,
+                datatype: 0,
+                geometry: Geometry::Path {
+                    points: vec![(0, 0), (100, 0)],
+                    width: 4,
+                },
             }]
         );
     }
@@ -886,6 +1528,178 @@ mod tests {
         assert!(matches!(
             route_net(&empty_cell("EMPTY"), &[(0, 0), (10, 0)], &bad, &[]),
             Err(RouterError::InvalidOptions(_))
+        ));
+    }
+
+    #[test]
+    fn crossing_nets_use_their_own_layers_with_expected_vias() {
+        let options = two_layer_options();
+        // The horizontal wire is long enough that going around its end on one
+        // layer is more expensive than two vias.
+        let nets = vec![vec![(-1000, 0), (1000, 0)], vec![(50, -50), (50, 50)]];
+        let batch = route_nets(&empty_cell("EMPTY"), &nets, &options);
+        assert!(batch.unrouted.is_empty(), "{:?}", batch.unrouted);
+        assert_eq!(batch.routes.len(), 2);
+
+        // The horizontal net stays on its preferred layer without vias.
+        let horizontal = &batch.routes[&0];
+        assert_eq!(horizontal.vias, 0);
+        assert!(horizontal.segments.iter().all(|shape| shape.layer == 1));
+
+        // The vertical net crosses on layer 2: one via down at the start and
+        // one via back up at the end.
+        let vertical = &batch.routes[&1];
+        assert_eq!(vertical.vias, 2);
+        assert_eq!(via_centers(vertical, 20), vec![(50, -50), (50, 50)]);
+        assert!(
+            vertical.segments.iter().any(|shape| {
+                shape.layer == 2 && matches!(shape.geometry, Geometry::Path { .. })
+            })
+        );
+        assert_eq!(vertical.length, 100);
+    }
+
+    /// A closed walled box: the only way between the halves is around the end
+    /// of a routed wire, so a net spanning the box is truly stuck.
+    fn boxed_cell() -> LayoutCell {
+        let walls = [
+            Rect::new(-60, -110, -50, 110).unwrap(),
+            Rect::new(150, -110, 160, 110).unwrap(),
+            Rect::new(-60, -110, 160, -100).unwrap(),
+            Rect::new(-60, 100, 160, 110).unwrap(),
+        ];
+        LayoutCell {
+            name: "BOXED".to_string(),
+            shapes: walls.iter().map(|rect| rectangle(1, *rect)).collect(),
+            instances: Vec::new(),
+        }
+    }
+
+    /// Net 0 crosses the box; net 1 must cross net 0's wire and cannot get
+    /// around its end inside the box.
+    fn boxed_nets() -> Vec<Vec<(i64, i64)>> {
+        vec![vec![(-40, 0), (140, 0)], vec![(50, -40), (50, 40)]]
+    }
+
+    #[test]
+    fn rip_up_reroutes_an_earlier_net() {
+        let mut options = options();
+        options.max_ripup_iterations = 4;
+        let batch = route_nets(&boxed_cell(), &boxed_nets(), &options);
+        assert!(batch.unrouted.is_empty(), "{:?}", batch.unrouted);
+        assert_eq!(batch.ripups, 1);
+        assert_eq!(batch.iterations, 1);
+        // Net 1 got the straight vertical run; net 0 had to detour around it.
+        assert_eq!(batch.routes[&1].length, 80);
+        assert_eq!(batch.routes[&1].bends, 0);
+        assert!(batch.routes[&0].length > 180);
+    }
+
+    #[test]
+    fn batch_routing_is_deterministic() {
+        let mut options = options();
+        options.max_ripup_iterations = 4;
+        let nets = boxed_nets();
+        let first = route_nets(&boxed_cell(), &nets, &options);
+        let second = route_nets(&boxed_cell(), &nets, &options);
+        assert_eq!(first, second);
+        assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    }
+
+    #[test]
+    fn rip_up_cap_returns_the_documented_partial_result() {
+        // The same nets as `rip_up_reroutes_an_earlier_net`, but the cap is
+        // zero, so the initial greedy solution is returned.
+        let mut options = options();
+        options.max_ripup_iterations = 0;
+        let batch = route_nets(&boxed_cell(), &boxed_nets(), &options);
+        assert_eq!(batch.iterations, 0);
+        assert_eq!(batch.ripups, 0);
+        assert_eq!(batch.routes.len(), 1);
+        assert!(batch.routes.contains_key(&0));
+        assert_eq!(batch.unrouted.len(), 1);
+        assert_eq!(batch.unrouted[0].net_index, 1);
+        assert!(matches!(
+            batch.unrouted[0].reason,
+            RouterError::Unroutable { .. }
+        ));
+    }
+
+    #[test]
+    fn via_sites_keep_clearance() {
+        let options = two_layer_options();
+        // On layer 2, 4 DBU diagonally from the square a via at (50, -50)
+        // would occupy, so that via site is illegal.
+        let obstacle = Rect::new(64, -64, 74, -54).unwrap();
+        let cell = LayoutCell {
+            name: "VIA_OBSTACLE".to_string(),
+            shapes: vec![LayoutShape {
+                layer: 2,
+                datatype: 0,
+                geometry: Geometry::Rectangle(obstacle),
+            }],
+            instances: Vec::new(),
+        };
+        let nets = vec![vec![(-1000, 0), (1000, 0)], vec![(50, -50), (50, 50)]];
+        let batch = route_nets(&cell, &nets, &options);
+        assert!(batch.unrouted.is_empty(), "{:?}", batch.unrouted);
+        let route = &batch.routes[&1];
+        assert_eq!(route.vias, 2);
+        assert_eq!(via_centers(route, 20), vec![(50, -40), (50, 50)]);
+        for rect in via_rects(route) {
+            assert!(
+                !rect_too_close(&rect, &obstacle, 5),
+                "via {rect:?} violates the 5-DBU spacing"
+            );
+        }
+        // The terminal itself cannot host a via: its square would be 4 DBU
+        // from the obstacle.
+        let terminal_square = via_rect((50, -50), 20);
+        assert!(rect_too_close(&terminal_square, &obstacle, 5));
+    }
+
+    #[test]
+    fn single_layer_configuration_matches_legacy_behaviour() {
+        let obstacle = Rect::new(40, -20, 60, 20).unwrap();
+        let cell = LayoutCell {
+            name: "OBSTACLE".to_string(),
+            shapes: vec![rectangle(1, obstacle)],
+            instances: Vec::new(),
+        };
+        let nets = vec![vec![(0, 0), (100, 0)], vec![(20, 40), (20, -40)]];
+        let mut legacy = options();
+        legacy.bend_penalty = 5;
+        legacy.max_ripup_iterations = 2;
+        let mut layered = legacy.clone();
+        layered.layers = vec![RoutingLayer {
+            layer: 1,
+            datatype: 0,
+            preferred_direction: PreferredDirection::Horizontal,
+        }];
+        assert_eq!(
+            route_nets(&cell, &nets, &legacy),
+            route_nets(&cell, &nets, &layered)
+        );
+        assert_eq!(
+            route_net(&cell, &[(0, 0), (100, 0)], &legacy, &[]).unwrap(),
+            route_net(&cell, &[(0, 0), (100, 0)], &layered, &[]).unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_via_configuration_is_reported() {
+        let mut options = options();
+        options.via = Some(ViaSpec {
+            from_layer: 1,
+            to_layer: 9,
+            size: 10,
+            spacing: 2,
+        });
+        let batch = route_nets(&empty_cell("EMPTY"), &[vec![(0, 0), (10, 0)]], &options);
+        assert_eq!(batch.unrouted.len(), 1);
+        assert!(matches!(
+            batch.unrouted[0].reason,
+            RouterError::InvalidOptions(_)
         ));
     }
 }

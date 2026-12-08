@@ -34,7 +34,10 @@ pub use layout::{
     write_gds,
 };
 pub use oasis::{read_oasis, write_oasis};
-pub use router::{RouteResult, RouterError, RouterOptions, route_net};
+pub use router::{
+    PreferredDirection, RouteBatchResult, RouteResult, RouterError, RouterOptions, RoutingLayer,
+    UnroutedNet, ViaSpec, route_net, route_nets,
+};
 
 mod layout_store;
 pub use layout_store::{GDS_EXTENSION, LAYOUTS_DIRECTORY, LayoutStore, LayoutStoreError};
