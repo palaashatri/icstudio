@@ -10,6 +10,9 @@
 //! * [`Schematic::connectivity`] groups terminals into
 //!   [`icstudio_connectivity::Net`]s after explicit [`NetMerge`] records, and
 //!   [`Schematic::are_connected`] proves two terminals are on one net.
+//! * [`Symbol`] is the editor foundation for cell symbols: ordered pins and
+//!   graphics on an integer grid, with a deterministic codec, a
+//!   revision-checked store, all-or-nothing patches, and instance binding.
 //!
 //! Every collection is ordered (`Vec`/`BTreeMap`), so all operations are
 //! deterministic. No `unsafe`.
@@ -21,6 +24,7 @@ mod ir;
 mod netlister;
 mod patch;
 mod store;
+mod symbol;
 
 pub use codec::SchematicCodec;
 pub use connectivity::NetMerge;
@@ -30,6 +34,12 @@ pub use ir::{Instance, MAX_NAME_BYTES, Master, Schematic};
 pub use netlister::netlist;
 pub use patch::{PatchOp, SchematicPatch};
 pub use store::{SchematicConflict, SchematicSaveError, SchematicStore};
+pub use symbol::{
+    Bounds, MAX_PIN_LENGTH, MAX_PIN_NAME_CHARS, MAX_PINS, MAX_SHAPES, MAX_TEXT_CHARS,
+    PinAssignment, PinBinding, PinDirection, PinShape, SYMBOL_GRID, Symbol, SymbolCodec,
+    SymbolConflict, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolSaveError,
+    SymbolShape, SymbolStore,
+};
 
 /// Schematic, connectivity, or netlisting error with a human-readable message.
 #[derive(Debug, Clone, PartialEq, Eq)]
