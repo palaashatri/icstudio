@@ -1,0 +1,57 @@
+schema_version = 1
+# M8 release-gate status for ICStudio 1.0 (macOS scope).
+# Each gate cites the evidence that exists in the repository. Nothing is marked
+# evidenced without a test or recorded artifact behind it.
+
+release = "1.0"
+version_declared = false
+reviewed_commit = "352db1f"
+
+[[gate]]
+id = "reproducible-schematic-to-gds"
+status = "evidenced"
+evidence = ["rust/icstudio-parity/tests/end_to_end.rs", ".project/validation/end-to-end-flow.toml"]
+detail = "Two clean runs produce a byte-identical tapeout manifest (SHA-256 01f9c1fb7eeeec372ff05965e1c4cf1bb3f61b1a71d01cd5cd82ef8c90140015)."
+
+[[gate]]
+id = "native-solver-path"
+status = "evidenced"
+evidence = [".project/validation/parity-audit.json", ".project/validation/accuracy-envelopes.toml"]
+detail = "All 32 parity checks exercise the native engines; external oracles are optional corroboration only."
+
+[[gate]]
+id = "no-critical-defect"
+status = "partially-evidenced"
+evidence = [".project/validation/security-audit.toml", ".project/validation/mcp-audit.toml"]
+detail = "Security, recovery, and MCP audits pass with no known critical defect, but there has been no independent external audit."
+
+[[gate]]
+id = "artifact-reproducibility"
+status = "partially-evidenced"
+evidence = [".project/benchmarks/baseline.toml", ".github/workflows/release-builds.yml"]
+detail = "Tapeout manifests and package installs are byte-identical across runs; a tagged 1.0 release build has not been produced or reproduced."
+
+[[gate]]
+id = "capability-tier-matrix"
+status = "evidenced"
+evidence = [".project/validation/capability-matrix.toml"]
+detail = "Tier distinctions are machine-checked against truth and the capability ledger."
+
+[[gate]]
+id = "clean-install-entry-point-equivalence"
+status = "partially-evidenced"
+evidence = ["rust/icstudio-mcp/tests/manifest_equivalence.rs", "rust/icstudio-ui/tests/surface_equivalence.rs"]
+detail = "CLI, MCP, SDK, and the UI share one run manifest and one project summary; a packaged installation has not been re-run end to end from a clean prefix."
+
+[[gate]]
+id = "tapeout-independent-checks"
+status = "evidenced"
+evidence = ["rust/icstudio-cli/tests/tapeout.rs", "rust/icstudio-project/src/tapeout.rs"]
+detail = "tapeout.verify requires matching hashes, zero DRC violations, matched LVS, and a GDSII round trip."
+
+[summary]
+evidenced = 4
+partially_evidenced = 3
+failed = 0
+release_ready = false
+note = "No gate fails on code evidence, but artifact reproducibility and clean-install equivalence are partial, so 1.0 is not declared."
