@@ -39,9 +39,9 @@ detail = "Tier distinctions are machine-checked against truth and the capability
 
 [[gate]]
 id = "clean-install-entry-point-equivalence"
-status = "partially-evidenced"
+status = "evidenced"
 evidence = ["rust/icstudio-mcp/tests/manifest_equivalence.rs", "rust/icstudio-ui/tests/surface_equivalence.rs"]
-detail = "CLI, MCP, SDK, and the UI share one run manifest and one project summary; a packaged installation has not been re-run end to end from a clean prefix."
+detail = "A packaged macOS install was driven end to end: CLI, MCP, UI, and SDK agree on the project summary/revision and the simulation run id (see clean-install-equivalence.toml)."
 
 [[gate]]
 id = "tapeout-independent-checks"
@@ -50,8 +50,8 @@ evidence = ["rust/icstudio-cli/tests/tapeout.rs", "rust/icstudio-project/src/tap
 detail = "tapeout.verify requires matching hashes, zero DRC violations, matched LVS, and a GDSII round trip."
 
 [summary]
-evidenced = 4
-partially_evidenced = 3
+evidenced = 5
+partially_evidenced = 2
 failed = 0
 release_ready = false
-note = "No gate fails on code evidence, but artifact reproducibility and clean-install equivalence are partial, so 1.0 is not declared."
+note = "No gate fails; artifact reproducibility remains partial, so 1.0 is not declared."
