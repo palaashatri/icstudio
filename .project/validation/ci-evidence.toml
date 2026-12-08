@@ -14,3 +14,10 @@ run_id = 47992682890
 status = "completed"
 conclusion = "success"
 jobs = ["Rust workspace (ubuntu-latest)", "Rust workspace (macos-latest)", "Rust workspace (windows-latest)", "Linux container image", "Installer verification (ubuntu-latest)", "Installer verification (macos-latest)", "Installer verification (windows-latest)"]
+
+[[run]]
+commit = "v1.0.0-rc.1 (tag)"
+run_id = 48031622178
+status = "completed"
+conclusion = "success"
+jobs = ["Release binaries (ubuntu-latest)", "Release binaries (macos-latest)", "Release binaries (windows-latest)", "Headless CLI container", "Desktop package (ubuntu-latest)", "Desktop package (macos-latest)", "Desktop package (windows-latest)"]
