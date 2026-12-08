@@ -1,0 +1,631 @@
+# ICStudio replication record for public Cadence-based student exercises.
+# Clean-room: only exercise intent was taken from each README; no Cadence UI steps,
+# screenshots, scripts, proprietary PDK data or rule decks were copied.
+# Cadence EDA tools were never used. All runs used ICStudio's own CLI, MCP tools,
+# or public library APIs with ICStudio's built-in open demo models.
+schema_version = 1
+record = "cadence-exercise-replication"
+producer = "ICStudio validation subagent"
+
+[environment]
+host = "macOS (darwin)"
+workspace = "/Users/palaashatri/Code/personal/icstudio/rust"
+scratch_root = "/private/var/folders/0x/c0gh1m0j0yxd01cvk4p6lxn40000gp/T/opencode/icstudio-runs"  # referenced as $SCRATCH
+cli = "rust/target/debug/icstudio-cli"
+mcp = "rust/target/debug/icstudio-mcp"
+device_package = "sky130_style (structural scaffold, unqualified)"
+model_package = "open_demo_level1 (clean-room demo Level-1 MOSFET cards)"
+
+[sources]
+"Arunkumar-UCEK" = 33  # https://github.com/Arunkumar-UCEK?tab=repositories
+"ELEC70142-VLSI-Coursework/Lab_1" = 1
+"cascode-labs/softworks" = 1
+"silicon-vlsi-org/eda-cadence" = 1
+"JimmyL76/VLSI-Design-Labs" = 1
+total_repositories = 37
+
+[summary]
+exercises = 60
+replicated = 5
+partially_replicated = 14
+unsupported = 36
+not_applicable = 5
+cadence_used = false
+statement = "Cadence itself was never used: no Cadence binary, licence, PDK, rule deck or UI step was involved. Every run in this record is an ICStudio CLI, MCP, or library-API run on small equivalent circuits with ICStudio built-in open demo models."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/EXP1-Design-Implementation-of-CMOS-Inverter-Design-using-Cadence-EDA-Tool"
+title = "CMOS inverter schematic with DC (voltage transfer characteristic) and transient simulation"
+source = "https://github.com/Arunkumar-UCEK/EXP1-Design-Implementation-of-CMOS-Inverter-Design-using-Cadence-EDA-Tool"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis op", "icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis dc --source V_VIN --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/inverter inverter dc V_VIN 0 1.8 0.3", "harness $SCRATCH/inverter inverter tran 1e-10 2e-8 pulse=V_VIN:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
+observed = "op: converged, out=1.8 V at in=0 V (41 iterations). CLI dc: converged, 7 points, output min 0 max 1.8 V (99 iterations). Per-point VTC: in 0/0.3/0.6/0.9/1.2/1.5/1.8 V -> out 1.8/1.8/1.7937/1.7330/0.1072/0/0 V. tran: out toggles 1.8<->0 V following the 0-1.8 V pulse on in."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/HDL-Programs"
+title = "2-input CMOS NAND gate schematic and transient simulation"
+source = "https://github.com/Arunkumar-UCEK/HDL-Programs"
+workflow = "schematic entry/netlist + simulation (op, tran)"
+status = "replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/nand2 --schematic nand --analysis op", "icstudio-cli simulate --path $SCRATCH/nand2 --schematic nand --analysis dc --source V_VA --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/nand2 nand tran 1e-10 3.2e-8 nodes=a,b,y pulse=V_VA:0:1.8:0:1e-10:1e-10:3e-9:8e-9 pulse=V_VB:0:1.8:0:1e-10:1e-10:7e-9:1.6e-8"]
+observed = "op: converged, y=1.8 V with a=b=0 V (42 iterations). dc sweep of a: 7 points, output min 0 max 1.8 V (72 iterations). tran with both inputs pulsing: y min 0 V, max 1.8 V (the NAND output pulls low only while both inputs are high)."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/HDL-Programs"
+title = "2-input CMOS NOR gate schematic with DC and transient simulation"
+source = "https://github.com/Arunkumar-UCEK/HDL-Programs"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/nor2 --schematic nor --analysis op", "icstudio-cli simulate --path $SCRATCH/nor2 --schematic nor --analysis dc --source V_VA --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/nor2 nor tran 1e-10 2e-8 nodes=a,b,y pulse=V_VA:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
+observed = "op: converged, y=1.8 V with a=b=0 V (65 iterations). dc sweep of a: 7 points, output min 0 max 1.8 V (123 iterations). tran with b=0 and a pulsing: y toggles 1.8<->0 V, i.e. y = NOT a (NOR with b=0)."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/EXP02--Design-Implementation-of-Full-Custom-2-1-MUX-using-Cadence-EDA-Tools"
+title = "Full-custom CMOS 2:1 multiplexer schematic with transient simulation"
+source = "https://github.com/Arunkumar-UCEK/EXP02--Design-Implementation-of-Full-Custom-2-1-MUX-using-Cadence-EDA-Tools"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "partially-replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/mux21 --schematic mux --analysis op", "icstudio-cli simulate --path $SCRATCH/mux21 --schematic mux --analysis dc --source V_VS --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/mux21 mux tran 1e-10 2e-8 nodes=s,a,b,y pulse=V_VS:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
+observed = "op: converged (228 iterations), y ~ -1.3e-229 V with a=0, b=1.8, s=0 V. dc sweep of s: error 'singular MNA matrix' (exit 1). tran with s pulsing and a=0, b=1.8: y=0 V when s=0 and y=1.8 V when s=1, i.e. the MUX selects a or b correctly."
+issue = "DC sweep fails with 'singular MNA matrix'; only the transient analysis demonstrated the MUX function."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Implementation-Analysis-of-D-flipflop-using-Cadence-EDA-Tools"
+title = "Tri-state D flip-flop schematic with transient analysis"
+source = "https://github.com/Arunkumar-UCEK/Implementation-Analysis-of-D-flipflop-using-Cadence-EDA-Tools"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "partially-replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/dff --schematic dff_top --analysis op", "icstudio-cli simulate --path $SCRATCH/dff --schematic dff_top --analysis dc --source V_VCLK --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/dff dff_top tran 1e-11 4e-8 nodes=d,clk,q pulse=V_VCLK:0:1.8:0:1e-11:1e-11:4e-9:1e-8 pulse=V_VD:0:1.8:2e-9:1e-11:1e-11:8e-9:2e-8"]
+observed = "op: converged=false after 212 iterations, warning 'singular MNA matrix', no node voltages. dc sweep of clk: 'Newton iteration did not converge under moderate accuracy after 200 iterations'. tran: 'singular MNA matrix'. The master-slave NAND latch schematic was stored and netlisted; a standalone 2-NAND latch converged (q=1.8 V, qb=1.8 V)."
+issue = "The full D flip-flop does not converge in op/dc/tran; the solver reports singular matrices on the cross-coupled NAND storage nodes."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Design-Implementation-of-6T---SRAM-Cell-using-Cadence-EDA-Tools"
+title = "6T SRAM cell schematic with read/write transient analysis"
+source = "https://github.com/Arunkumar-UCEK/Design-Implementation-of-6T---SRAM-Cell-using-Cadence-EDA-Tools"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "partially-replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/sram6t --schematic sram --analysis op", "icstudio-cli simulate --path $SCRATCH/sram6t --schematic sram --analysis dc --source V_VWL --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/sram6t sram tran 1e-11 3.2e-8 nodes=wl,bl,blb,q,qb pulse=V_VWL:0:1.8:2e-9:1e-11:1e-11:2e-9:1.6e-8 pulse=V_VBL:0:1.8:0:1e-11:1e-11:8e-9:1.6e-8"]
+observed = "op: converged, q=qb=1.06667 V (symmetric metastable point), 7 iterations. dc sweep of WL: 7 points, output min 0 max 1.8 V (53 iterations). tran with WL and BL pulses: q and qb stay between 1.0667 and 1.1101 V; no bit flip, so no write was demonstrated."
+issue = "The operating point starts at the symmetric metastable state and the access NMOS cannot flip the cross-coupled latch in transient; there is no bit-cell initialization or DC forcing mechanism."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Design-Implementation-of-1-Bit-Full-Adder-using-Cadence-Tools"
+title = "1-bit CMOS full adder schematic with transient analysis"
+source = "https://github.com/Arunkumar-UCEK/Design-Implementation-of-1-Bit-Full-Adder-using-Cadence-Tools"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "partially-replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/fadd --schematic fa --analysis op", "icstudio-cli simulate --path $SCRATCH/fadd --schematic fa --analysis dc --source V_VA --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/fadd fa tran 1e-10 3e-8 nodes=a,b,cin,sum,cout pulse=V_VA:0:1.8:0:1e-10:1e-10:2e-9:8e-9 pulse=V_VB:0:1.8:0:1e-10:1e-10:4e-9:1.6e-8 pulse=V_VC:0:1.8:0:1e-10:1e-10:8e-9:3.2e-8"]
+observed = "op: converged=false after 11 iterations, warning 'singular MNA matrix', no node voltages. dc: error 'singular MNA matrix'. tran: error 'singular MNA matrix'. The NAND-based schematic was stored and netlisted successfully."
+issue = "The native SPICE operating point fails on the multi-stage CMOS network with 'singular MNA matrix' (also under MCP accuracy=liberal), so neither DC nor transient analysis completes."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Design-Implementation-of-2-Bit-Multiplier-using-Cadence-Tools"
+title = "2-bit CMOS multiplier schematic with transient analysis"
+source = "https://github.com/Arunkumar-UCEK/Design-Implementation-of-2-Bit-Multiplier-using-Cadence-Tools"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "partially-replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/mult2 --schematic mul --analysis op", "icstudio-cli simulate --path $SCRATCH/mult2 --schematic mul --analysis dc --source V_VA0 --start 0 --stop 1.8 --step 0.3"]
+observed = "op: converged=false after 14 iterations, warning 'singular MNA matrix', no node voltages. dc: error 'singular MNA matrix'. The schematic was stored and netlisted successfully."
+issue = "Same solver failure as the full adder: the operating point cannot be solved for the multi-stage CMOS network."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Design-and-Simulation-of-a-4-Bit-Adder-Using-cadence-nclaunch"
+title = "4-bit ripple-carry adder in Verilog simulated with Cadence nclaunch"
+source = "https://github.com/Arunkumar-UCEK/Design-and-Simulation-of-a-4-Bit-Adder-Using-cadence-nclaunch"
+workflow = "simulation (digital gate-level event simulation)"
+status = "partially-replicated"
+commands = ["tools/call {\"name\":\"digital.simulate\",\"arguments\":{\"circuit\":\"adder4 (4-bit ripple-carry, 20 gates)\",\"inputs\":\"a/b/cin step at t=0,10,20,30,40: 0+0, 3+5, 15+1, 10+5+1, 15+15+1\",\"stopTime\":50}}"]
+observed = "events=107, netCount=29. cout: [0,'0'] then [20,'1']. s0: [0,'0'], [30,'1'], [30,'0'], [40,'1']. Final values match the expected sums (8, 16, 16, 31); zero-delay glitches appear at event times (e.g. s0 [30,1],[30,0])."
+issue = "ICStudio has no Verilog front end; the published RTL was hand-translated into gates. The native event simulator has zero gate delays, and the response caps nets at 16, so s3 is truncated and the RTL testbench checks cannot be reproduced exactly."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/4_1_Multiplexer-Simulation-in-Vivado"
+title = "4:1 MUX in four Verilog modeling styles with testbench (Vivado simulation)"
+source = "https://github.com/Arunkumar-UCEK/4_1_Multiplexer-Simulation-in-Vivado"
+workflow = "simulation (digital gate-level event simulation)"
+status = "partially-replicated"
+commands = ["tools/call {\"name\":\"digital.simulate\",\"arguments\":{\"circuit\":\"mux41 (gate-level 4:1 MUX)\",\"inputs\":{\"s0\":\"toggle every 5 ns\",\"s1\":\"toggle every 10 ns\",\"d0\":\"0\",\"d1\":\"1\",\"d2\":\"0\",\"d3\":\"1\"},\"stopTime\":40}}"]
+observed = "events=74, netCount=19. y transitions: [0,0] [5,1] [10,0] [15,1] [20,0] [25,1] [30,0] [35,1] - y follows d0/d1/d2/d3 as s1s0 selects 00/01/10/11."
+issue = "No Verilog front end or testbench language; the Verilog was hand-translated into a gate netlist, so the four modeling styles and the testbench could not be exercised."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Design-a-Calculator-using-Cadence-Tools"
+title = "Basic calculator (add, subtract, multiply, divide) in Virtuoso + Spectre"
+source = "https://github.com/Arunkumar-UCEK/Design-a-Calculator-using-Cadence-Tools"
+workflow = "schematic entry/netlist + simulation"
+status = "unsupported"
+commands = []
+observed = "Not run: the README documents Cadence window and menu steps only; it gives no circuit topology, device sizes, or testbench to reproduce."
+issue = "The exercise intent is not reproducible from the source: no circuit specification beyond 'basic calculator'. ICStudio does support schematic entry and DC/transient simulation, so a concrete netlist could be run if one were provided."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Design-and-Simulation-of-a-Booth-Multiplier-Using-Verilog-and-Cadence-nclaunch"
+title = "Booth multiplier in Verilog simulated with Cadence nclaunch"
+source = "https://github.com/Arunkumar-UCEK/Design-and-Simulation-of-a-Booth-Multiplier-Using-Verilog-and-Cadence-nclaunch"
+workflow = "simulation (Verilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: sequential Verilog RTL and nclaunch are required."
+issue = "ICStudio has no Verilog front end; its digital simulator only accepts an inline gate netlist with no DFF initialization, so the sequential Booth design cannot be loaded."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/4-to-1-MUX-Implementation-in-Spartan-7-FPGA"
+title = "4:1 MUX synthesized and implemented on Spartan-7 FPGA (Vivado)"
+source = "https://github.com/Arunkumar-UCEK/4-to-1-MUX-Implementation-in-Spartan-7-FPGA"
+workflow = "unsupported (FPGA implementation)"
+status = "unsupported"
+commands = []
+observed = "Not run: the source targets Xilinx Vivado synthesis/implementation and a Spartan-7 board."
+issue = "ICStudio has no Verilog front end, FPGA synthesis/implementation, or bitstream flow."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/7-Segment-in-Spartan7-FPGA-implementation"
+title = "Seven-segment display driver on Spartan-7 (Vivado, bitstream)"
+source = "https://github.com/Arunkumar-UCEK/7-Segment-in-Spartan7-FPGA-implementation"
+workflow = "unsupported (FPGA implementation)"
+status = "unsupported"
+commands = []
+observed = "Not run: the source targets Vivado 2023.1 and a Spartan-7 board."
+issue = "ICStudio has no FPGA implementation flow."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/8-to-1-Multiplexer-System-Verilog"
+title = "8:1 MUX in SystemVerilog with testbench (ModelSim 2020.1)"
+source = "https://github.com/Arunkumar-UCEK/8-to-1-Multiplexer-System-Verilog"
+workflow = "simulation (SystemVerilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog RTL and ModelSim are required."
+issue = "ICStudio has no SystemVerilog front end; only an inline gate-netlist event simulator exists."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/ALU-DESIGN_System-Verilog-"
+title = "4-bit ALU with enumerated types and case statements (SystemVerilog, ModelSim)"
+source = "https://github.com/Arunkumar-UCEK/ALU-DESIGN_System-Verilog-"
+workflow = "simulation (SystemVerilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog RTL and ModelSim are required."
+issue = "ICStudio has no SystemVerilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/APB-Packet-Modeling-using-SystemVerilog-OOP"
+title = "APB packet model with SystemVerilog classes/objects (ModelSim)"
+source = "https://github.com/Arunkumar-UCEK/APB-Packet-Modeling-using-SystemVerilog-OOP"
+workflow = "simulation (SystemVerilog OOP)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog OOP and ModelSim are required."
+issue = "ICStudio has no SystemVerilog class/object support."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Assertion-Based-Verification-of-I-C-Protocol-Timing-and-Handshaking-Sequences-"
+title = "Assertion-based verification of I2C timing and handshaking (SystemVerilog assertions)"
+source = "https://github.com/Arunkumar-UCEK/Assertion-Based-Verification-of-I-C-Protocol-Timing-and-Handshaking-Sequences-"
+workflow = "simulation (SystemVerilog assertions)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog assertions and EDA Playground/ModelSim are required."
+issue = "ICStudio has no SystemVerilog assertion support."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Design-and-Verification-of-Register-Memory-Access-using-Mailbox-based-Producer-Consumer-Model"
+title = "Register memory access with a mailbox-based producer/consumer model (SystemVerilog)"
+source = "https://github.com/Arunkumar-UCEK/Design-and-Verification-of-Register-Memory-Access-using-Mailbox-based-Producer-Consumer-Model"
+workflow = "simulation (SystemVerilog verification)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog mailboxes and ModelSim/EDA Playground are required."
+issue = "ICStudio has no SystemVerilog verification constructs."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/flipflop-timing-validation-systemverilog"
+title = "Flip-flop setup/hold timing validation with random data (SystemVerilog, ModelSim)"
+source = "https://github.com/Arunkumar-UCEK/flipflop-timing-validation-systemverilog"
+workflow = "simulation (SystemVerilog timing checks)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog timing checks and ModelSim are required."
+issue = "ICStudio has no SystemVerilog simulator or timing-check support."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Flipflop-using-blocking-assignment"
+title = "SR/D/JK/T flip-flops with blocking assignments (Verilog, Vivado)"
+source = "https://github.com/Arunkumar-UCEK/Flipflop-using-blocking-assignment"
+workflow = "simulation (Verilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: Verilog RTL and Vivado are required."
+issue = "ICStudio has no Verilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Flipflops-using-Non-blocking-assignmnet"
+title = "SR/D/JK/T flip-flops with non-blocking assignments (Verilog, Vivado)"
+source = "https://github.com/Arunkumar-UCEK/Flipflops-using-Non-blocking-assignmnet"
+workflow = "simulation (Verilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: Verilog RTL and Vivado are required."
+issue = "ICStudio has no Verilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Functional-Verification-of-Asynchronous-FIFO"
+title = "Functional verification of an asynchronous FIFO (SystemVerilog)"
+source = "https://github.com/Arunkumar-UCEK/Functional-Verification-of-Asynchronous-FIFO"
+workflow = "simulation (SystemVerilog verification)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog verification and ModelSim/EDA Playground are required."
+issue = "ICStudio has no SystemVerilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Interface-Design-for-DUT-Ports-and-Signal-Encapsulation"
+title = "SystemVerilog interface for DUT ports and signal encapsulation"
+source = "https://github.com/Arunkumar-UCEK/Interface-Design-for-DUT-Ports-and-Signal-Encapsulation"
+workflow = "simulation (SystemVerilog interface)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog interfaces and ModelSim/EDA Playground are required."
+issue = "ICStudio has no SystemVerilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/RAM-ROM-FIFO-in-Verilog-HDL"
+title = "RAM, ROM and FIFO memory with read/write operations (Verilog, Vivado)"
+source = "https://github.com/Arunkumar-UCEK/RAM-ROM-FIFO-in-Verilog-HDL"
+workflow = "simulation (Verilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: Verilog RTL and Vivado are required."
+issue = "ICStudio has no Verilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Sequence-Detector-Using-Moore-Machine"
+title = "Sequence detector FSM (Moore) in Verilog (Vivado)"
+source = "https://github.com/Arunkumar-UCEK/Sequence-Detector-Using-Moore-Machine"
+workflow = "simulation (Verilog FSM)"
+status = "unsupported"
+commands = []
+observed = "Not run: Verilog RTL and Vivado are required."
+issue = "ICStudio has no Verilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Simulation-of-Sequence-Detector-Using-Mealy-Machine-in-Verilog-HDL"
+title = "Sequence detector FSM (Mealy) in Verilog (Vivado)"
+source = "https://github.com/Arunkumar-UCEK/Simulation-of-Sequence-Detector-Using-Mealy-Machine-in-Verilog-HDL"
+workflow = "simulation (Verilog FSM)"
+status = "unsupported"
+commands = []
+observed = "Not run: Verilog RTL and Vivado are required."
+issue = "ICStudio has no Verilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/seven-segment-display-using-Verilog-HDL-"
+title = "Seven-segment display driver in Verilog with testbench (Vivado 2023.1)"
+source = "https://github.com/Arunkumar-UCEK/seven-segment-display-using-Verilog-HDL-"
+workflow = "simulation (Verilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: Verilog RTL and Vivado are required."
+issue = "ICStudio has no Verilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Verilog-Task-and-Function-Example"
+title = "4-bit ripple-carry adder with a task and 4-bit ripple counter with a function (Verilog, Vivado)"
+source = "https://github.com/Arunkumar-UCEK/Verilog-Task-and-Function-Example"
+workflow = "simulation (Verilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: Verilog RTL and Vivado are required."
+issue = "ICStudio has no Verilog front end."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/MUX-Implementation-in-Spartan-7-FPGA"
+title = "MUX implementation on Spartan-7 (README is a title only)"
+source = "https://github.com/Arunkumar-UCEK/MUX-Implementation-in-Spartan-7-FPGA"
+workflow = "unsupported (FPGA implementation)"
+status = "unsupported"
+commands = []
+observed = "Not run: the README contains only the repository title and no exercise details."
+issue = "No exercise is documented beyond the title; ICStudio also has no FPGA flow."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/SpatialFilter"
+title = "Xilinx Zynq spatial-filter IP (video series)"
+source = "https://github.com/Arunkumar-UCEK/SpatialFilter"
+workflow = "not an EDA exercise"
+status = "not-applicable"
+commands = []
+observed = "No run: the README is a list of YouTube links for line buffer, MAC, control logic, IP packaging and system design."
+issue = "The repository documents an FPGA IP video series, not a lab exercise with reproducible steps."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/ttsky-Arun_design"
+title = "Tiny Tapeout SKY130 Verilog submission template (fork)"
+source = "https://github.com/Arunkumar-UCEK/ttsky-Arun_design"
+workflow = "not an EDA exercise"
+status = "not-applicable"
+commands = []
+observed = "No run: the README is the upstream Tiny Tapeout template instructions (Verilog project setup, GitHub Actions shuttle flow)."
+issue = "Forked template with no exercise of its own; ICStudio also has no Verilog/tapeout shuttle flow."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/vivado-library"
+title = "Digilent Vivado IP library"
+source = "https://github.com/Arunkumar-UCEK/vivado-library"
+workflow = "not an EDA exercise"
+status = "not-applicable"
+commands = []
+observed = "No run: the README explains how to install the Digilent IP cores into the Vivado IP catalog."
+issue = "No exercise is described; ICStudio has no Vivado IP catalog."
+
+[[exercise]]
+repo = "Arunkumar-UCEK/Python-Basic-Programs"
+title = "Python programming collection (no README)"
+source = "https://github.com/Arunkumar-UCEK/Python-Basic-Programs"
+workflow = "not an EDA exercise"
+status = "not-applicable"
+commands = []
+observed = "No run: no README was found on the default branch; the repository is Python programming material."
+issue = "Nothing IC-design related to map."
+
+[[exercise]]
+repo = "ELEC70142-VLSI-Coursework/Lab_1"
+title = "Task 1: design a 4-bit LFSR in SystemVerilog and simulate it with a testbench"
+source = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+workflow = "simulation (SystemVerilog RTL)"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog RTL and Xcelium are required. ICStudio's digital event simulator has no DFF reset or initial state, so an LFSR would start all-zero and stay there."
+issue = "ICStudio has no SystemVerilog front end; its gate-level event simulator cannot express DFF initialization/reset."
+
+[[exercise]]
+repo = "ELEC70142-VLSI-Coursework/Lab_1"
+title = "Task 2: synthesize the LFSR RTL to standard cells with Genus (TSMC 65nm)"
+source = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+workflow = "synthesis"
+status = "unsupported"
+commands = []
+observed = "Not run: standard-cell synthesis is not an ICStudio workflow."
+issue = "ICStudio has no logic synthesis or standard-cell library flow. The TSMC 65nm PDK in the source is NDA material and was not used."
+
+[[exercise]]
+repo = "ELEC70142-VLSI-Coursework/Lab_1"
+title = "Task 3: place and route the synthesized netlist with Innovus"
+source = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+workflow = "place and route"
+status = "unsupported"
+commands = []
+observed = "Not run: placement and routing is not an ICStudio workflow."
+issue = "ICStudio has no automatic place-and-route; its layout model is edited through the workbench or layout.patch."
+
+[[exercise]]
+repo = "ELEC70142-VLSI-Coursework/Lab_1"
+title = "Task 3: timing analysis of the placed-and-routed design (MMMC, timeDesign)"
+source = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+workflow = "static timing analysis"
+status = "unsupported"
+commands = []
+observed = "Not run: MMMC corner setup and Innovus timeDesign are Cadence-specific."
+issue = "ICStudio has no static timing analysis engine or multi-corner analysis views."
+
+[[exercise]]
+repo = "ELEC70142-VLSI-Coursework/Lab_1"
+title = "Task 3: run DRC and connectivity/LVS checks on the implemented layout"
+source = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+workflow = "layout verification (DRC, LVS)"
+status = "partially-replicated"
+commands = ["tools/call {\"name\":\"drc.run\",\"arguments\":{\"layout\":\"inv\",\"rules\":\"<generic 6-rule geometric deck>\",\"persist\":true}}", "tools/call {\"name\":\"drc.run\",\"arguments\":{\"layout\":\"inv_bad\",\"rules\":\"<generic 6-rule geometric deck>\",\"persist\":true}}", "tools/call {\"name\":\"lvs.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<generic LVS extraction deck>\",\"persist\":true}}"]
+observed = "drc.run 'inv': checkedRules=6, checkedShapes=14, violationCount=0 (run inv-drc-bd2a2e9c). drc.run 'inv_bad': 1 M1.WIDTH violation, marker 5000,5000..5005,6000 (run inv_bad-drc-03be5b07). lvs.run 'inv' vs 'inverter': matched=true, extractedDevices=2, matchedDevices=2, mismatchCount=0 (run inv-inverter-lvs-5541532f)."
+issue = "The source checks the placed-and-routed LFSR with foundry decks; ICStudio cannot synthesize or place-and-route that design, so the verification intent was replicated on a hand-built inverter layout with generic geometric decks. No foundry rule deck was used."
+
+[[exercise]]
+repo = "ELEC70142-VLSI-Coursework/Lab_1"
+title = "Task 4: gate-level simulation of the PnR netlist with Xcelium and waveform viewing in GTKWave"
+source = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+workflow = "gate-level simulation"
+status = "unsupported"
+commands = []
+observed = "Not run: the PnR Verilog netlist needs Xcelium and GTKWave; ICStudio cannot generate that netlist and has no Verilog/VCD input."
+issue = "ICStudio's digital simulator accepts only an inline gate netlist written in its own format, and its waveform view covers ICStudio result sets, not VCD."
+
+[[exercise]]
+repo = "ELEC70142-VLSI-Coursework/Lab_1"
+title = "Test-yourself challenge: 16-bit signature analyzer for fault detection"
+source = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+workflow = "digital design + simulation"
+status = "unsupported"
+commands = []
+observed = "Not run: the challenge builds on the same SystemVerilog/Vivado-style flow as the main lab."
+issue = "ICStudio has no Verilog front end; the exercise is an optional extension of the unsupported digital flow."
+
+[[exercise]]
+repo = "cascode-labs/softworks"
+title = "Documentation and Python view types (pdf, ppt, xlsx, html, py module, ipynb, markdown, yaml)"
+source = "https://github.com/cascode-labs/softworks"
+workflow = "project/library/cell/view metadata"
+status = "partially-replicated"
+commands = ["icstudio-cli project add-library --path $SCRATCH/inverter --name docs --expected-revision 0", "icstudio-cli project add-cell --path $SCRATCH/inverter --library docs --name softworks --expected-revision 1", "icstudio-cli project add-view --path $SCRATCH/inverter --library docs --cell softworks --name readme --kind markdown --expected-revision 2", "icstudio-cli project show --path $SCRATCH/inverter"]
+observed = "add-view accepted the custom kind 'markdown' (views are metadata: identity + kind). project show: {revision:3, libraries:1, cells:1, views:1}."
+issue = "ICStudio stores view kind as metadata only: there is no editor, template, import, or file content behind pdf/ppt/xlsx/html/py/ipynb/md/yaml views, and no VS Code/gedit integration."
+
+[[exercise]]
+repo = "cascode-labs/softworks"
+title = "SKILL and SKILL++ code views (skill, skillpp) with the Virtuoso SKILL IDE"
+source = "https://github.com/cascode-labs/softworks"
+workflow = "project/library/cell/view metadata"
+status = "unsupported"
+commands = []
+observed = "Not run: SKILL/SKILL++ views and the Virtuoso SKILL IDE are Cadence-specific."
+issue = "ICStudio has no SKILL/SKILL++ interpreter or IDE."
+
+[[exercise]]
+repo = "cascode-labs/softworks"
+title = "Create a new view type from a template or by importing an existing file"
+source = "https://github.com/cascode-labs/softworks"
+workflow = "project/library/cell/view metadata"
+status = "partially-replicated"
+commands = ["icstudio-cli project add-view --path $SCRATCH/inverter --library docs --cell softworks --name readme --kind markdown --expected-revision 2"]
+observed = "A new view record was created from the CLI with kind 'markdown'; the project revision advanced from 2 to 3."
+issue = "Only metadata registration is possible: there is no GUI form, template instantiation, or file import into a view."
+
+[[exercise]]
+repo = "cascode-labs/softworks"
+title = "Develop a new view-type package (SKILL++/Virtue) and workspace editor integration"
+source = "https://github.com/cascode-labs/softworks"
+workflow = "tool development"
+status = "unsupported"
+commands = []
+observed = "Not run: view-type package development is SKILL++/Virtue-specific."
+issue = "ICStudio has no SKILL++ extension mechanism; its view kinds are plain strings with no handler registry."
+
+[[exercise]]
+repo = "cascode-labs/softworks"
+title = "Installation of Softworks into Virtuoso IC6.1.8 (conda/pip) with xpdf, LibreOffice, Firefox and VS Code"
+source = "https://github.com/cascode-labs/softworks"
+workflow = "environment installation"
+status = "not-applicable"
+commands = []
+observed = "No run: this is tool installation rather than an IC design exercise."
+issue = "Cadence Virtuoso is not available and was not used."
+
+[[exercise]]
+repo = "silicon-vlsi-org/eda-cadence"
+title = "Parameterized cells: pPar() in the schematic, symbol labels and CDF parameters"
+source = "https://github.com/silicon-vlsi-org/eda-cadence"
+workflow = "schematic entry (parameterized subcircuit)"
+status = "partially-replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/param --schematic top --analysis op", "icstudio-cli simulate --path $SCRATCH/param --schematic top --analysis dc --source V_VA --start 0 --stop 1.8 --step 0.6"]
+observed = "Subcircuit 'inv' declares param w=2u and uses w=w for both MOSFET widths; top instance X1 overrides it with w=4u. op: converged, y=1.8 V at a=0 (41 iterations); dc: 5 points, output min 0 max 1.8 V (59 iterations)."
+issue = "ICStudio supports schematic and instance parameters, but there is no symbol editor, NLPLabel, or CDF form; parameter override is only possible from the .icsch text or API."
+
+[[exercise]]
+repo = "silicon-vlsi-org/eda-cadence"
+title = "Bussed wire names (e.g. b<0:2> expansion)"
+source = "https://github.com/silicon-vlsi-org/eda-cadence"
+workflow = "schematic entry/netlist"
+status = "unsupported"
+commands = []
+observed = "Not run: ICStudio net names are single tokens with no bus expansion syntax."
+issue = "No bus/bundle name expansion exists in the schematic IR or netlister; names with commas are rejected as terminals."
+
+[[exercise]]
+repo = "silicon-vlsi-org/eda-cadence"
+title = "Inherited nets with netSet expressions and passing inherited connections"
+source = "https://github.com/silicon-vlsi-org/eda-cadence"
+workflow = "schematic entry/netlist"
+status = "unsupported"
+commands = []
+observed = "Not run: net expressions such as [@ground_gnd:%:gnd!] are a Virtuoso feature."
+issue = "ICStudio has no inherited-connection or netSet mechanism; hierarchical nets are bound only through subcircuit ports."
+
+[[exercise]]
+repo = "silicon-vlsi-org/eda-cadence"
+title = "Include an external netlist in a schematic and simulate it in ADE via model libraries/CDF"
+source = "https://github.com/silicon-vlsi-org/eda-cadence"
+workflow = "schematic + simulation (external subcircuit)"
+status = "unsupported"
+commands = []
+observed = "Not run: ICStudio cannot attach an external Spectre/SPICE subcircuit file to a cell through CDF model libraries."
+issue = "Native subcircuit masters must be ICStudio schematics in the project library; there is no model-library/CDF mechanism to bind an external netlist."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 0: inverter schematic with logic and analog simulation"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "schematic entry/netlist + simulation (op, dc, tran)"
+status = "replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis op", "icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis dc --source V_VIN --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/inverter inverter tran 1e-10 2e-8 pulse=V_VIN:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
+observed = "op: out=1.8 V at in=0. dc: 7 points, output min 0 max 1.8 V; VTC transitions between in=0.9 V (out 1.733 V) and in=1.2 V (out 0.107 V). tran: out toggles 1.8<->0 V with the input pulse."
+issue = "The source uses Cadence Virtuoso/Spectre and FreePDK45; ICStudio's native SPICE ran with its built-in open demo Level-1 models instead. No Cadence tool was used."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 0: inverter layout with DRC and LVS"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "layout + DRC/LVS"
+status = "replicated"
+commands = ["mklayout $SCRATCH/inverter  # saves layouts inv and inv_bad through LayoutStore::save", "tools/call {\"name\":\"drc.run\",\"arguments\":{\"layout\":\"inv\",\"rules\":\"<generic 6-rule geometric deck>\",\"persist\":true}}", "tools/call {\"name\":\"lvs.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<generic LVS extraction deck>\",\"persist\":true}}"]
+observed = "DRC 'inv': checkedRules=6, checkedShapes=14, violationCount=0. LVS 'inv' vs 'inverter': matched=true, extractedDevices=2, matchedDevices=2, mismatchCount=0 (NMOS W/L and PMOS W/L matched within the 5% tolerance)."
+issue = "The layout is a hand-built inverter in ICStudio's GDSII subset (not the source's FreePDK45 layout) and the decks are generic geometric checks, not foundry rule decks."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 0: parasitic extraction and post-layout simulation"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "PEX + post-layout simulation"
+status = "partially-replicated"
+commands = ["tools/call {\"name\":\"pex.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<PEX deck: M1 0.1 ohm/sq, 1.0 fF/um^2>\",\"persist\":true}}"]
+observed = "pex.run: nets=3, totalResistance=2.15 ohm, totalGroundCapacitance=2.96 fF, totalCoupling=0; per-net out R=1.75 ohm C=2.8 fF, vdd/vss R=0.2 ohm C=0.08 fF. A back-annotated SPICE netlist was persisted (run 867e0686b7dd171f)."
+issue = "Post-layout simulation was not run: ICStudio's simulate surface accepts stored schematics, not the back-annotated SPICE netlist that PEX writes, so the extracted parasitics could not be re-simulated here."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 1 Part A: inverter characterization across input slews and output load capacitances (HSPICE)"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "simulation (transient characterization)"
+status = "partially-replicated"
+commands = ["harness $SCRATCH/inverter inverter tran 1e-10 2e-8 pulse=V_VIN:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
+observed = "One transient run: out toggles 1.8<->0 V following a 0-1.8 V input pulse with 0.1 ns rise/fall. No slew/load matrix was swept."
+issue = "The CLI has no sweep over input slew and load capacitance and no .measure automation; the open_demo_level1 MOSFET also has no parasitic capacitances of its own."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 1 Part A: 4-bit latch-based memory array with area optimization"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "schematic + simulation (memory cell)"
+status = "partially-replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/sram6t --schematic sram --analysis op", "icstudio-cli simulate --path $SCRATCH/sram6t --schematic sram --analysis dc --source V_VWL --start 0 --stop 1.8 --step 0.3"]
+observed = "The 6T bit cell (the array primitive): op q=qb=1.06667 V metastable; dc WL sweep 7 points, output min 0 max 1.8 V. A transient write attempt moved q only to 1.1101 V (no flip)."
+issue = "A 4-bit array and area optimization were not attempted; the single bit cell does not write reliably from its symmetric operating point."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 1 Part B: 32x32 memory array with worst-case access time and RC wire-delay modeling"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "large-array simulation + RC delay"
+status = "unsupported"
+commands = []
+observed = "Not run: a 32x32 array with RC wire-delay modeling is beyond what ICStudio's reference solvers and demo device models support here."
+issue = "No large-array simulation flow, and no extraction-to-simulation loop from the CLI."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 2 Part A: 16-bit adder with signed/unsigned add, subtract, overflow, increment/decrement, PrimeTime STA"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "digital design + static timing analysis"
+status = "unsupported"
+commands = []
+observed = "Not run: 16-bit RTL, NC Verilog and PrimeTime are required."
+issue = "ICStudio has no Verilog front end or static timing analysis; its digital event simulator only handles small gate netlists without DFF initialization."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 2 Part B: 16-bit ALU with logic, compare, arithmetic and funnel shifter"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "digital design + timing optimization"
+status = "unsupported"
+commands = []
+observed = "Not run: the ALU is described at RTL level with timing optimization goals."
+issue = "ICStudio has no RTL synthesis or timing-driven optimization flow."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 3 Part A: synchronous serial port (SSP) with TX/RX FIFOs, VCS verification and Design Vision synthesis"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "digital design + verification + synthesis"
+status = "unsupported"
+commands = []
+observed = "Not run: SystemVerilog, VCS and Design Vision are required."
+issue = "ICStudio has no SystemVerilog simulator or synthesis tool."
+
+[[exercise]]
+repo = "JimmyL76/VLSI-Design-Labs"
+title = "Lab 3 Part B: Wishbone bus integration of SSP with an ARM core, clock management, Innovus APR"
+source = "https://github.com/JimmyL76/VLSI-Design-Labs"
+workflow = "SoC integration + place and route"
+status = "unsupported"
+commands = []
+observed = "Not run: ARM integration, VCS simulation, Design Vision synthesis and Innovus APR are required."
+issue = "ICStudio has no processor integration, bus fabric, synthesis or place-and-route flow."
