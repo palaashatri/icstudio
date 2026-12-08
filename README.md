@@ -8,6 +8,13 @@ Authoritative documents:
 - [`AGENTS.md`](AGENTS.md) - commands, rules and workflow for coding agents;
 - [`.project/decisions/ADR-0002-rust-gpui-pivot.toml`](.project/decisions/ADR-0002-rust-gpui-pivot.toml) - the Rust + gpui + gpui-kit stack decision.
 
+## Documentation
+
+- [`docs/MCP.md`](docs/MCP.md) - the MCP surface: tool/resource/prompt catalogues, permissions, host setup, recipes and conformance evidence;
+- [`docs/PDK-SDK.md`](docs/PDK-SDK.md) - device packages, PDK packs, PCell ABI and model packages;
+- [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) - running the parity harness, accuracy envelopes, audit JSON and convergence studies;
+- [`docs/KNOWN-LIMITS.md`](docs/KNOWN-LIMITS.md) - the supported/unsupported matrix per engine and the P0 backlog status.
+
 ## Visuals
 
 The gpui workbench running on macOS with the recorded oracle demo project opened:
