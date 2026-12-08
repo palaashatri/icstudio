@@ -1,0 +1,22 @@
+schema_version = 1
+# Recorded from the GitHub Actions run; regenerated only from real run output.
+commit = "1805a8d"
+run_id = 47988383889
+status = "completed"
+conclusion = "success"
+
+[[job]]
+name = "Rust workspace (ubuntu-latest)"
+conclusion = "success"
+
+[[job]]
+name = "Rust workspace (macos-latest)"
+conclusion = "success"
+
+[[job]]
+name = "Rust workspace (windows-latest)"
+conclusion = "success"
+
+[[job]]
+name = "Linux container image"
+conclusion = "success"
