@@ -26,11 +26,13 @@ pub use review::{REVIEWS_DIRECTORY, ReviewManifest, ReviewPackage, ReviewPackage
 
 pub mod gds;
 pub mod layout;
+pub mod oasis;
 pub mod tapeout;
 pub use layout::{
     Geometry, Instance, Layout, LayoutCell, LayoutError, LayoutShape, Rect, Transform, read_gds,
     write_gds,
 };
+pub use oasis::{read_oasis, write_oasis};
 
 mod layout_store;
 pub use layout_store::{GDS_EXTENSION, LAYOUTS_DIRECTORY, LayoutStore, LayoutStoreError};
