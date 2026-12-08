@@ -45,12 +45,13 @@ pub fn slab_cutoff_v_pi_over_2() -> Check {
             1e-12,
             (fundamental - PI / 2.0).abs() < 1e-12 && beyond_cutoff,
             &format!(
-                "symmetric slab at the analytic cutoff: {} mode(s), effective indices {:?}",
+                "symmetric slab at the analytic cutoff: {} mode(s), effective indices [{}]",
                 modes.len(),
                 modes
                     .iter()
-                    .map(|mode| mode.effective_index)
+                    .map(|mode| crate::number(mode.effective_index))
                     .collect::<Vec<_>>()
+                    .join(", ")
             ),
         ))
     })

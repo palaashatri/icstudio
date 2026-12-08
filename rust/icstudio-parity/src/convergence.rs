@@ -103,7 +103,7 @@ impl ConvergenceRecord {
     }
 }
 
-fn numbers(values: &[f64]) -> String {
+pub(crate) fn numbers(values: &[f64]) -> String {
     values
         .iter()
         .map(|value| crate::number(*value))

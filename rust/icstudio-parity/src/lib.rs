@@ -30,6 +30,14 @@ pub const TOOL: &str = "icstudio-parity";
 /// Tool version written into the audit (the crate version).
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Significant decimal digits kept when an `f64` is written to an audit record.
+///
+/// Engines may differ in the last bits of a result across platforms (libm,
+/// fused operations, SIMD, x87); the record boundary rounds to this many
+/// digits so the recorded audit stays byte-comparable. Pass/fail still uses the
+/// raw value against the analytic tolerance, so rounding never hides a failure.
+pub const RECORD_SIGNIFICANT_DIGITS: usize = 10;
+
 /// Repository-relative location of the recorded audit.
 pub const AUDIT_RELATIVE_PATH: &str = ".project/validation/parity-audit.json";
 /// Repository-relative location of the published accuracy envelopes.
@@ -72,7 +80,8 @@ impl Check {
             tolerance,
             passed,
             detail: format!(
-                "{detail}; criterion |measured - expected| <= {tolerance} * |expected|"
+                "{detail}; criterion |measured - expected| <= {} * |expected|",
+                number(tolerance)
             ),
         }
     }
@@ -94,7 +103,10 @@ impl Check {
             measured,
             tolerance,
             passed,
-            detail: format!("{detail}; criterion |measured - expected| <= {tolerance}"),
+            detail: format!(
+                "{detail}; criterion |measured - expected| <= {}",
+                number(tolerance)
+            ),
         }
     }
 
@@ -191,6 +203,98 @@ impl Audit {
 
     pub fn all_passed(&self) -> bool {
         self.failed() == 0
+    }
+
+    /// Differences between this (recorded) audit and a fresh run.
+    ///
+    /// Discrete state must match exactly: check count, each check's engine,
+    /// name and pass/fail, convergence count, and each convergence record's
+    /// identity and pass/fail. Numeric measurements must agree within
+    /// [`RECORD_RELATIVE_TOLERANCE`]. Prose details and verdicts are not
+    /// compared: they embed rounded numbers and carry no independent state.
+    pub fn record_differences(&self, fresh: &Audit) -> Vec<String> {
+        let mut problems = Vec::new();
+        if self.checks.len() != fresh.checks.len() {
+            problems.push(format!(
+                "check count: recorded {}, fresh {}",
+                self.checks.len(),
+                fresh.checks.len()
+            ));
+        }
+        for (recorded, fresh) in self.checks.iter().zip(&fresh.checks) {
+            let label = format!("{}/{}", recorded.engine, recorded.name);
+            if recorded.engine != fresh.engine || recorded.name != fresh.name {
+                problems.push(format!(
+                    "{label}: identity changed to {}/{}",
+                    fresh.engine, fresh.name
+                ));
+                continue;
+            }
+            if recorded.passed != fresh.passed {
+                problems.push(format!(
+                    "{label}: passed recorded {}, fresh {}",
+                    recorded.passed, fresh.passed
+                ));
+            }
+            for (field, a, b) in [
+                ("expected", recorded.expected, fresh.expected),
+                ("measured", recorded.measured, fresh.measured),
+                ("tolerance", recorded.tolerance, fresh.tolerance),
+            ] {
+                if !close_enough(a, b) {
+                    problems.push(format!("{label}: {field} recorded {a}, fresh {b}"));
+                }
+            }
+        }
+        if self.convergence.len() != fresh.convergence.len() {
+            problems.push(format!(
+                "convergence count: recorded {}, fresh {}",
+                self.convergence.len(),
+                fresh.convergence.len()
+            ));
+        }
+        for (recorded, fresh) in self.convergence.iter().zip(&fresh.convergence) {
+            let label = format!(
+                "converge {}/{} {}",
+                recorded.engine, recorded.case, recorded.parameter
+            );
+            if recorded.engine != fresh.engine
+                || recorded.case != fresh.case
+                || recorded.parameter != fresh.parameter
+            {
+                problems.push(format!(
+                    "{label}: identity changed to {}/{} {}",
+                    fresh.engine, fresh.case, fresh.parameter
+                ));
+                continue;
+            }
+            if recorded.passed != fresh.passed {
+                problems.push(format!(
+                    "{label}: passed recorded {}, fresh {}",
+                    recorded.passed, fresh.passed
+                ));
+            }
+            problems.extend(series_differences(
+                &label,
+                "values",
+                &recorded.values,
+                &fresh.values,
+            ));
+            problems.extend(series_differences(
+                &label,
+                "errors",
+                &recorded.errors,
+                &fresh.errors,
+            ));
+            match (recorded.observed_order, fresh.observed_order) {
+                (Some(a), Some(b)) if close_enough(a, b) => {}
+                (None, None) => {}
+                (a, b) => problems.push(format!(
+                    "{label}: observedOrder recorded {a:?}, fresh {b:?}"
+                )),
+            }
+        }
+        problems
     }
 
     /// Per-engine counts, sorted by engine id.
@@ -307,13 +411,13 @@ impl Audit {
         out.push('\n');
         for record in &self.convergence {
             out.push_str(&format!(
-                "  {} converge {} {} {} values={:?} errors={:?} order={} -- {}\n",
+                "  {} converge {} {} {} values=[{}] errors=[{}] order={} -- {}\n",
                 if record.passed { "PASS" } else { "FAIL" },
                 record.engine,
                 record.case,
                 record.parameter,
-                record.values,
-                record.errors,
+                convergence::numbers(&record.values),
+                convergence::numbers(&record.errors),
                 record
                     .observed_order
                     .map(number)
@@ -368,11 +472,72 @@ pub fn default_envelopes_path() -> std::path::PathBuf {
 
 fn number(value: f64) -> String {
     if value.is_finite() {
-        format!("{value}")
+        format!("{}", canonical(value))
     } else {
         // JSON has no non-finite numbers; the audit never records them.
         "null".to_string()
     }
+}
+
+/// Rounds `value` to [`RECORD_SIGNIFICANT_DIGITS`] significant decimal digits.
+///
+/// The rounding goes through Rust's deterministic decimal formatting and
+/// parsing rather than `log10`/`powf`, which are platform libm functions and
+/// would reintroduce the very last-bit differences this removes. `-0.0`
+/// normalizes to `0.0`; non-finite values are returned unchanged.
+pub fn canonical(value: f64) -> f64 {
+    if value == 0.0 {
+        return 0.0;
+    }
+    if !value.is_finite() {
+        return value;
+    }
+    format!("{:.*e}", RECORD_SIGNIFICANT_DIGITS - 1, value)
+        .parse()
+        .expect("a formatted finite f64 parses")
+}
+
+/// Relative tolerance for numeric fields when a recorded audit is compared
+/// with a fresh run.
+///
+/// The record is rounded to [`RECORD_SIGNIFICANT_DIGITS`], so a measurement
+/// sitting exactly on a decimal tie can round to neighbouring last digits on
+/// two platforms (a step of about `1e-9` relative). This tolerance covers that
+/// step plus a few ULPs of platform noise, while a real change is far larger.
+/// Pass/fail, engine, name, and counts are still compared exactly.
+pub const RECORD_RELATIVE_TOLERANCE: f64 = 1e-8;
+
+/// Whether two recorded measurements agree within
+/// [`RECORD_RELATIVE_TOLERANCE`] (exact for equal values).
+pub fn close_enough(recorded: f64, fresh: f64) -> bool {
+    if recorded == fresh {
+        return true;
+    }
+    if !recorded.is_finite() || !fresh.is_finite() {
+        return false;
+    }
+    let scale = recorded.abs().max(fresh.abs()).max(f64::MIN_POSITIVE);
+    (recorded - fresh).abs() <= RECORD_RELATIVE_TOLERANCE * scale
+}
+
+/// Per-element differences of two recorded numeric series.
+fn series_differences(label: &str, field: &str, recorded: &[f64], fresh: &[f64]) -> Vec<String> {
+    if recorded.len() != fresh.len() {
+        return vec![format!(
+            "{label}: {field} length recorded {}, fresh {}",
+            recorded.len(),
+            fresh.len()
+        )];
+    }
+    recorded
+        .iter()
+        .zip(fresh)
+        .enumerate()
+        .filter(|(_, (recorded, fresh))| !close_enough(**recorded, **fresh))
+        .map(|(index, (recorded, fresh))| {
+            format!("{label}: {field}[{index}] recorded {recorded}, fresh {fresh}")
+        })
+        .collect()
 }
 
 fn as_object<'a>(

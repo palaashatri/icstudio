@@ -321,8 +321,8 @@ pub fn post_layout_rf() -> Check {
             parasitic_band < ideal_band && (0.02..=0.5).contains(&reduction),
             &format!(
                 "back-annotated 50 x 1 um and 20 x 1 um M1 nets into a 5 ohm / 1 pF low pass; \
-                 bandwidth reduction {:.1}%; criterion parasitic < ideal and 2% <= reduction <= 50%",
-                reduction * 100.0
+                 bandwidth reduction {}%; criterion parasitic < ideal and 2% <= reduction <= 50%",
+                crate::number(reduction * 100.0)
             ),
         ))
     })
@@ -427,10 +427,10 @@ pub fn em_extracted_passive() -> Check {
             measured,
             0.05,
             &format!(
-                "dominant pole of the lumped matrix circuit (C11 = {:.6e} F, C12 = {:.6e} F) \
+                "dominant pole of the lumped matrix circuit (C11 = {} F, C12 = {} F) \
                  against 1 / (2 pi R C11)",
-                matrix.mutual(0, 0),
-                matrix.mutual(0, 1)
+                crate::number(matrix.mutual(0, 0)),
+                crate::number(matrix.mutual(0, 1))
             ),
         ))
     })

@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use icstudio_parity::{
-    Audit, Check, checks, convergence, default_audit_path, default_envelopes_path, registry,
-    run_all, run_audit,
+    Audit, Check, canonical, checks, convergence, default_audit_path, default_envelopes_path,
+    registry, run_all, run_audit,
 };
 
 #[test]
@@ -78,7 +78,9 @@ fn the_audit_json_round_trips() {
     let audit = run_audit();
     let text = audit.to_json();
     let parsed = Audit::from_json(&text).expect("the audit JSON parses");
-    assert_eq!(audit, parsed);
+    // In-memory measurements stay exact (the analytic criterion uses them);
+    // the record is canonical, so equality is asserted on the serialized form.
+    assert_eq!(audit.to_json(), parsed.to_json());
     assert_eq!(text, parsed.to_json());
 }
 
@@ -88,12 +90,74 @@ fn the_recorded_audit_matches_a_fresh_run() {
     let recorded = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let recorded = Audit::from_json(&recorded).expect("the recorded audit parses");
-    assert_eq!(
-        recorded,
-        run_audit(),
-        "the recorded audit at {} is stale; rerun cargo run -p icstudio-parity",
+    let differences = recorded.record_differences(&run_audit());
+    assert!(
+        differences.is_empty(),
+        "the recorded audit at {} is stale; rerun cargo run -p icstudio-parity:\n{differences:#?}",
         path.display()
     );
+}
+
+/// Moves `value` by `ulps` representable steps; zero and non-finite values are
+/// left alone (a zero has no meaningful ULP neighbourhood here).
+fn nudge(value: f64, ulps: u64) -> f64 {
+    if value == 0.0 || !value.is_finite() {
+        return value;
+    }
+    let bits = value.to_bits();
+    f64::from_bits(if value > 0.0 {
+        bits + ulps
+    } else {
+        bits - ulps
+    })
+}
+
+/// A few ULPs of platform difference in any measurement still match the
+/// record; the comparison, not the rounded text, is what CI relies on.
+#[test]
+#[allow(clippy::excessive_precision)] // the Windows literal is the exact reported value
+fn last_bit_perturbations_do_not_change_the_record() {
+    // The known cross-platform pair for one em3d measurement.
+    let macos = 367.90142977415746_f64;
+    let windows = 367.90142977415714_f64;
+    assert_ne!(macos, windows);
+    assert_eq!(canonical(macos), canonical(windows));
+
+    let audit = run_audit();
+    let mut perturbed = audit.clone();
+    for check in &mut perturbed.checks {
+        check.expected = nudge(check.expected, 4);
+        check.measured = nudge(check.measured, 4);
+        check.tolerance = nudge(check.tolerance, 4);
+    }
+    for record in &mut perturbed.convergence {
+        for value in &mut record.values {
+            *value = nudge(*value, 4);
+        }
+        for error in &mut record.errors {
+            *error = nudge(*error, 4);
+        }
+        record.observed_order = record.observed_order.map(|order| nudge(order, 4));
+    }
+    let differences = audit.record_differences(&perturbed);
+    assert!(differences.is_empty(), "{differences:#?}");
+}
+
+/// Canonical rounding is not a licence to ignore real regressions.
+#[test]
+fn a_real_value_change_is_still_detected() {
+    let audit = run_audit();
+    let mut changed = audit.clone();
+    let check = changed
+        .checks
+        .iter_mut()
+        .find(|check| check.measured.abs() > 1e-6)
+        .expect("the audit has a non-trivial measurement");
+    check.measured *= 1.01;
+    assert!(!audit.record_differences(&changed).is_empty());
+
+    let value = 367.90142977415746_f64;
+    assert_ne!(canonical(value), canonical(value * 1.01));
 }
 
 #[test]
@@ -181,10 +245,9 @@ fn the_binary_writes_an_audit_and_checks_it() {
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("0 failed"), "{text}");
     let written = std::fs::read_to_string(&path).expect("the binary wrote the audit");
-    assert_eq!(
-        Audit::from_json(&written).expect("the written audit parses"),
-        run_audit()
-    );
+    let written = Audit::from_json(&written).expect("the written audit parses");
+    let differences = written.record_differences(&run_audit());
+    assert!(differences.is_empty(), "{differences:#?}");
     let checked = std::process::Command::new(binary)
         .args(["--check", "--audit"])
         .arg(&path)

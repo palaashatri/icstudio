@@ -144,10 +144,15 @@ fn main() -> ExitCode {
     if check_only {
         match std::fs::read_to_string(&audit_path) {
             Ok(recorded) => match Audit::from_json(&recorded) {
-                Ok(recorded) if recorded == audit => {}
-                Ok(_) => {
-                    eprintln!("recorded audit at {} is stale", audit_path.display());
-                    ok = false;
+                Ok(recorded) => {
+                    let differences = recorded.record_differences(&audit);
+                    if !differences.is_empty() {
+                        eprintln!(
+                            "recorded audit at {} is stale: {differences:#?}",
+                            audit_path.display()
+                        );
+                        ok = false;
+                    }
                 }
                 Err(error) => {
                     eprintln!(

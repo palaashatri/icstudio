@@ -7,6 +7,7 @@ use crate::Check;
 
 pub mod coupled;
 pub mod drc;
+pub mod e2e;
 pub mod em3d;
 pub mod emir;
 pub mod experiment;
