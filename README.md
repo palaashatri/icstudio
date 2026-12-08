@@ -44,16 +44,13 @@ A project root is a directory containing `.icstudio/project.icst`; `rust/oracle/
 
 ## Current implementation state
 
-ICStudio is **pre-alpha**. Live truth is **0/100** (`.project/truth.json`) and **no milestone has been re-earned**: milestone credit requires cross-platform CI evidence and accepted Rust checkpoints.
+ICStudio is **pre-alpha**. Live truth is **82/100** in [`.project/truth.json`](.project/truth.json), the authoritative source for milestone status; this section summarizes it.
 
-- **M0 (constitution and factory) and M1 (design kernel)**: migration-required. The M1 kernel contract is implemented in Rust and replays the recorded oracle corpus under `rust/oracle/` - project codec/store, revision-checked commands with a write-ahead journal and crash recovery, exact integer geometry, worker RPC, PDK/netlist/result formats, the CLI and the MCP gateway.
-- **M2 (schematic to reference simulation)**: first slices only - schematic IR and hierarchical netlisting, a native SPICE engine (operating point, DC, AC, transient), a waveform calculator, the exact result store, and MCP inspection, semantic-patch and simulation tools. The mandatory M2 gates are not complete.
-- **M3 (layout, transient and verification loop)**: first slices only - native DRC, LVS and PEX engines over the layout model, and layout editing/viewing in the workbench. The mandatory M3 gates are not complete.
-- **M4-M8**: not started.
+- **M0-M6 accepted** at checkpoints `CP-RUST-M0-M1` through `CP-RUST-M6`: Rust + gpui stack and factory (M0), design kernel (M1), schematic-to-simulation (M2), layout/transient/verification (M3), ADE experiments and open-PDK beta (M4), parallel solver expansion (M5), and all solver classes represented (M6, with the ADR-0004 OpenStack deviation).
+- **`v1.0.0-rc.1` is tagged** with a reproducible macOS build: two clean builds produced 12/12 byte-identical artifacts by SHA-256 on the recorded host (same machine, path and toolchain; [`.project/validation/artifact-reproducibility.toml`](.project/validation/artifact-reproducibility.toml)).
+- **M7 and M8 are not accepted**, pending user-supplied resources (see `.project/validation/acceptance-review.toml`).
 
-The workbench has project, schematic, layout and waveform views, but packaging, full editing parity, qualified PDK support and tapeout evidence do not exist yet.
-
-History: the earlier Java 25 + Swing stack (ADR-0001) was retired and removed at migration phase R3; its record remains in git and in ADR-0002.
+The Java 25 + Swing stack (ADR-0001) was retired under ADR-0002; the Rust workspace is the only stack.
 
 ## Workspace
 
@@ -113,6 +110,10 @@ Every mutating command validates the caller's expected revision, so a stale edit
 ## Conformance oracle
 
 `rust/oracle/` holds the recorded M1 kernel corpus (project, geometry, PDK, netlist, results, formats, RPC, worker, MCP, CLI and evidence transcripts). The Rust test suite replays it as a differential oracle, comparing byte-for-byte or message-for-message. Do not edit the fixtures.
+
+## Contributing
+
+Contributions are welcome under the MIT licence. Start with [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, build/test commands, the clean-room rules, code style and the workpack/checkpoint workflow, and see [ROADMAP.md](ROADMAP.md) for the honest state of the road to 1.0 and the post-1.0 plan.
 
 ## Licence
 
