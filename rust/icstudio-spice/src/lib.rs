@@ -2,13 +2,14 @@
 //! operating-point, DC, AC, and transient analyses.
 //!
 //! This is the independent M2 reference engine (not an adapter): it solves the
-//! circuit itself with exact IEEE-754 arithmetic, a dense LU factorisation, and
+//! circuit itself with exact IEEE-754 arithmetic, a dense LU factorisation by
+//! default (with a selectable sparse BiCGStab/ILU(0) path, [`SolverKind`]), and
 //! companion models for reactive elements. Device models are intentionally
 //! bounded: a Shockley diode, a Level-1 (Shichman-Hodges) MOSFET, and the
 //! clean-room BSIM4-class subset from `icstudio-models`.
 //!
-//! The engine is a reference implementation. Sparse/iterative solvers,
-//! production device models, and Verilog-A arrive in later milestones.
+//! The engine is a reference implementation. Production device models and
+//! Verilog-A arrive in later milestones.
 //!
 //! External ngspice/Xyce engines are available through [`oracle`] as optional,
 //! process-isolated corroboration only: the native engine here is authoritative
@@ -56,7 +57,9 @@ use std::collections::{BTreeMap, HashMap};
 
 pub use complex::Complex;
 
-use linalg::{Matrix, solve_complex, solve_real};
+use linalg::{Matrix, SparseMatrix, solve_complex, solve_with_kind};
+
+pub use linalg::SolverKind;
 
 /// Simulator error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -285,6 +288,7 @@ pub struct Circuit {
     node_names: Vec<String>,
     node_index: HashMap<String, usize>,
     elements: Vec<Element>,
+    solver: SolverKind,
 }
 
 impl Default for Circuit {
@@ -302,7 +306,29 @@ impl Circuit {
             node_names: vec!["0".to_string()],
             node_index,
             elements: Vec::new(),
+            solver: SolverKind::default(),
         }
+    }
+
+    /// The real linear solver used by the Newton loop ([`SolverKind::Dense`]
+    /// unless changed with [`Circuit::set_solver`]).
+    pub fn solver(&self) -> SolverKind {
+        self.solver
+    }
+
+    /// Selects the real linear solver for subsequent analyses.
+    ///
+    /// [`SolverKind::Sparse`] runs BiCGStab with an ILU(0) preconditioner and
+    /// falls back to dense LU when it does not converge; AC and noise analysis
+    /// stay on the dense complex solve. The default is [`SolverKind::Dense`].
+    pub fn set_solver(&mut self, solver: SolverKind) {
+        self.solver = solver;
+    }
+
+    /// Builder form of [`Circuit::set_solver`].
+    pub fn with_solver(mut self, solver: SolverKind) -> Self {
+        self.solver = solver;
+        self
     }
 
     /// Registers (or looks up) a node by name. `"0"` is always ground.
@@ -1222,7 +1248,7 @@ impl Circuit {
             for node in 1..self.node_names.len() {
                 system.add_g(node, 0, gmin);
             }
-            let next = match solve_real(&system.matrix, &system.rhs) {
+            let next = match solve_with_kind(&system.matrix, &system.rhs, self.solver) {
                 Ok(next) => next,
                 Err(message) => {
                     return NewtonAttempt {
@@ -1369,8 +1395,9 @@ impl Circuit {
         for row in 0..x.len() {
             let mut sum = -system.rhs[row];
             let mut scale = system.rhs[row].abs();
-            for (column, value) in x.iter().enumerate() {
-                let term = system.matrix.get(row, column) * value;
+            // Only stored entries contribute; a missing entry is exactly zero.
+            for (column, value) in system.matrix.row_entries(row) {
+                let term = value * x[column];
                 sum += term;
                 scale += term.abs();
             }
@@ -1535,8 +1562,11 @@ fn limited_mosfet_voltages(
 }
 
 /// Real MNA system being stamped.
+///
+/// The matrix is assembled sparsely; the Newton loop's [`SolverKind`] decides
+/// whether it is copied into a dense LU or solved iteratively.
 struct RealSystem {
-    matrix: Matrix<f64>,
+    matrix: SparseMatrix,
     rhs: Vec<f64>,
     nodes: usize,
 }
@@ -1551,7 +1581,7 @@ struct NewtonAttempt {
 impl RealSystem {
     fn new(size: usize, nodes: usize) -> Self {
         RealSystem {
-            matrix: Matrix::zeros(size),
+            matrix: SparseMatrix::zeros(size),
             rhs: vec![0.0; size],
             nodes,
         }

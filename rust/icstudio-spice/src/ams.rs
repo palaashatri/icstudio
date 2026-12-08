@@ -371,10 +371,16 @@ mod tests {
         let result = ams_cosim(&circuit, &digital, &bridges, time_step, 10e-6, inputs).unwrap();
         let drive_trace = result.analog.traces.get("drive").unwrap();
         // The D2A update lands after the solve at the event time, so the
-        // source is still low there and high one step later.
-        assert_eq!(drive_trace[5], 0.0);
-        assert_eq!(drive_trace[6], 1.0);
-        assert_eq!(*drive_trace.last().unwrap(), 1.0);
+        // source is still low there and high one step later. The analog solve
+        // is iterative (dense or sparse), so compare at solver accuracy
+        // instead of bit equality.
+        assert!(drive_trace[5].abs() < 1e-9, "{}", drive_trace[5]);
+        assert!((drive_trace[6] - 1.0).abs() < 1e-9, "{}", drive_trace[6]);
+        assert!(
+            (*drive_trace.last().unwrap() - 1.0).abs() < 1e-9,
+            "{}",
+            drive_trace.last().unwrap()
+        );
         let final_out = *result.analog.traces.get("out").unwrap().last().unwrap();
         // R*C = 1 us and about 8.5 us of charging remain: within 0.1% of 1 V.
         assert!((final_out - 1.0).abs() < 1e-2, "{final_out}");
