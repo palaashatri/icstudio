@@ -86,6 +86,8 @@ struct Selection {
 /// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
+    /// Tool mode owned by this canvas.
+    mode: CanvasMode,
     /// Every selected instance, by name (shift-click adds, plain click
     /// replaces). A `BTreeSet` keeps the inspector deterministic.
     selected: BTreeSet<String>,
@@ -160,6 +162,33 @@ impl SidebarTab {
             SidebarTab::Markers => "sidebar-tab-markers",
         }
     }
+}
+
+/// Which canvas owns the mode chip when more than one is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveCanvas {
+    /// The schematic canvas.
+    Schematic,
+    /// The layout canvas.
+    Layout,
+}
+
+/// One ruler endpoint: canvas pixels for drawing, engineering units for the
+/// numeric readout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MeasurePoint {
+    /// Canvas-local pixel position.
+    local: (f32, f32),
+    /// Position in the canvas's engineering units (scene units or dbu).
+    engineering: (f32, f32),
+}
+
+/// Numeric ruler readout of two engineering points.
+fn measure_text(start: (f32, f32), end: (f32, f32)) -> String {
+    let delta_x = (end.0 - start.0).abs();
+    let delta_y = (end.1 - start.1).abs();
+    let distance = (delta_x * delta_x + delta_y * delta_y).sqrt();
+    format!("{delta_x:.1} \u{00d7} {delta_y:.1} \u{00b7} d {distance:.1}")
 }
 
 /// Zoom and pan of a canvas, applied to scene coordinates at paint time.
@@ -424,7 +453,11 @@ impl Menu {
     }
 }
 
-/// One command in a menu or the shortcut sheet.
+/// One command in a menu, the toolbar, or the command palette.
+///
+/// Every surface dispatches the same value through
+/// [`Workbench::menu_action`], so a palette entry can never drift from its
+/// button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuAction {
     /// Open a project (the dialog is not wired yet).
@@ -443,6 +476,14 @@ enum MenuAction {
     ZoomFit,
     /// Rotate the left sidebar tab.
     CycleSidebar,
+    /// Enter Select mode.
+    SelectMode,
+    /// Enter Move mode.
+    MoveMode,
+    /// Enter Wire mode.
+    WireMode,
+    /// Enter Measure mode.
+    MeasureMode,
     /// Run the opened schematic.
     Simulate,
     /// Show the keyboard shortcut sheet.
@@ -450,6 +491,24 @@ enum MenuAction {
 }
 
 impl MenuAction {
+    /// Every command, in palette order.
+    const ALL: [MenuAction; 14] = [
+        MenuAction::OpenProject,
+        MenuAction::Undo,
+        MenuAction::Redo,
+        MenuAction::Delete,
+        MenuAction::ZoomIn,
+        MenuAction::ZoomOut,
+        MenuAction::ZoomFit,
+        MenuAction::CycleSidebar,
+        MenuAction::SelectMode,
+        MenuAction::MoveMode,
+        MenuAction::WireMode,
+        MenuAction::MeasureMode,
+        MenuAction::Simulate,
+        MenuAction::ShowHelp,
+    ];
+
     /// Visible command text.
     fn label(self) -> &'static str {
         match self {
@@ -461,6 +520,10 @@ impl MenuAction {
             MenuAction::ZoomOut => "Zoom out",
             MenuAction::ZoomFit => "Fit to view",
             MenuAction::CycleSidebar => "Next sidebar tab",
+            MenuAction::SelectMode => "Select mode",
+            MenuAction::MoveMode => "Move mode",
+            MenuAction::WireMode => "Wire mode",
+            MenuAction::MeasureMode => "Measure mode",
             MenuAction::Simulate => "Run operating point",
             MenuAction::ShowHelp => "Keyboard shortcuts",
         }
@@ -477,8 +540,50 @@ impl MenuAction {
             MenuAction::ZoomOut => "-",
             MenuAction::ZoomFit => "0",
             MenuAction::CycleSidebar => "",
+            MenuAction::SelectMode => "Esc",
+            MenuAction::MoveMode => "",
+            MenuAction::WireMode => "",
+            MenuAction::MeasureMode => "",
             MenuAction::Simulate => "\u{2318}\u{21A9}",
             MenuAction::ShowHelp => "?",
+        }
+    }
+
+    /// Palette group this command belongs to.
+    fn group(self) -> &'static str {
+        match self {
+            MenuAction::OpenProject => "File",
+            MenuAction::Undo | MenuAction::Redo | MenuAction::Delete => "Edit",
+            MenuAction::ZoomIn
+            | MenuAction::ZoomOut
+            | MenuAction::ZoomFit
+            | MenuAction::CycleSidebar => "View",
+            MenuAction::SelectMode
+            | MenuAction::MoveMode
+            | MenuAction::WireMode
+            | MenuAction::MeasureMode => "Modes",
+            MenuAction::Simulate => "Simulate",
+            MenuAction::ShowHelp => "Help",
+        }
+    }
+
+    /// Extra words the fuzzy filter searches besides the label.
+    fn keywords(self) -> &'static str {
+        match self {
+            MenuAction::OpenProject => "file project directory load",
+            MenuAction::Undo => "history back revert",
+            MenuAction::Redo => "history forward repeat",
+            MenuAction::Delete => "remove erase selection",
+            MenuAction::ZoomIn => "view scale magnify bigger",
+            MenuAction::ZoomOut => "view scale shrink smaller",
+            MenuAction::ZoomFit => "view zoom scale reset bounds window fit",
+            MenuAction::CycleSidebar => "panel browser hierarchy signals markers",
+            MenuAction::SelectMode => "mode tool pointer band marquee multi",
+            MenuAction::MoveMode => "mode tool nudge translate shape",
+            MenuAction::WireMode => "mode tool connect pin net route",
+            MenuAction::MeasureMode => "mode tool ruler distance point",
+            MenuAction::Simulate => "run spice operating point analysis",
+            MenuAction::ShowHelp => "keys bindings cheat sheet overlay",
         }
     }
 
@@ -493,8 +598,100 @@ impl MenuAction {
             MenuAction::ZoomOut => "menu-item-zoom-out",
             MenuAction::ZoomFit => "menu-item-zoom-fit",
             MenuAction::CycleSidebar => "menu-item-cycle-sidebar",
+            MenuAction::SelectMode => "menu-item-mode-select",
+            MenuAction::MoveMode => "menu-item-mode-move",
+            MenuAction::WireMode => "menu-item-mode-wire",
+            MenuAction::MeasureMode => "menu-item-mode-measure",
             MenuAction::Simulate => "menu-item-simulate",
             MenuAction::ShowHelp => "menu-item-help",
+        }
+    }
+
+    /// Short stable name used by palette element ids.
+    fn slug(self) -> &'static str {
+        match self {
+            MenuAction::OpenProject => "open",
+            MenuAction::Undo => "undo",
+            MenuAction::Redo => "redo",
+            MenuAction::Delete => "delete",
+            MenuAction::ZoomIn => "zoom-in",
+            MenuAction::ZoomOut => "zoom-out",
+            MenuAction::ZoomFit => "zoom-fit",
+            MenuAction::CycleSidebar => "cycle-sidebar",
+            MenuAction::SelectMode => "mode-select",
+            MenuAction::MoveMode => "mode-move",
+            MenuAction::WireMode => "mode-wire",
+            MenuAction::MeasureMode => "mode-measure",
+            MenuAction::Simulate => "simulate",
+            MenuAction::ShowHelp => "help",
+        }
+    }
+}
+
+/// Active tool of a canvas.
+///
+/// Modes are visible (toolbar chip and status bar), escapable (Esc always
+/// unwinds to [`CanvasMode::Select`]), and gate pointer semantics: bands and
+/// shift-add only select, wiring only connects pins, and measuring reads a
+/// ruler between two clicked points.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanvasMode {
+    /// Pointer selection: click replaces, shift-click adds, drag bands.
+    Select,
+    /// Placement: arrows nudge the selected object where it has geometry.
+    Move,
+    /// Connectivity: click a pin, then another pin, to merge their nets.
+    Wire,
+    /// Ruler: two clicks read out the distance between them.
+    Measure,
+}
+
+impl CanvasMode {
+    /// Modes in toolbar order.
+    const ALL: [CanvasMode; 4] = [
+        CanvasMode::Select,
+        CanvasMode::Move,
+        CanvasMode::Wire,
+        CanvasMode::Measure,
+    ];
+
+    /// Visible mode name.
+    fn label(self) -> &'static str {
+        match self {
+            CanvasMode::Select => "Select",
+            CanvasMode::Move => "Move",
+            CanvasMode::Wire => "Wire",
+            CanvasMode::Measure => "Measure",
+        }
+    }
+
+    /// Stable element id of the toolbar mode chip.
+    fn id(self) -> &'static str {
+        match self {
+            CanvasMode::Select => "mode-select",
+            CanvasMode::Move => "mode-move",
+            CanvasMode::Wire => "mode-wire",
+            CanvasMode::Measure => "mode-measure",
+        }
+    }
+
+    /// Command that enters this mode.
+    fn action(self) -> MenuAction {
+        match self {
+            CanvasMode::Select => MenuAction::SelectMode,
+            CanvasMode::Move => MenuAction::MoveMode,
+            CanvasMode::Wire => MenuAction::WireMode,
+            CanvasMode::Measure => MenuAction::MeasureMode,
+        }
+    }
+
+    /// Status-bar description of what the next click does.
+    fn hint(self) -> &'static str {
+        match self {
+            CanvasMode::Select => "click selects, drag bands, shift-click adds",
+            CanvasMode::Move => "arrows nudge the selected shape",
+            CanvasMode::Wire => "click a pin, then a second pin",
+            CanvasMode::Measure => "click two points to measure",
         }
     }
 }
@@ -562,6 +759,20 @@ pub struct Workbench {
     canvas_size: (f32, f32),
     /// Whether the next render should fit the schematic to its bounds.
     needs_fit: bool,
+    /// Canvas that owns the mode shown in the toolbar and status bar.
+    active_canvas: ActiveCanvas,
+    /// Mode shown when no canvas is open.
+    default_mode: CanvasMode,
+    /// First ruler endpoint.
+    measure_start: Option<MeasurePoint>,
+    /// Second ruler endpoint.
+    measure_end: Option<MeasurePoint>,
+    /// Whether the command palette is open.
+    palette_open: bool,
+    /// Fuzzy query typed into the command palette.
+    palette_query: String,
+    /// Index of the highlighted palette entry.
+    palette_selected: usize,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -609,6 +820,8 @@ impl CrossProbe {
 /// Layout canvas state: the flattened scene plus the selected shape.
 struct LayoutCanvas {
     scene: LayoutScene,
+    /// Tool mode owned by this canvas.
+    mode: CanvasMode,
     /// Kept across edits so the canvas does not jump after every save.
     viewport: Viewport,
     /// The fitted viewport at zoom 100%, kept so zoom/pan can be reapplied.
@@ -707,6 +920,13 @@ impl Workbench {
             focus: None,
             canvas_size: (metrics.canvas_width, metrics.canvas_height),
             needs_fit: false,
+            active_canvas: ActiveCanvas::Schematic,
+            default_mode: CanvasMode::Select,
+            measure_start: None,
+            measure_end: None,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
         }
     }
 
@@ -726,6 +946,7 @@ impl Workbench {
     pub fn with_schematic(mut self, schematic: Schematic) -> Self {
         self.schematic = Some(SchematicCanvas {
             scene: SchematicScene::layout(&schematic),
+            mode: CanvasMode::Select,
             selected: BTreeSet::new(),
             session: None,
             simulation: None,
@@ -748,6 +969,7 @@ impl Workbench {
     fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
         self.schematic = Some(SchematicCanvas {
             scene: SchematicScene::layout(&schematic),
+            mode: CanvasMode::Select,
             selected: BTreeSet::new(),
             session: Some(SchematicSession {
                 root: root.to_path_buf(),
@@ -789,6 +1011,7 @@ impl Workbench {
         let viewport = fitted_layout_viewport(&layout);
         self.layout = Some(LayoutCanvas {
             scene: LayoutScene::build(&layout, &layout.top, viewport),
+            mode: CanvasMode::Select,
             viewport,
             fit: viewport,
             zoom: 1.0,
@@ -1582,7 +1805,12 @@ impl Workbench {
     /// revision-checked `MoveShape` operation. Schematic instances have no
     /// stored coordinates in the IR, so there the arrows pan the canvas.
     fn nudge(&mut self, dx: i64, dy: i64) {
-        if let Some(key) = self.selected_shape_key() {
+        if self
+            .layout
+            .as_ref()
+            .is_some_and(|canvas| canvas.mode == CanvasMode::Move)
+            && let Some(key) = self.selected_shape_key()
+        {
             let step = ds::NUDGE_DBU;
             let _ = self.commit_layout_operation(LayoutOperation::MoveShape {
                 instance_path: key.instance_path().to_vec(),
@@ -1801,6 +2029,16 @@ impl Workbench {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         let command = modifiers.control || modifiers.platform;
+        // The command palette owns the keyboard while it is open.
+        if self.palette_open {
+            self.handle_palette_key(event, command, cx);
+            return;
+        }
+        if command && matches!(key, "k" | "K") {
+            self.open_palette();
+            cx.notify();
+            return;
+        }
         match key {
             "z" | "Z" if command => {
                 if modifiers.shift {
@@ -1815,14 +2053,18 @@ impl Workbench {
             "0" => self.zoom_fit(),
             "delete" | "backspace" => self.delete_selection(),
             "escape" => {
+                // Documented unwind: menu/overlay, in-progress gesture, tool,
+                // then selection.
                 if self.open_menu.is_some() {
                     self.open_menu = None;
+                } else if self.help_open {
+                    self.help_open = false;
                 } else if self.pending_pin.is_some() {
                     self.pending_pin = None;
                 } else if self.marquee.is_some() {
                     self.marquee = None;
-                } else if self.help_open {
-                    self.help_open = false;
+                } else if self.mode() != CanvasMode::Select {
+                    self.set_mode(CanvasMode::Select);
                 } else if let Some(canvas) = self.schematic.as_mut() {
                     canvas.selected.clear();
                 }
@@ -1858,9 +2100,197 @@ impl Workbench {
                     SidebarTab::Markers => SidebarTab::Hierarchy,
                 };
             }
+            MenuAction::SelectMode => self.set_mode(CanvasMode::Select),
+            MenuAction::MoveMode => self.set_mode(CanvasMode::Move),
+            MenuAction::WireMode => self.set_mode(CanvasMode::Wire),
+            MenuAction::MeasureMode => self.set_mode(CanvasMode::Measure),
             MenuAction::Simulate => self.simulate_open_schematic(),
             MenuAction::ShowHelp => self.help_open = true,
         }
+    }
+
+    /// Canvas that owns the mode chip.
+    fn active_canvas(&self) -> ActiveCanvas {
+        match (self.schematic.is_some(), self.layout.is_some()) {
+            (true, false) => ActiveCanvas::Schematic,
+            (false, true) => ActiveCanvas::Layout,
+            (true, true) => self.active_canvas,
+            (false, false) => self.active_canvas,
+        }
+    }
+
+    /// Mode of the active canvas, or the shell default when none is open.
+    fn mode(&self) -> CanvasMode {
+        match self.active_canvas() {
+            ActiveCanvas::Schematic => self.schematic.as_ref().map(|canvas| canvas.mode),
+            ActiveCanvas::Layout => self.layout.as_ref().map(|canvas| canvas.mode),
+        }
+        .unwrap_or(self.default_mode)
+    }
+
+    /// Switches the active canvas's tool, cancelling gestures the old tool
+    /// owned. Every canvas keeps its own mode; this only changes the active
+    /// one.
+    fn set_mode(&mut self, mode: CanvasMode) {
+        self.default_mode = mode;
+        match self.active_canvas() {
+            ActiveCanvas::Schematic => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    if canvas.mode == mode {
+                        return;
+                    }
+                    canvas.mode = mode;
+                }
+            }
+            ActiveCanvas::Layout => {
+                if let Some(canvas) = self.layout.as_mut() {
+                    if canvas.mode == mode {
+                        return;
+                    }
+                    canvas.mode = mode;
+                }
+            }
+        }
+        self.pending_pin = None;
+        self.marquee = None;
+        self.measure_start = None;
+        self.measure_end = None;
+    }
+
+    /// Canvas under a window position (the layout docks right of the
+    /// schematic when both are open).
+    fn canvas_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> ActiveCanvas {
+        match (self.schematic.is_some(), self.layout.is_some()) {
+            (false, true) => ActiveCanvas::Layout,
+            (true, false) => ActiveCanvas::Schematic,
+            (true, true) => {
+                let (origin_x, _) = Self::canvas_origin();
+                if f32::from(position.x) - origin_x >= self.layout_canvas_left() {
+                    ActiveCanvas::Layout
+                } else {
+                    ActiveCanvas::Schematic
+                }
+            }
+            (false, false) => self.active_canvas,
+        }
+    }
+
+    /// Left edge of the layout canvas inside the canvas area.
+    fn layout_canvas_left(&self) -> f32 {
+        if self.schematic.is_some() {
+            (self.canvas_size.0 - metrics.canvas_width).max(space.zero)
+        } else {
+            space.zero
+        }
+    }
+
+    /// Engineering coordinates of a canvas-local pixel position.
+    fn engineering_at(&self, active: ActiveCanvas, x: f32, y: f32) -> (f32, f32) {
+        match active {
+            ActiveCanvas::Schematic => self.viewport.unmap(x, y),
+            ActiveCanvas::Layout => match self.layout.as_ref() {
+                Some(layout) => {
+                    let viewport = layout.viewport;
+                    let local_x = x - self.layout_canvas_left();
+                    (
+                        (local_x - viewport.offset_x) / viewport.scale,
+                        (y - viewport.offset_y) / viewport.scale,
+                    )
+                }
+                None => (x, y),
+            },
+        }
+    }
+
+    // --- Command palette ---
+
+    /// Opens the command palette with a clean query.
+    fn open_palette(&mut self) {
+        self.palette_open = true;
+        self.palette_query.clear();
+        self.palette_selected = 0;
+        self.open_menu = None;
+        self.help_open = false;
+    }
+
+    /// Closes the command palette.
+    fn close_palette(&mut self) {
+        self.palette_open = false;
+    }
+
+    /// Commands matching the current query, best match first.
+    fn palette_entries(&self) -> Vec<MenuAction> {
+        let query = self.palette_query.trim();
+        let mut scored: Vec<(i32, usize, MenuAction)> = MenuAction::ALL
+            .iter()
+            .enumerate()
+            .filter_map(|(index, action)| {
+                let haystack = format!(
+                    "{} {} {}",
+                    action.label(),
+                    action.group(),
+                    action.keywords()
+                );
+                fuzzy_score(query, &haystack).map(|score| (score, index, *action))
+            })
+            .collect();
+        scored.sort_by_key(|(score, index, action)| {
+            (
+                palette_group_rank(action.group()),
+                std::cmp::Reverse(*score),
+                *index,
+            )
+        });
+        scored.into_iter().map(|(_, _, action)| action).collect()
+    }
+
+    /// Moves the palette highlight, wrapping at both ends.
+    fn move_palette_selection(&mut self, delta: i32) {
+        let entries = self.palette_entries();
+        if entries.is_empty() {
+            self.palette_selected = 0;
+            return;
+        }
+        let length = entries.len() as i32;
+        self.palette_selected = (self.palette_selected as i32 + delta).rem_euclid(length) as usize;
+    }
+
+    /// Runs the highlighted palette command through the shared dispatcher.
+    fn run_palette_selection(&mut self) {
+        let entries = self.palette_entries();
+        if let Some(action) = entries.get(self.palette_selected).copied() {
+            self.palette_open = false;
+            self.menu_action(action);
+        }
+    }
+
+    /// Keyboard handling while the command palette is open: arrows navigate,
+    /// Enter runs, Esc closes, and printable keys extend the fuzzy query.
+    fn handle_palette_key(&mut self, event: &KeyDownEvent, command: bool, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_palette(),
+            "up" => self.move_palette_selection(-1),
+            "down" => self.move_palette_selection(1),
+            "enter" => self.run_palette_selection(),
+            "backspace" => {
+                if self.palette_query.pop().is_some() {
+                    self.palette_selected = 0;
+                }
+            }
+            "k" | "K" if command => self.close_palette(),
+            _ => {
+                if !command
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.platform
+                    && let Some(text) = event.keystroke.key_char.as_deref()
+                    && !text.chars().any(char::is_control)
+                {
+                    self.palette_query.push_str(text);
+                    self.palette_selected = 0;
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Attaches a result set to the centre canvas as a waveform panel.
@@ -2049,6 +2479,15 @@ impl Render for Workbench {
             .as_ref()
             .is_some_and(|canvas| canvas.session.is_some());
         let drc_count = self.drc.as_ref().map(|drc| drc.report.violations.len());
+        let mode = self.mode();
+        // Commands are resolved before the body elements borrow the canvases.
+        let palette_state = self.palette_open.then(|| {
+            (
+                self.palette_query.clone(),
+                self.palette_selected,
+                self.palette_entries(),
+            )
+        });
 
         let mut root = div()
             .id("workbench")
@@ -2071,7 +2510,7 @@ impl Render for Workbench {
             ))
             .child(title_bar(project_label.clone(), revision.clone()))
             .child(menu_bar(self.open_menu, cx))
-            .child(toolbar(editable_schematic, drc_count, zoom, cx));
+            .child(toolbar(mode, editable_schematic, drc_count, zoom, cx));
 
         root = root.child(
             div()
@@ -2100,6 +2539,8 @@ impl Render for Workbench {
                         viewport: self.viewport,
                         marquee: self.marquee,
                         pending_pin: self.pending_pin.as_ref(),
+                        mode,
+                        measure: self.measure_start.zip(self.measure_end),
                     },
                     cx,
                 ))
@@ -2119,14 +2560,26 @@ impl Render for Workbench {
                 )),
         );
 
-        root = root.child(status_bar(
+        let measure = self
+            .measure_start
+            .zip(self.measure_end)
+            .map(|(start, end)| {
+                SharedString::from(format!(
+                    "measure: {}",
+                    measure_text(start.engineering, end.engineering)
+                ))
+            });
+        root = root.child(status_bar(StatusBarModel {
             status,
-            project_label,
+            project: project_label,
             revision,
             selection,
             solver,
             zoom,
-        ));
+            mode,
+            hint: mode.hint(),
+            measure,
+        }));
 
         if let Some(menu) = self.open_menu {
             root = root.child(menu_dropdown(menu, cx));
@@ -2134,8 +2587,217 @@ impl Render for Workbench {
         if self.help_open {
             root = root.child(help_overlay(cx));
         }
+        if let Some((query, selected, entries)) = &palette_state {
+            root = root.child(command_palette(query, *selected, entries, cx));
+        }
         root
     }
+}
+
+/// Fixed display order of the palette groups.
+fn palette_group_rank(group: &str) -> usize {
+    match group {
+        "File" => 0,
+        "Edit" => 1,
+        "View" => 2,
+        "Modes" => 3,
+        "Simulate" => 4,
+        _ => 5,
+    }
+}
+
+/// Case-insensitive subsequence score.
+///
+/// Returns `None` when `query` is not a subsequence of `text`; otherwise a
+/// score where prefix matches and adjacent runs beat scattered ones and later
+/// matches lose.
+fn fuzzy_score(query: &str, text: &str) -> Option<i32> {
+    let haystack: Vec<char> = text.to_lowercase().chars().collect();
+    let mut position = 0;
+    let mut score = 0;
+    let mut previous: Option<usize> = None;
+    for needle in query.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let offset = haystack[position..].iter().position(|c| *c == needle)?;
+        let found = position + offset;
+        score += match previous {
+            Some(previous) if found == previous + 1 => 3,
+            Some(_) => 1,
+            None if found == 0 => 5,
+            None => 2,
+        };
+        score -= found as i32;
+        previous = Some(found);
+        position = found + 1;
+    }
+    Some(score)
+}
+
+/// Command palette overlay: fuzzy query, grouped commands, keyboard cursor.
+fn command_palette(
+    query: &str,
+    selected: usize,
+    entries: &[MenuAction],
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut list = div()
+        .id("command-palette-list")
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .max_h(gpui_kit::px(metrics.canvas_height))
+        .overflow_y_scroll();
+
+    if entries.is_empty() {
+        list = list.child(
+            Label::new("No matching commands")
+                .id("command-palette-empty")
+                .p(gpui_kit::px(space.md))
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        );
+    }
+
+    let mut group = "";
+    for (index, action) in entries.iter().enumerate() {
+        let action = *action;
+        if action.group() != group {
+            group = action.group();
+            list = list.child(
+                div()
+                    .px(gpui_kit::px(space.sm))
+                    .pt(gpui_kit::px(space.xs))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .font_weight(type_.weight_semibold.into())
+                    .text_color(ink(palette.muted))
+                    .child(group),
+            );
+        }
+        let active = index == selected;
+        let row = div()
+            .id(format!("palette-item-{}", action.slug()))
+            .test_support()
+            .role(Role::ListItem)
+            .aria_label(action.label())
+            .aria_selected(active)
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .h(gpui_kit::px(metrics.row_height))
+            .px(gpui_kit::px(space.sm))
+            .rounded(gpui_kit::px(radii.md))
+            .cursor_pointer()
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.palette_open = false;
+                    this.menu_action(action);
+                    cx.notify();
+                },
+            ))
+            .child(
+                Label::new(action.label())
+                    .text_size(gpui_kit::px(type_.label))
+                    .text_color(ink(palette.text)),
+            )
+            .child(
+                Label::new(action.shortcut())
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.faint)),
+            );
+        list = list.child(if active {
+            row.bg(ink(palette.selection))
+        } else {
+            row.hover(|style| style.bg(ink(palette.hover)))
+        });
+    }
+
+    div()
+        .id("command-palette")
+        .test_support()
+        .role(Role::Dialog)
+        .aria_label("Command palette")
+        .absolute()
+        .top(gpui_kit::px(space.zero))
+        .left(gpui_kit::px(space.zero))
+        .size_full()
+        .flex()
+        .items_start()
+        .justify_center()
+        .pt(gpui_kit::px(metrics.toolbar_height * 2.0))
+        .bg(wash(palette.scrim, ds::alpha::SCRIM))
+        .child(
+            div()
+                .id("command-palette-sheet")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.xs))
+                .w(gpui_kit::px(metrics.dialog_width))
+                .p(gpui_kit::px(space.sm))
+                .bg(ink(palette.panel_raised))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.border_strong))
+                .rounded(gpui_kit::px(radii.xl))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(gpui_kit::px(space.xs))
+                        .child(
+                            Label::new("Command palette")
+                                .text_size(gpui_kit::px(type_.caption))
+                                .text_color(ink(palette.muted)),
+                        )
+                        .child(chip("Ctrl K", "command-palette-key", false)),
+                )
+                .child(
+                    div()
+                        .h(gpui_kit::px(metrics.field_height))
+                        .px(gpui_kit::px(space.sm))
+                        .flex()
+                        .items_center()
+                        .rounded(gpui_kit::px(radii.md))
+                        .border(gpui_kit::px(space.hairline))
+                        .border_color(ink(if query.is_empty() {
+                            palette.border
+                        } else {
+                            palette.accent
+                        }))
+                        .child(
+                            Label::new(if query.is_empty() {
+                                "Type a command\u{2026}".to_string()
+                            } else {
+                                query.to_string()
+                            })
+                            .id("command-palette-query")
+                            .text_size(gpui_kit::px(type_.body))
+                            .text_color(ink(if query.is_empty() {
+                                palette.faint
+                            } else {
+                                palette.text
+                            })),
+                        ),
+                )
+                .child(list)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px(gpui_kit::px(space.xs))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.faint))
+                        .child("Up/Down navigate")
+                        .child("Enter run")
+                        .child("Esc close"),
+                ),
+        )
 }
 
 /// Title bar: product identity on the left, project context on the right.
@@ -2363,9 +3025,50 @@ fn toolbar_separator() -> impl IntoElement {
         .bg(ink(palette.border))
 }
 
-/// Action toolbar: grouped project, edit, simulate, marker, palette, and
-/// zoom commands. Every control is a real gpui-kit [`Button`].
+/// One tool-mode chip: visible state of the mode machine.
+fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let item = div()
+        .id(mode.id())
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{} mode", mode.label()))
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.row_height))
+        .px(gpui_kit::px(space.sm))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.menu_action(mode.action());
+                this.focus_shell(window, cx);
+                cx.notify();
+            },
+        ))
+        .child(mode.label());
+    if active {
+        item.bg(ink(palette.accent_soft))
+            .border_color(ink(palette.accent))
+            .text_color(ink(palette.accent))
+            .font_weight(type_.weight_semibold.into())
+    } else {
+        item.border_color(ink(palette.border))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
+/// Action toolbar: grouped modes, project, edit, simulate, marker, palette, and
+/// zoom commands. Every action control is a real gpui-kit [`Button`].
 fn toolbar(
+    mode: CanvasMode,
     editable_schematic: bool,
     drc_count: Option<usize>,
     zoom: u32,
@@ -2389,6 +3092,12 @@ fn toolbar(
         .bg(ink(palette.panel))
         .border_b(gpui_kit::px(space.hairline))
         .border_color(ink(palette.border));
+
+    // Tool-mode group: the visible state of the mode machine.
+    for candidate in CanvasMode::ALL {
+        bar = bar.child(mode_button(candidate, candidate == mode, cx));
+    }
+    bar = bar.child(toolbar_separator());
 
     // Project group.
     bar = bar
@@ -2595,6 +3304,22 @@ fn toolbar(
         )
         .child(toolbar_separator())
         .child(
+            Button::new("command-palette-toggle")
+                .label("Commands")
+                .compact()
+                .tooltip("Command palette (Ctrl K)")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.open_palette();
+                        this.focus_shell(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
             Button::new("help-toggle")
                 .label("?")
                 .compact()
@@ -2612,16 +3337,71 @@ fn toolbar(
     bar
 }
 
-/// Bottom status bar: document status, project, revision, selection, solver,
-/// and the canvas zoom percentage.
-fn status_bar(
+/// Everything the bottom status bar shows.
+struct StatusBarModel {
     status: SharedString,
     project: SharedString,
     revision: SharedString,
     selection: SharedString,
     solver: SharedString,
     zoom: u32,
-) -> impl IntoElement {
+    mode: CanvasMode,
+    hint: &'static str,
+    measure: Option<SharedString>,
+}
+
+/// Bottom status bar: document status, mode, project, revision, selection,
+/// solver, and the canvas zoom percentage.
+fn status_bar(model: StatusBarModel) -> impl IntoElement {
+    let StatusBarModel {
+        status,
+        project,
+        revision,
+        selection,
+        solver,
+        zoom,
+        mode,
+        hint,
+        measure,
+    } = model;
+    let mut left = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.md))
+        .flex_grow(1.0)
+        .min_w(gpui_kit::px(space.zero))
+        .child(
+            div()
+                .id("status")
+                .role(Role::Status)
+                .test_support()
+                .aria_label(status.clone())
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted))
+                .child(status),
+        )
+        .child(
+            Label::new(format!("mode: {}", mode.label()))
+                .id("status-mode")
+                .text_size(gpui_kit::px(type_.label))
+                .font_weight(type_.weight_semibold.into())
+                .text_color(ink(palette.accent)),
+        )
+        .child(
+            Label::new(hint)
+                .id("status-mode-hint")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        );
+    if let Some(measure) = measure {
+        left = left.child(
+            Label::new(measure)
+                .id("status-measure")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.warning)),
+        );
+    }
     div()
         .id("status-bar")
         .test_support()
@@ -2637,16 +3417,7 @@ fn status_bar(
         .bg(ink(palette.panel))
         .border_t(gpui_kit::px(space.hairline))
         .border_color(ink(palette.border))
-        .child(
-            div()
-                .id("status")
-                .role(Role::Status)
-                .test_support()
-                .aria_label(status.clone())
-                .text_size(gpui_kit::px(type_.label))
-                .text_color(ink(palette.muted))
-                .child(status),
-        )
+        .child(left)
         .child(
             div()
                 .flex()
@@ -2718,14 +3489,15 @@ fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> i
 
 /// Modal keyboard-shortcut sheet.
 fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
-    let shortcuts: [(&str, &str); 8] = [
+    let shortcuts: [(&str, &str); 9] = [
+        ("\u{2318}K", "Command palette"),
         ("+ / \u{2212}", "Zoom in / out"),
         ("0", "Fit design to view"),
         ("Arrow keys", "Pan canvas / nudge selected shape"),
         ("\u{232B}", "Delete selection"),
         ("\u{2318}Z / \u{21E7}\u{2318}Z", "Undo / redo"),
         ("\u{2318}\u{21A9}", "Run operating point"),
-        ("Esc", "Cancel probe, band, or this sheet"),
+        ("Esc", "Cancel gesture, leave tool, clear selection"),
         ("?", "Toggle this sheet"),
     ];
     let mut rows = div().flex().flex_col().gap(gpui_kit::px(space.xs));
@@ -3261,6 +4033,8 @@ struct CanvasPanels<'a> {
     viewport: CanvasViewport,
     marquee: Option<Marquee>,
     pending_pin: Option<&'a (String, usize)>,
+    mode: CanvasMode,
+    measure: Option<(MeasurePoint, MeasurePoint)>,
 }
 
 /// Centre canvas: the open layout and/or schematic, else the DRC
@@ -3278,6 +4052,8 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         viewport,
         marquee,
         pending_pin,
+        mode,
+        measure,
     } = panels;
 
     let area = div()
@@ -3297,7 +4073,24 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                  window: &mut Window,
                  cx: &mut Context<Workbench>| {
                     this.focus_shell(window, cx);
-                    this.last_canvas_position = Some(this.canvas_local(event.position));
+                    let local = this.canvas_local(event.position);
+                    this.last_canvas_position = Some(local);
+                    let active = this.canvas_at(event.position);
+                    if this.active_canvas != active {
+                        this.active_canvas = active;
+                        this.measure_start = None;
+                        this.measure_end = None;
+                    }
+                    if this.mode() == CanvasMode::Measure {
+                        let engineering = this.engineering_at(active, local.0, local.1);
+                        let point = MeasurePoint { local, engineering };
+                        if this.measure_start.is_none() || this.measure_end.is_some() {
+                            this.measure_start = Some(point);
+                            this.measure_end = None;
+                        } else {
+                            this.measure_end = Some(point);
+                        }
+                    }
                     cx.notify();
                 },
             ),
@@ -3322,6 +4115,11 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             },
         ))
         .child(engineering_grid(viewport, cx));
+    let area = match mode {
+        CanvasMode::Select => area.cursor_default(),
+        CanvasMode::Move => area.cursor_move(),
+        CanvasMode::Wire | CanvasMode::Measure => area.cursor_crosshair(),
+    };
 
     let mut area = match (schematic, layout) {
         (schematic, Some(layout)) => {
@@ -3385,7 +4183,73 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
     if let Some(marquee) = marquee {
         area = area.child(marquee_overlay(viewport, marquee));
     }
+    if let Some((start, end)) = measure {
+        area = area.child(measure_overlay(start, end));
+    }
     area
+}
+
+/// L-shaped ruler between two clicked points with a numeric readout.
+fn measure_overlay(start: MeasurePoint, end: MeasurePoint) -> impl IntoElement {
+    let (x1, y1) = start.local;
+    let (x2, y2) = end.local;
+    div()
+        .absolute()
+        .top(gpui_kit::px(space.zero))
+        .left(gpui_kit::px(space.zero))
+        .size_full()
+        // Horizontal leg.
+        .child(
+            div()
+                .absolute()
+                .left(gpui_kit::px(x1.min(x2)))
+                .top(gpui_kit::px(y1))
+                .w(gpui_kit::px((x2 - x1).abs().max(space.hairline)))
+                .h(gpui_kit::px(space.hairline))
+                .bg(ink(palette.warning)),
+        )
+        // Vertical leg.
+        .child(
+            div()
+                .absolute()
+                .left(gpui_kit::px(x2))
+                .top(gpui_kit::px(y1.min(y2)))
+                .w(gpui_kit::px(space.hairline))
+                .h(gpui_kit::px((y2 - y1).abs().max(space.hairline)))
+                .bg(ink(palette.warning)),
+        )
+        // End ticks.
+        .child(
+            div()
+                .absolute()
+                .left(gpui_kit::px(x1 - space.xs))
+                .top(gpui_kit::px(y1 - space.xs))
+                .w(gpui_kit::px(space.md))
+                .h(gpui_kit::px(space.md))
+                .rounded(gpui_kit::px(radii.full))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.warning)),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(gpui_kit::px(x2 - space.xs))
+                .top(gpui_kit::px(y2 - space.xs))
+                .w(gpui_kit::px(space.md))
+                .h(gpui_kit::px(space.md))
+                .rounded(gpui_kit::px(radii.full))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.warning)),
+        )
+        .child(
+            Label::new(measure_text(start.engineering, end.engineering))
+                .id("measure-readout")
+                .absolute()
+                .left(gpui_kit::px(x2 + space.sm))
+                .top(gpui_kit::px(y2 + space.sm))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.warning)),
+        )
 }
 
 /// Engineering grid behind canvas content.
@@ -3412,11 +4276,18 @@ fn engineering_grid(viewport: CanvasViewport, cx: &mut Context<Workbench>) -> im
                  event: &MouseDownEvent,
                  _: &mut Window,
                  cx: &mut Context<Workbench>| {
-                    let position = this.canvas_to_scene(event.position);
-                    this.marquee = Some(Marquee {
-                        start: position,
-                        current: position,
-                    });
+                    // Band selection belongs to the Select tool.
+                    if this
+                        .schematic
+                        .as_ref()
+                        .is_some_and(|canvas| canvas.mode == CanvasMode::Select)
+                    {
+                        let position = this.canvas_to_scene(event.position);
+                        this.marquee = Some(Marquee {
+                            start: position,
+                            current: position,
+                        });
+                    }
                     cx.notify();
                 },
             ),
@@ -4059,7 +4930,15 @@ fn instance_box(
               window: &mut Window,
               cx: &mut Context<Workbench>| {
             this.focus_shell(window, cx);
-            this.select_instance(&click_name, event.modifiers().shift);
+            let mode = this
+                .schematic
+                .as_ref()
+                .map(|canvas| canvas.mode)
+                .unwrap_or(CanvasMode::Select);
+            if mode != CanvasMode::Measure {
+                let shift = event.modifiers().shift && mode == CanvasMode::Select;
+                this.select_instance(&click_name, shift);
+            }
             cx.notify();
         },
     );
@@ -4159,7 +5038,14 @@ fn pin_dot(
                   window: &mut Window,
                   cx: &mut Context<Workbench>| {
                 this.focus_shell(window, cx);
-                this.pin_clicked(&instance_name, index);
+                // Wiring is the Wire tool's gesture; other modes leave pins inert.
+                if this
+                    .schematic
+                    .as_ref()
+                    .is_some_and(|canvas| canvas.mode == CanvasMode::Wire)
+                {
+                    this.pin_clicked(&instance_name, index);
+                }
                 cx.notify();
             },
         ))
@@ -6380,6 +7266,247 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         (root, window)
     }
 
+    /// Zoom percentage shown in the status bar.
+    fn zoom_percent(window: &Window) -> u32 {
+        window
+            .find("status-zoom")
+            .value()
+            .expect("zoom figure")
+            .trim_start_matches("zoom ")
+            .trim_end_matches('%')
+            .parse()
+            .expect("numeric zoom")
+    }
+
+    #[gpui_kit::test]
+    fn mode_transitions_and_escape_unwind(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+            assert_eq!(
+                window.find("status-mode-hint").value(),
+                Some("click selects, drag bands, shift-click adds")
+            );
+
+            window.click("mode-wire", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Wire"));
+            assert_eq!(
+                window.find("status-mode-hint").value(),
+                Some("click a pin, then a second pin")
+            );
+
+            window.click("mode-measure", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Measure"));
+
+            // Esc unwinds the tool back to Select.
+            window.press("escape", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn modes_are_owned_per_canvas(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &cross_probe_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "cross").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+
+            // The layout canvas owns Move after it is clicked.
+            window.click("layout-shape-0", cx);
+            window.click("mode-move", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Move"));
+
+            // The schematic keeps its own mode: still Select, then Wire.
+            window.click("schematic-instance-R1", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+            window.click("mode-wire", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Wire"));
+
+            // Returning to the layout restores its Move mode.
+            window.click("layout-shape-0", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Move"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn modes_gate_pin_wiring(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Select mode: the same pin pair arms nothing and saves nothing.
+            window.click("schematic-pin-M1-0", cx);
+            window.click("schematic-pin-R1-0", cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Wire mode: the pair arms then connects through the patch path.
+            window.click("mode-wire", cx);
+            window.click("schematic-pin-M1-0", cx);
+            assert!(window.find("inspector-pending-pin").visible());
+            window.click("schematic-pin-R1-0", cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+        })
+        .unwrap();
+
+        let stored = stored(root.path(), 2);
+        assert_eq!(
+            stored.instances()["R1"].terminals()[0],
+            stored.instances()["M1"].terminals()[0]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn marquee_selects_only_in_select_mode(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let m1 = window.find("schematic-instance-M1").bounds();
+            let r1 = window.find("schematic-instance-R1").bounds();
+            let from = point(m1.origin.x - px(space.md), m1.origin.y - px(space.md));
+            let to = point(
+                r1.origin.x + r1.size.width + px(space.md),
+                r1.origin.y + r1.size.height + px(space.md),
+            );
+
+            window.click("mode-wire", cx);
+            window.drag(from, to, cx);
+            assert_eq!(window.find("schematic-instance-M1").selected(), Some(false));
+
+            window.click("mode-select", cx);
+            window.drag(from, to, cx);
+            assert_eq!(window.find("schematic-instance-M1").selected(), Some(true));
+            assert_eq!(window.find("schematic-instance-R1").selected(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn measure_mode_reads_out_two_points(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-measure", cx);
+            window.click_at("canvas-grid", point(px(space.xxl), px(space.xxl)), cx);
+            window.click_at(
+                "canvas-grid",
+                point(px(space.xxl * 4.0), px(space.xxl * 3.0)),
+                cx,
+            );
+
+            let readout = window
+                .find("measure-readout")
+                .value()
+                .expect("ruler readout")
+                .to_string();
+            assert!(readout.contains('\u{00d7}'), "{readout}");
+            assert_eq!(
+                window.find("status-measure").value(),
+                Some(format!("measure: {readout}").as_str())
+            );
+
+            // Esc returns to Select and drops the ruler.
+            window.press("escape", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+            assert!(window.try_find("measure-readout").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn command_palette_opens_filters_navigates_and_executes(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let fitted = zoom_percent(window);
+
+            window.click("command-palette-toggle", cx);
+            assert!(window.find("command-palette-sheet").visible());
+            assert_eq!(
+                window.find("command-palette-query").value(),
+                Some("Type a command\u{2026}")
+            );
+
+            window.input("zoom", cx);
+            assert_eq!(window.find("command-palette-query").value(), Some("zoom"));
+            assert_eq!(window.find("palette-item-zoom-in").selected(), Some(true));
+            window.press("down", cx);
+            assert_eq!(window.find("palette-item-zoom-out").selected(), Some(true));
+            window.press("down", cx);
+            assert_eq!(window.find("palette-item-zoom-fit").selected(), Some(true));
+            window.press("down", cx);
+            assert_eq!(window.find("palette-item-zoom-in").selected(), Some(true));
+            window.press("up", cx);
+            assert_eq!(window.find("palette-item-zoom-fit").selected(), Some(true));
+
+            // Enter runs the highlighted command through the shared dispatcher.
+            window.press("enter", cx);
+            assert!(window.try_find("command-palette-sheet").is_none());
+            assert_eq!(
+                window.find("status-zoom").value(),
+                Some(format!("zoom {fitted}%").as_str())
+            );
+
+            // A query with no match shows the empty state; Esc closes.
+            window.click("command-palette-toggle", cx);
+            window.input("zzzzzz", cx);
+            assert!(window.find("command-palette-empty").visible());
+            window.press("escape", cx);
+            assert!(window.try_find("command-palette-sheet").is_none());
+
+            // The Ctrl/Cmd+K chord opens and closes it too.
+            window.press("ctrl-k", cx);
+            assert!(window.find("command-palette-sheet").visible());
+            window.press("ctrl-k", cx);
+            assert!(window.try_find("command-palette-sheet").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn palette_command_produces_the_same_effect_as_its_button(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let fitted = zoom_percent(window);
+
+            window.click("zoom-in", cx);
+            let by_button = zoom_percent(window);
+            assert_ne!(by_button, fitted);
+            window.click("zoom-fit", cx);
+            assert_eq!(zoom_percent(window), fitted);
+
+            window.click("command-palette-toggle", cx);
+            window.input("zoom in", cx);
+            window.press("enter", cx);
+            assert_eq!(zoom_percent(window), by_button);
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn design_tokens_and_shell_chrome_render_headless(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -6493,6 +7620,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
 
             // Arm M1's first pin, then connect it to R1's first pin.
+            window.click("mode-wire", cx);
             window.click("schematic-pin-M1-0", cx);
             assert_eq!(
                 window
@@ -6591,6 +7719,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
 
             window.click("layout-shape-0", cx);
+            window.click("mode-move", cx);
             window.press("right", cx);
             assert!(window.try_find("inspector-error").is_none());
             assert_eq!(
