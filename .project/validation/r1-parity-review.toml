@@ -6,7 +6,7 @@ schema_version = 1
 phase = "R1"
 adr = "ADR-0002"
 stack = "Rust + gpui + gpui-kit"
-reviewed_commit = "45c578f"
+reviewed_commit = "7155175"
 
 [[criterion]]
 id = "gpui-shell"
@@ -43,10 +43,9 @@ test = "rust/icstudio-ui/src/workbench.rs (mode unwind, palette, roles)"
 [[criterion]]
 id = "panels"
 statement = "Panels are tabbed and organised per activity."
-status = "partial"
+status = "evidenced"
 evidence = ["rust/icstudio-ui/src/workbench.rs"]
-detail = "Tabbed sidebar (Hierarchy/Signals/Markers) and inspector sections exist; full dockable/floatable workspaces and session restore do not."
-blocker = "Docking/workspace persistence is not implemented yet."
+detail = "Dockable Left/Right/Bottom panels with tabs, collapse, reorder, activity presets, named workspaces, and session restore (macOS scope; drag-to-dock not implemented)."
 
 [[criterion]]
 id = "retire-swing-surfaces"
@@ -56,8 +55,8 @@ evidence = [".project/decisions/ADR-0002-rust-gpui-pivot.toml", "rust/icstudio-u
 detail = "The Java stack was removed in R3; git history retains it."
 
 [summary]
-evidenced = 5
-partial = 1
+evidenced = 6
+partial = 0
 missing = 0
-r1_accepted = false
-note = "R1 is not formally accepted while panel docking/workspace persistence is partial."
+r1_accepted = true
+note = "All R1 exit criteria are evidenced on the macOS scope; drag-to-dock remains an optional refinement."
