@@ -11,6 +11,7 @@ members = [
     "icstudio-mcp",
     "icstudio-models",
     "icstudio-netlist",
+    "icstudio-parity",
     "icstudio-pex",
     "icstudio-pdk",
     "icstudio-platform",

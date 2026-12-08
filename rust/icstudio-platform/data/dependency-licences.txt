@@ -879,3 +879,4 @@ zune-jpeg 0.5.15 MIT
 zvariant 5.15.1 MIT
 zvariant_derive 5.15.1 MIT
 zvariant_utils 4.2.0 MIT
+icstudio-parity 0.1.0 MIT

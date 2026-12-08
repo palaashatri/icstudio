@@ -3629,6 +3629,21 @@ name = "icstudio-netlist"
 version = "0.1.0"
 
 [[package]]
+name = "icstudio-parity"
+version = "0.1.0"
+dependencies = [
+ "icstudio-drc",
+ "icstudio-experiment",
+ "icstudio-lvs",
+ "icstudio-models",
+ "icstudio-netlist",
+ "icstudio-pex",
+ "icstudio-platform",
+ "icstudio-project",
+ "icstudio-spice",
+]
+
+[[package]]
 name = "icstudio-pdk"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,213 @@
+# ICStudio accuracy envelopes.
+#
+# One engine entry per audited solver family. Each supported analysis,
+# accuracy limit, and unsupported construct carries the source of the claim:
+# a module-documentation path, a public item, or a test name. Nothing here is
+# invented; the parity harness (rust/icstudio-parity) re-derives the numeric
+# side of these statements.
+#
+# Bounded reference implementations: these are documented limits, not
+# qualified foundry signoff claims.
+
+schema_version = 1
+tool = "icstudio-parity"
+tool_version = "0.1.0"
+
+[[engine]]
+id = "spice"
+crate = "icstudio-spice"
+version = "0.1.0"
+supported_analyses = [
+  { name = "DC operating point (Newton with source stepping)", source = "rust/icstudio-spice/src/lib.rs::Circuit::operating_point" },
+  { name = "DC sweep of one independent source", source = "rust/icstudio-spice/src/lib.rs::Circuit::dc_sweep" },
+  { name = "small-signal AC at one frequency and logarithmic AC sweeps", source = "rust/icstudio-spice/src/lib.rs::Circuit::ac and ac_results" },
+  { name = "transient analysis (backward Euler) from the operating point", source = "rust/icstudio-spice/src/lib.rs::Circuit::transient" },
+  { name = "noise analysis at the operating point", source = "rust/icstudio-spice/src/noise.rs module docs" },
+  { name = "two-port S-parameters", source = "rust/icstudio-spice/src/rf.rs module docs" },
+  { name = "FastSPICE partitioning and block Gauss-Seidel", source = "rust/icstudio-spice/src/fastspice.rs module docs" },
+  { name = "AMS co-simulation and four-state digital events", source = "rust/icstudio-spice/src/ams.rs and digital.rs module docs" },
+]
+accuracy_limits = [
+  { statement = "Newton accepts a step when every unknown satisfies |delta| <= tol + reltol * |value| with vntol for voltages and abstol for branch currents", source = "rust/icstudio-spice/src/accuracy.rs module docs" },
+  { statement = "accuracy modes liberal/moderate/conservative fix reltol 1e-3/1e-6/1e-9, abstol 1e-6/1e-9/1e-12, vntol 1e-6/1e-9/1e-12 and 50/200/500 iterations", source = "rust/icstudio-spice/src/accuracy.rs" },
+  { statement = "the DC solve uses a dense LU factorisation and a 1e-12 shunt conductance from every node to ground", source = "rust/icstudio-spice/src/lib.rs (GMIN, linalg)" },
+  { statement = "the transient companion model is backward Euler, so the local truncation error is first order in the time step", source = "rust/icstudio-spice/src/lib.rs::stamp_transient_companions" },
+  { statement = "the diode exponential is bounded at its critical voltage so Newton stays finite", source = "rust/icstudio-spice/src/lib.rs::diode_current" },
+  { statement = "device models are bounded: Shockley diode, Level-1 MOSFET, and the clean-room BSIM4-class subset", source = "rust/icstudio-spice/src/lib.rs module docs" },
+]
+unsupported_constructs = [
+  { construct = "sparse or iterative linear solvers", source = "rust/icstudio-spice/src/lib.rs module docs" },
+  { construct = "production device models and Verilog-A", source = "rust/icstudio-spice/src/lib.rs module docs" },
+  { construct = "PML or open boundaries in the FDTD reference (see the em3d envelope)", source = "rust/icstudio-pex/src/em3d.rs module docs" },
+]
+
+[[engine]]
+id = "drc"
+crate = "icstudio-drc"
+version = "0.1.0"
+supported_analyses = [
+  { name = "minimum width", source = "rust/icstudio-drc/src/deck.rs::RuleKind::MinWidth" },
+  { name = "edge-to-edge minimum spacing (same or two layers)", source = "rust/icstudio-drc/src/deck.rs::RuleKind::MinSpacing" },
+  { name = "enclosure of one layer by another", source = "rust/icstudio-drc/src/deck.rs::RuleKind::Enclosure" },
+]
+accuracy_limits = [
+  { statement = "geometry is exact integer database units, so there is no numeric tolerance: the spacing test is the exact rectangle-expansion intersection", source = "rust/icstudio-drc/src/engine.rs module docs" },
+  { statement = "hierarchy is flattened through every instance transform before checking", source = "rust/icstudio-drc/src/engine.rs::flatten" },
+]
+unsupported_constructs = [
+  { construct = "foundry-grade rule decks and advanced layer-specific rules", source = "rust/icstudio-drc/src/lib.rs module docs" },
+  { construct = "non-rectilinear checking: paths and polygons are reduced to bounding rectangles", source = "rust/icstudio-drc/src/engine.rs module docs" },
+]
+
+[[engine]]
+id = "lvs"
+crate = "icstudio-lvs"
+version = "0.1.0"
+supported_analyses = [
+  { name = "flattened net and MOSFET extraction from a text deck", source = "rust/icstudio-lvs/src/extract.rs" },
+  { name = "structural graph matching of layout against netlist", source = "rust/icstudio-lvs/src/matcher.rs" },
+]
+accuracy_limits = [
+  { statement = "MOSFET width and length are compared with a 5 percent relative tolerance", source = "rust/icstudio-lvs/src/matcher.rs::PARAMETER_TOLERANCE" },
+  { statement = "the bulk terminal is not extracted, so the netlist bulk net is unconstrained during matching", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+  { statement = "L = min(extent) and W = max(extent) of the gate/diffusion overlap in database units", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+]
+unsupported_constructs = [
+  { construct = "two-terminal resistor/capacitor device extraction", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+  { construct = "text labels: the layout model has no text geometry, so label directives name nets by layer", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+  { construct = "non-MOSFET devices and body contacts", source = "rust/icstudio-lvs/src/lib.rs module docs" },
+]
+
+[[engine]]
+id = "pex"
+crate = "icstudio-pex"
+version = "0.1.0"
+supported_analyses = [
+  { name = "per-net resistance and ground capacitance", source = "rust/icstudio-pex/src/extract.rs" },
+  { name = "mutual coupling capacitance between declared conductor layers", source = "rust/icstudio-pex/src/extract.rs" },
+  { name = "SPICE back-annotation re-parsed by the netlist parser", source = "rust/icstudio-pex/src/annotate.rs::back_annotate" },
+  { name = "2.5D electrostatic capacitance extraction", source = "rust/icstudio-pex/src/electrostatic.rs module docs" },
+  { name = "3D finite-volume capacitance extraction", source = "rust/icstudio-pex/src/field_pex.rs module docs" },
+]
+accuracy_limits = [
+  { statement = "shape resistance is sheet * L / W over the longer axis and the net resistance is the sum over shapes: a series-chain convention, not a solved resistor network", source = "rust/icstudio-pex/src/lib.rs module docs" },
+  { statement = "the hierarchy is flattened and paths/polygons are reduced to bounding rectangles", source = "rust/icstudio-pex/src/lib.rs module docs" },
+  { statement = "coupling is the positive-area overlap times the declared density and is listed under both nets", source = "rust/icstudio-pex/src/lib.rs module docs" },
+  { statement = "the electrostatic solvers use a first-order finite-volume stencil, so accuracy improves with mesh refinement", source = "rust/icstudio-pex/src/electrostatic.rs and field_pex.rs module docs" },
+]
+unsupported_constructs = [
+  { construct = "a solved per-shape resistor network (resistance is summed along a chain)", source = "rust/icstudio-pex/src/lib.rs module docs" },
+  { construct = "non-rectilinear geometry and full 3D fringing in the 2.5D cross-section", source = "rust/icstudio-pex/src/electrostatic.rs module docs" },
+]
+
+[[engine]]
+id = "emir"
+crate = "icstudio-pex"
+version = "0.1.0"
+supported_analyses = [
+  { name = "static IR drop and node voltages", source = "rust/icstudio-pex/src/emir.rs::solve_emir" },
+  { name = "current density and electromigration ratio", source = "rust/icstudio-pex/src/emir.rs module docs" },
+  { name = "Black equation MTTF", source = "rust/icstudio-pex/src/emir.rs::black_mttf" },
+]
+accuracy_limits = [
+  { statement = "each net is solved as G v = i by preconditioned conjugate gradients with a documented tolerance", source = "rust/icstudio-pex/src/emir.rs module docs and EmirOptions" },
+  { statement = "branch current density is J = |I| / (width * thickness)", source = "rust/icstudio-pex/src/emir.rs module docs" },
+  { statement = "default MTTF parameters are generic reference values, not foundry data", source = "rust/icstudio-pex/src/emir.rs::EmirStack defaults" },
+]
+unsupported_constructs = [
+  { construct = "inter-layer vias: shapes connect only on the same layer/datatype", source = "rust/icstudio-pex/src/emir.rs module docs" },
+  { construct = "current spreading across a conductor width (one axis per shape)", source = "rust/icstudio-pex/src/emir.rs module docs" },
+]
+
+[[engine]]
+id = "thermal"
+crate = "icstudio-pex"
+version = "0.1.0"
+supported_analyses = [
+  { name = "steady conduction with Dirichlet bottom and Robin top", source = "rust/icstudio-pex/src/thermal.rs::ThermalSolver::steady" },
+  { name = "transient conduction by backward Euler", source = "rust/icstudio-pex/src/thermal.rs::ThermalSolver::transient" },
+]
+accuracy_limits = [
+  { statement = "finite-volume tensor grid, constant per-layer material properties, no temperature dependence or anisotropy", source = "rust/icstudio-pex/src/thermal.rs module docs" },
+  { statement = "the vertical grid is interface-aligned, so one-dimensional analytic slab cases are mesh-exact up to conjugate-gradient tolerance", source = "rust/icstudio-pex/tests/thermal.rs::mesh_refinement_does_not_worsen_the_analytic_error" },
+  { statement = "caps: 1e6 thermal nodes, 1e5 transient steps, 8 sampled fields", source = "rust/icstudio-pex/src/thermal.rs (MAX_THERMAL_NODES, MAX_TRANSIENT_STEPS, MAX_SAMPLED_FIELDS)" },
+]
+unsupported_constructs = [
+  { construct = "adaptive remeshing", source = "rust/icstudio-pex/src/thermal.rs module docs" },
+  { construct = "temperature-dependent or anisotropic conductivity", source = "rust/icstudio-pex/src/thermal.rs module docs" },
+]
+
+[[engine]]
+id = "photonics"
+crate = "icstudio-pex"
+version = "0.1.0"
+supported_analyses = [
+  { name = "three-layer slab TE/TM guided modes", source = "rust/icstudio-pex/src/photonics.rs::slab_modes" },
+  { name = "add-drop microring compact model", source = "rust/icstudio-pex/src/photonics.rs::Microring" },
+  { name = "Mach-Zehnder compact model", source = "rust/icstudio-pex/src/photonics.rs::Mzi" },
+]
+accuracy_limits = [
+  { statement = "bisection stops at a 1e-12 n_core bracket or after 200 halvings", source = "rust/icstudio-pex/src/photonics.rs module docs (SLAB_BISECTION_ITERATIONS)" },
+  { statement = "at most 64 slab modes are returned; the normalized V is half the usual full-thickness V so the symmetric single-mode condition is exactly pi/2", source = "rust/icstudio-pex/src/photonics.rs module docs (MAX_SLAB_MODES)" },
+  { statement = "the confinement factor is a first-order field fraction, not a full vectorial mode solve", source = "rust/icstudio-pex/src/photonics.rs module docs" },
+  { statement = "compact models use the group index as the only dispersion model", source = "rust/icstudio-pex/src/photonics.rs module docs" },
+]
+unsupported_constructs = [
+  { construct = "full vectorial eigenmode solve", source = "rust/icstudio-pex/src/photonics.rs module docs" },
+  { construct = "material dispersion beyond a constant group index", source = "rust/icstudio-pex/src/photonics.rs module docs" },
+]
+
+[[engine]]
+id = "em3d"
+crate = "icstudio-pex"
+version = "0.1.0"
+supported_analyses = [
+  { name = "Yee FDTD time stepping with soft Gaussian sources and probes", source = "rust/icstudio-pex/src/em3d.rs::run" },
+  { name = "one-sided DFT, spectral peak detection, and wave impedance", source = "rust/icstudio-pex/src/em3d.rs::dft and spectrum_peaks" },
+]
+accuracy_limits = [
+  { statement = "explicit Yee scheme with a Courant-bounded time step and documented caps on cells", source = "rust/icstudio-pex/src/em3d.rs module docs (Em3dOptions, MAX_EM3D_CELLS)" },
+  { statement = "numerical dispersion is second order in the cell size; the parity convergence study measures the observed order", source = "rust/icstudio-parity/src/convergence.rs::em3d_fdtd_cells" },
+]
+unsupported_constructs = [
+  { construct = "open/absorbing boundaries: only perfect-electric-conductor and periodic faces exist", source = "rust/icstudio-pex/src/em3d.rs::Boundary" },
+]
+
+[[engine]]
+id = "models"
+crate = "icstudio-models"
+version = "0.1.0"
+supported_analyses = [
+  { name = "BSIM4-class subset drain current", source = "rust/icstudio-models/src/lib.rs::Bsim4Subset::drain_current" },
+  { name = "threshold voltage and subthreshold swing", source = "rust/icstudio-models/src/lib.rs::Bsim4Subset" },
+  { name = "terminal derivatives gm/gds/gmb", source = "rust/icstudio-models/src/lib.rs module docs" },
+]
+accuracy_limits = [
+  { statement = "the long-channel limit matches the Level-1 square law with KP = U0_SI * Cox within 2 percent on the parity grid", source = "rust/icstudio-parity/src/checks/models.rs::square_law_limit and rust/icstudio-models/tests/qualification.rs::long_channel_square_law_limit" },
+  { statement = "derivatives are central finite differences with h(v) = 1e-6 * max(|v|, 0.1 V)", source = "rust/icstudio-models/src/lib.rs module docs (DERIVATIVE_RELATIVE_STEP, DERIVATIVE_STEP_FLOOR)" },
+]
+unsupported_constructs = [
+  { construct = "short-channel threshold roll-off, quantization, poly depletion, gate tunnelling, overlap capacitances", source = "rust/icstudio-models/src/lib.rs module docs" },
+  { construct = "charge-based transient model", source = "rust/icstudio-models/src/lib.rs module docs" },
+  { construct = "PMOS polarity handling: the card is n-channel and the caller mirrors the bias", source = "rust/icstudio-models/src/lib.rs module docs" },
+  { construct = "BSIM4 conformance (the subset is not BSIM4-conformant)", source = "rust/icstudio-models/src/lib.rs module docs" },
+]
+
+[[engine]]
+id = "experiment"
+crate = "icstudio-experiment"
+version = "0.1.0"
+supported_analyses = [
+  { name = "corner sweeps in input order", source = "rust/icstudio-experiment/src/corners.rs module docs" },
+  { name = "seeded Monte Carlo parameter sampling", source = "rust/icstudio-experiment/src/montecarlo.rs::MonteCarlo::samples" },
+  { name = "deterministic summary statistics", source = "rust/icstudio-experiment/src/summary.rs module docs" },
+  { name = "bounded optimization, sensitivity, and yield estimation", source = "rust/icstudio-experiment/src/optimize.rs module docs" },
+]
+accuracy_limits = [
+  { statement = "the sampling algorithm is frozen as splitmix64-boxmuller-v1; changing it requires a new version string", source = "rust/icstudio-experiment/src/montecarlo.rs::MONTE_CARLO_ALGORITHM_VERSION" },
+  { statement = "percentiles use the nearest-rank rule and stddev uses the n-1 denominator", source = "rust/icstudio-experiment/src/summary.rs module docs" },
+  { statement = "the yield interval is the 95 percent Wilson score interval", source = "rust/icstudio-experiment/src/optimize.rs module docs" },
+]
+unsupported_constructs = [
+  { construct = "non-deterministic sampling or unordered output (draws follow sample order then variation order)", source = "rust/icstudio-experiment/src/montecarlo.rs module docs" },
+]
