@@ -1,22 +1,16 @@
 schema_version = 1
-# Recorded from the GitHub Actions run; regenerated only from real run output.
+# Recorded from GitHub Actions run output; regenerated only from real run output.
+
+[[run]]
 commit = "1805a8d"
 run_id = 47988383889
 status = "completed"
 conclusion = "success"
+jobs = ["Rust workspace (ubuntu-latest)", "Rust workspace (macos-latest)", "Rust workspace (windows-latest)", "Linux container image"]
 
-[[job]]
-name = "Rust workspace (ubuntu-latest)"
+[[run]]
+commit = "1e3bfc4"
+run_id = 47992682890
+status = "completed"
 conclusion = "success"
-
-[[job]]
-name = "Rust workspace (macos-latest)"
-conclusion = "success"
-
-[[job]]
-name = "Rust workspace (windows-latest)"
-conclusion = "success"
-
-[[job]]
-name = "Linux container image"
-conclusion = "success"
+jobs = ["Rust workspace (ubuntu-latest)", "Rust workspace (macos-latest)", "Rust workspace (windows-latest)", "Linux container image", "Installer verification (ubuntu-latest)", "Installer verification (macos-latest)", "Installer verification (windows-latest)"]
