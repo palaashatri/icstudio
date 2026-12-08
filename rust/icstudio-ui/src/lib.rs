@@ -11,6 +11,7 @@ pub mod layout_scene;
 pub mod project;
 pub mod schematic_scene;
 pub mod symbol_scene;
+pub mod waveform_measure;
 pub mod waveform_view;
 pub mod workbench;
 pub mod workspace;
@@ -22,5 +23,11 @@ pub use layout_scene::{LayoutScene, ShapeKey, ShapeRef};
 pub use project::{ProjectSnapshot, ProjectStore};
 pub use schematic_scene::SchematicScene;
 pub use symbol_scene::{ScenePin, SceneShape, SymbolElement, SymbolScene};
-pub use waveform_view::{SignalStats, WaveformPoint, WaveformView};
+pub use waveform_measure::{
+    MeasurementPreview, MeasurementTemplate, preview as measurement_preview,
+};
+pub use waveform_view::{
+    CursorId, CursorPair, CursorReadout, CursorSnap, MeasurementSelection, SignalStats,
+    WaveformPoint, WaveformView,
+};
 pub use workbench::{DrcReportError, Workbench};

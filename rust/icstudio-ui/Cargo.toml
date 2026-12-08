@@ -18,6 +18,8 @@ icstudio-drc = { path = "../icstudio-drc" }
 icstudio-schematic = { path = "../icstudio-schematic" }
 # Exact waveform storage rendered by the results panel (M2).
 icstudio-results = { path = "../icstudio-results" }
+# Waveform calculator behind the cursor readouts and measurement templates (M2).
+icstudio-waveform = { path = "../icstudio-waveform" }
 # Shared simulation workflow (same run manifest as the CLI and MCP gateway).
 icstudio-spice = { path = "../icstudio-spice" }
 # Strict JSON reader for the persisted workspace layout.

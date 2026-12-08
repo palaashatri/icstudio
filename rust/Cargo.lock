@@ -3721,6 +3721,7 @@ dependencies = [
  "icstudio-results",
  "icstudio-schematic",
  "icstudio-spice",
+ "icstudio-waveform",
 ]
 
 [[package]]

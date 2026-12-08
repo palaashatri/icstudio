@@ -45,7 +45,8 @@ use crate::symbol_scene::{
     ScenePin as SymbolScenePin, SceneShape as SymbolSceneShape, SceneShapeKind, SymbolElement,
     SymbolScene,
 };
-use crate::waveform_view::{PLOT_PADDING, WaveformPoint, WaveformView};
+use crate::waveform_measure::{MeasurementTemplate, preview as measurement_preview};
+use crate::waveform_view::{CursorId, CursorSnap, PLOT_PADDING, WaveformPoint, WaveformView};
 use crate::workspace::{Activity, Dock, PanelKind, Workspace, WorkspaceFile};
 
 /// Placeholder text shown in the empty engineering canvas.
@@ -1029,6 +1030,14 @@ pub struct Workbench {
     /// Open symbol editor; independent of the schematic it can bind against.
     symbol: Option<SymbolCanvas>,
     waveform: Option<WaveformView>,
+    /// Cursor being dragged on the waveform plot.
+    waveform_drag: Option<CursorId>,
+    /// Exact-X entry for the active cursor, created on first render.
+    waveform_x_input: Option<Entity<InputState>>,
+    /// Level fraction entry for the delay/threshold templates, created on first render.
+    waveform_level_input: Option<Entity<InputState>>,
+    /// Last cursor or measurement input error.
+    waveform_error: Option<String>,
     /// Loaded DRC marker browser; independent of whether a layout is open.
     drc: Option<DrcMarkers>,
     /// Last schematic or layout edit failure, shown in the inspector.
@@ -1258,6 +1267,10 @@ impl Workbench {
             layout: None,
             symbol: None,
             waveform: None,
+            waveform_drag: None,
+            waveform_x_input: None,
+            waveform_level_input: None,
+            waveform_error: None,
             drc: None,
             last_error: None,
             cross_probe: None,
@@ -2910,6 +2923,48 @@ impl Workbench {
             cx.notify();
             return;
         }
+        // The waveform canvas owns the arrows and its letter shortcuts while
+        // it is the visible canvas (see the waveform section of the help).
+        if self.waveform_active() && !command {
+            match key {
+                "left" | "right" => {
+                    let direction = if key == "left" { -1 } else { 1 };
+                    if let Some(view) = self.waveform.as_mut() {
+                        view.nudge_cursor(direction, modifiers.shift);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "a" => self.set_waveform_cursor(CursorId::A, cx),
+                "b" => self.set_waveform_cursor(CursorId::B, cx),
+                "x" => {
+                    if let Some(view) = self.waveform.as_mut() {
+                        view.toggle_cursor_shared();
+                    }
+                    cx.notify();
+                }
+                "s" => {
+                    if let Some(view) = self.waveform.as_mut() {
+                        view.toggle_cursor_snap();
+                    }
+                    cx.notify();
+                }
+                "m" => {
+                    if let Some(view) = self.waveform.as_mut() {
+                        let current = view.measurement().template;
+                        let index = MeasurementTemplate::ALL
+                            .iter()
+                            .position(|template| *template == current)
+                            .unwrap_or(0);
+                        let next =
+                            MeasurementTemplate::ALL[(index + 1) % MeasurementTemplate::ALL.len()];
+                        view.set_measurement_template(next);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
         match key {
             "z" | "Z" if command => {
                 if modifiers.shift {
@@ -2930,6 +2985,8 @@ impl Workbench {
                     self.open_menu = None;
                 } else if self.help_open {
                     self.help_open = false;
+                } else if self.waveform_drag.is_some() {
+                    self.waveform_drag = None;
                 } else if self.pending_pin.is_some() {
                     self.pending_pin = None;
                 } else if self.marquee.is_some() {
@@ -3180,6 +3237,150 @@ impl Workbench {
         self
     }
 
+    /// Whether the waveform panel is the visible canvas: a result set is
+    /// loaded and no schematic, layout, or symbol takes precedence over it.
+    fn waveform_active(&self) -> bool {
+        self.waveform.is_some()
+            && self.schematic.is_none()
+            && self.layout.is_none()
+            && self.symbol.is_none()
+    }
+
+    /// Window-space origin of the waveform plot: the canvas origin plus the
+    /// waveform panel padding. Like [`Self::canvas_origin`] this is exact
+    /// token arithmetic because the shell layout is fixed.
+    fn waveform_plot_origin(&self) -> (f32, f32) {
+        let (x, y) = self.canvas_origin();
+        (x + space.lg, y + space.lg)
+    }
+
+    /// Engineering X under a window position on the waveform plot.
+    fn waveform_x_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<f64> {
+        let view = self.waveform.as_ref()?;
+        let (origin_x, _) = self.waveform_plot_origin();
+        let local_x = f32::from(position.x) - origin_x;
+        view.x_at_plot(local_x, metrics.waveform_width)
+    }
+
+    /// Starts a cursor drag at `position`: the nearest cursor becomes active
+    /// and moves there. Alt temporarily frees snapping.
+    fn begin_waveform_drag(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        modifiers: gpui_kit::Modifiers,
+    ) {
+        let Some(x) = self.waveform_x_at(position) else {
+            return;
+        };
+        let Some(view) = self.waveform.as_mut() else {
+            return;
+        };
+        let id = view.nearest_cursor(x);
+        view.set_active_cursor(id);
+        let snap = if modifiers.alt {
+            CursorSnap::Free
+        } else {
+            view.cursors().snap()
+        };
+        view.place_cursor_with(id, x, snap);
+        self.waveform_drag = Some(id);
+    }
+
+    /// Continues a drag: moves the dragged cursor (both while shared).
+    fn drag_waveform_cursor(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        modifiers: gpui_kit::Modifiers,
+    ) {
+        let Some(id) = self.waveform_drag else {
+            return;
+        };
+        let Some(x) = self.waveform_x_at(position) else {
+            return;
+        };
+        let Some(view) = self.waveform.as_mut() else {
+            return;
+        };
+        let snap = if modifiers.alt {
+            CursorSnap::Free
+        } else {
+            view.cursors().snap()
+        };
+        view.place_cursor_with(id, x, snap);
+    }
+
+    /// Creates the exact-X and level inputs on first render.
+    fn ensure_waveform_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.waveform_x_input.is_none() {
+            self.waveform_x_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.waveform_level_input.is_none() {
+            self.waveform_level_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Text currently in the exact-X field.
+    fn waveform_x_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_x_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the level field.
+    fn waveform_level_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_level_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Applies the exact-X field to the active cursor (never snapped).
+    fn apply_waveform_x(&mut self, cx: &mut Context<Self>) {
+        let text = self.waveform_x_value(cx);
+        match text.trim().parse::<f64>() {
+            Ok(x) if x.is_finite() => {
+                if let Some(view) = self.waveform.as_mut() {
+                    let id = view.cursors().active();
+                    view.set_cursor_x(id, x);
+                }
+                self.waveform_error = None;
+            }
+            _ => {
+                self.waveform_error =
+                    Some(format!("cursor X must be a finite number, found {text:?}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Applies the level-fraction field to the measurement templates.
+    fn apply_waveform_level(&mut self, cx: &mut Context<Self>) {
+        let text = self.waveform_level_value(cx);
+        match text.trim().parse::<f64>() {
+            Ok(level) if (0.0..=1.0).contains(&level) => {
+                if let Some(view) = self.waveform.as_mut() {
+                    view.set_measurement_level(level);
+                }
+                self.waveform_error = None;
+            }
+            _ => {
+                self.waveform_error = Some(format!(
+                    "level must be a fraction in [0, 1], found {text:?}"
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Makes `id` the active waveform cursor.
+    fn set_waveform_cursor(&mut self, id: CursorId, cx: &mut Context<Self>) {
+        if let Some(view) = self.waveform.as_mut() {
+            view.set_active_cursor(id);
+        }
+        cx.notify();
+    }
+
     /// Load a project read-only from a root directory, restoring the
     /// persisted workspace layout (a corrupt file falls back to the default
     /// preset and is reported in `workspace_error`).
@@ -3423,6 +3624,7 @@ impl Render for Workbench {
         self.ensure_layout_form(window, cx);
         self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
+        self.ensure_waveform_inputs(window, cx);
         let focus = self.ensure_focus(cx);
         let window_size = window.bounds().size;
         self.canvas_size = (
@@ -4551,7 +4753,7 @@ fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> i
 
 /// Modal keyboard-shortcut sheet.
 fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
-    let shortcuts: [(&str, &str); 11] = [
+    let shortcuts: [(&str, &str); 14] = [
         ("\u{2318}K", "Command palette"),
         ("+ / \u{2212}", "Zoom in / out"),
         ("0", "Fit design to view"),
@@ -4561,6 +4763,12 @@ fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
         ("\u{232B}", "Delete selection"),
         ("\u{2318}Z / \u{21E7}\u{2318}Z", "Undo / redo"),
         ("\u{2318}\u{21A9}", "Run operating point"),
+        ("a / b / x / s", "Waveform cursor A / B, shared X, snap"),
+        (
+            "\u{2190} / \u{2192}",
+            "Waveform: nudge cursor (\u{21E7} = 10)",
+        ),
+        ("m", "Waveform: next measurement template"),
         ("Esc", "Cancel gesture, leave tool, clear selection"),
         ("?", "Toggle this sheet"),
     ];
@@ -5031,6 +5239,9 @@ fn dock_content(
                     layout: workbench.layout.as_ref(),
                     symbol: workbench.symbol.as_ref(),
                     waveform: workbench.waveform.as_ref(),
+                    waveform_x_input: workbench.waveform_x_input.as_ref(),
+                    waveform_level_input: workbench.waveform_level_input.as_ref(),
+                    waveform_error: workbench.waveform_error.as_deref(),
                     drc: workbench.drc.as_ref(),
                     cross_probe: workbench.cross_probe.as_ref(),
                     last_error: workbench.last_error.as_deref(),
@@ -5728,7 +5939,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             .text_color(ink(palette.muted)),
         )
     } else if let Some(waveform) = waveform {
-        area.child(waveform_panel(waveform))
+        area.child(waveform_panel(waveform, cx))
     } else {
         area.child(empty_state(
             "canvas-empty",
@@ -6406,25 +6617,186 @@ fn symbol_shape_element(
     element
 }
 
-/// Waveform panel: the plotted signals in the centre canvas.
+/// Waveform panel: the plotted signals, cursor strip, and cursor controls.
 ///
 /// The signal list lives in the sidebar's Signals tab, so the plot keeps the
-/// full canvas width.
-fn waveform_panel(view: &WaveformView) -> impl IntoElement {
+/// full canvas width. The plot is the first child so its window origin stays
+/// `canvas origin + panel padding`, which is what the pointer handler assumes.
+fn waveform_panel(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
         .gap(gpui_kit::px(space.md))
         .p(gpui_kit::px(space.lg))
-        .child(waveform_plot(view))
+        .child(waveform_plot(view, cx))
+        .child(waveform_cursor_strip(view))
+        .child(waveform_controls(view, cx))
 }
 
-/// Axes, legend, and one staircase polyline per visible signal.
+/// Cursor X values, their distance, and the placement mode under the plot.
+fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
+    let pair = view.cursors();
+    let label = |id: &'static str, text: String, color: u32| {
+        Label::new(text)
+            .id(id)
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(color))
+    };
+    div()
+        .id("waveform-cursor-strip")
+        .test_support()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.md))
+        .child(label(
+            "waveform-cursor-a-x",
+            format!("A {}", metric(pair.a())),
+            palette.warning,
+        ))
+        .child(label(
+            "waveform-cursor-b-x",
+            format!("B {}", metric(pair.b())),
+            palette.success,
+        ))
+        .child(label(
+            "waveform-cursor-delta",
+            format!("\u{0394} {}", metric(pair.delta())),
+            palette.muted,
+        ))
+        .child(label(
+            "waveform-cursor-mode",
+            format!(
+                "{} \u{00b7} {} \u{00b7} active {}",
+                if pair.shared() {
+                    "shared X"
+                } else {
+                    "independent X"
+                },
+                pair.snap().label(),
+                pair.active().label()
+            ),
+            palette.muted,
+        ))
+}
+
+/// One small toggle chip with `aria-selected`, used by the cursor controls.
+fn waveform_chip(
+    id: String,
+    text: String,
+    selected: bool,
+    cx: &mut Context<Workbench>,
+    handler: impl Fn(&mut Workbench) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id.clone())
+        .test_support()
+        .role(Role::Button)
+        .aria_label(text.clone())
+        .aria_selected(selected)
+        .tab_index(0)
+        .cursor_pointer()
+        .h(gpui_kit::px(metrics.row_height_compact))
+        .px(gpui_kit::px(space.sm))
+        .rounded(gpui_kit::px(radii.sm))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if selected {
+            palette.accent
+        } else {
+            palette.border_strong
+        }))
+        .bg(ink(if selected {
+            palette.accent_soft
+        } else {
+            palette.panel_raised
+        }))
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(if selected {
+            palette.accent
+        } else {
+            palette.text
+        }))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            handler(this);
+            this.focus_shell(window, cx);
+            cx.notify();
+        }))
+        .child(Label::new(text).id(format!("{id}-text")))
+}
+
+/// Cursor mode toggles: active cursor, shared/independent X, snap/free.
+fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let pair = view.cursors();
+    let active = pair.active();
+    let shared = pair.shared();
+    let snap = pair.snap();
+    div()
+        .id("waveform-cursor-controls")
+        .test_support()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .child(waveform_chip(
+            "waveform-cursor-active-a".to_string(),
+            "A".to_string(),
+            active == CursorId::A,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.set_active_cursor(CursorId::A);
+                }
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-cursor-active-b".to_string(),
+            "B".to_string(),
+            active == CursorId::B,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.set_active_cursor(CursorId::B);
+                }
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-cursor-link".to_string(),
+            if shared {
+                "linked X".to_string()
+            } else {
+                "independent X".to_string()
+            },
+            shared,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.toggle_cursor_shared();
+                }
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-cursor-snap".to_string(),
+            format!("snap: {}", snap.label()),
+            snap == CursorSnap::Sample,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.toggle_cursor_snap();
+                }
+            },
+        ))
+}
+
+/// Axes, legend, one staircase polyline per visible signal, and the A/B
+/// cursors.
 ///
 /// Every pair of consecutive samples becomes a 1.5px vertical span plus a 1px
 /// horizontal join, so a diagonal polyline is drawn as connected div segments
-/// (this gpui-kit version has no rotated div transform).
-fn waveform_plot(view: &WaveformView) -> impl IntoElement {
+/// (this gpui-kit version has no rotated div transform). Clicking or dragging
+/// moves the nearest cursor; Alt temporarily frees snapping.
+fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let width = metrics.waveform_width;
     let height = metrics.waveform_height;
     let plotted = view.plot_rect(width, height);
@@ -6438,7 +6810,58 @@ fn waveform_plot(view: &WaveformView) -> impl IntoElement {
         .h(gpui_kit::px(height))
         .bg(ink(palette.canvas))
         .border(gpui_kit::px(space.hairline))
-        .border_color(ink(palette.border));
+        .border_color(ink(palette.border))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 event: &MouseDownEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.focus_shell(window, cx);
+                    this.begin_waveform_drag(event.position, event.modifiers);
+                    cx.notify();
+                },
+            ),
+        )
+        .on_mouse_move(cx.listener(
+            |this: &mut Workbench,
+             event: &MouseMoveEvent,
+             _: &mut Window,
+             cx: &mut Context<Workbench>| {
+                if this.waveform_drag.is_none() {
+                    return;
+                }
+                this.drag_waveform_cursor(event.position, event.modifiers);
+                cx.notify();
+            },
+        ))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 _: &MouseUpEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    if this.waveform_drag.take().is_some() {
+                        cx.notify();
+                    }
+                },
+            ),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 _: &MouseUpEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    if this.waveform_drag.take().is_some() {
+                        cx.notify();
+                    }
+                },
+            ),
+        );
 
     plot = plot
         .child(
@@ -6523,6 +6946,54 @@ fn waveform_plot(view: &WaveformView) -> impl IntoElement {
                         .bg(ink(color)),
                 );
         }
+    }
+
+    // Cursors above the traces: a full-height vertical line plus its letter
+    // and X value. Shared mode draws one line (A's) but keeps both labels,
+    // stacked, so the link is visible.
+    for id in [CursorId::A, CursorId::B] {
+        let x = view.cursor_x(id);
+        let Some(px) = view.plot_x(x, width) else {
+            continue;
+        };
+        let color = match id {
+            CursorId::A => palette.warning,
+            CursorId::B => palette.success,
+        };
+        let active = view.cursors().active() == id;
+        if id == CursorId::A || !view.cursors().shared() {
+            plot = plot.child(
+                div()
+                    .id(format!("waveform-cursor-{}", id.key()))
+                    .test_support()
+                    .absolute()
+                    .left(gpui_kit::px(px - space.hairline / 2.0))
+                    .top(gpui_kit::px(PLOT_PADDING))
+                    .w(gpui_kit::px(if active {
+                        space.half
+                    } else {
+                        space.hairline
+                    }))
+                    .h(gpui_kit::px(height - 2.0 * PLOT_PADDING))
+                    .bg(ink(color)),
+            );
+        }
+        plot = plot.child(
+            Label::new(format!("{} {}", id.label(), metric(x)))
+                .id(format!("waveform-cursor-label-{}", id.key()))
+                .absolute()
+                .left(gpui_kit::px((px + space.xs).min(width - 72.0)))
+                .top(gpui_kit::px(
+                    PLOT_PADDING
+                        + if id == CursorId::A {
+                            space.zero
+                        } else {
+                            space.lg
+                        },
+                ))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(color)),
+        );
     }
     plot
 }
@@ -6932,6 +7403,9 @@ struct InspectorPanels<'a> {
     layout: Option<&'a LayoutCanvas>,
     symbol: Option<&'a SymbolCanvas>,
     waveform: Option<&'a WaveformView>,
+    waveform_x_input: Option<&'a Entity<InputState>>,
+    waveform_level_input: Option<&'a Entity<InputState>>,
+    waveform_error: Option<&'a str>,
     drc: Option<&'a DrcMarkers>,
     cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
@@ -6947,6 +7421,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         layout,
         symbol,
         waveform,
+        waveform_x_input,
+        waveform_level_input,
+        waveform_error,
         drc,
         cross_probe,
         last_error,
@@ -7417,6 +7894,18 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         panel = panel.child(inspector_section("Simulation", simulation));
     }
 
+    // --- Cursors and measurements ---
+    if let Some(view) = waveform {
+        panel = panel.child(inspector_section(
+            "Cursors",
+            waveform_cursor_inspector(view, waveform_x_input, waveform_error, cx),
+        ));
+        panel = panel.child(inspector_section(
+            "Measurement",
+            waveform_measurement_inspector(view, waveform_level_input, cx),
+        ));
+    }
+
     // --- Markers ---
     if let Some(drc) = drc {
         let mut markers = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
@@ -7489,6 +7978,206 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     panel
+}
+
+/// Cursor state, exact-X entry, and the per-signal readout table.
+fn waveform_cursor_inspector(
+    view: &WaveformView,
+    x_input: Option<&Entity<InputState>>,
+    error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let pair = view.cursors();
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(info_row(
+            "inspector-cursor-active",
+            format!("active: {}", pair.active().label()),
+        ))
+        .child(info_row(
+            "inspector-cursor-mode",
+            format!(
+                "mode: {} \u{00b7} {}",
+                if pair.shared() {
+                    "shared X"
+                } else {
+                    "independent X"
+                },
+                pair.snap().label()
+            ),
+        ))
+        .child(info_row(
+            "inspector-cursor-a-x",
+            format!("A x: {}", metric(pair.a())),
+        ))
+        .child(info_row(
+            "inspector-cursor-b-x",
+            format!("B x: {}", metric(pair.b())),
+        ))
+        .child(info_row(
+            "inspector-cursor-delta",
+            format!("B - A: {}", metric(pair.delta())),
+        ));
+
+    if let Some(state) = x_input {
+        section = section.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(gpui_kit::px(space.sm))
+                .child(text_field("waveform-x-input", "Exact X", state))
+                .child(
+                    Button::new("waveform-x-apply")
+                        .label("Set X")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.apply_waveform_x(cx);
+                            },
+                        )),
+                ),
+        );
+    }
+    if let Some(error) = error {
+        section = section.child(
+            Label::new(format!("error: {error}"))
+                .id("waveform-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+
+    section = section.child(info_row(
+        "inspector-readout-header",
+        "readout: signal [unit] \u{00b7} A \u{00b7} B \u{00b7} \u{0394} \u{00b7} slope",
+    ));
+    let readout = view.cursor_readout();
+    if readout.is_empty() {
+        section = section.child(info_row(
+            "inspector-readout-empty",
+            "readout: no visible signal",
+        ));
+    }
+    for row in readout {
+        section = section.child(info_row(
+            format!("waveform-readout-{}", row.signal),
+            readout_text(&row),
+        ));
+    }
+    section
+}
+
+/// One readout row: `v(out) [V]: A 1 · B 2 · Δ 1 · slope 1`, with `*` marking
+/// an interpolated cursor value and an em dash for undefined entries.
+fn readout_text(row: &crate::waveform_view::CursorReadout) -> String {
+    let value = |value: Option<f64>, interpolated: bool| match value {
+        Some(value) => format!("{}{}", metric(value), if interpolated { "*" } else { "" }),
+        None => "\u{2014}".to_string(),
+    };
+    let plain = |value: Option<f64>| value.map(metric).unwrap_or_else(|| "\u{2014}".to_string());
+    format!(
+        "{} [{}]: A {} \u{00b7} B {} \u{00b7} \u{0394} {} \u{00b7} slope {}",
+        row.signal,
+        row.unit,
+        value(row.value_a, row.a_interpolated),
+        value(row.value_b, row.b_interpolated),
+        plain(row.delta),
+        plain(row.slope),
+    )
+}
+
+/// Template picker, live preview value, provenance, and level entry.
+fn waveform_measurement_inspector(
+    view: &WaveformView,
+    level_input: Option<&Entity<InputState>>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let selection = view.measurement();
+    let preview = measurement_preview(view, selection.template);
+    let mut picker = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .gap(gpui_kit::px(space.xs));
+    for template in MeasurementTemplate::ALL {
+        picker = picker.child(waveform_chip(
+            format!("waveform-template-{}", template.name()),
+            template.name().to_string(),
+            template == selection.template,
+            cx,
+            move |workbench: &mut Workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.set_measurement_template(template);
+                }
+            },
+        ));
+    }
+
+    let value = match preview.value {
+        Some(value) => format!(
+            "{} = {} {}",
+            preview.template.name(),
+            metric(value),
+            preview.unit
+        ),
+        None => format!("{}: no value", preview.template.name()),
+    };
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(picker)
+        .child(info_row("waveform-measure-value", value))
+        .child(
+            Label::new(preview.template.description())
+                .id("waveform-measure-formula")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        );
+    if let Some(error) = &preview.error {
+        section = section.child(
+            Label::new(format!("reason: {error}"))
+                .id("waveform-measure-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    section = section.child(
+        Label::new(preview.provenance)
+            .id("waveform-measure-provenance")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+    );
+    if let Some(state) = level_input {
+        section = section.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(gpui_kit::px(space.sm))
+                .child(text_field("waveform-level-input", "Level (0-1)", state))
+                .child(
+                    Button::new("waveform-level-apply")
+                        .label("Apply")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.apply_waveform_level(cx);
+                            },
+                        )),
+                ),
+        );
+    }
+    section
 }
 
 /// One metadata line in the inspector.
@@ -8300,6 +8989,236 @@ mod tests {
             assert_eq!(
                 window.find("inspector-waveform-samples").value(),
                 Some("samples: 4")
+            );
+        })
+        .unwrap();
+    }
+
+    fn waveform_manifest() -> icstudio_results::RunManifest {
+        icstudio_results::RunManifest {
+            run_id: "run-cursors".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 2,
+            analysis: "transient".to_string(),
+            input_hash: "cursors".to_string(),
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        }
+    }
+
+    fn waveform_results(
+        signals: impl IntoIterator<Item = icstudio_results::Signal>,
+    ) -> icstudio_results::ResultSet {
+        icstudio_results::ResultSet::new(waveform_manifest(), signals).expect("fixture results")
+    }
+
+    /// `v(in) = 10 * x` on samples 0..3, so readouts are exact decimals.
+    fn linear_waveform_results() -> icstudio_results::ResultSet {
+        waveform_results([icstudio_results::Signal {
+            name: "v(in)".to_string(),
+            unit: "V".to_string(),
+            axis: vec![0.0, 1.0, 2.0, 3.0],
+            values: vec![0.0, 10.0, 20.0, 30.0],
+        }])
+    }
+
+    /// One sine period plus an RC step, both with analytic expectations.
+    fn analytic_waveform_results() -> icstudio_results::ResultSet {
+        let sine_samples = 201;
+        let sine_axis: Vec<f64> = (0..sine_samples)
+            .map(|index| 2.0 * std::f64::consts::PI * index as f64 / (sine_samples - 1) as f64)
+            .collect();
+        let mut sine_values: Vec<f64> = sine_axis.iter().map(|x| x.sin()).collect();
+        // Pin the period boundaries so both mid-level crossings exist.
+        sine_values[0] = 0.0;
+        let last = sine_values.len() - 1;
+        sine_values[last] = 0.0;
+        let rc_samples = 501;
+        let rc_axis: Vec<f64> = (0..rc_samples)
+            .map(|index| 20.0 * index as f64 / (rc_samples - 1) as f64)
+            .collect();
+        let rc_values: Vec<f64> = rc_axis.iter().map(|t| 1.0 - (-t).exp()).collect();
+        waveform_results([
+            icstudio_results::Signal {
+                name: "v(in)".to_string(),
+                unit: "V".to_string(),
+                axis: sine_axis,
+                values: sine_values,
+            },
+            icstudio_results::Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: rc_axis,
+                values: rc_values,
+            },
+        ])
+    }
+
+    /// Opens a wide window with a waveform-only workbench.
+    fn open_waveform_window(
+        cx: &mut TestAppContext,
+        results: icstudio_results::ResultSet,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        // Wide enough for the plot and the inspector column.
+                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(None, None).with_results(results)),
+            )
+            .expect("open test window")
+        })
+    }
+
+    #[gpui_kit::test]
+    fn waveform_arrows_move_shared_cursors_together_and_independently_when_unlinked(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, linear_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Shared cursors start at the middle of the X range.
+            assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 1.5"));
+            assert_eq!(window.find("waveform-cursor-b-x").value(), Some("B 1.5"));
+
+            window.click("waveform-cursor-active-a", cx);
+            window.press("right", cx);
+            assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 2"));
+            assert_eq!(window.find("waveform-cursor-b-x").value(), Some("B 2"));
+
+            // Unlink: only the active cursor moves now.
+            window.click("waveform-cursor-link", cx);
+            window.press("right", cx);
+            assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 3"));
+            assert_eq!(window.find("waveform-cursor-b-x").value(), Some("B 2"));
+
+            // The inspector readout follows: v = 10*x at A=3, B=2.
+            let row = window
+                .find("waveform-readout-v(in)")
+                .value()
+                .expect("readout row")
+                .to_string();
+            assert!(row.contains("A 30"), "{row}");
+            assert!(row.contains("B 20"), "{row}");
+            assert!(row.contains("\u{0394} -10"), "{row}");
+            // Slope is delta / (B - A) = -10 / -1, positive on a rising ramp.
+            assert!(row.contains("slope 10"), "{row}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_snap_and_free_change_the_readout(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, linear_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Engineering x = 1.5: snap rounds to the nearest sample, and a
+            // tie picks the lower index (1).
+            window.click_at("waveform-plot", point(px(260.0), px(160.0)), cx);
+            assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 1"));
+            let row = window
+                .find("waveform-readout-v(in)")
+                .value()
+                .expect("readout row")
+                .to_string();
+            assert!(row.contains("A 10"), "{row}");
+
+            // Free placement keeps the pointer X and interpolates the value.
+            window.click("waveform-cursor-snap", cx);
+            window.click_at("waveform-plot", point(px(260.0), px(160.0)), cx);
+            assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 1.5"));
+            let row = window
+                .find("waveform-readout-v(in)")
+                .value()
+                .expect("readout row")
+                .to_string();
+            assert!(row.contains("A 15*"), "interpolated value marked: {row}");
+
+            // Dragging the plot tracks the pointer to the release position.
+            let bounds = window.find("waveform-plot").bounds();
+            let from = point(bounds.origin.x + px(100.0), bounds.origin.y + px(160.0));
+            let to = point(bounds.origin.x + px(300.0), bounds.origin.y + px(160.0));
+            window.drag(from, to, cx);
+            let label = window
+                .find("waveform-cursor-a-x")
+                .value()
+                .expect("cursor label")
+                .to_string();
+            assert!(label.starts_with("A 1.73"), "{label}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_exact_x_entry_positions_the_cursor(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, linear_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // Unlink and target B so only B moves.
+            window.click("waveform-cursor-link", cx);
+            window.click("waveform-cursor-active-b", cx);
+            window.click("waveform-x-input", cx);
+            window.input("2.25", cx);
+            window.click("waveform-x-apply", cx);
+            assert_eq!(window.find("waveform-cursor-a-x").value(), Some("A 1.5"));
+            assert_eq!(window.find("waveform-cursor-b-x").value(), Some("B 2.25"));
+
+            // A non-numeric entry is rejected visibly and moves nothing.
+            window.click("waveform-x-input", cx);
+            window.input("abc", cx);
+            window.click("waveform-x-apply", cx);
+            assert!(window.find("waveform-error").visible());
+            assert_eq!(window.find("waveform-cursor-b-x").value(), Some("B 2.25"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_template_previews_match_analytic_values(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, analytic_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let value = |window: &Window| {
+                window
+                    .find("waveform-measure-value")
+                    .value()
+                    .expect("preview value")
+                    .to_string()
+            };
+
+            // max of sin over one period: the pi/2 sample is exact.
+            window.click("waveform-template-max", cx);
+            assert_eq!(value(window), "max = 1 V");
+            // peak-to-peak is exactly 2.
+            window.click("waveform-template-pp", cx);
+            assert_eq!(value(window), "pp = 2 V");
+            // frequency of one period: f = 1/(2*pi).
+            window.click("waveform-template-frequency", cx);
+            assert!(value(window).contains("0.159155"), "{}", value(window));
+
+            // Rise time of the RC step: ln(9) = 2.1972.
+            window.click("waveform-select-v(out)", cx);
+            window.click("waveform-template-rise_time", cx);
+            let rise = value(window);
+            assert!(rise.contains("2.197"), "{rise}");
+            let provenance = window
+                .find("waveform-measure-provenance")
+                .value()
+                .expect("provenance")
+                .to_string();
+            assert!(
+                provenance.starts_with("rise_time \u{00b7} v(out)"),
+                "{provenance}"
             );
         })
         .unwrap();

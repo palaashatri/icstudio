@@ -7,6 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use icstudio_results::{ResultSet, Signal};
+use icstudio_waveform::value_at;
+
+use crate::waveform_measure::MeasurementTemplate;
 
 /// Inset kept between the plotted data and the edge of the plot rectangle.
 pub const PLOT_PADDING: f32 = 8.0;
@@ -35,22 +38,50 @@ pub struct SignalStats {
     pub rms: f64,
 }
 
-/// Visibility, selection, and plotting state over one result set.
+/// Active measurement template and the level fraction its thresholds use.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasurementSelection {
+    /// Chosen ngspice-`meas`-style template.
+    pub template: MeasurementTemplate,
+    /// Fraction of the window value span, in `[0, 1]`, used for the delay and
+    /// mid-level thresholds.
+    pub level: f64,
+}
+
+impl Default for MeasurementSelection {
+    fn default() -> Self {
+        MeasurementSelection {
+            template: MeasurementTemplate::Max,
+            level: 0.5,
+        }
+    }
+}
+
+/// Visibility, selection, cursor, and plotting state over one result set.
 #[derive(Debug, Clone)]
 pub struct WaveformView {
     results: ResultSet,
     hidden: BTreeSet<String>,
     selected: Option<String>,
+    cursors: CursorPair,
+    measurement: MeasurementSelection,
 }
 
 impl WaveformView {
     /// Wraps a result set; every signal starts visible and nothing is selected.
+    /// Both cursors start shared at the middle of the visible X range.
     pub fn new(results: ResultSet) -> Self {
-        WaveformView {
+        let mut view = WaveformView {
             results,
             hidden: BTreeSet::new(),
             selected: None,
+            cursors: CursorPair::default(),
+            measurement: MeasurementSelection::default(),
+        };
+        if let Some((min, max)) = view.x_range() {
+            view.cursors.set_x(CursorId::A, min + 0.5 * (max - min));
         }
+        view
     }
 
     /// The wrapped result set.
@@ -214,6 +245,432 @@ impl WaveformView {
             })
             .collect()
     }
+
+    // -- Cursors ------------------------------------------------------------
+
+    /// A/B cursor pair of this view.
+    pub fn cursors(&self) -> &CursorPair {
+        &self.cursors
+    }
+
+    /// X of one cursor.
+    pub fn cursor_x(&self, id: CursorId) -> f64 {
+        self.cursors.x(id)
+    }
+
+    /// Makes `id` the cursor that arrow keys and drag gestures move.
+    pub fn set_active_cursor(&mut self, id: CursorId) {
+        self.cursors.set_active(id);
+    }
+
+    /// Links the cursors onto one X, or unlinks them.
+    pub fn toggle_cursor_shared(&mut self) {
+        self.cursors.toggle_shared();
+    }
+
+    /// Flips snap-to-sample and free placement.
+    pub fn toggle_cursor_snap(&mut self) {
+        self.cursors.toggle_snap();
+    }
+
+    /// Signal whose samples anchor snapping and arrow nudges: the selected
+    /// signal when it is visible, else the first visible signal.
+    pub fn snap_axis(&self) -> Option<&[f64]> {
+        let name = self
+            .selected()
+            .filter(|name| self.is_visible(name))
+            .or_else(|| self.visible().into_iter().next())?;
+        Some(&self.signal(name)?.axis)
+    }
+
+    /// Moves the active cursor by `direction` steps (negative is left);
+    /// `coarse` multiplies the step by ten.
+    ///
+    /// Snapping walks the reference samples one index at a time. Free mode
+    /// moves by one local sample spacing (or 1% of the X range when there are
+    /// fewer than two samples), clamped to the plotted range.
+    pub fn nudge_cursor(&mut self, direction: i32, coarse: bool) {
+        if direction == 0 {
+            return;
+        }
+        let steps = direction * if coarse { 10 } else { 1 };
+        let active = self.cursors.active();
+        let current = self.cursors.x(active);
+        let target = match self.cursors.snap() {
+            CursorSnap::Sample => {
+                let Some(axis) = self.snap_axis() else {
+                    return;
+                };
+                if axis.is_empty() {
+                    return;
+                }
+                let index = nearest_index(axis, current) as isize + steps as isize;
+                let index = index.clamp(0, axis.len() as isize - 1) as usize;
+                axis[index]
+            }
+            CursorSnap::Free => {
+                let Some((min, max)) = self.x_range() else {
+                    return;
+                };
+                let spacing = self.sample_spacing(current).unwrap_or((max - min) / 100.0);
+                current + f64::from(steps) * spacing
+            }
+        };
+        let target = self.clamp_x(target);
+        self.cursors.set_x(active, target);
+    }
+
+    /// Places cursor `id` at `x` honouring the pair's snap mode (click, drag).
+    pub fn place_cursor(&mut self, id: CursorId, x: f64) {
+        self.place_cursor_with(id, x, self.cursors.snap());
+    }
+
+    /// Places cursor `id` at `x` with an explicit snap override, so a test or
+    /// an Alt-modified drag can free one placement without changing the mode.
+    pub fn place_cursor_with(&mut self, id: CursorId, x: f64, snap: CursorSnap) {
+        let x = self.clamp_x(x);
+        let x = match snap {
+            CursorSnap::Sample => self.snap_x(x),
+            CursorSnap::Free => x,
+        };
+        self.cursors.set_x(id, x);
+    }
+
+    /// Numeric entry: sets cursor `id` to exactly `x`, clamped to the plotted
+    /// range but never snapped.
+    pub fn set_cursor_x(&mut self, id: CursorId, x: f64) {
+        let x = self.clamp_x(x);
+        self.cursors.set_x(id, x);
+    }
+
+    /// Nearest cursor to `x` for a click: the active cursor while shared,
+    /// otherwise the closer of A and B.
+    pub fn nearest_cursor(&self, x: f64) -> CursorId {
+        if self.cursors.shared() {
+            return self.cursors.active();
+        }
+        if (x - self.cursors.a()).abs() <= (x - self.cursors.b()).abs() {
+            CursorId::A
+        } else {
+            CursorId::B
+        }
+    }
+
+    /// Clamps `x` to the visible X range when there is one.
+    pub fn clamp_x(&self, x: f64) -> f64 {
+        match self.x_range() {
+            Some((min, max)) => x.clamp(min, max),
+            None => x,
+        }
+    }
+
+    /// Nearest reference sample to `x`, or `x` itself without a snap axis.
+    pub fn snap_x(&self, x: f64) -> f64 {
+        let Some(axis) = self.snap_axis() else {
+            return x;
+        };
+        if axis.is_empty() {
+            return x;
+        }
+        axis[nearest_index(axis, x)]
+    }
+
+    /// One sample spacing near `x` on the snap axis, skipping zero-width runs.
+    pub fn sample_spacing(&self, x: f64) -> Option<f64> {
+        let axis = self.snap_axis()?;
+        if axis.len() < 2 {
+            return None;
+        }
+        let upper = axis
+            .partition_point(|point| *point <= x)
+            .clamp(1, axis.len() - 1);
+        let span = axis[upper] - axis[upper - 1];
+        if span > 0.0 {
+            return Some(span);
+        }
+        axis.windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .find(|span| *span > 0.0)
+    }
+
+    /// Plot-rectangle horizontal coordinate of engineering `x`.
+    pub fn plot_x(&self, x: f64, width: f32) -> Option<f32> {
+        let (min, max) = self.x_range()?;
+        let inner = (width - 2.0 * PLOT_PADDING).max(0.0);
+        let fraction = if max > min {
+            ((x - min) / (max - min)).clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        Some(PLOT_PADDING + fraction as f32 * inner)
+    }
+
+    /// Engineering X under plot-rectangle coordinate `px`, clamped to the
+    /// plotted range.
+    pub fn x_at_plot(&self, px: f32, width: f32) -> Option<f64> {
+        let (min, max) = self.x_range()?;
+        let inner = (width - 2.0 * PLOT_PADDING).max(0.0);
+        if inner <= 0.0 {
+            return Some(min);
+        }
+        let fraction = f64::from(((px - PLOT_PADDING) / inner).clamp(0.0, 1.0));
+        Some(min + fraction * (max - min))
+    }
+
+    /// Per visible signal: the value at A, at B, their difference, and the
+    /// slope `(B - A) / (x_B - x_A)` (undefined when both cursors share an X).
+    ///
+    /// Values come from [`icstudio_waveform::value_at`], so a cursor between
+    /// samples reads the linearly interpolated value and a cursor outside the
+    /// axis clamps to the endpoint; `a_interpolated`/`b_interpolated` say
+    /// whether a cursor sits between that signal's samples.
+    pub fn cursor_readout(&self) -> Vec<CursorReadout> {
+        let x_a = self.cursors.a();
+        let x_b = self.cursors.b();
+        let dx = x_b - x_a;
+        self.visible()
+            .into_iter()
+            .filter_map(|name| {
+                let signal = self.signal(name)?;
+                let value_a = value_at(signal, x_a).ok();
+                let value_b = value_at(signal, x_b).ok();
+                let delta = match (value_a, value_b) {
+                    (Some(a), Some(b)) => Some(b - a),
+                    _ => None,
+                };
+                let slope = match (delta, dx) {
+                    (Some(delta), dx) if dx != 0.0 => Some(delta / dx),
+                    _ => None,
+                };
+                Some(CursorReadout {
+                    signal: name.to_string(),
+                    unit: signal.unit.clone(),
+                    value_a,
+                    value_b,
+                    delta,
+                    slope,
+                    a_interpolated: !on_sample(&signal.axis, x_a),
+                    b_interpolated: !on_sample(&signal.axis, x_b),
+                })
+            })
+            .collect()
+    }
+
+    // -- Measurements ------------------------------------------------------
+
+    /// Active measurement selection.
+    pub fn measurement(&self) -> MeasurementSelection {
+        self.measurement
+    }
+
+    /// Chooses the measurement template.
+    pub fn set_measurement_template(&mut self, template: MeasurementTemplate) {
+        self.measurement.template = template;
+    }
+
+    /// Sets the level fraction in `[0, 1]` used by delay and threshold math.
+    pub fn set_measurement_level(&mut self, level: f64) {
+        self.measurement.level = level.clamp(0.0, 1.0);
+    }
+}
+
+/// One cursor readout row: per-signal values at both cursors, their
+/// difference, and the slope between them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorReadout {
+    /// Signal name.
+    pub signal: String,
+    /// Signal unit.
+    pub unit: String,
+    /// Value at cursor A, interpolated at a non-sample X.
+    pub value_a: Option<f64>,
+    /// Value at cursor B, interpolated at a non-sample X.
+    pub value_b: Option<f64>,
+    /// `value_b - value_a`.
+    pub delta: Option<f64>,
+    /// `delta / (x_B - x_A)`; `None` when the cursors share an X.
+    pub slope: Option<f64>,
+    /// Cursor A falls between this signal's samples.
+    pub a_interpolated: bool,
+    /// Cursor B falls between this signal's samples.
+    pub b_interpolated: bool,
+}
+
+/// Which vertical cursor the keyboard and drag gestures act on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorId {
+    /// Cursor A.
+    A,
+    /// Cursor B.
+    B,
+}
+
+impl CursorId {
+    /// Visible label, also used in element ids.
+    pub fn label(self) -> &'static str {
+        match self {
+            CursorId::A => "A",
+            CursorId::B => "B",
+        }
+    }
+
+    /// Lowercase label for element ids.
+    pub fn key(self) -> &'static str {
+        match self {
+            CursorId::A => "a",
+            CursorId::B => "b",
+        }
+    }
+}
+
+/// How a cursor X is resolved when it is moved by a pointer or arrow keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorSnap {
+    /// Snap to the nearest sample of the reference signal (the default).
+    Sample,
+    /// Any X inside the plotted range.
+    Free,
+}
+
+impl CursorSnap {
+    /// Visible name.
+    pub fn label(self) -> &'static str {
+        match self {
+            CursorSnap::Sample => "snap",
+            CursorSnap::Free => "free",
+        }
+    }
+}
+
+/// A/B vertical cursor pair over one X axis.
+///
+/// In shared mode a single X drives both cursors (`a == b`, the default);
+/// [`CursorPair::set_shared`] with `false` gives each its own X. Every write
+/// goes through [`CursorPair::set_x`], which keeps that invariant.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CursorPair {
+    a: f64,
+    b: f64,
+    shared: bool,
+    snap: CursorSnap,
+    active: CursorId,
+}
+
+impl Default for CursorPair {
+    fn default() -> Self {
+        CursorPair {
+            a: 0.0,
+            b: 0.0,
+            shared: true,
+            snap: CursorSnap::Sample,
+            active: CursorId::A,
+        }
+    }
+}
+
+impl CursorPair {
+    /// X of cursor A.
+    pub fn a(&self) -> f64 {
+        self.a
+    }
+
+    /// X of cursor B.
+    pub fn b(&self) -> f64 {
+        self.b
+    }
+
+    /// X of one cursor.
+    pub fn x(&self, id: CursorId) -> f64 {
+        match id {
+            CursorId::A => self.a,
+            CursorId::B => self.b,
+        }
+    }
+
+    /// `B - A`.
+    pub fn delta(&self) -> f64 {
+        self.b - self.a
+    }
+
+    /// Cursor the keyboard and drag gestures move.
+    pub fn active(&self) -> CursorId {
+        self.active
+    }
+
+    /// Whether one X drives both cursors.
+    pub fn shared(&self) -> bool {
+        self.shared
+    }
+
+    /// How movement resolves an X.
+    pub fn snap(&self) -> CursorSnap {
+        self.snap
+    }
+
+    /// Makes `id` the active cursor.
+    pub fn set_active(&mut self, id: CursorId) {
+        self.active = id;
+    }
+
+    /// Links or unlinks the cursors; linking collapses both onto A.
+    pub fn set_shared(&mut self, shared: bool) {
+        self.shared = shared;
+        if shared {
+            self.b = self.a;
+        }
+    }
+
+    /// Flips shared/independent mode.
+    pub fn toggle_shared(&mut self) {
+        self.set_shared(!self.shared);
+    }
+
+    /// Sets the snap mode.
+    pub fn set_snap(&mut self, snap: CursorSnap) {
+        self.snap = snap;
+    }
+
+    /// Flips snap/free mode.
+    pub fn toggle_snap(&mut self) {
+        self.set_snap(match self.snap {
+            CursorSnap::Sample => CursorSnap::Free,
+            CursorSnap::Free => CursorSnap::Sample,
+        });
+    }
+
+    /// Moves cursor `id` to exactly `x`; in shared mode both move.
+    pub fn set_x(&mut self, id: CursorId, x: f64) {
+        match id {
+            CursorId::A => self.a = x,
+            CursorId::B => self.b = x,
+        }
+        if self.shared {
+            self.a = x;
+            self.b = x;
+        }
+    }
+}
+
+/// Index of the sample nearest `x`; ties pick the lower index.
+fn nearest_index(axis: &[f64], x: f64) -> usize {
+    let upper = axis.partition_point(|point| *point < x);
+    if upper == 0 {
+        return 0;
+    }
+    if upper >= axis.len() {
+        return axis.len() - 1;
+    }
+    let lower = upper - 1;
+    if (x - axis[lower]).abs() <= (axis[upper] - x).abs() {
+        lower
+    } else {
+        upper
+    }
+}
+
+/// Whether `x` is exactly one of `axis`'s samples.
+fn on_sample(axis: &[f64], x: f64) -> bool {
+    !axis.is_empty() && axis.binary_search_by(|point| point.total_cmp(&x)).is_ok()
 }
 
 /// Maps `value` into `[0,1]` over `[min, max]`: `min` becomes 0, `max` becomes
@@ -359,5 +816,150 @@ mod tests {
         assert_eq!(view.selected(), Some("v(out)"));
         view.select("missing");
         assert_eq!(view.selected(), Some("v(out)"));
+    }
+
+    #[test]
+    fn cursors_start_shared_at_the_middle_and_arrows_move_both() {
+        let mut view = fixture();
+        // Axis 0..2, so the shared cursor starts at the midpoint.
+        assert!(view.cursors().shared());
+        assert_eq!(view.cursor_x(CursorId::A), 1.0);
+        assert_eq!(view.cursor_x(CursorId::B), 1.0);
+
+        // Snapping walks the reference samples: 1 -> 2.
+        view.nudge_cursor(1, false);
+        assert_eq!(view.cursor_x(CursorId::A), 2.0);
+        assert_eq!(view.cursor_x(CursorId::B), 2.0);
+
+        // Unlinking keeps both positions but only the active cursor moves.
+        view.toggle_cursor_shared();
+        assert!(!view.cursors().shared());
+        view.nudge_cursor(-1, false);
+        assert_eq!(view.cursor_x(CursorId::A), 1.0);
+        assert_eq!(view.cursor_x(CursorId::B), 2.0);
+
+        // Moving B back leaves A alone.
+        view.set_active_cursor(CursorId::B);
+        view.nudge_cursor(-1, false);
+        assert_eq!(view.cursor_x(CursorId::A), 1.0);
+        assert_eq!(view.cursor_x(CursorId::B), 1.0);
+
+        // Relinking collapses both onto A.
+        view.toggle_cursor_shared();
+        assert_eq!(view.cursor_x(CursorId::B), 1.0);
+    }
+
+    #[test]
+    fn coarse_nudge_moves_ten_samples_and_clamps() {
+        let axis: Vec<f64> = (0..30).map(f64::from).collect();
+        let mut view = WaveformView::new(results([Signal {
+            name: "ramp".to_string(),
+            unit: "V".to_string(),
+            values: axis.clone(),
+            axis,
+        }]));
+        view.set_cursor_x(CursorId::A, 15.0);
+        view.nudge_cursor(1, true);
+        assert_eq!(view.cursor_x(CursorId::A), 25.0);
+        // Clamped to the last sample.
+        view.nudge_cursor(1, true);
+        assert_eq!(view.cursor_x(CursorId::A), 29.0);
+    }
+
+    #[test]
+    fn snap_and_free_placement_read_differently() {
+        let mut view = fixture();
+        assert_eq!(view.cursors().snap(), CursorSnap::Sample);
+        // Exact entry is never snapped: 0.5 interpolates between -1 and 0.
+        view.set_cursor_x(CursorId::A, 0.5);
+        assert_eq!(view.cursor_x(CursorId::A), 0.5);
+        let row = view
+            .cursor_readout()
+            .into_iter()
+            .find(|row| row.signal == "v(in)")
+            .expect("readout row");
+        assert_eq!(row.value_a, Some(-0.5));
+        assert!(row.a_interpolated);
+
+        // Pointer placement snaps to the nearest sample: 0.6 -> 1.0.
+        view.place_cursor(CursorId::A, 0.6);
+        assert_eq!(view.cursor_x(CursorId::A), 1.0);
+        let row = view
+            .cursor_readout()
+            .into_iter()
+            .find(|row| row.signal == "v(in)")
+            .expect("readout row");
+        assert_eq!(row.value_a, Some(0.0));
+        assert!(!row.a_interpolated);
+
+        // Free placement keeps the pointer position.
+        view.toggle_cursor_snap();
+        assert_eq!(view.cursors().snap(), CursorSnap::Free);
+        view.place_cursor(CursorId::A, 0.6);
+        assert_eq!(view.cursor_x(CursorId::A), 0.6);
+        // Free nudges move by one local sample spacing.
+        view.nudge_cursor(1, false);
+        assert!((view.cursor_x(CursorId::A) - 1.6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_entry_clamps_to_the_plotted_range() {
+        let mut view = fixture();
+        view.set_cursor_x(CursorId::B, 1.25);
+        // Shared mode moves both.
+        assert_eq!(view.cursor_x(CursorId::A), 1.25);
+        assert_eq!(view.cursor_x(CursorId::B), 1.25);
+        view.set_cursor_x(CursorId::A, 9.0);
+        assert_eq!(view.cursor_x(CursorId::A), 2.0);
+        view.set_cursor_x(CursorId::A, -9.0);
+        assert_eq!(view.cursor_x(CursorId::A), 0.0);
+    }
+
+    #[test]
+    fn plot_mapping_round_trips_and_clamps() {
+        let view = fixture();
+        let width = 208.0;
+        let px = view.plot_x(1.0, width).expect("mapped");
+        assert_eq!(px, PLOT_PADDING + (width - 2.0 * PLOT_PADDING) / 2.0);
+        assert_eq!(view.x_at_plot(px, width), Some(1.0));
+        assert_eq!(view.x_at_plot(-100.0, width), Some(0.0));
+        assert_eq!(view.x_at_plot(1.0e9, width), Some(2.0));
+    }
+
+    #[test]
+    fn readout_reports_delta_slope_and_interpolation() {
+        let mut view = fixture();
+        view.toggle_cursor_shared();
+        view.set_cursor_x(CursorId::A, 0.0);
+        view.set_cursor_x(CursorId::B, 1.0);
+        let row = view
+            .cursor_readout()
+            .into_iter()
+            .find(|row| row.signal == "v(in)")
+            .expect("readout row");
+        assert_eq!(row.value_a, Some(-1.0));
+        assert_eq!(row.value_b, Some(0.0));
+        assert_eq!(row.delta, Some(1.0));
+        assert_eq!(row.slope, Some(1.0));
+
+        // A shared X makes the slope undefined rather than zero.
+        view.toggle_cursor_shared();
+        let row = view
+            .cursor_readout()
+            .into_iter()
+            .find(|row| row.signal == "v(in)")
+            .expect("readout row");
+        assert_eq!(row.delta, Some(0.0));
+        assert_eq!(row.slope, None);
+    }
+
+    #[test]
+    fn cursor_moves_on_an_empty_signal_set_are_safe() {
+        let mut view = WaveformView::new(results([]));
+        view.nudge_cursor(1, false);
+        assert_eq!(view.cursor_x(CursorId::A), 0.0);
+        assert!(view.cursor_readout().is_empty());
+        assert_eq!(view.snap_axis(), None);
+        assert_eq!(view.plot_x(0.0, 100.0), None);
     }
 }
