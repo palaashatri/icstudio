@@ -1,0 +1,13 @@
+# ICStudio schema freeze: FNV-1a-64 of every schemas/*.txt contract.
+# Update deliberately (and .project/validation/schema-freeze.toml) when a schema changes.
+# Format: <file>  <fnv1a64 hex>
+drc-v1.txt  1e53b331a0fbf049
+layout-v1.txt  7d85089d7419195b
+lvs-v1.txt  8ee8ea0b5ff589a0
+pdk-v1.txt  33b164b15927f7e7
+pex-v1.txt  6a7f43eca86ba385
+project-v1.txt  1550eddeac11be79
+results-v1.txt  8ae395fd00ed00e3
+rpc-v1.txt  56376c7cf73c929c
+schematic-v1.txt  848f50a2bfc6b4ac
+ui-snapshot-v1.txt  5d45bce9662687d4

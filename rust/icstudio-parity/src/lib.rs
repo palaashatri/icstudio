@@ -12,9 +12,13 @@
 //! the engine crate named by the check's `engine` field. Only the analytic
 //! reference value is computed locally, which is the point of a parity check.
 
+pub mod audit;
 pub mod checks;
 pub mod convergence;
 pub(crate) mod fixtures;
+pub mod mcp_audit;
+pub mod schema_freeze;
+pub mod security;
 
 use icstudio_platform::{JsonValue, escape, parse};
 

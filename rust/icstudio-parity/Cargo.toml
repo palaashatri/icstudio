@@ -15,15 +15,21 @@ name = "icstudio-parity"
 path = "src/main.rs"
 
 [dependencies]
+icstudio-command = { path = "../icstudio-command" }
 icstudio-drc = { path = "../icstudio-drc" }
 icstudio-experiment = { path = "../icstudio-experiment" }
 icstudio-lvs = { path = "../icstudio-lvs" }
+icstudio-mcp = { path = "../icstudio-mcp" }
 icstudio-models = { path = "../icstudio-models" }
 icstudio-netlist = { path = "../icstudio-netlist" }
+icstudio-pdk = { path = "../icstudio-pdk" }
 icstudio-pex = { path = "../icstudio-pex" }
 icstudio-platform = { path = "../icstudio-platform" }
 icstudio-project = { path = "../icstudio-project" }
+icstudio-results = { path = "../icstudio-results" }
+icstudio-schematic = { path = "../icstudio-schematic" }
 icstudio-spice = { path = "../icstudio-spice" }
+icstudio-worker = { path = "../icstudio-worker" }
 
 [lints.rust]
 unsafe_code = "forbid"

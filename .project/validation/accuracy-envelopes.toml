@@ -211,3 +211,22 @@ accuracy_limits = [
 unsupported_constructs = [
   { construct = "non-deterministic sampling or unordered output (draws follow sample order then variation order)", source = "rust/icstudio-experiment/src/montecarlo.rs module docs" },
 ]
+
+[[engine]]
+id = "mcp"
+crate = "icstudio-mcp"
+version = "0.1.0"
+supported_analyses = [
+  { name = "locked MCP protocol revision handshake and the required methods (initialize, ping, resources, tools, prompts)", source = "rust/icstudio-mcp/src/lib.rs::McpServer::respond" },
+  { name = "newline-delimited JSON-RPC 2.0 over stdio; notifications produce no response", source = "rust/icstudio-mcp/src/lib.rs::McpServer::serve" },
+  { name = "revision-checked schematic and layout patches, guarded recipes, branches, review packages, and bounded job status", source = "rust/icstudio-mcp/src/tools.rs and rust/icstudio-mcp/src/collaboration.rs" },
+]
+accuracy_limits = [
+  { statement = "the gateway reads one line at a time with no line-length cap, so memory is proportional to the largest input line; the strict JSON reader is the bound", source = "rust/icstudio-mcp/src/lib.rs::McpServer::serve" },
+  { statement = "responses are bounded: at most 64 entries per list summary, 16 frequency samples, 16 digital nets with 32 transitions each, and 32 job records", source = "rust/icstudio-mcp/src/tools.rs and rust/icstudio-mcp/src/collaboration.rs" },
+  { statement = "every tool that touches project state requires an active project, and revision-checked tools require an explicit expectedRevision (stale -32004, missing -32602)", source = "rust/icstudio-mcp/src/tools.rs and rust/icstudio-mcp/src/layout.rs" },
+]
+unsupported_constructs = [
+  { construct = "cross-host interoperability: no second MCP host binary is installed, the audit driver is raw JSON-RPC over stdio", source = "rust/icstudio-parity/src/mcp_audit.rs module docs" },
+  { construct = "server-initiated requests or subscriptions (capabilities advertise subscribe=false and listChanged=false)", source = "rust/icstudio-mcp/src/lib.rs::McpServer::initialize" },
+]

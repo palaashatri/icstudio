@@ -2,8 +2,8 @@
   "tool": "icstudio-parity",
   "toolVersion": "0.1.0",
   "summary": {
-    "checks": 24,
-    "passed": 24,
+    "checks": 28,
+    "passed": 28,
     "failed": 0,
     "convergenceStudies": 6
   },
@@ -36,6 +36,12 @@
       "engine": "lvs",
       "checks": 2,
       "passed": 2,
+      "failed": 0
+    },
+    {
+      "engine": "mcp",
+      "checks": 4,
+      "passed": 4,
       "failed": 0
     },
     {
@@ -159,6 +165,42 @@
       "tolerance": 0,
       "passed": true,
       "detail": "removed the NMOS drain contact: matched=false net mismatches=1"
+    },
+    {
+      "engine": "mcp",
+      "name": "authorization",
+      "expected": 14,
+      "measured": 14,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "14 audit cases; all passed outcomes recorded in .project/validation"
+    },
+    {
+      "engine": "mcp",
+      "name": "compatibility",
+      "expected": 21,
+      "measured": 21,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "21 audit cases; all passed outcomes recorded in .project/validation"
+    },
+    {
+      "engine": "mcp",
+      "name": "injection_resistance",
+      "expected": 4,
+      "measured": 4,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "4 audit cases; all passed outcomes recorded in .project/validation"
+    },
+    {
+      "engine": "mcp",
+      "name": "transcript_replay",
+      "expected": 5,
+      "measured": 5,
+      "tolerance": 0,
+      "passed": true,
+      "detail": "5 audit cases; all passed outcomes recorded in .project/validation"
     },
     {
       "engine": "models",

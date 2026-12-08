@@ -10,6 +10,7 @@ pub mod em3d;
 pub mod emir;
 pub mod experiment;
 pub mod lvs;
+pub mod mcp;
 pub mod models;
 pub mod pex;
 pub mod photonics;
@@ -46,6 +47,10 @@ pub fn registry() -> Vec<CheckFn> {
         em3d::one_dimensional_wave_impedance,
         models::square_law_limit,
         experiment::monte_carlo_reproducibility,
+        mcp::compatibility,
+        mcp::authorization,
+        mcp::injection_resistance,
+        mcp::transcript_replay,
     ]
 }
 

@@ -1,0 +1,171 @@
+# ICStudio security and recovery audit (M7)
+# Generated deterministically by icstudio-parity; do not edit by hand.
+schema_version = 1
+tool = "icstudio-parity"
+tool_version = "0.1.0"
+scope = "ICStudio security and recovery audit: hostile names, injected writes, journal recovery, bounded input, seeded codec fuzz"
+[summary]
+cases = 31
+passed = 31
+failed = 0
+
+[environment]
+crash_injection = "layout store: the stream destination is replaced by a directory so the atomic rename fails after the journal entry is durable; project store: the state directory is made read-only so the snapshot write fails (Unix only); the stores' private failpoints are test-only and not reachable from another crate"
+journal_recovery = "project: Journal::publish then Journal::recover through the public API; layout: recover after the injected failure; the remaining crash points are covered by existing crate tests (icstudio-project layout_store a_crashed_save_is_replayed_by_recover, recovery_discards_a_journal_at_or_below_the_stored_revision, a_crashed_undo_is_replayed_by_recover) run by cargo test --workspace"
+known_limits = "the strict JSON reader is recursive with no explicit depth cap, and the MCP gateway reads one line at a time with no line-length cap (memory proportional to the line); both are recorded as bounded-input risks, not fixed here"
+prng = "splitmix64 seeded from the FNV-1a-64 of each codec name; mutations are character-level and always produce valid UTF-8"
+
+[[case]]
+name = "dot_component_names_are_rejected_by_path_callers"
+passed = true
+detail = "component accepts [\"..\", \".\"]; the layout and branch stores reject them: true"
+
+[[case]]
+name = "project_component_names"
+passed = true
+detail = "hostile names accepted by ProjectNames::component: []"
+
+[[case]]
+name = "schematic_store_names"
+passed = true
+detail = "hostile names opened by the schematic store: []"
+
+[[case]]
+name = "layout_store_names"
+passed = true
+detail = "hostile names resolved by the layout store: []"
+
+[[case]]
+name = "branch_store_names"
+passed = true
+detail = "hostile names opened as branches: []"
+
+[[case]]
+name = "review_package_ids"
+passed = true
+detail = "hostile ids resolved by the review store: []"
+
+[[case]]
+name = "job_registry_ids"
+passed = true
+detail = "hostile ids read by the job registry: []"
+
+[[case]]
+name = "pdk_model_paths"
+passed = true
+detail = "hostile model paths accepted: []"
+
+[[case]]
+name = "results_run_ids_are_guarded_at_the_mcp_boundary"
+passed = true
+detail = "ResultStore::open takes a caller-owned directory, not a name; the run-id component guard lives in the MCP result resource and is audited in mcp-audit.toml"
+
+[[case]]
+name = "hostile_names_create_nothing"
+passed = true
+detail = "entries under the probe root after every attempt: []"
+
+[[case]]
+name = "injected_write_failure_is_reported"
+passed = true
+detail = "save_at returned an error"
+
+[[case]]
+name = "injected_write_failure_leaves_no_partial_file"
+passed = true
+detail = "temporary residue []; stored revision Ok(0)"
+
+[[case]]
+name = "journal_replay_completes_the_crashed_save"
+passed = true
+detail = "recover None; stored revision Ok(1)"
+
+[[case]]
+name = "project_atomic_write_failure_leaves_no_partial_file"
+passed = true
+detail = "read-only injection exercised: true; save failed: true; snapshot unchanged: true; temporary residue: false"
+
+[[case]]
+name = "project_journal_replay_restores_the_pending_revision"
+passed = true
+detail = "reopened at revision 1 with library true"
+
+[[case]]
+name = "stale_journal_at_the_stored_revision_is_discarded"
+passed = true
+detail = "revision after stale replay: 1"
+
+[[case]]
+name = "incomplete_journal_temporary_is_removed"
+passed = true
+detail = "the incomplete .tmp entry is gone after recovery"
+
+[[case]]
+name = "oversized_json_string_is_read_without_panic"
+passed = true
+detail = "a 2 MiB JSON string parses (memory proportional to input); no size cap exists"
+
+[[case]]
+name = "oversized_invalid_json_is_rejected"
+passed = true
+detail = "2 MiB of non-JSON returns a syntax error"
+
+[[case]]
+name = "huge_netlist_is_bounded"
+passed = true
+detail = "20000-instance netlist parsed into 1 circuits with 20000 instances"
+
+[[case]]
+name = "deep_json_nesting_returns_an_error"
+passed = true
+detail = "512 nested arrays in params are rejected as a non-object; the recursive reader has no explicit depth cap (known risk)"
+
+[[case]]
+name = "fuzz_project"
+passed = true
+detail = "500 mutants: 12 accepted, 488 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_schematic"
+passed = true
+detail = "500 mutants: 13 accepted, 487 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_pdk"
+passed = true
+detail = "500 mutants: 49 accepted, 451 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_netlist"
+passed = true
+detail = "500 mutants: 105 accepted, 395 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_results"
+passed = true
+detail = "500 mutants: 32 accepted, 468 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_rpc_request"
+passed = true
+detail = "500 mutants: 70 accepted, 430 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_rpc_response"
+passed = true
+detail = "500 mutants: 22 accepted, 478 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_drc_deck"
+passed = true
+detail = "500 mutants: 11 accepted, 489 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_lvs_deck"
+passed = true
+detail = "500 mutants: 23 accepted, 477 rejected, 0 panicked"
+
+[[case]]
+name = "fuzz_pex_deck"
+passed = true
+detail = "500 mutants: 12 accepted, 488 rejected, 0 panicked"

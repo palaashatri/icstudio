@@ -1,0 +1,64 @@
+# ICStudio schema freeze (M7).
+# Generated deterministically by icstudio-parity; do not edit by hand.
+schema_version = 1
+tool = "icstudio-parity"
+tool_version = "0.1.0"
+test = "icstudio-parity/tests/audits.rs::the_schema_freeze_matches_the_frozen_hashes"
+schemas_directory = "schemas"
+frozen_file = "schemas/FROZEN"
+[summary]
+files = 10
+matched = 10
+mismatched = 0
+cases = 3
+failed = 0
+
+[[schema]]
+file = "drc-v1.txt"
+fnv1a64 = "1e53b331a0fbf049"
+status = "frozen"
+
+[[schema]]
+file = "layout-v1.txt"
+fnv1a64 = "7d85089d7419195b"
+status = "frozen"
+
+[[schema]]
+file = "lvs-v1.txt"
+fnv1a64 = "8ee8ea0b5ff589a0"
+status = "frozen"
+
+[[schema]]
+file = "pdk-v1.txt"
+fnv1a64 = "33b164b15927f7e7"
+status = "frozen"
+
+[[schema]]
+file = "pex-v1.txt"
+fnv1a64 = "6a7f43eca86ba385"
+status = "frozen"
+
+[[schema]]
+file = "project-v1.txt"
+fnv1a64 = "1550eddeac11be79"
+status = "frozen"
+
+[[schema]]
+file = "results-v1.txt"
+fnv1a64 = "8ae395fd00ed00e3"
+status = "frozen"
+
+[[schema]]
+file = "rpc-v1.txt"
+fnv1a64 = "56376c7cf73c929c"
+status = "frozen"
+
+[[schema]]
+file = "schematic-v1.txt"
+fnv1a64 = "848f50a2bfc6b4ac"
+status = "frozen"
+
+[[schema]]
+file = "ui-snapshot-v1.txt"
+fnv1a64 = "5d45bce9662687d4"
+status = "frozen"

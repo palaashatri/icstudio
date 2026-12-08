@@ -3632,15 +3632,21 @@ version = "0.1.0"
 name = "icstudio-parity"
 version = "0.1.0"
 dependencies = [
+ "icstudio-command",
  "icstudio-drc",
  "icstudio-experiment",
  "icstudio-lvs",
+ "icstudio-mcp",
  "icstudio-models",
  "icstudio-netlist",
+ "icstudio-pdk",
  "icstudio-pex",
  "icstudio-platform",
  "icstudio-project",
+ "icstudio-results",
+ "icstudio-schematic",
  "icstudio-spice",
+ "icstudio-worker",
 ]
 
 [[package]]
