@@ -499,6 +499,7 @@ pub fn recovery() -> Report {
         ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
     )
     .expect("create project");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut store = ProjectStore::open(&atomic).expect("open project");
     let before = std::fs::read(ProjectStore::snapshot_path(&atomic)).expect("read snapshot");
     let blocked = CommandBus::apply(
@@ -508,6 +509,7 @@ pub fn recovery() -> Report {
         })],
     )
     .expect("apply command");
+    #[cfg(unix)]
     let state = ProjectStore::state_path(&atomic);
     #[cfg(unix)]
     let saved = {
