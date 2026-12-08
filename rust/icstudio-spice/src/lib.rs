@@ -1,5 +1,6 @@
 //! Native circuit simulator: modified nodal analysis, Newton iteration, and
-//! operating-point, DC, AC, and transient analyses.
+//! operating-point, DC, AC, and transient (fixed-step and LTE-adaptive)
+//! analyses.
 //!
 //! This is the independent M2 reference engine (not an adapter): it solves the
 //! circuit itself with exact IEEE-754 arithmetic, a dense LU factorisation by
@@ -17,6 +18,7 @@
 //! absent.
 
 pub mod accuracy;
+pub mod adaptive;
 pub mod ams;
 pub mod complex;
 pub mod digital;
@@ -29,6 +31,7 @@ pub mod rf;
 pub mod simulate;
 
 pub use accuracy::{AccuracyMode, AccuracySettings};
+pub use adaptive::{AdaptiveOptions, AdaptiveTransientSolution};
 pub use ams::{AMS_MAX_EVENTS, AmsBridge, AmsDirection, AmsResult, ams_cosim, ams_cosim_with_cap};
 pub use digital::{
     DEFAULT_MAX_EVENTS, Dff, DigitalCircuit, DigitalError, DigitalSimulator, DigitalTrace, Gate,
