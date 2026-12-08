@@ -1,8 +1,10 @@
 //! Dependency licence policy for the CycloneDX SBOM.
 //!
-//! Every library component must declare at least one licence from the
-//! permissive allowlist. Anything else, including an undeclared licence, fails
-//! the gate. Rust port of `dev.icstudio.platform.evidence.LicencePolicy`.
+//! Every library component must declare at least one licence from the reviewed
+//! allowlist: permissive or public-domain grants, plus MPL-2.0 file-level
+//! copyleft used unmodified (ADR-0003). Anything else, including an undeclared
+//! licence, fails the gate. Rust port of
+//! `dev.icstudio.platform.evidence.LicencePolicy`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -18,15 +20,25 @@ fn invalid(message: impl Into<String>) -> EvidenceError {
 pub struct LicencePolicy;
 
 impl LicencePolicy {
-    /// Permissive allowlist.
+    /// Reviewed allowlist (ADR-0003).
+    ///
+    /// Permissive/public-domain: 0BSD, Apache-2.0, BSD-2-Clause, BSD-3-Clause,
+    /// BSL-1.0, CC0-1.0, EPL-2.0, ISC, MIT, Unicode-3.0, Zlib. File-level
+    /// copyleft: MPL-2.0, allowed only while the covered crates stay unmodified.
+    /// GPL, AGPL, SSPL and LGPL are deliberately absent.
     pub const ALLOWED_LICENCES: &'static [&'static str] = &[
         "0BSD",
         "Apache-2.0",
         "BSD-2-Clause",
         "BSD-3-Clause",
+        "BSL-1.0",
+        "CC0-1.0",
         "EPL-2.0",
         "ISC",
         "MIT",
+        "MPL-2.0",
+        "Unicode-3.0",
+        "Zlib",
     ];
 
     /// Returns a sorted, human-readable summary of every library component and its licence.
@@ -117,9 +129,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowlist_is_permissive_only() {
-        assert!(LicencePolicy::ALLOWED_LICENCES.contains(&"MIT"));
-        assert!(LicencePolicy::ALLOWED_LICENCES.contains(&"Apache-2.0"));
-        assert!(!LicencePolicy::ALLOWED_LICENCES.contains(&"GPL-3.0-only"));
+    fn allowlist_covers_the_reviewed_groups_and_excludes_copyleft() {
+        for permissive in ["MIT", "Apache-2.0", "0BSD", "ISC", "EPL-2.0"] {
+            assert!(
+                LicencePolicy::ALLOWED_LICENCES.contains(&permissive),
+                "{permissive} must stay allowed"
+            );
+        }
+        // ADR-0003: permissive/public-domain grants.
+        for reviewed in ["Unicode-3.0", "Zlib", "CC0-1.0", "BSL-1.0"] {
+            assert!(
+                LicencePolicy::ALLOWED_LICENCES.contains(&reviewed),
+                "{reviewed} must be allowed (ADR-0003)"
+            );
+        }
+        // ADR-0003: file-level copyleft, only while the crates stay unmodified.
+        assert!(LicencePolicy::ALLOWED_LICENCES.contains(&"MPL-2.0"));
+        // Strong/network copyleft stays out until a dedicated legal review.
+        for disallowed in [
+            "GPL-2.0-only",
+            "GPL-3.0-only",
+            "AGPL-3.0-only",
+            "SSPL-1.0",
+            "LGPL-2.1-only",
+            "LGPL-3.0-only",
+        ] {
+            assert!(
+                !LicencePolicy::ALLOWED_LICENCES.contains(&disallowed),
+                "{disallowed} must remain disallowed"
+            );
+        }
     }
 }

@@ -674,8 +674,26 @@ version = \"0.2.0\"
             missing.is_empty(),
             "Cargo.lock changed: regenerate the default allowlist; missing {missing:?}"
         );
+        // The real locked graph passes the policy gate (ADR-0003).
+        check_dependency_licences(&packages, &licences).unwrap();
         // The whole graph can be rendered as an SBOM.
         let sbom = generate_sbom(&packages, &licences).unwrap();
         assert_eq!(component_count(&sbom).unwrap(), packages.len());
+    }
+
+    #[test]
+    fn each_reviewed_licence_passes_and_gpl_still_fails() {
+        let lock = "[[package]]\nname = \"crate\"\nversion = \"1.0.0\"\n";
+        let packages = parse_cargo_lock(lock).unwrap();
+        for reviewed in ["Unicode-3.0", "Zlib", "CC0-1.0", "BSL-1.0", "MPL-2.0"] {
+            let licences = DependencyLicences::parse(&format!("crate 1.0.0 {reviewed}\n")).unwrap();
+            check_dependency_licences(&packages, &licences)
+                .unwrap_or_else(|error| panic!("{reviewed} must pass: {error}"));
+        }
+        for copyleft in ["GPL-3.0-only", "AGPL-3.0-only", "SSPL-1.0"] {
+            let licences = DependencyLicences::parse(&format!("crate 1.0.0 {copyleft}\n")).unwrap();
+            let error = check_dependency_licences(&packages, &licences).unwrap_err();
+            assert!(error.0.contains(copyleft), "{}", error.0);
+        }
     }
 }
