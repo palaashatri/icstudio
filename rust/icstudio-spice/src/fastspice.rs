@@ -609,7 +609,7 @@ impl Circuit {
     fn full_system(&self, x: &[f64], scale: f64) -> RealSystem {
         let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
         self.stamp_linear(&mut system, None, scale);
-        self.stamp_nonlinear(&mut system, x);
+        self.stamp_nonlinear(&mut system, x, None);
         for node in 1..self.node_names.len() {
             system.add_g(node, 0, GMIN);
         }

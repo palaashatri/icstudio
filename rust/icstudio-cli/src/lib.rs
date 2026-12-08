@@ -260,13 +260,18 @@ fn commit_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> --schematic NAME --analysis op|dc ...`
+/// `simulate --path <project> --schematic NAME --analysis op|dc|tran|ac|noise ...`
 ///
 /// Prints exactly the shared [`icstudio_spice::SimulationSummary`] JSON that
 /// the MCP `simulate` tool returns as structured content. `--package` selects
 /// the compact device-model package (default [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]);
 /// the structural device package is the shared default because the CLI has no
 /// separate option for it.
+///
+/// Analysis parameters: `--source/--start/--stop/--step` (dc),
+/// `--stop-time/--time-step` (tran), `--start-frequency/--stop-frequency/
+/// --points` (ac and noise), and `--output-node/--input-source` (noise; the
+/// defaults are the first non-ground node and the first independent source).
 fn simulate_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -291,9 +296,25 @@ fn simulate_command(
             stop: required_number(args, "--stop")?,
             step: required_number(args, "--step")?,
         },
+        "tran" => icstudio_spice::Analysis::Tran {
+            stop_time: required_number(args, "--stop-time")?,
+            time_step: required_number(args, "--time-step")?,
+        },
+        "ac" => icstudio_spice::Analysis::Ac {
+            start_frequency: required_number(args, "--start-frequency")?,
+            stop_frequency: required_number(args, "--stop-frequency")?,
+            points: required_usize(args, "--points")?,
+        },
+        "noise" => icstudio_spice::Analysis::Noise {
+            start_frequency: required_number(args, "--start-frequency")?,
+            stop_frequency: required_number(args, "--stop-frequency")?,
+            points: required_usize(args, "--points")?,
+            output_node: take_option(args, "--output-node")?,
+            input_source: take_option(args, "--input-source")?,
+        },
         other => {
             return Err(usage(format!(
-                "unsupported analysis '{other}'; expected 'op' or 'dc'"
+                "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', or 'noise'"
             )));
         }
     };
@@ -365,6 +386,17 @@ fn required_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> 
         )));
     }
     Ok(value)
+}
+
+/// A non-negative integer option value.
+fn required_usize(args: &mut Vec<String>, name: &str) -> Result<usize, CliError> {
+    let text =
+        take_option(args, name)?.ok_or_else(|| usage(format!("simulate requires {name}")))?;
+    text.parse::<usize>().map_err(|_| {
+        usage(format!(
+            "{name} requires a non-negative integer, found '{text}'"
+        ))
+    })
 }
 
 /// Removes a valueless flag, reporting whether it was present.
@@ -735,6 +767,288 @@ mod tests {
             output.get("final").and_then(|value| value.as_f64()),
             Some(2.0)
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A project root holding a stored inverter with a load capacitor:
+    /// VDD/VIN sources and a PMOS/NMOS pair driving `out`.
+    fn inverter_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-inverter-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "inverter-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let inverter = Schematic::new("inverter")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0.9")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MP",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("CL", DeviceKind::Capacitor, nets(&["out", "0"]), "1p")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &inverter).expect("save schematic");
+        directory
+    }
+
+    #[test]
+    fn simulate_tran_prints_a_bounded_sweep_summary() {
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "tran",
+            "--stop-time",
+            "1e-9",
+            "--time-step",
+            "1e-11",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("tran")
+        );
+        assert!(
+            parsed
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .unwrap()
+                .starts_with("inverter-tran-")
+        );
+        // 101 time points, but at most 16 are kept per signal.
+        assert_eq!(
+            parsed.get("points").and_then(|value| value.as_i64()),
+            Some(101)
+        );
+        assert_eq!(
+            parsed.get("sampled").and_then(|value| value.as_i64()),
+            Some(16)
+        );
+        let signals = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals");
+        assert!(!signals.is_empty());
+        for signal in signals {
+            for member in ["min", "max", "first", "last"] {
+                assert!(
+                    signal
+                        .get(member)
+                        .and_then(|value| value.as_f64())
+                        .is_some()
+                );
+            }
+            assert!(
+                signal
+                    .get("preview")
+                    .and_then(|value| value.as_array())
+                    .unwrap()
+                    .len()
+                    <= 16
+            );
+        }
+        // Persistence stores the exact transient result set under the run id.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "tran",
+            "--stop-time",
+            "1e-9",
+            "--time-step",
+            "1e-11",
+            "--persist",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        let run = persisted
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run")
+            .to_string();
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run))
+                .expect("persisted transient manifest");
+        assert_eq!(stored.manifest().analysis, "tran");
+        assert_eq!(stored.manifest().run_id, run);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_ac_and_noise_print_bounded_sweep_summaries() {
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        for analysis in ["ac", "noise"] {
+            let mut arguments = vec![
+                "simulate",
+                "--path",
+                path.as_str(),
+                "--schematic",
+                "inverter",
+                "--analysis",
+                analysis,
+                "--start-frequency",
+                "1e3",
+                "--stop-frequency",
+                "1e9",
+                "--points",
+                "5",
+            ];
+            if analysis == "noise" {
+                arguments.extend(["--output-node", "out", "--input-source", "V_VIN"]);
+            }
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 0, "{analysis}: {err}");
+            let summary = summary(&out);
+            assert_eq!(
+                summary.get("analysis").and_then(|value| value.as_str()),
+                Some(analysis)
+            );
+            assert!(
+                summary
+                    .get("runId")
+                    .and_then(|value| value.as_str())
+                    .unwrap()
+                    .starts_with(&format!("inverter-{analysis}-"))
+            );
+            assert_eq!(
+                summary.get("points").and_then(|value| value.as_i64()),
+                Some(5)
+            );
+            let signals = summary
+                .get("signals")
+                .and_then(|value| value.as_array())
+                .expect("signals");
+            assert!(!signals.is_empty());
+            for signal in signals {
+                assert!(
+                    signal
+                        .get("preview")
+                        .and_then(|value| value.as_array())
+                        .unwrap()
+                        .len()
+                        <= 16
+                );
+            }
+            if analysis == "noise" {
+                assert_eq!(
+                    summary.get("outputNode").and_then(|value| value.as_str()),
+                    Some("out")
+                );
+                assert_eq!(
+                    summary.get("inputSource").and_then(|value| value.as_str()),
+                    Some("V_VIN")
+                );
+                assert!(summary.get("integratedOutputVariance").is_some());
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_rejects_bad_analyses_and_parameters() {
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "inverter",
+        ];
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--analysis", "bogus"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unsupported analysis 'bogus'"), "{err}");
+
+        // Missing analysis parameters are usage errors.
+        for (analysis, given, missing) in [
+            ("tran", vec![], "--stop-time"),
+            ("ac", vec![], "--start-frequency"),
+            (
+                "noise",
+                vec!["--start-frequency", "1e3", "--stop-frequency", "1e6"],
+                "--points",
+            ),
+        ] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.push("--analysis");
+            arguments.push(analysis);
+            arguments.extend(given);
+            let (status, _, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{analysis}");
+            assert!(err.contains(missing), "{analysis}: {err}");
+        }
+
+        // Numeric ranges are rejected by the engine, not silently clamped.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend([
+            "--analysis",
+            "tran",
+            "--stop-time",
+            "0",
+            "--time-step",
+            "1e-11",
+        ]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("must be positive"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 

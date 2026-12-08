@@ -44,12 +44,12 @@ pub use oracle::{
 };
 pub use rf::Sparams;
 pub use simulate::{
-    AcSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary,
-    MAX_SUMMARY_NODES, SOLVER, SOLVER_VERSION, SimulationError, SimulationErrorKind,
-    SimulationRequest, SimulationSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
-    build_run_manifest, device_model_package, device_package, load_circuit, mosfet_model,
-    results_root, run_identity, run_simulation, run_simulation_with_accuracy, schematic_library,
-    significant,
+    Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary, MAX_SUMMARY_NODES,
+    MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, SOLVER, SOLVER_VERSION, SignalSummary,
+    SimulationError, SimulationErrorKind, SimulationRequest, SimulationSummary, SweepSummary,
+    UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS, build_run_manifest, device_model_package,
+    device_package, load_circuit, mosfet_model, results_root, run_identity, run_simulation,
+    run_simulation_with_accuracy, schematic_library, significant,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -78,6 +78,12 @@ impl From<String> for SimError {
 
 /// Minimum shunt conductance from every node to ground.
 const GMIN: f64 = 1e-12;
+/// First shunt conductance of gmin stepping: large enough to pin a floating
+/// CMOS node, reduced by decades down to [`GMIN`].
+const GMIN_START: f64 = 1e-3;
+/// Largest gate-source or drain-source voltage change one Newton iteration may
+/// present to a MOSFET (fetlim-style limiting), in volts.
+const FETLIM_MAX_STEP: f64 = 0.5;
 
 fn invalid(message: impl Into<String>) -> SimError {
     SimError(message.into())
@@ -560,8 +566,8 @@ impl Circuit {
     /// Solves the DC operating point with Newton iteration.
     ///
     /// A direct solve is attempted first. If it fails (typical for CMOS flip
-    /// points), the sources are ramped from zero with source stepping, using
-    /// each accepted solution as the next initial guess.
+    /// points), gmin stepping then source stepping are tried, each seeded by
+    /// the previous attempt; see [`Circuit::operating_point_with_accuracy`].
     pub fn operating_point(&self) -> Result<Solution, SimError> {
         self.operating_point_with_accuracy(AccuracyMode::default())
             .map(|point| point.solution)
@@ -570,40 +576,85 @@ impl Circuit {
 
     /// Solves the DC operating point under `accuracy`.
     ///
-    /// Same strategy as [`Circuit::operating_point`], but the Newton
-    /// tolerances and iteration cap come from `accuracy`, and the returned
-    /// [`OperatingPoint`] carries the total iteration count over every attempt
-    /// (direct solve plus source-stepping steps).
+    /// Three strategies are tried in order, each seeded by the previous
+    /// attempt: a direct Newton solve at the nominal gmin; gmin stepping from a
+    /// large shunt down to the nominal one (which pins floating CMOS nodes and
+    /// walks a bistable network onto a branch); and source stepping from zero
+    /// (which walks the whole circuit from the trivial solution). The returned
+    /// [`OperatingPoint`] carries the total iteration count over every attempt.
+    ///
+    /// A well-posed circuit either converges to a physical solution or the
+    /// failure carries the last solver error; a CMOS network never fails with a
+    /// bare singular-matrix error just because it is CMOS.
     pub fn operating_point_with_accuracy(
         &self,
         accuracy: AccuracyMode,
     ) -> Result<OperatingPoint, OperatingPointFailure> {
-        let initial = vec![0.0; self.unknowns()];
-        let mut iterations = 0;
-        let first = self.newton_with_accuracy(initial.clone(), None, 1.0, accuracy, |_, _| Ok(()));
-        iterations += first.iterations;
-        if let Ok(solution) = first.solution {
-            return Ok(OperatingPoint {
-                solution,
-                iterations,
-            });
-        }
-        let mut x = initial;
-        for step in 1..=20 {
-            let scale = step as f64 / 20.0;
-            let attempt = self.newton_with_accuracy(x, None, scale, accuracy, |_, _| Ok(()));
-            iterations += attempt.iterations;
-            match attempt.solution {
-                Ok(solution) => x = solution.x(),
-                Err(error) => {
-                    return Err(OperatingPointFailure { error, iterations });
-                }
-            }
-        }
+        let (x, iterations) = self.robust_dc(vec![0.0; self.unknowns()], accuracy)?;
         Ok(OperatingPoint {
             solution: self.solution(x),
             iterations,
         })
+    }
+
+    /// One robust DC solve from `initial`, shared by the operating point and
+    /// every DC sweep point.
+    ///
+    /// Tries a direct Newton solve, then gmin stepping, then source stepping,
+    /// and returns the internal unknown vector with the total iteration count.
+    fn robust_dc(
+        &self,
+        initial: Vec<f64>,
+        accuracy: AccuracyMode,
+    ) -> Result<(Vec<f64>, usize), OperatingPointFailure> {
+        let mut iterations = 0;
+        // 1. Direct Newton at the nominal gmin.
+        let direct =
+            self.newton_with_accuracy(initial.clone(), None, 1.0, GMIN, accuracy, |_, _| Ok(()));
+        iterations += direct.iterations;
+        if let Ok(solution) = direct.solution {
+            return Ok((solution.x(), iterations));
+        }
+        // 2. Gmin stepping: start with a shunt large enough to pin every node,
+        //    then reduce it by decades, each accepted solution seeding the next.
+        let mut x = initial.clone();
+        let mut gmin = GMIN_START;
+        let mut stepped = false;
+        while gmin > GMIN {
+            let attempt =
+                self.newton_with_accuracy(x.clone(), None, 1.0, gmin, accuracy, |_, _| Ok(()));
+            iterations += attempt.iterations;
+            match attempt.solution {
+                Ok(solution) => {
+                    x = solution.x();
+                    stepped = true;
+                }
+                Err(_) => break,
+            }
+            gmin /= 10.0;
+        }
+        if stepped {
+            // Finish at the nominal gmin so the extra shunt does not bias the
+            // reported solution.
+            let attempt =
+                self.newton_with_accuracy(x.clone(), None, 1.0, GMIN, accuracy, |_, _| Ok(()));
+            iterations += attempt.iterations;
+            if let Ok(solution) = attempt.solution {
+                return Ok((solution.x(), iterations));
+            }
+        }
+        // 3. Source stepping from zero, the last fallback.
+        let mut x = initial;
+        for step in 1..=20 {
+            let scale = step as f64 / 20.0;
+            let attempt = self.newton_with_accuracy(x, None, scale, GMIN, accuracy, |_, _| Ok(()));
+            iterations += attempt.iterations;
+            match attempt.solution {
+                Ok(solution) => x = solution.x(),
+                Err(error) => return Err(OperatingPointFailure { error, iterations }),
+            }
+        }
+        Ok((x, iterations))
     }
 
     /// Sweeps one independent source's DC value and returns each operating point.
@@ -639,12 +690,12 @@ impl Circuit {
         loop {
             let scaled = value;
             let circuit = self.with_source_value(source, scaled)?;
-            let attempt =
-                circuit.newton_with_accuracy(guess.clone(), None, 1.0, accuracy, |_, _| Ok(()));
-            iterations += attempt.iterations;
-            let solution = attempt.solution?;
-            guess = solution.x();
-            results.push((scaled, solution));
+            let (x, spent) = circuit
+                .robust_dc(guess.clone(), accuracy)
+                .map_err(|failure| failure.error)?;
+            iterations += spent;
+            guess = x.clone();
+            results.push((scaled, circuit.solution(x)));
             points += 1;
             if points > 10_000 {
                 return Err(invalid("DC sweep exceeded the safety iteration limit"));
@@ -658,6 +709,36 @@ impl Circuit {
             }
         }
         Ok((results, iterations))
+    }
+
+    /// Per-node Kirchhoff current-law residual of `solution`, in amperes.
+    ///
+    /// The entry for each node is the MNA row residual `A x - b` at the
+    /// solution: every element current (including the branch currents of ideal
+    /// voltage sources and inductors) plus the gmin shunts. Index 0 is ground
+    /// and is always zero. A converged solution has residuals at the Newton
+    /// tolerance; a larger value means the solution does not satisfy KCL.
+    pub fn kcl_residual(&self, solution: &Solution) -> Result<Vec<f64>, SimError> {
+        let x = solution.x();
+        if x.len() != self.unknowns() {
+            return Err(invalid("solution has the wrong size"));
+        }
+        let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
+        self.stamp_linear(&mut system, None, 1.0);
+        self.stamp_nonlinear(&mut system, &x, None);
+        for node in 1..self.node_names.len() {
+            system.add_g(node, 0, GMIN);
+        }
+        let mut residual = Vec::with_capacity(self.node_names.len());
+        residual.push(0.0);
+        for node in 0..self.node_names.len() - 1 {
+            let mut sum = -system.rhs[node];
+            for (column, value) in x.iter().enumerate() {
+                sum += system.matrix.get(node, column) * value;
+            }
+            residual.push(sum);
+        }
+        Ok(residual)
     }
 
     fn with_source_value(&self, source: &str, value: f64) -> Result<Circuit, SimError> {
@@ -919,19 +1000,8 @@ impl Circuit {
         time_step: f64,
         stop_time: f64,
     ) -> Result<icstudio_results::ResultSet, SimError> {
-        let waveforms = self.transient_waveforms(time_step, stop_time)?;
-        let signals = waveforms
-            .traces
-            .iter()
-            .filter(|(name, _)| name.as_str() != "0")
-            .map(|(name, values)| icstudio_results::Signal {
-                name: name.clone(),
-                unit: "V".to_string(),
-                axis: waveforms.times.clone(),
-                values: values.clone(),
-            });
-        icstudio_results::ResultSet::new(manifest, signals)
-            .map_err(|error| invalid(error.to_string()))
+        self.transient_waveforms(time_step, stop_time)?
+            .result_set(manifest)
     }
 
     /// Runs an AC sweep and stores every non-ground node's phasor magnitude as
@@ -1102,6 +1172,7 @@ impl Circuit {
             initial,
             source_time,
             source_scale,
+            GMIN,
             AccuracyMode::default(),
             extra,
         )
@@ -1111,14 +1182,19 @@ impl Circuit {
     /// Newton iteration over a real MNA system under `accuracy`.
     ///
     /// `extra` stamps iteration-dependent companion models; `initial` is the
-    /// starting point. A step is accepted when every unknown meets the mode's
-    /// tolerances (node voltages against `vntol`, branch currents against
-    /// `abstol`, both plus `reltol * |value|`).
+    /// starting point and `gmin` the shunt from every node to ground (the
+    /// operating-point driver raises it during gmin stepping). Nonlinear
+    /// devices are evaluated with fetlim-style voltage limiting relative to the
+    /// previous iteration, so a CMOS device turning on is never evaluated at an
+    /// unbounded extrapolation. A step is accepted when every unknown meets the
+    /// mode's tolerances (node voltages against `vntol`, branch currents
+    /// against `abstol`, both plus `reltol * |value|`).
     fn newton_with_accuracy(
         &self,
         initial: Vec<f64>,
         source_time: Option<f64>,
         source_scale: f64,
+        gmin: f64,
         accuracy: AccuracyMode,
         extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
     ) -> NewtonAttempt {
@@ -1131,19 +1207,20 @@ impl Circuit {
             };
         }
         let mut x = initial;
+        let mut last_evaluated: Option<Vec<f64>> = None;
         for iteration in 0..settings.max_iterations {
             let mut system = RealSystem::new(size, self.node_names.len());
             self.stamp_linear(&mut system, source_time, source_scale);
-            self.stamp_nonlinear(&mut system, &x);
+            self.stamp_nonlinear(&mut system, &x, last_evaluated.as_deref());
             if let Err(error) = extra(&mut system, iteration) {
                 return NewtonAttempt {
                     solution: Err(error),
                     iterations: iteration,
                 };
             }
-            // gmin: a tiny shunt keeps floating nodes solvable, as in SPICE.
+            // gmin: a shunt keeps floating nodes solvable, as in SPICE.
             for node in 1..self.node_names.len() {
-                system.add_g(node, 0, GMIN);
+                system.add_g(node, 0, gmin);
             }
             let next = match solve_real(&system.matrix, &system.rhs) {
                 Ok(next) => next,
@@ -1162,6 +1239,21 @@ impl Circuit {
                     break;
                 }
             }
+            // A small step is not enough: the limited device evaluation can
+            // make a runaway iterate look stationary, so the true residual at
+            // the new point must also satisfy the tolerance.
+            if converged {
+                converged = self.residual_converged(
+                    &next,
+                    source_time,
+                    source_scale,
+                    gmin,
+                    &settings,
+                    &extra,
+                    iteration,
+                );
+            }
+            last_evaluated = Some(x);
             x = next;
             if converged {
                 return NewtonAttempt {
@@ -1247,8 +1339,66 @@ impl Circuit {
         }
     }
 
-    fn stamp_nonlinear(&self, system: &mut RealSystem, x: &[f64]) {
+    /// Whether every MNA row residual of `x` meets the Newton tolerance.
+    ///
+    /// The residual is computed with the unlimited device models (the physical
+    /// evaluation), and each row is compared against the magnitude of the
+    /// terms that cancel to produce it: `|r| <= tol + reltol * scale`. A node
+    /// row is a current residual and a branch row a voltage residual, so the
+    /// same absolute floors as the step check apply.
+    #[allow(clippy::too_many_arguments)]
+    fn residual_converged(
+        &self,
+        x: &[f64],
+        source_time: Option<f64>,
+        source_scale: f64,
+        gmin: f64,
+        settings: &AccuracySettings,
+        extra: &impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
+        iteration: usize,
+    ) -> bool {
+        let mut system = RealSystem::new(self.unknowns(), self.node_names.len());
+        self.stamp_linear(&mut system, source_time, source_scale);
+        self.stamp_nonlinear(&mut system, x, None);
+        if extra(&mut system, iteration).is_err() {
+            return false;
+        }
+        for node in 1..self.node_names.len() {
+            system.add_g(node, 0, gmin);
+        }
+        for row in 0..x.len() {
+            let mut sum = -system.rhs[row];
+            let mut scale = system.rhs[row].abs();
+            for (column, value) in x.iter().enumerate() {
+                let term = system.matrix.get(row, column) * value;
+                sum += term;
+                scale += term.abs();
+            }
+            let branch_row = row >= self.node_names.len() - 1;
+            if !settings.converged(sum.abs(), scale, branch_row) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Stamps the nonlinear devices at `x`.
+    ///
+    /// When `previous` is the last evaluated iterate, MOSFET terminal voltages
+    /// are first passed through [`fetlim`], the standard SPICE per-iteration
+    /// clamp on gate-source and drain-source changes. The device and its
+    /// derivatives are then evaluated consistently at the limited bias.
+    fn stamp_nonlinear(&self, system: &mut RealSystem, x: &[f64], previous: Option<&[f64]>) {
         let nodes = self.node_names.len();
+        let terminal_voltages =
+            |values: &[f64], drain: usize, gate: usize, source: usize, bulk: usize| {
+                (
+                    node_voltage(values, nodes, drain),
+                    node_voltage(values, nodes, gate),
+                    node_voltage(values, nodes, source),
+                    node_voltage(values, nodes, bulk),
+                )
+            };
         for element in &self.elements {
             match element {
                 Element::Diode {
@@ -1274,11 +1424,9 @@ impl Circuit {
                     model,
                     ..
                 } => {
-                    let voltages = (
-                        node_voltage(x, nodes, *drain),
-                        node_voltage(x, nodes, *gate),
-                        node_voltage(x, nodes, *source),
-                        node_voltage(x, nodes, *bulk),
+                    let voltages = limited_mosfet_voltages(
+                        terminal_voltages(x, *drain, *gate, *source, *bulk),
+                        previous.map(|old| terminal_voltages(old, *drain, *gate, *source, *bulk)),
                     );
                     let point = mosfet_operating_point(
                         voltages.0, voltages.1, voltages.2, voltages.3, *width, *length, model,
@@ -1295,11 +1443,9 @@ impl Circuit {
                     card,
                     ..
                 } => {
-                    let voltages = (
-                        node_voltage(x, nodes, *drain),
-                        node_voltage(x, nodes, *gate),
-                        node_voltage(x, nodes, *source),
-                        node_voltage(x, nodes, *bulk),
+                    let voltages = limited_mosfet_voltages(
+                        terminal_voltages(x, *drain, *gate, *source, *bulk),
+                        previous.map(|old| terminal_voltages(old, *drain, *gate, *source, *bulk)),
                     );
                     let point =
                         bsim4_operating_point(voltages.0, voltages.1, voltages.2, voltages.3, card);
@@ -1353,6 +1499,39 @@ fn node_voltage(x: &[f64], nodes: usize, node: usize) -> f64 {
     } else {
         x[node - 1]
     }
+}
+
+/// fetlim-style MOSFET voltage limiting.
+///
+/// Given this iteration's and the previous iteration's gate-source and
+/// drain-source voltages, returns bounded evaluation values: each may move at
+/// most [`FETLIM_MAX_STEP`] volts per Newton iteration. Standard SPICE limits
+/// the per-iteration MOSFET bias change this way so the square law (or the
+/// BSIM4 exponential) is never evaluated at an unbounded extrapolation.
+fn fetlim(vgs: f64, vgs_old: f64, vds: f64, vds_old: f64) -> (f64, f64) {
+    let vgs = vgs_old + (vgs - vgs_old).clamp(-FETLIM_MAX_STEP, FETLIM_MAX_STEP);
+    let vds = vds_old + (vds - vds_old).clamp(-FETLIM_MAX_STEP, FETLIM_MAX_STEP);
+    (vgs, vds)
+}
+
+/// Applies [`fetlim`] to a MOSFET's terminal voltages.
+///
+/// The source and bulk stay fixed; the gate and drain are reconstructed from
+/// the limited gate-source and drain-source voltages.
+fn limited_mosfet_voltages(
+    (drain, gate, source, bulk): (f64, f64, f64, f64),
+    previous: Option<(f64, f64, f64, f64)>,
+) -> (f64, f64, f64, f64) {
+    let Some((old_drain, old_gate, old_source, _)) = previous else {
+        return (drain, gate, source, bulk);
+    };
+    let (vgs, vds) = fetlim(
+        gate - source,
+        old_gate - old_source,
+        drain - source,
+        old_drain - old_source,
+    );
+    (source + vds, source + vgs, source, bulk)
 }
 
 /// Real MNA system being stamped.
@@ -1703,6 +1882,26 @@ pub struct TransientSolution {
 }
 
 impl TransientSolution {
+    /// The exact result set of these waveforms bound to `manifest`: one
+    /// signal per non-ground node over the shared time axis.
+    pub fn result_set(
+        &self,
+        manifest: icstudio_results::RunManifest,
+    ) -> Result<icstudio_results::ResultSet, SimError> {
+        let signals = self
+            .traces
+            .iter()
+            .filter(|(name, _)| name.as_str() != "0")
+            .map(|(name, values)| icstudio_results::Signal {
+                name: name.clone(),
+                unit: "V".to_string(),
+                axis: self.times.clone(),
+                values: values.clone(),
+            });
+        icstudio_results::ResultSet::new(manifest, signals)
+            .map_err(|error| invalid(error.to_string()))
+    }
+
     pub fn trace(&self, node: &str) -> Result<&[f64], SimError> {
         self.traces
             .get(node)

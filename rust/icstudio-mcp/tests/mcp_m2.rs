@@ -160,6 +160,41 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             Some(JsonValue::Object(_))
         ));
     }
+    // The simulate schema advertises every analysis and its parameters.
+    let simulate = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("simulate"))
+        .expect("simulate tool");
+    let properties = simulate
+        .get("inputSchema")
+        .unwrap()
+        .get("properties")
+        .unwrap();
+    let analyses: Vec<&str> = properties
+        .get("analysis")
+        .unwrap()
+        .get("enum")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(analyses, ["op", "dc", "tran", "ac", "noise"]);
+    for parameter in [
+        "timeStep",
+        "stopTime",
+        "startFrequency",
+        "stopFrequency",
+        "points",
+        "outputNode",
+        "inputSource",
+    ] {
+        assert!(
+            matches!(properties.get(parameter), Some(JsonValue::Object(_))),
+            "simulate schema is missing '{parameter}'"
+        );
+    }
 }
 
 #[test]
@@ -764,6 +799,229 @@ fn result_resources_require_an_active_project() {
     assert_eq!(uris, ["icstudio://status"]);
     assert_eq!(error_code(&responses[1]), -32003);
     assert_eq!(error_code(&responses[2]), -32003);
+}
+
+/// A stored inverter with a load capacitor: VDD/VIN sources and a
+/// PMOS/NMOS pair driving `out`.
+fn inverter_project() -> PathBuf {
+    let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "inverter-demo",
+        icstudio_project::ObjectId::new(0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321),
+    )
+    .unwrap();
+    let inverter = Schematic::new("inverter")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0.9")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MP",
+                DeviceKind::Mosfet,
+                nets(&["out", "in", "vdd", "vdd"]),
+                "pmos",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MN",
+                DeviceKind::Mosfet,
+                nets(&["out", "in", "0", "0"]),
+                "nmos",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("CL", DeviceKind::Capacitor, nets(&["out", "0"]), "1p").unwrap(),
+        )
+        .unwrap();
+    SchematicStore::save(&root, 0, &inverter).unwrap();
+    root
+}
+
+#[test]
+fn simulate_tran_ac_and_noise_return_bounded_sweep_summaries() {
+    let root = inverter_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                60,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\"timeStep\":1e-11}",
+            ),
+            tool_call(
+                61,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"ac\",\"startFrequency\":1e3,\
+\"stopFrequency\":1e9,\"points\":5}",
+            ),
+            tool_call(
+                62,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"noise\",\"startFrequency\":1e3,\
+\"stopFrequency\":1e9,\"points\":5,\"outputNode\":\"out\",\"inputSource\":\"V_VIN\"}",
+            ),
+        ],
+    );
+    for (response, analysis) in responses.iter().zip(["tran", "ac", "noise"]) {
+        let summary = structured(response);
+        assert_eq!(
+            summary.get("analysis").and_then(JsonValue::as_str),
+            Some(analysis)
+        );
+        assert!(
+            summary
+                .get("runId")
+                .and_then(JsonValue::as_str)
+                .unwrap()
+                .starts_with(&format!("inverter-{analysis}-"))
+        );
+        assert_eq!(summary.get("converged"), Some(&JsonValue::Bool(true)));
+        let signals = summary.get("signals").unwrap().as_array().unwrap();
+        assert!(!signals.is_empty());
+        for signal in signals {
+            for member in ["min", "max", "first", "last"] {
+                assert!(signal.get(member).and_then(JsonValue::as_f64).is_some());
+            }
+            assert!(signal.get("preview").unwrap().as_array().unwrap().len() <= 16);
+        }
+        assert!(summary.get("sampled").unwrap().as_i64().unwrap() <= 16);
+    }
+    let tran = structured(&responses[0]);
+    assert_eq!(tran.get("points").and_then(JsonValue::as_i64), Some(101));
+    let noise = structured(&responses[2]);
+    assert_eq!(
+        noise.get("outputNode").and_then(JsonValue::as_str),
+        Some("out")
+    );
+    assert_eq!(
+        noise.get("inputSource").and_then(JsonValue::as_str),
+        Some("V_VIN")
+    );
+    assert!(noise.get("integratedOutputVariance").is_some());
+}
+
+#[test]
+fn simulate_bounds_transient_samples_and_signals() {
+    // A 72-node resistor chain: the summary keeps at most 16 signals with at
+    // most 16 preview points each.
+    let root = unique_temp();
+    let mut chain = Schematic::new("chain")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1").unwrap(),
+        )
+        .unwrap();
+    let mut previous = "in".to_string();
+    for index in 0..70 {
+        let next = format!("n{index}");
+        chain = chain
+            .with_instance(
+                Instance::primitive(
+                    format!("R{index}"),
+                    DeviceKind::Resistor,
+                    vec![previous, next.clone()],
+                    "1k",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        previous = next;
+    }
+    chain = chain
+        .with_instance(
+            Instance::primitive(
+                "R70",
+                DeviceKind::Resistor,
+                vec![previous, "0".to_string()],
+                "1k",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    SchematicStore::save(&root, 0, &chain).unwrap();
+
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            63,
+            "simulate",
+            "{\"name\":\"chain\",\"analysis\":\"tran\",\"stopTime\":4e-10,\"timeStep\":1e-11}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(summary.get("points").and_then(JsonValue::as_i64), Some(41));
+    assert_eq!(summary.get("sampled").and_then(JsonValue::as_i64), Some(16));
+    assert_eq!(summary.get("truncated"), Some(&JsonValue::Bool(true)));
+    let signals = summary.get("signals").unwrap().as_array().unwrap();
+    assert_eq!(signals.len(), 16);
+    for signal in signals {
+        assert_eq!(signal.get("samples").and_then(JsonValue::as_i64), Some(41));
+        assert_eq!(signal.get("preview").unwrap().as_array().unwrap().len(), 16);
+    }
+}
+
+#[test]
+fn simulate_rejects_bad_analysis_and_parameters() {
+    let root = inverter_project();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                64,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"bogus\"}",
+            ),
+            tool_call(
+                65,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"tran\"}",
+            ),
+            tool_call(
+                66,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"ac\",\"startFrequency\":1e3,\
+\"stopFrequency\":1e9,\"points\":0}",
+            ),
+            tool_call(
+                67,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"noise\",\"startFrequency\":1e3,\
+\"stopFrequency\":1e9,\"points\":5,\"outputNode\":\"missing\"}",
+            ),
+        ],
+    );
+    // Unknown analysis and missing parameters are malformed requests.
+    assert_eq!(error_code(&responses[0]), -32602);
+    assert!(error_message(&responses[0]).contains("bogus"));
+    assert_eq!(error_code(&responses[1]), -32602);
+    assert!(error_message(&responses[1]).contains("timeStep"));
+    // Solver-level rejects are execution failures.
+    assert_eq!(error_code(&responses[2]), -32001);
+    assert_eq!(error_code(&responses[3]), -32001);
+    assert!(error_message(&responses[3]).contains("missing"));
 }
 
 #[test]

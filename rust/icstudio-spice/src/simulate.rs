@@ -24,7 +24,8 @@ use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
 use icstudio_schematic::{Schematic, SchematicError, SchematicStore, netlist};
 
 use crate::{
-    AccuracyMode, Circuit, MosfetModel, SimError, from_netlist, from_netlist_with_model_package,
+    AccuracyMode, Circuit, Element, MosfetModel, NoiseResult, SimError, TransientSolution,
+    from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -37,6 +38,10 @@ pub const SOLVER: &str = "icstudio-reference";
 pub const SOLVER_VERSION: &str = "0.1.0";
 /// Maximum node voltages carried by one bounded summary.
 pub const MAX_SUMMARY_NODES: usize = 64;
+/// Maximum samples per signal carried by one bounded sweep summary.
+pub const MAX_SUMMARY_POINTS: usize = 16;
+/// Maximum signals carried by one bounded sweep summary.
+pub const MAX_SUMMARY_SIGNALS: usize = 16;
 /// Significant digits for every voltage in a summary.
 pub const VOLTAGE_DIGITS: usize = 6;
 /// Project id used by a non-persisted run when no project snapshot exists.
@@ -58,6 +63,13 @@ pub enum Analysis {
         /// Sweep increment.
         step: f64,
     },
+    /// Time-domain transient analysis with a fixed step.
+    Tran {
+        /// Step in seconds.
+        time_step: f64,
+        /// Last simulated time in seconds.
+        stop_time: f64,
+    },
     /// Small-signal AC sweep, logarithmically spaced.
     Ac {
         /// First frequency in hertz.
@@ -67,6 +79,20 @@ pub enum Analysis {
         /// Number of frequency points.
         points: usize,
     },
+    /// Small-signal noise sweep at the operating point.
+    Noise {
+        /// First frequency in hertz.
+        start_frequency: f64,
+        /// Last frequency in hertz.
+        stop_frequency: f64,
+        /// Number of frequency points.
+        points: usize,
+        /// Output node; `None` selects the first non-ground node.
+        output_node: Option<String>,
+        /// Input source for the input-referred noise; `None` selects the
+        /// first independent source.
+        input_source: Option<String>,
+    },
 }
 
 impl Analysis {
@@ -75,7 +101,9 @@ impl Analysis {
         match self {
             Analysis::Op => "op",
             Analysis::Dc { .. } => "dc",
+            Analysis::Tran { .. } => "tran",
             Analysis::Ac { .. } => "ac",
+            Analysis::Noise { .. } => "noise",
         }
     }
 
@@ -94,6 +122,14 @@ impl Analysis {
                 canonical_number(*stop),
                 canonical_number(*step)
             ),
+            Analysis::Tran {
+                time_step,
+                stop_time,
+            } => format!(
+                "analysis: tran time-step={} stop-time={}\n",
+                canonical_number(*time_step),
+                canonical_number(*stop_time)
+            ),
             Analysis::Ac {
                 start_frequency,
                 stop_frequency,
@@ -103,7 +139,82 @@ impl Analysis {
                 canonical_number(*start_frequency),
                 canonical_number(*stop_frequency)
             ),
+            Analysis::Noise {
+                start_frequency,
+                stop_frequency,
+                points,
+                output_node,
+                input_source,
+            } => format!(
+                "analysis: noise start={} stop={} points={points} output={} input={}\n",
+                canonical_number(*start_frequency),
+                canonical_number(*stop_frequency),
+                output_node.as_deref().unwrap_or("-"),
+                input_source.as_deref().unwrap_or("-")
+            ),
         }
+    }
+
+    /// Fills in the defaults that need the loaded circuit: the noise output
+    /// node (the first non-ground node) and input source (the first
+    /// independent source), and rejects names the circuit does not have.
+    ///
+    /// Every surface goes through this, so an omitted default and an explicit
+    /// value produce the same analysis, and therefore the same run id.
+    fn resolve(&self, circuit: &Circuit) -> Result<Analysis, SimulationError> {
+        let Analysis::Noise {
+            start_frequency,
+            stop_frequency,
+            points,
+            output_node,
+            input_source,
+        } = self
+        else {
+            return Ok(self.clone());
+        };
+        let output_node = match output_node {
+            Some(node) => node.clone(),
+            None => circuit.node_names().get(1).cloned().ok_or_else(|| {
+                SimulationError::runtime("noise analysis needs a non-ground node")
+            })?,
+        };
+        if !circuit.node_names().contains(&output_node) {
+            return Err(SimulationError::runtime(format!(
+                "unknown output node '{output_node}'"
+            )));
+        }
+        let independent = |element: &Element| match element {
+            Element::VoltageSource { name, .. } | Element::CurrentSource { name, .. } => {
+                Some(name.clone())
+            }
+            _ => None,
+        };
+        let input_source = match input_source {
+            Some(source) => source.clone(),
+            None => circuit
+                .elements()
+                .iter()
+                .find_map(independent)
+                .ok_or_else(|| {
+                    SimulationError::runtime("noise analysis needs an independent source")
+                })?,
+        };
+        if !circuit
+            .elements()
+            .iter()
+            .any(|element| independent(element).as_deref() == Some(input_source.as_str()))
+        {
+            return Err(SimulationError::runtime(format!(
+                "unknown independent source '{input_source}'"
+            )));
+        }
+        Ok(Analysis::Noise {
+            start_frequency: *start_frequency,
+            stop_frequency: *stop_frequency,
+            points: *points,
+            output_node: Some(output_node),
+            input_source: Some(input_source),
+        })
     }
 }
 
@@ -180,6 +291,36 @@ impl SimulationRequest {
                 start_frequency,
                 stop_frequency,
                 points,
+            },
+        )
+    }
+
+    /// A transient request.
+    pub fn tran(schematic_name: impl Into<String>, time_step: f64, stop_time: f64) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Tran {
+                time_step,
+                stop_time,
+            },
+        )
+    }
+
+    /// A noise-sweep request with the default output node and input source.
+    pub fn noise(
+        schematic_name: impl Into<String>,
+        start_frequency: f64,
+        stop_frequency: f64,
+        points: usize,
+    ) -> Self {
+        Self::new(
+            schematic_name,
+            Analysis::Noise {
+                start_frequency,
+                stop_frequency,
+                points,
+                output_node: None,
+                input_source: None,
             },
         )
     }
@@ -294,17 +435,60 @@ pub struct DcSummary {
     pub final_value: f64,
 }
 
-/// Bounded AC-sweep summary.
+/// One signal's bounded statistics inside a [`SweepSummary`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct AcSummary {
-    /// Number of frequency points.
+pub struct SignalSummary {
+    /// Signal name (node, `<node>|mag|`, or a noise density name).
+    pub name: String,
+    /// Physical unit of the values.
+    pub unit: String,
+    /// Total number of samples on the axis.
+    pub samples: usize,
+    /// Smallest value.
+    pub minimum: f64,
+    /// Largest value.
+    pub maximum: f64,
+    /// Value at the first sample.
+    pub first: f64,
+    /// Value at the last sample.
+    pub last: f64,
+    /// At most [`MAX_SUMMARY_POINTS`] strided `(axis, value)` samples, with
+    /// both endpoints always included.
+    pub preview: Vec<(f64, f64)>,
+}
+
+/// Bounded sweep summary shared by transient, AC, and noise analyses.
+///
+/// Every vector-valued analysis is reduced to this shape: the axis extent,
+/// the full sample count, per-signal statistics, and a bounded preview.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SweepSummary {
+    /// Total number of samples on the sweep axis.
     pub points: usize,
-    /// First frequency in hertz.
-    pub start_frequency: f64,
-    /// Last frequency in hertz.
-    pub stop_frequency: f64,
-    /// Number of stored magnitude signals.
-    pub signals: usize,
+    /// Number of samples kept in each signal preview (at most
+    /// [`MAX_SUMMARY_POINTS`]).
+    pub sampled: usize,
+    /// First axis value (seconds or hertz).
+    pub start: f64,
+    /// Last axis value (seconds or hertz).
+    pub stop: f64,
+    /// Whether any signal or preview point was dropped from the summary.
+    pub truncated: bool,
+    /// Per-signal bounded statistics, at most [`MAX_SUMMARY_SIGNALS`] entries.
+    pub signals: Vec<SignalSummary>,
+}
+
+/// Noise-specific members of a noise [`SweepSummary`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct NoiseSummary {
+    /// Output node the noise is measured at.
+    pub output_node: String,
+    /// Input source the noise is referred to.
+    pub input_source: String,
+    /// Integrated output noise over the sweep band (V^2).
+    pub integrated_output_variance: f64,
+    /// Integrated input-referred noise over the sweep band.
+    pub integrated_input_variance: f64,
 }
 
 /// Bounded, deterministic simulation summary shared by every caller.
@@ -319,11 +503,12 @@ pub struct SimulationSummary {
     warning: Option<String>,
     node_voltages: Vec<(String, f64)>,
     dc: Option<DcSummary>,
-    ac: Option<AcSummary>,
+    sweep: Option<SweepSummary>,
+    noise: Option<NoiseSummary>,
 }
 
 impl SimulationSummary {
-    /// Analysis name (`op`, `dc`, or `ac`).
+    /// Analysis name (`op`, `dc`, `tran`, `ac`, or `noise`).
     pub fn analysis(&self) -> &str {
         &self.analysis
     }
@@ -361,7 +546,7 @@ impl SimulationSummary {
     }
 
     /// Operating-point node voltages in circuit node order, capped at
-    /// [`MAX_SUMMARY_NODES`] entries. Empty for a DC or AC sweep.
+    /// [`MAX_SUMMARY_NODES`] entries. Empty for every sweep analysis.
     pub fn node_voltages(&self) -> &[(String, f64)] {
         &self.node_voltages
     }
@@ -371,9 +556,14 @@ impl SimulationSummary {
         self.dc.as_ref()
     }
 
-    /// AC-sweep summary, when the analysis was an AC sweep.
-    pub fn ac(&self) -> Option<&AcSummary> {
-        self.ac.as_ref()
+    /// Sweep summary, when the analysis was transient, AC, or noise.
+    pub fn sweep(&self) -> Option<&SweepSummary> {
+        self.sweep.as_ref()
+    }
+
+    /// Noise-specific summary members, for a noise analysis.
+    pub fn noise(&self) -> Option<&NoiseSummary> {
+        self.noise.as_ref()
     }
 
     /// The accuracy block plus iteration and convergence fields.
@@ -403,7 +593,7 @@ impl SimulationSummary {
             None => String::new(),
         };
         let accuracy = self.accuracy_json();
-        match (&self.dc, &self.ac) {
+        match (&self.dc, &self.sweep) {
             (Some(dc), _) => format!(
                 "{{\"analysis\":\"dc\",\"runId\":\"{}\",{accuracy},\"points\":{},\"source\":\"{}\",\
 \"output\":{{\"min\":{},\"max\":{},\"final\":{}}}{persisted}}}",
@@ -414,15 +604,32 @@ impl SimulationSummary {
                 format_voltage(dc.maximum),
                 format_voltage(dc.final_value)
             ),
-            (None, Some(ac)) => format!(
-                "{{\"analysis\":\"ac\",\"runId\":\"{}\",{accuracy},\"points\":{},\"start\":{},\
-\"stop\":{},\"signals\":{}{persisted}}}",
-                escape(&self.run_id),
-                ac.points,
-                format_voltage(ac.start_frequency),
-                format_voltage(ac.stop_frequency),
-                ac.signals
-            ),
+            (None, Some(sweep)) => {
+                let noise = match &self.noise {
+                    Some(noise) => format!(
+                        ",\"outputNode\":\"{}\",\"inputSource\":\"{}\",\
+\"integratedOutputVariance\":{},\"integratedInputVariance\":{}",
+                        escape(&noise.output_node),
+                        escape(&noise.input_source),
+                        format_voltage(noise.integrated_output_variance),
+                        format_voltage(noise.integrated_input_variance)
+                    ),
+                    None => String::new(),
+                };
+                let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
+                format!(
+                    "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{noise},\"signals\":[{}]{persisted}}}",
+                    escape(&self.analysis),
+                    escape(&self.run_id),
+                    sweep.points,
+                    sweep.sampled,
+                    format_voltage(sweep.start),
+                    format_voltage(sweep.stop),
+                    sweep.truncated,
+                    signals.join(",")
+                )
+            }
             (None, None) => {
                 let entries = self
                     .node_voltages
@@ -443,6 +650,75 @@ impl SimulationSummary {
             }
         }
     }
+}
+
+/// One bounded signal as JSON: statistics plus the strided preview.
+fn signal_json(signal: &SignalSummary) -> String {
+    let preview = signal
+        .preview
+        .iter()
+        .map(|(axis, value)| format!("[{},{}]", format_voltage(*axis), format_voltage(*value)))
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":\"{}\",\"unit\":\"{}\",\"samples\":{},\"min\":{},\"max\":{},\
+\"first\":{},\"last\":{},\"preview\":[{}]}}",
+        escape(&signal.name),
+        escape(&signal.unit),
+        signal.samples,
+        format_voltage(signal.minimum),
+        format_voltage(signal.maximum),
+        format_voltage(signal.first),
+        format_voltage(signal.last),
+        preview.join(",")
+    )
+}
+
+/// Bounded statistics and preview of one signal over a shared axis.
+fn signal_summary(name: &str, unit: &str, axis: &[f64], values: &[f64]) -> SignalSummary {
+    let samples = axis.len().min(values.len());
+    let values = &values[..samples];
+    let preview = sample_indices(samples, MAX_SUMMARY_POINTS)
+        .into_iter()
+        .map(|index| (axis[index], values[index]))
+        .collect();
+    SignalSummary {
+        name: name.to_string(),
+        unit: unit.to_string(),
+        samples,
+        minimum: values.iter().copied().fold(f64::INFINITY, f64::min),
+        maximum: values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        first: values.first().copied().unwrap_or(0.0),
+        last: values.last().copied().unwrap_or(0.0),
+        preview,
+    }
+}
+
+/// Uniform-stride indices into `len` samples: at most `maximum`, with the
+/// first and last indices always included.
+fn sample_indices(len: usize, maximum: usize) -> Vec<usize> {
+    if len == 0 || maximum == 0 {
+        return Vec::new();
+    }
+    let kept = len.min(maximum);
+    if kept == 1 {
+        return vec![0];
+    }
+    (0..kept)
+        .map(|index| ((index as f64) * ((len - 1) as f64) / ((kept - 1) as f64)).round() as usize)
+        .collect()
+}
+
+/// The unit of a noise density referred to `source`: V^2/Hz for a voltage
+/// source, A^2/Hz for a current source.
+fn source_noise_unit(circuit: &Circuit, source: &str) -> &'static str {
+    for element in circuit.elements() {
+        match element {
+            Element::VoltageSource { name, .. } if name == source => return "V^2/Hz",
+            Element::CurrentSource { name, .. } if name == source => return "A^2/Hz",
+            _ => {}
+        }
+    }
+    "1/Hz"
 }
 
 fn format_voltage(value: f64) -> String {
@@ -597,7 +873,7 @@ pub fn run_simulation(
 /// two runs that differ only in accuracy get different run ids.
 ///
 /// A non-converged operating-point analysis still returns a summary, with
-/// `converged` false, the iterations spent, and a `warning`; DC and AC
+/// `converged` false, the iterations spent, and a `warning`; the sweep
 /// analyses propagate the solver error instead.
 pub fn run_simulation_with_accuracy(
     root: &Path,
@@ -610,6 +886,9 @@ pub fn run_simulation_with_accuracy(
         &request.device_package,
         &request.model_package,
     )?;
+    // Node and source defaults are filled in before hashing, so an omitted
+    // default and its explicit value are the same run.
+    let analysis = request.analysis.resolve(&circuit)?;
 
     // The model package and accuracy mode change the electrical result and
     // the analysis parameters change the sampled data, so all are part of the
@@ -618,21 +897,20 @@ pub fn run_simulation_with_accuracy(
         "{canonical}model-package: {}\naccuracy: {}\n{}",
         request.model_package,
         accuracy.name(),
-        request.analysis.identity_text()
+        analysis.identity_text()
     );
-    let (run_id, input_hash) =
-        run_identity(&request.schematic_name, request.analysis.name(), &run_input);
+    let (run_id, input_hash) = run_identity(&request.schematic_name, analysis.name(), &run_input);
     let (project_id, project_revision) = project_identity(root, request.persist)?;
     let manifest = build_run_manifest(
         run_id.clone(),
         project_id,
         project_revision,
-        request.analysis.name(),
+        analysis.name(),
         input_hash,
     );
 
     let mut summary = SimulationSummary {
-        analysis: request.analysis.name().to_string(),
+        analysis: analysis.name().to_string(),
         run_id,
         persisted_run: None,
         accuracy,
@@ -641,10 +919,11 @@ pub fn run_simulation_with_accuracy(
         warning: None,
         node_voltages: Vec::new(),
         dc: None,
-        ac: None,
+        sweep: None,
+        noise: None,
     };
     let mut stored: Option<ResultSet> = None;
-    match &request.analysis {
+    match &analysis {
         Analysis::Op => {
             let point = match circuit.operating_point_with_accuracy(accuracy) {
                 Ok(point) => point,
@@ -735,6 +1014,16 @@ pub fn run_simulation_with_accuracy(
                 stored = Some(ResultSet::new(manifest.clone(), signals)?);
             }
         }
+        Analysis::Tran {
+            time_step,
+            stop_time,
+        } => {
+            let waveforms = circuit.transient(*time_step, *stop_time)?;
+            summary.sweep = Some(transient_summary(&waveforms));
+            if request.persist {
+                stored = Some(waveforms.result_set(manifest.clone())?);
+            }
+        }
         Analysis::Ac {
             start_frequency,
             stop_frequency,
@@ -748,14 +1037,51 @@ pub fn run_simulation_with_accuracy(
                 accuracy,
             )?;
             summary.iterations = iterations;
-            summary.ac = Some(AcSummary {
-                points: *points,
-                start_frequency: *start_frequency,
-                stop_frequency: *stop_frequency,
-                signals: set.signals().len(),
-            });
+            summary.sweep = Some(result_set_summary(&set));
             if request.persist {
                 stored = Some(set);
+            }
+        }
+        Analysis::Noise {
+            start_frequency,
+            stop_frequency,
+            points,
+            output_node,
+            input_source,
+        } => {
+            let output_node = output_node.as_deref().unwrap_or("");
+            let input_source = input_source.as_deref().unwrap_or("");
+            let noise = circuit.noise(
+                output_node,
+                input_source,
+                *start_frequency,
+                *stop_frequency,
+                *points,
+            )?;
+            let unit = source_noise_unit(&circuit, input_source);
+            summary.sweep = Some(noise_summary(&noise, unit));
+            summary.noise = Some(NoiseSummary {
+                output_node: output_node.to_string(),
+                input_source: input_source.to_string(),
+                integrated_output_variance: noise.integrated_output_variance,
+                integrated_input_variance: noise.integrated_input_variance,
+            });
+            if request.persist {
+                let signals = vec![
+                    Signal {
+                        name: "outputDensity".to_string(),
+                        unit: "V^2/Hz".to_string(),
+                        axis: noise.frequencies.clone(),
+                        values: noise.output_density.clone(),
+                    },
+                    Signal {
+                        name: "inputReferred".to_string(),
+                        unit: unit.to_string(),
+                        axis: noise.frequencies.clone(),
+                        values: noise.input_referred.clone(),
+                    },
+                ];
+                stored = Some(ResultSet::new(manifest.clone(), signals)?);
             }
         }
     }
@@ -769,6 +1095,83 @@ pub fn run_simulation_with_accuracy(
         summary.persisted_run = Some(summary.run_id.clone());
     }
     Ok(summary)
+}
+
+/// Sweep summary of a transient solution: every non-ground node, over time.
+fn transient_summary(waveforms: &TransientSolution) -> SweepSummary {
+    let mut signals = Vec::new();
+    let mut truncated = false;
+    for (name, values) in &waveforms.traces {
+        if name == "0" {
+            continue;
+        }
+        if signals.len() == MAX_SUMMARY_SIGNALS {
+            truncated = true;
+            break;
+        }
+        let signal = signal_summary(name, "V", &waveforms.times, values);
+        truncated |= signal.preview.len() < signal.samples;
+        signals.push(signal);
+    }
+    SweepSummary {
+        points: waveforms.times.len(),
+        sampled: waveforms.times.len().min(MAX_SUMMARY_POINTS),
+        start: waveforms.times.first().copied().unwrap_or(0.0),
+        stop: waveforms.times.last().copied().unwrap_or(0.0),
+        truncated,
+        signals,
+    }
+}
+
+/// Sweep summary of a stored result set: each signal's own axis and values.
+fn result_set_summary(results: &ResultSet) -> SweepSummary {
+    let mut signals = Vec::new();
+    let mut truncated = results.signals().len() > MAX_SUMMARY_SIGNALS;
+    for signal in results.signals().values().take(MAX_SUMMARY_SIGNALS) {
+        let summary = signal_summary(&signal.name, &signal.unit, &signal.axis, &signal.values);
+        truncated |= summary.preview.len() < summary.samples;
+        signals.push(summary);
+    }
+    let axis = results
+        .signals()
+        .values()
+        .next()
+        .map(|signal| signal.axis.as_slice())
+        .unwrap_or(&[]);
+    SweepSummary {
+        points: axis.len(),
+        sampled: axis.len().min(MAX_SUMMARY_POINTS),
+        start: axis.first().copied().unwrap_or(0.0),
+        stop: axis.last().copied().unwrap_or(0.0),
+        truncated,
+        signals,
+    }
+}
+
+/// Sweep summary of a noise analysis: output and input-referred densities.
+fn noise_summary(noise: &NoiseResult, input_unit: &str) -> SweepSummary {
+    let signals = vec![
+        signal_summary(
+            "outputDensity",
+            "V^2/Hz",
+            &noise.frequencies,
+            &noise.output_density,
+        ),
+        signal_summary(
+            "inputReferred",
+            input_unit,
+            &noise.frequencies,
+            &noise.input_referred,
+        ),
+    ];
+    SweepSummary {
+        points: noise.frequencies.len(),
+        sampled: noise.frequencies.len().min(MAX_SUMMARY_POINTS),
+        start: noise.frequencies.first().copied().unwrap_or(0.0),
+        stop: noise.frequencies.last().copied().unwrap_or(0.0),
+        truncated: noise.frequencies.len() > MAX_SUMMARY_POINTS,
+        signals,
+    }
 }
 
 /// Project id and revision of the snapshot at `root`.
@@ -970,6 +1373,110 @@ mod tests {
         );
         // Same analysis, different parameters: different hash.
         assert_ne!(dc_a, dc_b);
+
+        // Each analysis has its own identity text.
+        let tran = Analysis::Tran {
+            time_step: 1e-11,
+            stop_time: 1e-9,
+        }
+        .identity_text();
+        let ac = Analysis::Ac {
+            start_frequency: 1e3,
+            stop_frequency: 1e9,
+            points: 5,
+        }
+        .identity_text();
+        let noise = Analysis::Noise {
+            start_frequency: 1e3,
+            stop_frequency: 1e9,
+            points: 5,
+            output_node: Some("out".to_string()),
+            input_source: Some("VIN".to_string()),
+        }
+        .identity_text();
+        let all = [&op, &dc_a, &tran, &ac, &noise];
+        for (index, left) in all.iter().enumerate() {
+            for right in all.iter().skip(index + 1) {
+                assert_ne!(left, right);
+            }
+        }
+    }
+
+    #[test]
+    fn noise_defaults_resolve_to_the_first_node_and_source() {
+        let mut circuit = Circuit::new();
+        let supply = circuit.node("vdd");
+        let input = circuit.node("in");
+        let output = circuit.node("out");
+        let ground = circuit.ground();
+        circuit.voltage_source("VDD", supply, ground, 1.8);
+        circuit.voltage_source("VIN", input, ground, 0.9);
+        circuit.resistor("R1", output, ground, 1e3);
+        let requested = Analysis::Noise {
+            start_frequency: 1.0,
+            stop_frequency: 1e6,
+            points: 3,
+            output_node: None,
+            input_source: None,
+        };
+        let resolved = requested.resolve(&circuit).unwrap();
+        // The first non-ground node is `vdd`; the first source is `VDD`.
+        assert_eq!(
+            resolved.identity_text(),
+            Analysis::Noise {
+                start_frequency: 1.0,
+                stop_frequency: 1e6,
+                points: 3,
+                output_node: Some("vdd".to_string()),
+                input_source: Some("VDD".to_string()),
+            }
+            .identity_text()
+        );
+        // Unknown names are errors, never silently replaced.
+        assert!(
+            Analysis::Noise {
+                start_frequency: 1.0,
+                stop_frequency: 1e6,
+                points: 3,
+                output_node: Some("missing".to_string()),
+                input_source: None,
+            }
+            .resolve(&circuit)
+            .is_err()
+        );
+        assert!(
+            Analysis::Noise {
+                start_frequency: 1.0,
+                stop_frequency: 1e6,
+                points: 3,
+                output_node: None,
+                input_source: Some("missing".to_string()),
+            }
+            .resolve(&circuit)
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn previews_keep_the_endpoints_and_the_cap() {
+        assert_eq!(sample_indices(0, 16), Vec::<usize>::new());
+        assert_eq!(sample_indices(1, 16), [0]);
+        assert_eq!(sample_indices(3, 16), [0, 1, 2]);
+        let indices = sample_indices(1000, 16);
+        assert_eq!(indices.len(), 16);
+        assert_eq!(indices[0], 0);
+        assert_eq!(indices[15], 999);
+        let axis: Vec<f64> = (0..100).map(|index| index as f64).collect();
+        let values: Vec<f64> = axis.iter().map(|value| value * 2.0).collect();
+        let summary = signal_summary("n", "V", &axis, &values);
+        assert_eq!(summary.samples, 100);
+        assert_eq!(summary.preview.len(), 16);
+        assert_eq!(summary.preview[0], (0.0, 0.0));
+        assert_eq!(summary.preview[15], (99.0, 198.0));
+        assert_eq!(summary.minimum, 0.0);
+        assert_eq!(summary.maximum, 198.0);
+        assert_eq!(summary.first, 0.0);
+        assert_eq!(summary.last, 198.0);
     }
 
     #[test]

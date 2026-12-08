@@ -205,11 +205,75 @@ impl McpServer {
                     step,
                 }
             }
+            "tran" => {
+                let time_step = match required_number(arguments, "timeStep") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let stop_time = match required_number(arguments, "stopTime") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Tran {
+                    time_step,
+                    stop_time,
+                }
+            }
+            "ac" => {
+                let start_frequency = match required_number(arguments, "startFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let stop_frequency = match required_number(arguments, "stopFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let points = match required_usize(arguments, "points") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Ac {
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                }
+            }
+            "noise" => {
+                let start_frequency = match required_number(arguments, "startFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let stop_frequency = match required_number(arguments, "stopFrequency") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let points = match required_usize(arguments, "points") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let output_node = match optional_string(arguments, "outputNode") {
+                    Ok(node) => node,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let input_source = match optional_string(arguments, "inputSource") {
+                    Ok(source) => source,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Noise {
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                    output_node,
+                    input_source,
+                }
+            }
             other => {
                 return error_response(
                     id,
                     -32602,
-                    &format!("unsupported analysis '{other}'; expected 'op' or 'dc'"),
+                    &format!(
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', or 'noise'"
+                    ),
                 );
             }
         };
@@ -544,6 +608,14 @@ pub(crate) fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String>
             None => Err("JSON value is not an integer".to_string()),
         },
         None => Err(format!("missing JSON integer field '{key}'")),
+    }
+}
+
+/// Reads a required non-negative integer member.
+fn required_usize(object: &JsonValue, key: &str) -> Result<usize, String> {
+    match required_u64(object, key) {
+        Ok(value) => Ok(value as usize),
+        Err(message) => Err(message),
     }
 }
 

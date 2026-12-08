@@ -239,6 +239,211 @@ fn cli_mcp_and_sdk_share_one_dc_run_manifest() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// A stored inverter with a load capacitor: VDD/VIN sources and a
+/// PMOS/NMOS pair driving `out`.
+fn inverter() -> Schematic {
+    Schematic::new("inverter")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0.9")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MP",
+                DeviceKind::Mosfet,
+                nets(&["out", "in", "vdd", "vdd"]),
+                "pmos",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MN",
+                DeviceKind::Mosfet,
+                nets(&["out", "in", "0", "0"]),
+                "nmos",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("CL", DeviceKind::Capacitor, nets(&["out", "0"]), "1p").unwrap(),
+        )
+        .unwrap()
+}
+
+/// The stored inverter inside a project with a real snapshot.
+fn inverter_project() -> PathBuf {
+    let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "manifest-inverter",
+        icstudio_project::ObjectId::new(0x1234_5678_9abc_def0, 0x0fed_cba9_8765_4321),
+    )
+    .unwrap();
+    SchematicStore::save(&root, 0, &inverter()).unwrap();
+    root
+}
+
+#[test]
+fn cli_mcp_and_sdk_share_one_tran_run_manifest() {
+    let root = inverter_project();
+    let path = root.to_string_lossy().to_string();
+    let direct =
+        icstudio_spice::run_simulation(&root, &SimulationRequest::tran("inverter", 1e-11, 1e-9))
+            .expect("direct tran run");
+    let cli = run_cli(&[
+        "simulate".to_string(),
+        "--path".to_string(),
+        path,
+        "--schematic".to_string(),
+        "inverter".to_string(),
+        "--analysis".to_string(),
+        "tran".to_string(),
+        "--stop-time".to_string(),
+        "1e-9".to_string(),
+        "--time-step".to_string(),
+        "1e-11".to_string(),
+    ]);
+    let mcp = run_mcp(
+        &root,
+        "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\"timeStep\":1e-11}",
+    );
+    assert_eq!(cli, direct.to_json(), "CLI summary");
+    assert_eq!(mcp, direct.to_json(), "MCP summary");
+    let parsed = parse(&mcp).expect("summary is JSON");
+    assert_eq!(
+        parsed.get("runId").and_then(JsonValue::as_str),
+        Some(direct.run_id())
+    );
+    assert_eq!(
+        parsed.get("analysis").and_then(JsonValue::as_str),
+        Some("tran")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_mcp_and_sdk_share_one_ac_run_manifest() {
+    let root = inverter_project();
+    let path = root.to_string_lossy().to_string();
+    let direct =
+        icstudio_spice::run_simulation(&root, &SimulationRequest::ac("inverter", 1e3, 1e9, 5))
+            .expect("direct ac run");
+    let cli = run_cli(&[
+        "simulate".to_string(),
+        "--path".to_string(),
+        path,
+        "--schematic".to_string(),
+        "inverter".to_string(),
+        "--analysis".to_string(),
+        "ac".to_string(),
+        "--start-frequency".to_string(),
+        "1e3".to_string(),
+        "--stop-frequency".to_string(),
+        "1e9".to_string(),
+        "--points".to_string(),
+        "5".to_string(),
+    ]);
+    let mcp = run_mcp(
+        &root,
+        "{\"name\":\"inverter\",\"analysis\":\"ac\",\"startFrequency\":1e3,\
+\"stopFrequency\":1e9,\"points\":5}",
+    );
+    assert_eq!(cli, direct.to_json(), "CLI summary");
+    assert_eq!(mcp, direct.to_json(), "MCP summary");
+    let parsed = parse(&mcp).expect("summary is JSON");
+    assert_eq!(
+        parsed.get("runId").and_then(JsonValue::as_str),
+        Some(direct.run_id())
+    );
+    assert_eq!(
+        parsed.get("analysis").and_then(JsonValue::as_str),
+        Some("ac")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_mcp_and_sdk_share_one_noise_run_manifest() {
+    let root = inverter_project();
+    let path = root.to_string_lossy().to_string();
+    // Defaults: the first non-ground node and the first independent source.
+    let direct =
+        icstudio_spice::run_simulation(&root, &SimulationRequest::noise("inverter", 1e3, 1e9, 5))
+            .expect("direct noise run");
+    let cli = run_cli(&[
+        "simulate".to_string(),
+        "--path".to_string(),
+        path.clone(),
+        "--schematic".to_string(),
+        "inverter".to_string(),
+        "--analysis".to_string(),
+        "noise".to_string(),
+        "--start-frequency".to_string(),
+        "1e3".to_string(),
+        "--stop-frequency".to_string(),
+        "1e9".to_string(),
+        "--points".to_string(),
+        "5".to_string(),
+    ]);
+    let mcp = run_mcp(
+        &root,
+        "{\"name\":\"inverter\",\"analysis\":\"noise\",\"startFrequency\":1e3,\
+\"stopFrequency\":1e9,\"points\":5}",
+    );
+    assert_eq!(cli, direct.to_json(), "CLI summary");
+    assert_eq!(mcp, direct.to_json(), "MCP summary");
+    let parsed = parse(&mcp).expect("summary is JSON");
+    assert_eq!(
+        parsed.get("runId").and_then(JsonValue::as_str),
+        Some(direct.run_id())
+    );
+    assert_eq!(
+        parsed.get("analysis").and_then(JsonValue::as_str),
+        Some("noise")
+    );
+
+    // An explicit output node and input source are the same run as their
+    // resolved defaults when they name the defaults themselves.
+    let output = parsed
+        .get("outputNode")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    let input = parsed
+        .get("inputSource")
+        .and_then(JsonValue::as_str)
+        .unwrap();
+    let explicit = icstudio_spice::run_simulation(
+        &root,
+        &SimulationRequest::new(
+            "inverter",
+            icstudio_spice::Analysis::Noise {
+                start_frequency: 1e3,
+                stop_frequency: 1e9,
+                points: 5,
+                output_node: Some(output.to_string()),
+                input_source: Some(input.to_string()),
+            },
+        ),
+    )
+    .expect("explicit noise run");
+    assert_eq!(explicit.run_id(), direct.run_id());
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn cli_and_mcp_report_the_same_unknown_schematic_and_package_messages() {
     let root = divider_project();
