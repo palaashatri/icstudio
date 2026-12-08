@@ -148,7 +148,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "emir.solve",
             "reliability.solve",
             "photonics.solve",
-            "pex.field"
+            "pex.field",
+            "em3d.solve"
         ]
     );
     for tool in &tools[2..] {

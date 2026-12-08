@@ -82,8 +82,10 @@
 //! finite-volume capacitance extraction over a layered dielectric, returning a
 //! [`CapacitanceMatrix`]), [`extract_field`] (3D finite-volume capacitance
 //! extraction with layered dielectrics and a grounded far boundary),
-//! [`solve_mom`] (a planar method-of-moments prototype), and [`reduce`]
-//! (passivity-aware modal reduction). Every solver is a documented reference
+//! [`solve_mom`] (a planar method-of-moments prototype), [`reduce`]
+//! (passivity-aware modal reduction), and [`Em3dSolver`] (a 3D Yee-grid FDTD
+//! reference with soft Gaussian sources, point probes, DFT wave impedance, and
+//! spectral peak detection). Every solver is a documented reference
 //! implementation with explicit caps and first-order numerics; see each module
 //! for its bounded approximations.
 //!
@@ -112,6 +114,7 @@
 mod annotate;
 mod deck;
 mod electrostatic;
+mod em3d;
 mod emir;
 mod extract;
 mod field_pex;
@@ -129,6 +132,11 @@ pub use deck::{ConductorProperties, CouplingSpec, HEADER, LayerSpec, PexRuleDeck
 pub use electrostatic::{
     CapacitanceMatrix, Conductor, DEFAULT_MAX_ITERATIONS, DEFAULT_TOLERANCE, DielectricLayer, EPS0,
     ElectrostaticExtraction, ElectrostaticOptions, extract_electrostatic,
+};
+pub use em3d::{
+    Amplitude, Boundaries, Boundary, C0, DEFAULT_COURANT, ETA0, Em3dMaterial, Em3dOptions, Em3dRun,
+    Em3dSolver, Em3dSource, FieldComponent, MAX_EM3D_CELLS, MU0, ProbeSeries, SpectralPeak, dft,
+    run as run_em3d, spectrum_peaks, wave_impedance,
 };
 pub use emir::{
     BOLTZMANN_EV_PER_K, Branch, EmirAnchor, EmirInjection, EmirNetwork, EmirNode, EmirOptions,

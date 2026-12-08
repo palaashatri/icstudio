@@ -10,6 +10,7 @@
 mod collaboration;
 mod drc;
 mod em;
+mod em3d;
 mod emir;
 mod fieldpex;
 pub mod jobs;
@@ -142,6 +143,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"pex.field\",\"title\":\"Extract 3D field capacitance\",\
 \"description\":\"Build a 3D tensor mesh over a stored layout's flattened shapes with a dielectric stack derived from the layer heights (uniform vacuum default), solve the finite-difference electrostatic field, reduce it passivity-aware, and return a bounded summary: at most 16 conductors, a 16x16 capacitance matrix with six significant digits, at most 8 dominant eigenvalues, passivity, and the worst PCG iterations/residual; persist stores the full JSON under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"refinement\":{\"type\":\"integer\",\"default\":1,\"description\":\"Mesh density factor: 1 to 4\"},\"maxOrder\":{\"type\":\"integer\",\"default\":8,\"description\":\"Retained modal order: 1 to 16\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full JSON under <activeProject>/.icstudio/fieldpex and return persistedRun\"}},\"required\":[\"layout\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"em3d.solve\",\"title\":\"Solve 3D FDTD EM\",\
+\"description\":\"Run a bounded 3D Yee-grid FDTD reference simulation on a uniform vacuum box with PEC walls: a soft Gaussian-pulse point source on one E component, point probes recording E/H series, DFT wave impedance at requested frequencies, and resonance peak detection from the probe spectrum. The MCP surface is capped at 32768 cells, 4096 steps, 16 probes, and 16 frequencies; persist stores the full-precision JSON under the active project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"grid\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Yee cells [nx,ny,nz], each at least 2, product at most 32768\"},\"cellsPerWavelength\":{\"type\":\"integer\",\"default\":20,\"description\":\"Cells per wavelength at the highest requested frequency (4 to 64); sets the cell size\"},\"steps\":{\"type\":\"integer\",\"description\":\"Time steps, 1 to 4096 (default 8 x the longest side, at least 256)\"},\"courant\":{\"type\":\"number\",\"default\":0.5,\"description\":\"Courant factor as a fraction of the 3D CFL limit, in (0, 1]\"},\"source\":{\"type\":\"object\",\"properties\":{\"component\":{\"type\":\"string\",\"enum\":[\"ex\",\"ey\",\"ez\"],\"description\":\"Driven electric component (default ey)\"},\"position\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Source cell (default the grid centre)\"},\"frequencyHz\":{\"type\":\"number\",\"description\":\"Gaussian centre frequency (default the reference frequency)\"},\"amplitude\":{\"type\":\"number\",\"default\":1,\"description\":\"Peak amplitude in V/m\"}},\"additionalProperties\":false},\"probes\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":3},\"description\":\"Probe cells, at most 16 (default the grid centre)\"},\"frequencies\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"DFT frequencies in Hz, at most 16 (default the source frequency)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full JSON under <activeProject>/.icstudio/em3d and return persistedRun\"}},\"required\":[\"grid\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -503,7 +508,7 @@ impl McpServer {
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
             | "digital.simulate" | "em.extract" | "thermal.solve" | "emir.solve"
-            | "reliability.solve" | "photonics.solve" | "pex.field" => {
+            | "reliability.solve" | "photonics.solve" | "pex.field" | "em3d.solve" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -525,6 +530,7 @@ impl McpServer {
                     "reliability.solve" => self.reliability_solve_tool(id, &arguments),
                     "photonics.solve" => self.photonics_solve_tool(id, &arguments),
                     "pex.field" => self.pex_field_tool(id, &arguments),
+                    "em3d.solve" => self.em3d_solve_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }
