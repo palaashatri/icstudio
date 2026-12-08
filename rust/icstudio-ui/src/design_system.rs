@@ -369,6 +369,24 @@ pub const LAYER_COLORS: [u32; 8] = [
     0x2563EB, 0xDC2626, 0x16A34A, 0xD97706, 0x7C3AED, 0x0891B2, 0xDB2777, 0x65A30D,
 ];
 
+/// Eight net-highlight group colours, indexed by group number.
+///
+/// Chosen to stay distinguishable on the light canvas and from the layer
+/// palette: blue, red, green, amber, violet, cyan, pink, lime.
+pub const HIGHLIGHT_COLORS: [u32; 8] = [
+    0x1D4ED8, 0xDC2626, 0x15803D, 0xB45309, 0x6D28D9, 0x0E7490, 0xBE185D, 0x4D7C0F,
+];
+
+/// Opacity levels for de-emphasised geometry.
+pub mod opacity {
+    /// Fully opaque.
+    pub const FULL: f32 = 1.0;
+    /// Unrelated objects while a highlight is active.
+    pub const DIM: f32 = 0.32;
+    /// Secondary text that must stay readable.
+    pub const MUTED: f32 = 0.65;
+}
+
 /// Waveform trace colours, cycled deterministically per visible signal.
 ///
 /// The same six hues as the deterministic draw-list palette, so a signal's

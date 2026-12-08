@@ -80,6 +80,8 @@ impl SelectionKind {
 struct Selection {
     kind: SelectionKind,
     name: String,
+    /// Slash-joined path from the library, used by the breadcrumb.
+    path: String,
     id: ObjectId,
 }
 
@@ -88,9 +90,9 @@ struct SchematicCanvas {
     scene: SchematicScene,
     /// Tool mode owned by this canvas.
     mode: CanvasMode,
-    /// Every selected instance, by name (shift-click adds, plain click
-    /// replaces). A `BTreeSet` keeps the inspector deterministic.
-    selected: BTreeSet<String>,
+    /// Ordered selection set with a primary entry (shift-click adds, plain
+    /// click replaces).
+    selected: SelectionSet,
     /// Editable store binding; `None` for a read-only schematic.
     session: Option<SchematicSession>,
     /// Last simulation summary, kept for the inspector and pin annotations.
@@ -100,11 +102,7 @@ struct SchematicCanvas {
 impl SchematicCanvas {
     /// The selected instance when exactly one is selected.
     fn selected_one(&self) -> Option<&str> {
-        if self.selected.len() == 1 {
-            self.selected.iter().next().map(String::as_str)
-        } else {
-            None
-        }
+        self.selected.selected_one()
     }
 
     /// Whether `name` is selected.
@@ -114,15 +112,12 @@ impl SchematicCanvas {
 
     /// Replaces the selection with one instance.
     fn select_only(&mut self, name: &str) {
-        self.selected.clear();
-        self.selected.insert(name.to_string());
+        self.selected.select_only(name);
     }
 
     /// Adds or removes one instance from the selection (shift-click).
     fn toggle_selected(&mut self, name: &str) {
-        if !self.selected.remove(name) {
-            self.selected.insert(name.to_string());
-        }
+        self.selected.toggle(name);
     }
 }
 
@@ -389,6 +384,265 @@ impl DevicePalette {
     }
 }
 
+/// Ordered selection set with one primary entry.
+///
+/// Order is the order objects were added; the primary entry is the most
+/// recently added (or the last survivor of a removal) and drives the
+/// inspector. This mirrors the design study's ordered SelectionRef set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SelectionSet {
+    entries: Vec<String>,
+    primary: Option<String>,
+}
+
+impl SelectionSet {
+    /// Number of selected objects.
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether `name` is in the set.
+    fn contains(&self, name: &str) -> bool {
+        self.entries.iter().any(|entry| entry == name)
+    }
+
+    /// Entries in insertion order.
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(String::as_str)
+    }
+
+    /// The primary entry (most recently added).
+    fn primary(&self) -> Option<&str> {
+        self.primary.as_deref()
+    }
+
+    /// The only entry, when exactly one is selected.
+    fn selected_one(&self) -> Option<&str> {
+        if self.entries.len() == 1 {
+            self.entries.first().map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    /// Replaces the set with one entry.
+    fn select_only(&mut self, name: &str) {
+        self.entries.clear();
+        self.entries.push(name.to_string());
+        self.primary = Some(name.to_string());
+    }
+
+    /// Adds one entry (deduplicated) and makes it primary.
+    fn add(&mut self, name: &str) {
+        if !self.contains(name) {
+            self.entries.push(name.to_string());
+        }
+        self.primary = Some(name.to_string());
+    }
+
+    /// Adds an entry or removes it when already present (shift-click).
+    fn toggle(&mut self, name: &str) {
+        if let Some(index) = self.entries.iter().position(|entry| entry == name) {
+            self.entries.remove(index);
+            if self.primary.as_deref() == Some(name) {
+                self.primary = self.entries.last().cloned();
+            }
+        } else {
+            self.add(name);
+        }
+    }
+
+    /// Keeps only entries accepted by `keep`; a removed primary falls back to
+    /// the newest survivor.
+    fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|entry| keep(entry));
+        if self
+            .primary
+            .as_ref()
+            .is_some_and(|primary| !self.entries.contains(primary))
+        {
+            self.primary = self.entries.last().cloned();
+        }
+    }
+
+    /// Empties the set.
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.primary = None;
+    }
+
+    /// Adds every name that is not already present (area selection).
+    fn extend(&mut self, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            self.add(&name);
+        }
+    }
+}
+
+/// What the layout canvas has selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LayoutSelection {
+    /// One flattened shape at its full hierarchy path.
+    Shape(ShapeKey),
+    /// One instance occurrence, by path from the top cell.
+    Instance(Vec<String>),
+}
+
+impl LayoutSelection {
+    /// The selected shape key, when a shape is selected.
+    fn shape(&self) -> Option<&ShapeKey> {
+        match self {
+            LayoutSelection::Shape(key) => Some(key),
+            LayoutSelection::Instance(_) => None,
+        }
+    }
+}
+
+/// How canvas clicks resolve through the layout hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HierarchyMode {
+    /// Select top-level objects only: a click inside an instance selects the
+    /// top-level instance occurrence (KLayout's editing default).
+    TopLevel,
+    /// Probe through instances: a click selects the leaf shape.
+    Through,
+}
+
+impl HierarchyMode {
+    /// Visible state text.
+    fn label(self) -> &'static str {
+        match self {
+            HierarchyMode::TopLevel => "Top level",
+            HierarchyMode::Through => "Through",
+        }
+    }
+
+    /// The other mode.
+    fn toggled(self) -> Self {
+        match self {
+            HierarchyMode::TopLevel => HierarchyMode::Through,
+            HierarchyMode::Through => HierarchyMode::TopLevel,
+        }
+    }
+}
+
+/// Eight net-highlight groups, each holding at most one net, plus the active
+/// group that receives the next probed net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HighlightGroups {
+    nets: [Option<String>; 8],
+    active: usize,
+}
+
+impl Default for HighlightGroups {
+    fn default() -> Self {
+        HighlightGroups {
+            nets: std::array::from_fn(|_| None),
+            active: 0,
+        }
+    }
+}
+
+impl HighlightGroups {
+    /// Number of groups.
+    const COUNT: usize = 8;
+
+    /// Net held by `group`.
+    fn net(&self, group: usize) -> Option<&str> {
+        self.nets.get(group)?.as_deref()
+    }
+
+    /// Colour of `group`.
+    fn color(&self, group: usize) -> u32 {
+        ds::HIGHLIGHT_COLORS[group % ds::HIGHLIGHT_COLORS.len()]
+    }
+
+    /// Whether every group is empty.
+    fn is_empty(&self) -> bool {
+        self.nets.iter().all(Option::is_none)
+    }
+
+    /// Group holding `net`, if any.
+    fn group_of(&self, net: &str) -> Option<usize> {
+        (0..Self::COUNT).find(|group| self.net(*group) == Some(net))
+    }
+
+    /// Puts `net` in `group` (idempotent); a net moves out of any previous
+    /// group.
+    fn set(&mut self, group: usize, net: &str) {
+        if group >= Self::COUNT {
+            return;
+        }
+        if self.nets[group].as_deref() == Some(net) {
+            return;
+        }
+        for slot in &mut self.nets {
+            if slot.as_deref() == Some(net) {
+                *slot = None;
+            }
+        }
+        self.nets[group] = Some(net.to_string());
+        self.active = group;
+    }
+
+    /// Toggles `net` in `group`: assigning the same net again clears it.
+    fn assign(&mut self, group: usize, net: &str) {
+        if group >= Self::COUNT {
+            return;
+        }
+        if self.nets[group].as_deref() == Some(net) {
+            self.nets[group] = None;
+            return;
+        }
+        self.set(group, net);
+    }
+
+    /// Clears one group.
+    fn clear(&mut self, group: usize) {
+        if let Some(slot) = self.nets.get_mut(group) {
+            *slot = None;
+        }
+    }
+
+    /// Clears every group.
+    fn clear_all(&mut self) {
+        self.nets = std::array::from_fn(|_| None);
+    }
+
+    /// Net of the active group.
+    fn active_net(&self) -> Option<&str> {
+        self.net(self.active)
+    }
+}
+
+/// Resolves a layout shape click under the hierarchy policy.
+fn resolve_layout_selection(mode: HierarchyMode, shape: &ShapeRef) -> LayoutSelection {
+    match mode {
+        HierarchyMode::Through => LayoutSelection::Shape(shape.key()),
+        HierarchyMode::TopLevel => match shape.instance_path().first() {
+            Some(top) => LayoutSelection::Instance(vec![top.clone()]),
+            None => LayoutSelection::Shape(shape.key()),
+        },
+    }
+}
+
+/// Group whose net appears among a layout shape's hierarchy labels.
+fn shape_group(groups: &HighlightGroups, shape: &ShapeRef) -> Option<usize> {
+    let labels = crate::cross_probe::shape_labels(shape);
+    (0..HighlightGroups::COUNT)
+        .find(|group| groups.net(*group).is_some_and(|net| labels.contains(net)))
+}
+
+/// Parses a single digit 0-7 from a key name.
+fn group_key(key: &str) -> Option<usize> {
+    let mut characters = key.chars();
+    let digit = characters.next()?.to_digit(10)? as usize;
+    if characters.next().is_some() || digit >= HighlightGroups::COUNT {
+        return None;
+    }
+    Some(digit)
+}
+
 /// Top-level menus of the shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Menu {
@@ -484,6 +738,8 @@ enum MenuAction {
     WireMode,
     /// Enter Measure mode.
     MeasureMode,
+    /// Enter Probe mode.
+    ProbeMode,
     /// Run the opened schematic.
     Simulate,
     /// Show the keyboard shortcut sheet.
@@ -492,7 +748,7 @@ enum MenuAction {
 
 impl MenuAction {
     /// Every command, in palette order.
-    const ALL: [MenuAction; 14] = [
+    const ALL: [MenuAction; 15] = [
         MenuAction::OpenProject,
         MenuAction::Undo,
         MenuAction::Redo,
@@ -505,6 +761,7 @@ impl MenuAction {
         MenuAction::MoveMode,
         MenuAction::WireMode,
         MenuAction::MeasureMode,
+        MenuAction::ProbeMode,
         MenuAction::Simulate,
         MenuAction::ShowHelp,
     ];
@@ -524,6 +781,7 @@ impl MenuAction {
             MenuAction::MoveMode => "Move mode",
             MenuAction::WireMode => "Wire mode",
             MenuAction::MeasureMode => "Measure mode",
+            MenuAction::ProbeMode => "Probe mode",
             MenuAction::Simulate => "Run operating point",
             MenuAction::ShowHelp => "Keyboard shortcuts",
         }
@@ -544,6 +802,7 @@ impl MenuAction {
             MenuAction::MoveMode => "",
             MenuAction::WireMode => "",
             MenuAction::MeasureMode => "",
+            MenuAction::ProbeMode => "n",
             MenuAction::Simulate => "\u{2318}\u{21A9}",
             MenuAction::ShowHelp => "?",
         }
@@ -561,7 +820,8 @@ impl MenuAction {
             MenuAction::SelectMode
             | MenuAction::MoveMode
             | MenuAction::WireMode
-            | MenuAction::MeasureMode => "Modes",
+            | MenuAction::MeasureMode
+            | MenuAction::ProbeMode => "Modes",
             MenuAction::Simulate => "Simulate",
             MenuAction::ShowHelp => "Help",
         }
@@ -582,6 +842,7 @@ impl MenuAction {
             MenuAction::MoveMode => "mode tool nudge translate shape",
             MenuAction::WireMode => "mode tool connect pin net route",
             MenuAction::MeasureMode => "mode tool ruler distance point",
+            MenuAction::ProbeMode => "mode tool net highlight group probe attach",
             MenuAction::Simulate => "run spice operating point analysis",
             MenuAction::ShowHelp => "keys bindings cheat sheet overlay",
         }
@@ -602,6 +863,7 @@ impl MenuAction {
             MenuAction::MoveMode => "menu-item-mode-move",
             MenuAction::WireMode => "menu-item-mode-wire",
             MenuAction::MeasureMode => "menu-item-mode-measure",
+            MenuAction::ProbeMode => "menu-item-mode-probe",
             MenuAction::Simulate => "menu-item-simulate",
             MenuAction::ShowHelp => "menu-item-help",
         }
@@ -622,6 +884,7 @@ impl MenuAction {
             MenuAction::MoveMode => "mode-move",
             MenuAction::WireMode => "mode-wire",
             MenuAction::MeasureMode => "mode-measure",
+            MenuAction::ProbeMode => "mode-probe",
             MenuAction::Simulate => "simulate",
             MenuAction::ShowHelp => "help",
         }
@@ -644,15 +907,18 @@ enum CanvasMode {
     Wire,
     /// Ruler: two clicks read out the distance between them.
     Measure,
+    /// Net probe: clicking a net highlights all its attached geometry.
+    Probe,
 }
 
 impl CanvasMode {
     /// Modes in toolbar order.
-    const ALL: [CanvasMode; 4] = [
+    const ALL: [CanvasMode; 5] = [
         CanvasMode::Select,
         CanvasMode::Move,
         CanvasMode::Wire,
         CanvasMode::Measure,
+        CanvasMode::Probe,
     ];
 
     /// Visible mode name.
@@ -662,6 +928,7 @@ impl CanvasMode {
             CanvasMode::Move => "Move",
             CanvasMode::Wire => "Wire",
             CanvasMode::Measure => "Measure",
+            CanvasMode::Probe => "Probe",
         }
     }
 
@@ -672,6 +939,7 @@ impl CanvasMode {
             CanvasMode::Move => "mode-move",
             CanvasMode::Wire => "mode-wire",
             CanvasMode::Measure => "mode-measure",
+            CanvasMode::Probe => "mode-probe",
         }
     }
 
@@ -682,6 +950,7 @@ impl CanvasMode {
             CanvasMode::Move => MenuAction::MoveMode,
             CanvasMode::Wire => MenuAction::WireMode,
             CanvasMode::Measure => MenuAction::MeasureMode,
+            CanvasMode::Probe => MenuAction::ProbeMode,
         }
     }
 
@@ -692,6 +961,7 @@ impl CanvasMode {
             CanvasMode::Move => "arrows nudge the selected shape",
             CanvasMode::Wire => "click a pin, then a second pin",
             CanvasMode::Measure => "click two points to measure",
+            CanvasMode::Probe => "click a net to highlight it; 0-7 picks the group",
         }
     }
 }
@@ -773,6 +1043,12 @@ pub struct Workbench {
     palette_query: String,
     /// Index of the highlighted palette entry.
     palette_selected: usize,
+    /// How canvas clicks resolve through the layout hierarchy.
+    hierarchy_mode: HierarchyMode,
+    /// Net-highlight groups and the active group.
+    highlights: HighlightGroups,
+    /// Net most recently probed; the target of a group assignment.
+    probed_net: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -828,7 +1104,9 @@ struct LayoutCanvas {
     fit: Viewport,
     /// Current zoom relative to the fitted view.
     zoom: f32,
-    selected: Option<ShapeKey>,
+    selected: Option<LayoutSelection>,
+    /// Last click point in canvas pixels, for overlap cycling.
+    last_click: Option<(f32, f32)>,
     /// Editable store binding; `None` for a read-only layout.
     session: Option<LayoutSession>,
 }
@@ -927,6 +1205,9 @@ impl Workbench {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            hierarchy_mode: HierarchyMode::Through,
+            highlights: HighlightGroups::default(),
+            probed_net: None,
         }
     }
 
@@ -947,7 +1228,7 @@ impl Workbench {
         self.schematic = Some(SchematicCanvas {
             scene: SchematicScene::layout(&schematic),
             mode: CanvasMode::Select,
-            selected: BTreeSet::new(),
+            selected: SelectionSet::default(),
             session: None,
             simulation: None,
         });
@@ -970,7 +1251,7 @@ impl Workbench {
         self.schematic = Some(SchematicCanvas {
             scene: SchematicScene::layout(&schematic),
             mode: CanvasMode::Select,
-            selected: BTreeSet::new(),
+            selected: SelectionSet::default(),
             session: Some(SchematicSession {
                 root: root.to_path_buf(),
                 name: name.to_string(),
@@ -1016,6 +1297,7 @@ impl Workbench {
             fit: viewport,
             zoom: 1.0,
             selected: None,
+            last_click: None,
             session: Some(LayoutSession {
                 root: root.to_path_buf(),
                 name: name.to_string(),
@@ -1113,7 +1395,14 @@ impl Workbench {
                 || canvas
                     .selected
                     .as_ref()
-                    .is_some_and(|key| canvas.scene.shape(key).is_none())
+                    .is_some_and(|selection| match selection {
+                        LayoutSelection::Shape(key) => canvas.scene.shape(key).is_none(),
+                        LayoutSelection::Instance(path) => !canvas
+                            .scene
+                            .instances()
+                            .iter()
+                            .any(|row| row.path().starts_with(path)),
+                    })
             {
                 canvas.selected = None;
             }
@@ -1161,7 +1450,7 @@ impl Workbench {
     }
 
     fn selected_shape_key(&self) -> Option<ShapeKey> {
-        self.layout.as_ref()?.selected.clone()
+        self.layout.as_ref()?.selected.as_ref()?.shape().cloned()
     }
 
     // --- Cross-probing ---
@@ -1210,6 +1499,137 @@ impl Workbench {
     /// Cross-probes a routed schematic net.
     fn probe_schematic_net(&mut self, net: &str) {
         self.set_cross_probe(ProbeSource::Schematic, crate::cross_probe::net_labels(net));
+    }
+
+    // --- Hierarchy-aware selection and net highlighting ---
+
+    /// Breadcrumb trail of the current selection.
+    ///
+    /// A hierarchy selection reads library/cell/view; a canvas selection
+    /// reads document/object (or the full cell path for a layout shape).
+    fn breadcrumb(&self) -> Vec<String> {
+        if let Some(selection) = &self.selection {
+            return selection.path.split('/').map(str::to_string).collect();
+        }
+        if let Some(canvas) = &self.schematic
+            && let Some(primary) = canvas.selected.primary()
+        {
+            return vec![canvas.scene.name().to_string(), primary.to_string()];
+        }
+        if let Some(canvas) = &self.layout {
+            match &canvas.selected {
+                Some(LayoutSelection::Instance(path)) => {
+                    return std::iter::once(canvas.scene.top().to_string())
+                        .chain(path.iter().cloned())
+                        .collect();
+                }
+                Some(LayoutSelection::Shape(key)) => {
+                    if let Some(shape) = canvas.scene.shape(key) {
+                        return shape
+                            .cell_path_text()
+                            .split(" / ")
+                            .map(str::to_string)
+                            .collect();
+                    }
+                }
+                None => {}
+            }
+        }
+        Vec::new()
+    }
+
+    /// Layout selection at a click point, honouring the hierarchy policy.
+    fn cycle_layout_selection(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        let hierarchy = self.hierarchy_mode;
+        let local = self.canvas_local(position);
+        let x = local.0 - self.layout_canvas_left();
+        let y = local.1;
+        let Some(canvas) = self.layout.as_mut() else {
+            return;
+        };
+        // Every shape whose canvas bbox contains the point, in draw order.
+        let candidates: Vec<ShapeKey> = canvas
+            .scene
+            .shapes()
+            .iter()
+            .filter(|shape| {
+                let bbox = shape.bbox();
+                x >= bbox.x && x <= bbox.x + bbox.width && y >= bbox.y && y <= bbox.y + bbox.height
+            })
+            .map(ShapeRef::key)
+            .collect();
+        let same_point = canvas.last_click.is_some_and(|(last_x, last_y)| {
+            (last_x - x).abs() <= space.xs && (last_y - y).abs() <= space.xs
+        });
+        // Repeated clicks at one point walk down the overlap stack.
+        let current = canvas.selected.as_ref().and_then(LayoutSelection::shape);
+        let current_index =
+            current.and_then(|key| candidates.iter().position(|candidate| candidate == key));
+        let next = match (same_point, current_index) {
+            (true, Some(index)) if candidates.len() > 1 => {
+                Some(candidates[(index + candidates.len() - 1) % candidates.len()].clone())
+            }
+            _ => candidates.last().cloned(),
+        };
+        canvas.last_click = Some((x, y));
+        let Some(key) = next else {
+            return;
+        };
+        let shape = canvas.scene.shape(&key).cloned();
+        let selection = shape.map(|shape| resolve_layout_selection(hierarchy, &shape));
+        canvas.selected = selection.clone();
+
+        let Some(selection) = selection else {
+            return;
+        };
+        let labels = match &selection {
+            LayoutSelection::Shape(key) => {
+                self.probe_layout_shape(key);
+                self.layout
+                    .as_ref()
+                    .and_then(|canvas| canvas.scene.shape(key))
+                    .map(crate::cross_probe::shape_labels)
+                    .unwrap_or_default()
+            }
+            LayoutSelection::Instance(path) => {
+                let labels: BTreeSet<String> = path.iter().cloned().collect();
+                self.set_cross_probe(ProbeSource::Layout, labels.clone());
+                labels
+            }
+        };
+        if self.mode() == CanvasMode::Probe
+            && let Some(net) = self.net_for_labels(&labels)
+        {
+            self.probe_net(&net);
+        }
+    }
+
+    /// Net attached to a set of hierarchy labels, through the schematic pins.
+    fn net_for_labels(&self, labels: &BTreeSet<String>) -> Option<String> {
+        let scene = &self.schematic.as_ref()?.scene;
+        scene
+            .instances()
+            .iter()
+            .flat_map(|instance| instance.pins())
+            .map(|pin| pin.terminal())
+            .find(|terminal| labels.contains(*terminal))
+            .map(str::to_string)
+    }
+
+    /// Records a probed net: cross-probes it and pins it to the active group.
+    fn probe_net(&mut self, net: &str) {
+        self.probed_net = Some(net.to_string());
+        self.probe_schematic_net(net);
+        let active = self.highlights.active;
+        self.highlights.set(active, net);
+    }
+
+    /// Number key or legend chip: activate a group and assign the probed net.
+    fn assign_probe_group(&mut self, group: usize) {
+        self.highlights.active = group;
+        if let Some(net) = self.probed_net.clone() {
+            self.highlights.assign(group, &net);
+        }
     }
 
     /// Cross-probes a selected layout shape (its hierarchy labels).
@@ -1483,7 +1903,7 @@ impl Workbench {
     fn selected_instance_names(&self) -> Vec<String> {
         self.schematic
             .as_ref()
-            .map(|canvas| canvas.selected.iter().cloned().collect())
+            .map(|canvas| canvas.selected.iter().map(str::to_string).collect())
             .unwrap_or_default()
     }
 
@@ -2039,6 +2459,16 @@ impl Workbench {
             cx.notify();
             return;
         }
+        // In Probe mode the number row picks/assigns highlight groups instead
+        // of its normal bindings (0 is Fit outside Probe).
+        if self.mode() == CanvasMode::Probe
+            && !command
+            && let Some(group) = group_key(key)
+        {
+            self.assign_probe_group(group);
+            cx.notify();
+            return;
+        }
         match key {
             "z" | "Z" if command => {
                 if modifiers.shift {
@@ -2073,6 +2503,7 @@ impl Workbench {
             "right" => self.nudge(1, 0),
             "up" => self.nudge(0, -1),
             "down" => self.nudge(0, 1),
+            "n" => self.set_mode(CanvasMode::Probe),
             "?" => self.help_open = !self.help_open,
             "/" if modifiers.shift => self.help_open = !self.help_open,
             "enter" if command => self.simulate_open_schematic(),
@@ -2104,6 +2535,7 @@ impl Workbench {
             MenuAction::MoveMode => self.set_mode(CanvasMode::Move),
             MenuAction::WireMode => self.set_mode(CanvasMode::Wire),
             MenuAction::MeasureMode => self.set_mode(CanvasMode::Measure),
+            MenuAction::ProbeMode => self.set_mode(CanvasMode::Probe),
             MenuAction::Simulate => self.simulate_open_schematic(),
             MenuAction::ShowHelp => self.help_open = true,
         }
@@ -2480,6 +2912,7 @@ impl Render for Workbench {
             .is_some_and(|canvas| canvas.session.is_some());
         let drc_count = self.drc.as_ref().map(|drc| drc.report.violations.len());
         let mode = self.mode();
+        let breadcrumb = self.breadcrumb();
         // Commands are resolved before the body elements borrow the canvases.
         let palette_state = self.palette_open.then(|| {
             (
@@ -2508,9 +2941,20 @@ impl Render for Workbench {
                     this.handle_key_down(event, window, cx);
                 },
             ))
-            .child(title_bar(project_label.clone(), revision.clone()))
+            .child(title_bar(
+                project_label.clone(),
+                revision.clone(),
+                breadcrumb,
+            ))
             .child(menu_bar(self.open_menu, cx))
-            .child(toolbar(mode, editable_schematic, drc_count, zoom, cx));
+            .child(toolbar(
+                mode,
+                self.hierarchy_mode,
+                editable_schematic,
+                drc_count,
+                zoom,
+                cx,
+            ));
 
         root = root.child(
             div()
@@ -2526,6 +2970,7 @@ impl Render for Workbench {
                         layout: self.layout.as_ref(),
                         drc: self.drc.as_ref(),
                         waveform: self.waveform.as_ref(),
+                        highlights: &self.highlights,
                     },
                     cx,
                 ))
@@ -2541,6 +2986,7 @@ impl Render for Workbench {
                         pending_pin: self.pending_pin.as_ref(),
                         mode,
                         measure: self.measure_start.zip(self.measure_end),
+                        highlights: &self.highlights,
                     },
                     cx,
                 ))
@@ -2555,6 +3001,7 @@ impl Render for Workbench {
                         cross_probe: self.cross_probe.as_ref(),
                         last_error: self.last_error.as_deref(),
                         pending_pin: self.pending_pin.as_ref(),
+                        highlights: &self.highlights,
                     },
                     cx,
                 )),
@@ -2801,7 +3248,51 @@ fn command_palette(
 }
 
 /// Title bar: product identity on the left, project context on the right.
-fn title_bar(project: SharedString, revision: SharedString) -> impl IntoElement {
+fn title_bar(
+    project: SharedString,
+    revision: SharedString,
+    breadcrumb: Vec<String>,
+) -> impl IntoElement {
+    let mut trail = div()
+        .id("breadcrumb")
+        .test_support()
+        .role(Role::Navigation)
+        .aria_label("Selection path")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .min_w(gpui_kit::px(space.zero))
+        .overflow_hidden();
+    if breadcrumb.is_empty() {
+        trail = trail.child(
+            Label::new("no selection")
+                .id("breadcrumb-empty")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.faint)),
+        );
+    }
+    for (index, segment) in breadcrumb.iter().enumerate() {
+        if index > 0 {
+            trail = trail.child(
+                Label::new("/")
+                    .text_size(gpui_kit::px(type_.label))
+                    .text_color(ink(palette.faint)),
+            );
+        }
+        let last = index + 1 == breadcrumb.len();
+        trail = trail.child(
+            Label::new(segment.clone())
+                .id(format!("breadcrumb-{index}"))
+                .text_size(gpui_kit::px(type_.label))
+                .font_weight(if last {
+                    type_.weight_semibold.into()
+                } else {
+                    type_.weight_normal.into()
+                })
+                .text_color(ink(if last { palette.text } else { palette.muted })),
+        );
+    }
     div()
         .id("title-bar")
         .role(Role::Banner)
@@ -2841,6 +3332,7 @@ fn title_bar(project: SharedString, revision: SharedString) -> impl IntoElement 
                         .text_size(gpui_kit::px(type_.label)),
                 ),
         )
+        .child(trail)
         .child(
             div()
                 .flex()
@@ -3069,6 +3561,7 @@ fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> i
 /// zoom commands. Every action control is a real gpui-kit [`Button`].
 fn toolbar(
     mode: CanvasMode,
+    hierarchy: HierarchyMode,
     editable_schematic: bool,
     drc_count: Option<usize>,
     zoom: u32,
@@ -3097,7 +3590,46 @@ fn toolbar(
     for candidate in CanvasMode::ALL {
         bar = bar.child(mode_button(candidate, candidate == mode, cx));
     }
-    bar = bar.child(toolbar_separator());
+    bar = bar
+        .child(
+            div()
+                .id("hierarchy-mode-toggle")
+                .test_support()
+                .role(Role::Button)
+                .aria_label(format!("Hierarchy selection: {}", hierarchy.label()))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .h(gpui_kit::px(metrics.row_height))
+                .px(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(if hierarchy == HierarchyMode::TopLevel {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .cursor_pointer()
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(if hierarchy == HierarchyMode::TopLevel {
+                    palette.accent
+                } else {
+                    palette.muted
+                }))
+                .hover(|style| style.bg(ink(palette.hover)))
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.hierarchy_mode = this.hierarchy_mode.toggled();
+                        this.focus_shell(window, cx);
+                        cx.notify();
+                    },
+                ))
+                .child(format!("Hier: {}", hierarchy.label())),
+        )
+        .child(toolbar_separator());
 
     // Project group.
     bar = bar
@@ -3489,11 +4021,13 @@ fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> i
 
 /// Modal keyboard-shortcut sheet.
 fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
-    let shortcuts: [(&str, &str); 9] = [
+    let shortcuts: [(&str, &str); 11] = [
         ("\u{2318}K", "Command palette"),
         ("+ / \u{2212}", "Zoom in / out"),
         ("0", "Fit design to view"),
         ("Arrow keys", "Pan canvas / nudge selected shape"),
+        ("n", "Probe mode"),
+        ("0-7", "Highlight group while probing"),
         ("\u{232B}", "Delete selection"),
         ("\u{2318}Z / \u{21E7}\u{2318}Z", "Undo / redo"),
         ("\u{2318}\u{21A9}", "Run operating point"),
@@ -3580,6 +4114,7 @@ struct SidebarPanels<'a> {
     layout: Option<&'a LayoutCanvas>,
     drc: Option<&'a DrcMarkers>,
     waveform: Option<&'a WaveformView>,
+    highlights: &'a HighlightGroups,
 }
 
 /// Left browser: tabbed panes for the project hierarchy, waveform signals,
@@ -3592,6 +4127,7 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
         layout,
         drc,
         waveform,
+        highlights,
     } = panels;
 
     // Substitution: gpui-kit's TabBar is styled by the gpui-component theme
@@ -3688,6 +4224,7 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
                             Selection {
                                 kind: SelectionKind::Library,
                                 name: library.name.clone(),
+                                path: library.name.clone(),
                                 id: library.id,
                             },
                             library.name.clone(),
@@ -3700,6 +4237,7 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
                                 Selection {
                                     kind: SelectionKind::Cell,
                                     name: cell.name.clone(),
+                                    path: format!("{}/{}", library.name, cell.name),
                                     id: cell.id,
                                 },
                                 format!("{}/{}", library.name, cell.name),
@@ -3712,6 +4250,10 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
                                     Selection {
                                         kind: SelectionKind::View,
                                         name: view.name.clone(),
+                                        path: format!(
+                                            "{}/{}/{}",
+                                            library.name, cell.name, view.name
+                                        ),
                                         id: view.id,
                                     },
                                     format!("{}/{}/{}", library.name, cell.name, view.name),
@@ -3731,7 +4273,7 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
                 }
             }
             if let Some(layout) = layout {
-                content = content.child(layout_tree(layout));
+                content = content.child(layout_tree(layout, cx));
             }
         }
         SidebarTab::Signals => match waveform {
@@ -3772,6 +4314,133 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
         .border_color(ink(palette.border))
         .child(tabs)
         .child(content)
+        .child(highlight_legend(highlights, cx))
+}
+
+/// Net-highlight legend: eight group swatches, the active group, and clear
+/// actions. A swatch click activates its group and assigns the probed net.
+fn highlight_legend(groups: &HighlightGroups, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut swatches = div()
+        .id("highlight-swatches")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    for group in 0..HighlightGroups::COUNT {
+        let net = groups.net(group);
+        let active = groups.active == group;
+        let color = groups.color(group);
+        swatches = swatches.child(
+            div()
+                .id(format!("highlight-group-{group}"))
+                .test_support()
+                .role(Role::Button)
+                .aria_label(format!("group {group}: {}", net.unwrap_or("empty")))
+                .aria_selected(active)
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(gpui_kit::px(space.xl))
+                .h(gpui_kit::px(space.xl))
+                .rounded(gpui_kit::px(radii.sm))
+                .border(gpui_kit::px(if active {
+                    space.hairline * metrics.stroke_strong
+                } else {
+                    space.hairline
+                }))
+                .border_color(ink(if net.is_some() {
+                    color
+                } else if active {
+                    palette.accent
+                } else {
+                    palette.border
+                }))
+                .bg(if net.is_some() {
+                    ink(color)
+                } else {
+                    ink(palette.panel_raised)
+                })
+                .cursor_pointer()
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(if net.is_some() {
+                    ink(palette.on_accent)
+                } else {
+                    ink(palette.muted)
+                })
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          window: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.assign_probe_group(group);
+                        this.focus_shell(window, cx);
+                        cx.notify();
+                    },
+                ))
+                .child(format!("{group}")),
+        );
+    }
+
+    let active = groups.active;
+    let active_net = groups.active_net().unwrap_or("empty").to_string();
+    div()
+        .id("highlight-legend")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Net highlight groups")
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .border_t(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .bg(ink(palette.panel))
+        .child(section_header("Net highlights"))
+        .child(swatches)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Label::new(format!("active: {active} \u{00b7} {active_net}"))
+                        .id("highlight-active")
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                )
+                .child(
+                    Button::new("highlight-clear-active")
+                        .label("Clear")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.highlights.clear(this.highlights.active);
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("highlight-clear-all")
+                        .label("Clear all")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.highlights.clear_all();
+                                this.probed_net = None;
+                                cx.notify();
+                            },
+                        )),
+                ),
+        )
 }
 
 /// Uppercase-ish section label used by the sidebar and inspector.
@@ -3788,7 +4457,7 @@ fn section_header(title: &'static str) -> impl IntoElement {
 
 /// Cell tree of the open layout: one row per cell occurrence with the direct
 /// shape count per layer, then the visible layer legend.
-fn layout_tree(canvas: &LayoutCanvas) -> impl IntoElement {
+fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
     let mut panel = div()
         .flex()
         .flex_col()
@@ -3811,37 +4480,60 @@ fn layout_tree(canvas: &LayoutCanvas) -> impl IntoElement {
             Some(instance) => format!("{instance} \u{2192} {} \u{00b7} {counts}", row.cell()),
             None => format!("{} \u{00b7} {counts}", row.cell()),
         };
-        panel = panel.child(
-            div()
-                .id(row_id.clone())
-                .test_support()
-                .role(Role::TreeItem)
-                .aria_label(text.clone())
-                .aria_level(row.depth() + 1)
-                .tab_index(0)
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(gpui_kit::px(space.xs))
-                .h(gpui_kit::px(metrics.row_height_compact))
-                .pl(gpui_kit::px(space.xs + row.depth() as f32 * space.lg))
-                .pr(gpui_kit::px(space.xs))
-                .rounded(gpui_kit::px(radii.sm))
-                .child(
-                    // Hierarchy depth marker: a small square per occurrence.
-                    div()
-                        .w(gpui_kit::px(space.xs))
-                        .h(gpui_kit::px(space.xs))
-                        .rounded(gpui_kit::px(radii.sm))
-                        .bg(ink(palette.border_strong)),
-                )
-                .child(
-                    Label::new(text)
-                        .id(format!("{row_id}-label"))
-                        .text_size(gpui_kit::px(type_.label))
-                        .text_color(ink(palette.muted)),
-                ),
-        );
+        // Rows below the top cell select their instance occurrence on the
+        // layout canvas, so the tree and the canvas agree.
+        let instance_path: Vec<String> = row.path().iter().skip(1).cloned().collect();
+        let clickable = !instance_path.is_empty();
+        let row_element = div()
+            .id(row_id.clone())
+            .test_support()
+            .role(Role::TreeItem)
+            .aria_label(text.clone())
+            .aria_level(row.depth() + 1)
+            .tab_index(0)
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    if !clickable {
+                        return;
+                    }
+                    this.focus_shell(window, cx);
+                    this.active_canvas = ActiveCanvas::Layout;
+                    if let Some(canvas) = this.layout.as_mut() {
+                        canvas.selected = Some(LayoutSelection::Instance(instance_path.clone()));
+                        canvas.last_click = None;
+                    }
+                    let labels = instance_path.iter().cloned().collect();
+                    this.set_cross_probe(ProbeSource::Layout, labels);
+                    cx.notify();
+                },
+            ))
+            .cursor_pointer()
+            .hover(|style| style.bg(ink(palette.hover)))
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs))
+            .h(gpui_kit::px(metrics.row_height_compact))
+            .pl(gpui_kit::px(space.xs + row.depth() as f32 * space.lg))
+            .pr(gpui_kit::px(space.xs))
+            .rounded(gpui_kit::px(radii.sm))
+            .child(
+                // Hierarchy depth marker: a small square per occurrence.
+                div()
+                    .w(gpui_kit::px(space.xs))
+                    .h(gpui_kit::px(space.xs))
+                    .rounded(gpui_kit::px(radii.sm))
+                    .bg(ink(palette.border_strong)),
+            )
+            .child(
+                Label::new(text)
+                    .id(format!("{row_id}-label"))
+                    .text_size(gpui_kit::px(type_.label))
+                    .text_color(ink(palette.muted)),
+            );
+        panel = panel.child(row_element);
     }
 
     let layers = canvas
@@ -4035,6 +4727,7 @@ struct CanvasPanels<'a> {
     pending_pin: Option<&'a (String, usize)>,
     mode: CanvasMode,
     measure: Option<(MeasurePoint, MeasurePoint)>,
+    highlights: &'a HighlightGroups,
 }
 
 /// Centre canvas: the open layout and/or schematic, else the DRC
@@ -4054,6 +4747,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         pending_pin,
         mode,
         measure,
+        highlights,
     } = panels;
 
     let area = div()
@@ -4118,7 +4812,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
     let area = match mode {
         CanvasMode::Select => area.cursor_default(),
         CanvasMode::Move => area.cursor_move(),
-        CanvasMode::Wire | CanvasMode::Measure => area.cursor_crosshair(),
+        CanvasMode::Wire | CanvasMode::Measure | CanvasMode::Probe => area.cursor_crosshair(),
     };
 
     let mut area = match (schematic, layout) {
@@ -4135,10 +4829,11 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     probe,
                     viewport,
                     pending_pin,
+                    highlights,
                     cx,
                 ));
             }
-            row = row.child(layout_canvas(layout, drc, probe, cx));
+            row = row.child(layout_canvas(layout, drc, probe, highlights, cx));
             area.child(row)
         }
         (Some(schematic), None) => {
@@ -4153,6 +4848,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 probe,
                 viewport,
                 pending_pin,
+                highlights,
                 cx,
             ))
         }
@@ -4330,7 +5026,8 @@ fn engineering_grid(viewport: CanvasViewport, cx: &mut Context<Workbench>) -> im
                             if event.modifiers.shift {
                                 canvas.selected.extend(names);
                             } else {
-                                canvas.selected = names.into_iter().collect();
+                                canvas.selected.clear();
+                                canvas.selected.extend(names);
                             }
                         }
                     }
@@ -4438,11 +5135,12 @@ fn schematic_content(
     probe: Option<&CrossProbe>,
     viewport: CanvasViewport,
     pending_pin: Option<&(String, usize)>,
+    highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     for (index, wire) in schematic.scene.wires().iter().enumerate() {
         let probed = probe.is_some_and(|probe| probe.labels.contains(wire.net()));
-        area = area.child(wire_segment(wire, index, probed, viewport, cx));
+        area = area.child(wire_segment(wire, index, probed, viewport, highlights, cx));
     }
     for instance in schematic.scene.instances() {
         let selected = schematic.is_selected(instance.name());
@@ -4453,6 +5151,7 @@ fn schematic_content(
             probed,
             viewport,
             pending_pin,
+            highlights,
             cx,
         ));
     }
@@ -4465,6 +5164,7 @@ fn layout_canvas(
     canvas: &mut LayoutCanvas,
     drc: Option<&DrcMarkers>,
     probe: Option<&CrossProbe>,
+    highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut area = div()
@@ -4479,11 +5179,25 @@ fn layout_canvas(
         .border(gpui_kit::px(space.hairline))
         .border_color(ink(palette.border));
 
+    area = area.on_click(cx.listener(
+        |this: &mut Workbench,
+         event: &ClickEvent,
+         window: &mut Window,
+         cx: &mut Context<Workbench>| {
+            this.focus_shell(window, cx);
+            this.cycle_layout_selection(event.position());
+            cx.notify();
+        },
+    ));
+
     let selected = canvas.selected.clone();
     for (index, shape) in canvas.scene.shapes().iter().enumerate() {
-        let is_selected = selected.as_ref() == Some(&shape.key());
+        let is_selected = selected.as_ref().is_some_and(|selection| match selection {
+            LayoutSelection::Shape(key) => *key == shape.key(),
+            LayoutSelection::Instance(path) => shape.instance_path().starts_with(path),
+        });
         let probed = probe.is_some_and(|probe| probe.shapes.contains(&shape.key()));
-        area = area.child(layout_shape(shape, index, is_selected, probed, cx));
+        area = area.child(layout_shape(shape, index, is_selected, probed, highlights));
     }
 
     // Markers are absolute database-unit rectangles, so they map through the
@@ -4562,24 +5276,14 @@ fn layout_shape(
     index: usize,
     selected: bool,
     cross_probed: bool,
-    cx: &mut Context<Workbench>,
+    highlights: &HighlightGroups,
 ) -> impl IntoElement {
     let bbox = shape.bbox();
-    let color = layer_color(shape.layer(), shape.datatype());
-    let key = shape.key();
-    let on_click = cx.listener(
-        move |this: &mut Workbench,
-              _: &ClickEvent,
-              window: &mut Window,
-              cx: &mut Context<Workbench>| {
-            this.focus_shell(window, cx);
-            if let Some(canvas) = this.layout.as_mut() {
-                canvas.selected = Some(key.clone());
-            }
-            this.probe_layout_shape(&key);
-            cx.notify();
-        },
-    );
+    let group = shape_group(highlights, shape);
+    let dimmed = !highlights.is_empty() && group.is_none();
+    let color = group
+        .map(|group| highlights.color(group))
+        .unwrap_or_else(|| layer_color(shape.layer(), shape.datatype()));
 
     let fill = match shape.geometry() {
         SceneGeometry::Rect(_) => wash(color, ds::alpha::WASH),
@@ -4597,7 +5301,6 @@ fn layout_shape(
         .aria_label(label)
         .aria_selected(selected)
         .tab_index(0)
-        .on_click(on_click)
         .absolute()
         .left(gpui_kit::px(bbox.x))
         .top(gpui_kit::px(bbox.y))
@@ -4617,6 +5320,11 @@ fn layout_shape(
             .border(gpui_kit::px(space.hairline * metrics.stroke_strong))
             .border_color(ink(palette.probe))
             .bg(wash(palette.probe, ds::alpha::TINT));
+    }
+    if let Some(group) = group {
+        element = element.aria_description(format!("highlight group {group}"));
+    } else if dimmed {
+        element = element.aria_description("dimmed").opacity(ds::opacity::DIM);
     }
     element
 }
@@ -4865,12 +5573,14 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
     list
 }
 
-/// One thin div per orthogonal wire segment; clicking it cross-probes its net.
+/// One thin div per orthogonal wire segment; clicking it cross-probes its net,
+/// and in Probe mode pins that net to the active highlight group.
 fn wire_segment(
     wire: &WireSegment,
     index: usize,
     cross_probed: bool,
     viewport: CanvasViewport,
+    highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let from = wire.from();
@@ -4878,7 +5588,15 @@ fn wire_segment(
     let (from_x, from_y) = viewport.map(from.x, from.y);
     let (to_x, to_y) = viewport.map(to.x, to.y);
     let net = wire.net().to_string();
-    div()
+    let group = highlights.group_of(wire.net());
+    let dimmed = !highlights.is_empty() && group.is_none();
+    let color = match group {
+        Some(group) => highlights.color(group),
+        None if dimmed => palette.border_strong,
+        None if cross_probed => palette.probe,
+        None => palette.wire,
+    };
+    let mut segment = div()
         .id(format!("schematic-wire-{}-{index}", wire.net()))
         .test_support()
         .role(Role::ListItem)
@@ -4890,7 +5608,11 @@ fn wire_segment(
                   _: &ClickEvent,
                   _: &mut Window,
                   cx: &mut Context<Workbench>| {
-                this.probe_schematic_net(&net);
+                if this.mode() == CanvasMode::Probe {
+                    this.probe_net(&net);
+                } else {
+                    this.probe_schematic_net(&net);
+                }
                 cx.notify();
             },
         ))
@@ -4899,11 +5621,13 @@ fn wire_segment(
         .top(gpui_kit::px(from_y.min(to_y)))
         .w(gpui_kit::px((to_x - from_x).abs().max(space.hairline)))
         .h(gpui_kit::px((to_y - from_y).abs().max(space.hairline)))
-        .bg(ink(if cross_probed {
-            palette.probe
-        } else {
-            palette.wire
-        }))
+        .bg(ink(color));
+    if let Some(group) = group {
+        segment = segment.aria_description(format!("highlight group {group}"));
+    } else if dimmed {
+        segment = segment.aria_description("dimmed").opacity(ds::opacity::DIM);
+    }
+    segment
 }
 
 /// One absolutely positioned, clickable instance box with pin dots.
@@ -4913,6 +5637,7 @@ fn instance_box(
     cross_probed: bool,
     viewport: CanvasViewport,
     pending_pin: Option<&(String, usize)>,
+    highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let name = instance.name().to_string();
@@ -4923,6 +5648,12 @@ fn instance_box(
     } else {
         instance.model().to_string()
     };
+    let group = instance
+        .pins()
+        .iter()
+        .find_map(|pin| highlights.group_of(pin.terminal()));
+    let dimmed = !highlights.is_empty() && group.is_none();
+    let highlight_color = group.map(|group| highlights.color(group));
     let click_name = name.clone();
     let on_click = cx.listener(
         move |this: &mut Workbench,
@@ -4930,12 +5661,13 @@ fn instance_box(
               window: &mut Window,
               cx: &mut Context<Workbench>| {
             this.focus_shell(window, cx);
+            this.selection = None;
             let mode = this
                 .schematic
                 .as_ref()
                 .map(|canvas| canvas.mode)
                 .unwrap_or(CanvasMode::Select);
-            if mode != CanvasMode::Measure {
+            if mode != CanvasMode::Measure && mode != CanvasMode::Probe {
                 let shift = event.modifiers().shift && mode == CanvasMode::Select;
                 this.select_instance(&click_name, shift);
             }
@@ -4964,15 +5696,19 @@ fn instance_box(
         .rounded(gpui_kit::px(radii.md))
         .border(gpui_kit::px(space.hairline))
         .cursor_pointer()
-        .bg(ink(if selected {
-            palette.selection
+        .bg(if selected {
+            ink(palette.selection)
+        } else if let Some(color) = highlight_color {
+            wash(color, ds::alpha::LIGHT)
         } else if cross_probed {
-            palette.probe_soft
+            ink(palette.probe_soft)
         } else {
-            palette.device_fill
-        }))
+            ink(palette.device_fill)
+        })
         .border_color(ink(if selected {
             palette.selection_border
+        } else if let Some(color) = highlight_color {
+            color
         } else if cross_probed {
             palette.probe
         } else {
@@ -5001,23 +5737,36 @@ fn instance_box(
         );
 
     for pin in instance.pins() {
-        card = card.child(pin_dot(instance, pin, viewport, pending_pin, cx));
+        card = card.child(pin_dot(
+            instance,
+            pin,
+            viewport,
+            pending_pin,
+            highlights,
+            cx,
+        ));
         if let Some(annotation) = pin.annotation() {
             card = card.child(pin_annotation(instance, pin, annotation, viewport));
         }
+    }
+    if let Some(group) = group {
+        card = card.aria_description(format!("highlight group {group}"));
+    } else if dimmed {
+        card = card.aria_description("dimmed").opacity(ds::opacity::DIM);
     }
     card
 }
 
 /// A terminal pin dot, positioned inside its instance box.
 ///
-/// Clicking a pin arms it; clicking a second pin connects both terminals onto
-/// one net through the revision-checked patch path.
+/// In Wire mode clicking a pin arms it and a second pin connects both
+/// terminals; in Probe mode clicking a pin highlights its whole net.
 fn pin_dot(
     instance: &SceneInstance,
     pin: &ScenePin,
     viewport: CanvasViewport,
     pending_pin: Option<&(String, usize)>,
+    highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let rect = instance.rect();
@@ -5027,6 +5776,15 @@ fn pin_dot(
     let pending =
         pending_pin.is_some_and(|(name, armed)| name == instance.name() && *armed == index);
     let instance_name = instance.name().to_string();
+    let terminal = pin.terminal().to_string();
+    let group = highlights.group_of(pin.terminal());
+    let fill = if pending {
+        palette.warning
+    } else {
+        group
+            .map(|group| highlights.color(group))
+            .unwrap_or(palette.pin)
+    };
     div()
         .id(format!("schematic-pin-{}-{}", instance.name(), index))
         .test_support()
@@ -5038,13 +5796,10 @@ fn pin_dot(
                   window: &mut Window,
                   cx: &mut Context<Workbench>| {
                 this.focus_shell(window, cx);
-                // Wiring is the Wire tool's gesture; other modes leave pins inert.
-                if this
-                    .schematic
-                    .as_ref()
-                    .is_some_and(|canvas| canvas.mode == CanvasMode::Wire)
-                {
-                    this.pin_clicked(&instance_name, index);
+                match this.mode() {
+                    CanvasMode::Wire => this.pin_clicked(&instance_name, index),
+                    CanvasMode::Probe => this.probe_net(&terminal),
+                    _ => {}
                 }
                 cx.notify();
             },
@@ -5062,11 +5817,12 @@ fn pin_dot(
             palette.pin
         }))
         .cursor_pointer()
-        .bg(ink(if pending {
-            palette.warning
+        .bg(ink(fill))
+        .opacity(if !highlights.is_empty() && group.is_none() {
+            ds::opacity::DIM
         } else {
-            palette.pin
-        }))
+            ds::opacity::FULL
+        })
 }
 
 /// A pin's voltage annotation (`<net> <volts>`), beside its pin dot.
@@ -5107,6 +5863,7 @@ struct InspectorPanels<'a> {
     cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
     pending_pin: Option<&'a (String, usize)>,
+    highlights: &'a HighlightGroups,
 }
 
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -5120,6 +5877,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         cross_probe,
         last_error,
         pending_pin,
+        highlights,
     } = panels;
     let mut schematic = schematic;
     let mut layout = layout;
@@ -5209,10 +5967,16 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 "inspector-multi-selection",
                 format!("{} instances selected", canvas.selected.len()),
             ));
-            for name in &canvas.selected {
+            let primary = canvas.selected.primary().map(str::to_string);
+            for name in canvas.selected.iter() {
+                let marker = if Some(name) == primary.as_deref() {
+                    " \u{00b7} primary"
+                } else {
+                    ""
+                };
                 properties = properties.child(info_row(
                     format!("inspector-multi-{name}"),
-                    format!("\u{00b7} {name}"),
+                    format!("\u{00b7} {name}{marker}"),
                 ));
             }
         } else if let Some(instance) = canvas
@@ -5284,38 +6048,108 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                     format!("store: {}", session.name),
                 ));
         }
-        match canvas
-            .selected
-            .as_ref()
-            .and_then(|key| canvas.scene.shape(key))
-        {
-            Some(shape) => {
-                let bbox = shape.bbox();
+        match canvas.selected.as_ref() {
+            Some(LayoutSelection::Shape(key)) => match canvas.scene.shape(key) {
+                Some(shape) => {
+                    let bbox = shape.bbox();
+                    properties = properties
+                        .child(info_row(
+                            "inspector-shape-cell",
+                            format!("cell: {}", shape.cell_path_text()),
+                        ))
+                        .child(info_row(
+                            "inspector-shape-layer",
+                            format!("layer: {}/{}", shape.layer(), shape.datatype()),
+                        ))
+                        .child(info_row(
+                            "inspector-shape-geometry",
+                            format!("geometry: {}", shape.geometry_text()),
+                        ))
+                        .child(info_row(
+                            "inspector-shape-bbox",
+                            format!(
+                                "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
+                                bbox.x, bbox.y, bbox.width, bbox.height
+                            ),
+                        ));
+                }
+                None => {
+                    properties = properties.child(info_row("inspector-shape-none", "shape: none"));
+                }
+            },
+            Some(LayoutSelection::Instance(path)) => {
+                let shapes: Vec<_> = canvas
+                    .scene
+                    .shapes()
+                    .iter()
+                    .filter(|shape| shape.instance_path().starts_with(path))
+                    .collect();
+                let bbox = shapes
+                    .iter()
+                    .map(|shape| shape.bbox())
+                    .reduce(|a, b| a.union(&b));
                 properties = properties
                     .child(info_row(
-                        "inspector-shape-cell",
-                        format!("cell: {}", shape.cell_path_text()),
+                        "inspector-layout-instance",
+                        format!("instance: {}", path.join("/")),
                     ))
                     .child(info_row(
-                        "inspector-shape-layer",
-                        format!("layer: {}/{}", shape.layer(), shape.datatype()),
-                    ))
-                    .child(info_row(
-                        "inspector-shape-geometry",
-                        format!("geometry: {}", shape.geometry_text()),
-                    ))
-                    .child(info_row(
-                        "inspector-shape-bbox",
+                        "inspector-layout-instance-shapes",
+                        format!("shapes: {}", shapes.len()),
+                    ));
+                if let Some(bbox) = bbox {
+                    properties = properties.child(info_row(
+                        "inspector-layout-instance-bbox",
                         format!(
                             "bbox: x={:.1} y={:.1} w={:.1} h={:.1}",
                             bbox.x, bbox.y, bbox.width, bbox.height
                         ),
                     ));
+                }
+                properties = properties.child(info_row("inspector-shape-none", "shape: none"));
             }
             None => {
                 properties = properties.child(info_row("inspector-shape-none", "shape: none"));
             }
         }
+    }
+
+    // --- Highlights ---
+    if !highlights.is_empty() {
+        let mut nets = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        for group in 0..HighlightGroups::COUNT {
+            let Some(net) = highlights.net(group) else {
+                continue;
+            };
+            let instances = schematic
+                .as_deref()
+                .map(|canvas| {
+                    canvas
+                        .scene
+                        .instances()
+                        .iter()
+                        .filter(|instance| instance.pins().iter().any(|pin| pin.terminal() == net))
+                        .count()
+                })
+                .unwrap_or(0);
+            let shapes = layout
+                .as_deref()
+                .map(|canvas| {
+                    crate::cross_probe::matching_shapes(
+                        &canvas.scene,
+                        &crate::cross_probe::net_labels(net),
+                    )
+                    .len()
+                })
+                .unwrap_or(0);
+            nets = nets.child(info_row(
+                format!("highlight-summary-{group}"),
+                format!(
+                    "group {group} \u{00b7} {net} \u{00b7} schematic: {instances} instance(s) \u{00b7} layout: {shapes} shape(s)"
+                ),
+            ));
+        }
+        panel = panel.child(inspector_section("Highlights", nets));
     }
 
     panel = panel.child(inspector_section("Properties", properties));
@@ -7507,6 +8341,297 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         .unwrap();
     }
 
+    // --- Hierarchy-aware selection and net highlighting ---
+
+    #[gpui_kit::test]
+    fn breadcrumb_updates_on_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let snapshot = fixture_snapshot();
+
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::COMPACT.0), px(ds::window::COMPACT.1)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(Some(snapshot), None)),
+            )
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("breadcrumb-empty").visible());
+
+            window.click("hierarchy-view-analog/inverter/schematic", cx);
+            assert_eq!(window.find("breadcrumb-0").value(), Some("analog"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("inverter"));
+            assert_eq!(window.find("breadcrumb-2").value(), Some("schematic"));
+
+            window.click("hierarchy-cell-analog/inverter", cx);
+            assert_eq!(window.find("breadcrumb-0").value(), Some("analog"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("inverter"));
+            assert!(window.try_find("breadcrumb-2").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_toggle_changes_the_resolved_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Through (default): the click resolves to the leaf shape.
+            assert_eq!(
+                window.find("hierarchy-mode-toggle").label(),
+                Some("Hierarchy selection: Through")
+            );
+            window.click("layout-shape-3", cx);
+            assert_eq!(
+                window.find("inspector-shape-cell").value(),
+                Some("cell: TOP / LEAF")
+            );
+
+            // Top level: the same click resolves to the instance occurrence.
+            window.click("hierarchy-mode-toggle", cx);
+            assert_eq!(
+                window.find("hierarchy-mode-toggle").label(),
+                Some("Hierarchy selection: Top level")
+            );
+            window.click("layout-shape-3", cx);
+            assert_eq!(
+                window.find("inspector-layout-instance").value(),
+                Some("instance: leaf")
+            );
+            assert_eq!(
+                window.find("inspector-layout-instance-shapes").value(),
+                Some("shapes: 1")
+            );
+            assert!(window.find("inspector-shape-none").visible());
+
+            // Back to Through: the leaf shape is selected again.
+            window.click("hierarchy-mode-toggle", cx);
+            window.click("layout-shape-3", cx);
+            assert_eq!(
+                window.find("inspector-shape-cell").value(),
+                Some("cell: TOP / LEAF")
+            );
+        })
+        .unwrap();
+    }
+
+    /// Two exactly overlapping rectangles on different layers.
+    fn overlapping_layout() -> Layout {
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                rectangle(1, 0, 0, 0, 100, 100),
+                rectangle(2, 0, 0, 0, 100, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "overlap".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn click_cycling_disambiguates_overlapping_shapes(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &overlapping_layout()).expect("save layout");
+        let workbench = Workbench::open_layout(root.path(), "overlap").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The topmost shape wins the first click.
+            window.click("layout-shape-1", cx);
+            assert_eq!(
+                window.find("inspector-shape-layer").value(),
+                Some("layer: 2/0")
+            );
+            // Repeated clicks at the same point walk down the stack and wrap.
+            window.click("layout-shape-1", cx);
+            assert_eq!(
+                window.find("inspector-shape-layer").value(),
+                Some("layer: 1/0")
+            );
+            window.click("layout-shape-1", cx);
+            assert_eq!(
+                window.find("inspector-shape-layer").value(),
+                Some("layer: 2/0")
+            );
+        })
+        .unwrap();
+    }
+
+    /// R1/R2 share `out`; M1 touches neither `out` nor `gnd`.
+    fn probe_schematic() -> Schematic {
+        use icstudio_schematic::DeviceKind;
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "10k",
+        )
+        .expect("R1");
+        let r2 = Instance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "20k",
+        )
+        .expect("R2");
+        let m1 = Instance::primitive(
+            "M1",
+            DeviceKind::Mosfet,
+            vec!["vdd".into(), "drain".into(), "gate".into(), "bias".into()],
+            "nmos",
+        )
+        .expect("M1");
+        Schematic::new("probe")
+            .expect("schematic")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2")
+            .with_instance(m1)
+            .expect("add M1")
+    }
+
+    #[gpui_kit::test]
+    fn probe_highlights_the_attached_net_and_dims_others(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(None, None).with_schematic(probe_schematic())),
+            )
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("mode-probe", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Probe"));
+            // Probing R1's first pin highlights net `out`.
+            window.click("schematic-pin-R1-0", cx);
+            assert_eq!(
+                window.find("highlight-group-0").label(),
+                Some("group 0: out")
+            );
+            assert_eq!(
+                window.find("schematic-instance-R1").description(),
+                Some("highlight group 0")
+            );
+            assert_eq!(
+                window.find("schematic-instance-R2").description(),
+                Some("highlight group 0")
+            );
+            // M1 is not on `out`, so it is dimmed.
+            assert_eq!(
+                window.find("schematic-instance-M1").description(),
+                Some("dimmed")
+            );
+
+            // Number 2 moves the probed net to group 2.
+            window.press("2", cx);
+            assert_eq!(
+                window.find("highlight-group-2").label(),
+                Some("group 2: out")
+            );
+            assert_eq!(
+                window.find("highlight-group-0").label(),
+                Some("group 0: empty")
+            );
+            assert_eq!(
+                window.find("schematic-instance-R1").description(),
+                Some("highlight group 2")
+            );
+
+            // Pressing 2 again clears the group and the dimming.
+            window.press("2", cx);
+            assert_eq!(
+                window.find("highlight-group-2").label(),
+                Some("group 2: empty")
+            );
+            assert!(window.find("schematic-instance-R1").description().is_none());
+            assert!(window.find("schematic-instance-M1").description().is_none());
+
+            // Re-probe and clear everything from the legend.
+            window.click("schematic-pin-R1-0", cx);
+            window.click("highlight-clear-all", cx);
+            assert_eq!(
+                window.find("highlight-group-2").label(),
+                Some("group 2: empty")
+            );
+            assert!(window.find("schematic-instance-M1").description().is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn highlight_links_across_schematic_and_layout(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &cross_probe_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "cross").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            // The layout shape under the instance named `out` lights up...
+            assert_eq!(
+                window.find("layout-shape-1").description(),
+                Some("highlight group 0")
+            );
+            // ...and the unrelated TOP rectangle is dimmed.
+            assert_eq!(window.find("layout-shape-0").description(), Some("dimmed"));
+            // The inspector reports the mapped objects in both views.
+            let summary = window
+                .find("highlight-summary-0")
+                .value()
+                .expect("highlight summary")
+                .to_string();
+            assert!(summary.contains("out"), "{summary}");
+            assert!(summary.contains("schematic: 2 instance(s)"), "{summary}");
+            assert!(summary.contains("layout: 1 shape(s)"), "{summary}");
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn design_tokens_and_shell_chrome_render_headless(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -7666,6 +8791,19 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 window.find("inspector-multi-selection").value(),
                 Some("2 instances selected")
             );
+            // The ordered set keeps the most recent entry as primary.
+            let primary = window
+                .find("inspector-multi-R1")
+                .value()
+                .expect("R1 row")
+                .to_string();
+            assert!(primary.contains("primary"), "{primary}");
+            let secondary = window
+                .find("inspector-multi-M1")
+                .value()
+                .expect("M1 row")
+                .to_string();
+            assert!(!secondary.contains("primary"), "{secondary}");
 
             // Delete removes both in one revision-checked patch.
             window.press("delete", cx);
