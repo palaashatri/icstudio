@@ -75,3 +75,101 @@ fn the_schema_freeze_record_matches() {
     assert_clean("schema freeze", &report);
     assert_recorded("schema-freeze.toml", schema_freeze::record_from(&report));
 }
+
+/// The audit records are compared byte for byte on every OS, so they must not
+/// embed anything that changes with the platform: absolute paths, OS error
+/// text, or fuzz counts that depend on the filesystem.
+#[test]
+fn audit_records_are_platform_stable() {
+    let records = [
+        ("mcp-audit.toml", mcp_audit::record()),
+        ("security-audit.toml", security::record()),
+    ];
+    const OS_MARKERS: &[&str] = &[
+        // OS error text (Unix and Windows wordings).
+        "os error",
+        "Access is denied",
+        "Permission denied",
+        "Is a directory",
+        "No such file or directory",
+        "The filename, directory name",
+        "The system cannot find",
+        "operation not permitted",
+        // Absolute paths or leaked temporary directories.
+        "/Users/",
+        "/home/",
+        "/private/",
+        "/var/",
+        "/tmp/",
+        "/opt/",
+        "\\\\Users\\\\",
+        "AppData",
+        "C:\\\\",
+        "icstudio-parity-security-",
+        "icstudio-parity-mcp-",
+        // A marker of the old Unix-only case detail.
+        "read-only injection exercised",
+    ];
+    for (name, content) in &records {
+        for marker in OS_MARKERS {
+            assert!(
+                !content.contains(*marker),
+                "{name} contains platform-specific text {marker:?}"
+            );
+        }
+    }
+
+    // The seeded fuzz runs over in-memory text codecs only. Pinning the counts
+    // means a codec that starts depending on the OS fails here instead of
+    // silently producing a different record on one platform.
+    let mut counts = Vec::new();
+    for line in records[1].1.lines() {
+        let Some(rest) = line.strip_prefix("detail = \"500 mutants: ") else {
+            continue;
+        };
+        let rest = rest.trim_end_matches('"');
+        let accepted: usize = rest
+            .split(" accepted")
+            .next()
+            .expect("accepted count")
+            .parse()
+            .expect("accepted number");
+        let rejected: usize = rest
+            .split(" accepted, ")
+            .nth(1)
+            .expect("rejected count")
+            .split(" rejected")
+            .next()
+            .expect("rejected number")
+            .parse()
+            .expect("rejected number");
+        let panicked: usize = rest
+            .split(" rejected, ")
+            .nth(1)
+            .expect("panicked count")
+            .split(" panicked")
+            .next()
+            .expect("panicked number")
+            .parse()
+            .expect("panicked number");
+        assert_eq!(panicked, 0, "fuzz mutant panicked: {line}");
+        assert_eq!(accepted + rejected + panicked, 500, "fuzz total: {line}");
+        counts.push((accepted, rejected));
+    }
+    assert_eq!(
+        counts.as_slice(),
+        [
+            (12, 488),  // project
+            (13, 487),  // schematic
+            (49, 451),  // pdk
+            (105, 395), // netlist
+            (32, 468),  // results
+            (70, 430),  // rpc_request
+            (22, 478),  // rpc_response
+            (11, 489),  // drc_deck
+            (23, 477),  // lvs_deck
+            (12, 488),  // pex_deck
+        ],
+        "seeded fuzz counts changed; they must be identical on every platform"
+    );
+}

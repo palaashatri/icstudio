@@ -10,10 +10,10 @@ passed = 31
 failed = 0
 
 [environment]
-crash_injection = "layout store: the stream destination is replaced by a directory so the atomic rename fails after the journal entry is durable; project store: the state directory is made read-only so the snapshot write fails (Unix only); the stores' private failpoints are test-only and not reachable from another crate"
+crash_injection = "layout store: the stream destination is replaced by a directory so the atomic rename fails after the journal entry is durable; project store: the snapshot staging path is replaced by a directory so the temporary snapshot write fails; both injections are portable and the stores' private failpoints are test-only and not reachable from another crate"
 journal_recovery = "project: Journal::publish then Journal::recover through the public API; layout: recover after the injected failure; the remaining crash points are covered by existing crate tests (icstudio-project layout_store a_crashed_save_is_replayed_by_recover, recovery_discards_a_journal_at_or_below_the_stored_revision, a_crashed_undo_is_replayed_by_recover) run by cargo test --workspace"
 known_limits = "the strict JSON reader is recursive with no explicit depth cap, and the MCP gateway reads one line at a time with no line-length cap (memory proportional to the line); both are recorded as bounded-input risks, not fixed here"
-prng = "splitmix64 seeded from the FNV-1a-64 of each codec name; mutations are character-level and always produce valid UTF-8"
+prng = "splitmix64 seeded from the FNV-1a-64 of each codec name; mutations are character-level and always produce valid UTF-8; every fuzz seed is built in memory from text codecs only, so the accepted and rejected counts do not depend on the OS or filesystem"
 
 [[case]]
 name = "dot_component_names_are_rejected_by_path_callers"
@@ -83,7 +83,7 @@ detail = "recover None; stored revision Ok(1)"
 [[case]]
 name = "project_atomic_write_failure_leaves_no_partial_file"
 passed = true
-detail = "read-only injection exercised: true; save failed: true; snapshot unchanged: true; temporary residue: false"
+detail = "save failed: true; snapshot unchanged: true; temporary residue: false"
 
 [[case]]
 name = "project_journal_replay_restores_the_pending_revision"

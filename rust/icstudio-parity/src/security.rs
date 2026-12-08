@@ -26,7 +26,8 @@ use icstudio_pdk::{Layer, ModelReference, PdkCodec, Technology};
 use icstudio_pex::PexRuleDeck;
 use icstudio_platform::json::parse;
 use icstudio_project::{
-    LayoutStore, ObjectId, ProjectBranch, ProjectNames, ProjectStore, ReviewPackage,
+    LayoutStore, ObjectId, Project, ProjectBranch, ProjectCodec, ProjectNames, ProjectStore,
+    ReviewPackage, Revision,
 };
 use icstudio_results::{ResultCodec, ResultSet, RunManifest, Signal};
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicCodec};
@@ -205,16 +206,18 @@ struct CodecFuzz {
 }
 
 fn codecs() -> Vec<CodecFuzz> {
-    let project_root = unique_temp("fuzz-project");
-    ProjectStore::create(
-        &project_root,
-        "fuzz-demo",
+    // Every seed is built in memory from a pure text codec: nothing here reads
+    // the filesystem or the OS, so the mutation stream and the accepted and
+    // rejected counts are identical on every platform. The project seed is
+    // exactly the text ProjectStore writes for a freshly created project.
+    let project = Project::restore(
         ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        "fuzz-demo",
+        Revision::ZERO,
+        Default::default(),
     )
-    .expect("create project");
-    let project_text = std::fs::read_to_string(ProjectStore::snapshot_path(&project_root))
-        .expect("read project snapshot");
-    let _ = std::fs::remove_dir_all(&project_root);
+    .expect("project");
+    let project_text = ProjectCodec::encode(&project);
 
     vec![
         CodecFuzz {
@@ -499,7 +502,6 @@ pub fn recovery() -> Report {
         ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
     )
     .expect("create project");
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut store = ProjectStore::open(&atomic).expect("open project");
     let before = std::fs::read(ProjectStore::snapshot_path(&atomic)).expect("read snapshot");
     let blocked = CommandBus::apply(
@@ -509,33 +511,19 @@ pub fn recovery() -> Report {
         })],
     )
     .expect("apply command");
-    #[cfg(unix)]
-    let state = ProjectStore::state_path(&atomic);
-    #[cfg(unix)]
-    let saved = {
-        use std::os::unix::fs::PermissionsExt;
-        let original = std::fs::metadata(&state).expect("stat state").permissions();
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555))
-            .expect("make state read-only");
-        let saved = store.save(blocked);
-        std::fs::set_permissions(&state, original).expect("restore permissions");
-        saved.map_err(|error| error.to_string())
-    };
-    #[cfg(not(unix))]
-    let saved: Result<(), String> = {
-        // The read-only injection is Unix-only; record the platform limit
-        // instead of claiming a failure path that was not exercised.
-        let _ = (&store, &blocked);
-        Err("not exercised: read-only injection is Unix-only".to_string())
-    };
-    let exercised = cfg!(unix);
+    // Portable write-failure injection: the staging path is occupied by a
+    // directory, so creating the temporary snapshot fails on every platform.
+    let temporary = ProjectStore::snapshot_temp_path(&atomic);
+    std::fs::create_dir(&temporary).expect("create injected directory");
+    let saved = store.save(blocked).map_err(|error| error.to_string());
+    std::fs::remove_dir(&temporary).expect("remove injected directory");
     let after = std::fs::read(ProjectStore::snapshot_path(&atomic)).expect("read snapshot");
-    let residue = ProjectStore::snapshot_temp_path(&atomic).exists();
+    let residue = temporary.exists();
     report.record(
         "project_atomic_write_failure_leaves_no_partial_file",
-        !exercised || (saved.is_err() && before == after && !residue),
+        saved.is_err() && before == after && !residue,
         format!(
-            "read-only injection exercised: {exercised}; save failed: {}; snapshot unchanged: {}; temporary residue: {residue}",
+            "save failed: {}; snapshot unchanged: {}; temporary residue: {residue}",
             saved.is_err(),
             before == after
         ),
@@ -719,9 +707,9 @@ pub fn audit() -> Report {
 pub fn record_from(cases: &Report) -> String {
     let extra = "\
 [environment]\n\
-crash_injection = \"layout store: the stream destination is replaced by a directory so the atomic rename fails after the journal entry is durable; project store: the state directory is made read-only so the snapshot write fails (Unix only); the stores' private failpoints are test-only and not reachable from another crate\"\n\
+crash_injection = \"layout store: the stream destination is replaced by a directory so the atomic rename fails after the journal entry is durable; project store: the snapshot staging path is replaced by a directory so the temporary snapshot write fails; both injections are portable and the stores' private failpoints are test-only and not reachable from another crate\"\n\
 journal_recovery = \"project: Journal::publish then Journal::recover through the public API; layout: recover after the injected failure; the remaining crash points are covered by existing crate tests (icstudio-project layout_store a_crashed_save_is_replayed_by_recover, recovery_discards_a_journal_at_or_below_the_stored_revision, a_crashed_undo_is_replayed_by_recover) run by cargo test --workspace\"\n\
 known_limits = \"the strict JSON reader is recursive with no explicit depth cap, and the MCP gateway reads one line at a time with no line-length cap (memory proportional to the line); both are recorded as bounded-input risks, not fixed here\"\n\
-prng = \"splitmix64 seeded from the FNV-1a-64 of each codec name; mutations are character-level and always produce valid UTF-8\"\n";
+prng = \"splitmix64 seeded from the FNV-1a-64 of each codec name; mutations are character-level and always produce valid UTF-8; every fuzz seed is built in memory from text codecs only, so the accepted and rejected counts do not depend on the OS or filesystem\"\n";
     cases.render("ICStudio security and recovery audit (M7)", extra)
 }
