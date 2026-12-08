@@ -1,0 +1,38 @@
+schema_version = 1
+# Public sources used to derive M7 replication exercises.
+# Clean-room: only exercise intent is taken from them; no Cadence steps,
+# scripts, screenshots, proprietary PDK data, or rule decks are copied.
+
+[[source]]
+id = "arunkumar-ucek"
+url = "https://github.com/Arunkumar-UCEK?tab=repositories"
+kind = "student-readmes"
+status = "in-progress"
+
+[[source]]
+id = "elec70142-lab1"
+url = "https://github.com/ELEC70142-VLSI-Coursework/Lab_1"
+kind = "coursework"
+status = "in-progress"
+
+[[source]]
+id = "cascode-softworks"
+url = "https://github.com/cascode-labs/softworks"
+kind = "open-source-eda-docs"
+status = "in-progress"
+
+[[source]]
+id = "silicon-vlsi-eda-cadence"
+url = "https://github.com/silicon-vlsi-org/eda-cadence"
+kind = "public-scripts"
+status = "in-progress"
+
+[[source]]
+id = "jimmyl76-vlsi-labs"
+url = "https://github.com/JimmyL76/VLSI-Design-Labs"
+kind = "student-labs"
+status = "in-progress"
+
+[summary]
+total = 5
+note = "Inventory and replication are in progress; per-exercise results land in cadence-exercise-replication.toml."
