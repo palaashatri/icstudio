@@ -3714,7 +3714,9 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "icstudio-cli",
+ "icstudio-connectivity",
  "icstudio-drc",
+ "icstudio-lvs",
  "icstudio-mcp",
  "icstudio-platform",
  "icstudio-project",

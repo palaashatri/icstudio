@@ -108,6 +108,8 @@ pub struct Palette {
     pub probe_soft: u32,
     /// DRC marker outline.
     pub marker: u32,
+    /// Blocking severity above a plain error.
+    pub critical: u32,
     /// Scrim behind modal overlays (help sheet).
     pub scrim: u32,
 }
@@ -141,6 +143,7 @@ pub const LIGHT_PALETTE: Palette = Palette {
     probe: 0xF59E0B,
     probe_soft: 0xFEF3C7,
     marker: 0xDC2626,
+    critical: 0x991B1B,
     scrim: 0x0B1220,
 };
 

@@ -24,6 +24,10 @@ icstudio-waveform = { path = "../icstudio-waveform" }
 icstudio-spice = { path = "../icstudio-spice" }
 # Strict JSON reader for the persisted workspace layout.
 icstudio-platform = { path = "../icstudio-platform" }
+# ERC reports imported into the unified marker database.
+icstudio-connectivity = { path = "../icstudio-connectivity" }
+# LVS mismatch reports imported into the unified marker database.
+icstudio-lvs = { path = "../icstudio-lvs" }
 
 [dev-dependencies]
 # Headless UI integration testing; feature unifies with the normal dependency in tests.

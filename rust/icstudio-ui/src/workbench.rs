@@ -6,6 +6,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use crate::markers::{
+    Marker, MarkerAnchor, MarkerDb, MarkerFilter, MarkerGeometry, MarkerId, MarkerSource,
+    RunProvenance, Severity,
+};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
@@ -15,7 +19,9 @@ use gpui_kit::{
     Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
     Window, canvas as paint_canvas, div, point, quad, size,
 };
-use icstudio_drc::{DrcReport, Violation};
+use icstudio_connectivity::ErcReport;
+use icstudio_drc::DrcReport;
+use icstudio_lvs::LvsReport;
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
 };
@@ -38,6 +44,10 @@ use crate::layout_scene::{
     layout_bounds,
 };
 use crate::project::{ObjectId, ProjectSnapshot};
+use crate::review::{
+    self, Disposition, FindingId, IssueDraft, ReviewArtifact, ReviewState,
+    Severity as ReviewSeverity,
+};
 use crate::schematic_scene::{
     PIN_RADIUS, PinSide, SceneInstance, ScenePin, SchematicScene, WireSegment, voltage_text,
 };
@@ -1038,8 +1048,24 @@ pub struct Workbench {
     waveform_level_input: Option<Entity<InputState>>,
     /// Last cursor or measurement input error.
     waveform_error: Option<String>,
-    /// Loaded DRC marker browser; independent of whether a layout is open.
-    drc: Option<DrcMarkers>,
+    /// Unified ERC/DRC/LVS marker database.
+    markers: MarkerDb,
+    /// Selected marker, shared by the list, canvas, and info pane.
+    marker_selected: Option<MarkerId>,
+    /// Marker list filtering.
+    marker_filter: MarkerFilter,
+    /// Waiver reason input, created on first render.
+    marker_waiver_reason: Option<Entity<InputState>>,
+    /// Layout name of the last imported DRC report, guarding canvas overlays.
+    marker_layout: Option<String>,
+    /// Parsed reviewer artifact, when one is loaded.
+    review: Option<ReviewArtifact>,
+    /// Baseline, dispositions, filter, and selection of the review.
+    review_state: ReviewState,
+    /// Last review load or action error.
+    review_error: Option<String>,
+    /// Path filter input, created on first render.
+    review_path: Option<Entity<InputState>>,
     /// Last schematic or layout edit failure, shown in the inspector.
     last_error: Option<String>,
     /// Last cross-probe derived from a canvas selection.
@@ -1219,14 +1245,6 @@ struct SymbolForm {
     rect_y2: Entity<InputState>,
 }
 
-/// One loaded DRC marker browser: the persisted report plus the selected row.
-struct DrcMarkers {
-    run_id: String,
-    report: DrcReport,
-    /// Index into `report.violations`.
-    selected: Option<usize>,
-}
-
 /// Error reading a persisted DRC report into the workbench.
 #[derive(Debug)]
 pub enum DrcReportError {
@@ -1271,7 +1289,15 @@ impl Workbench {
             waveform_x_input: None,
             waveform_level_input: None,
             waveform_error: None,
-            drc: None,
+            markers: MarkerDb::new(),
+            marker_selected: None,
+            marker_filter: MarkerFilter::default(),
+            marker_waiver_reason: None,
+            marker_layout: None,
+            review: None,
+            review_state: ReviewState::new(),
+            review_error: None,
+            review_path: None,
             last_error: None,
             cross_probe: None,
             workspace: Workspace::default_layout(),
@@ -1744,17 +1770,272 @@ impl Workbench {
         Ok(workbench)
     }
 
-    /// Loads or replaces the DRC marker browser on this workbench.
+    /// Imports a persisted DRC report into the unified marker database.
     pub fn load_drc_report(&mut self, root: &Path, run_id: &str) -> Result<(), DrcReportError> {
         let report = read_drc_report(root, run_id)?;
-        self.drc = Some(DrcMarkers {
-            run_id: run_id.to_string(),
-            report,
-            selected: None,
-        });
+        let revision = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.revision.0)
+            .unwrap_or(0);
+        self.markers.import_drc(
+            &report,
+            RunProvenance {
+                run_id: run_id.to_string(),
+                revision,
+            },
+        );
+        self.marker_layout = Some(report.layout.clone());
         // The marker browser is the reason the report was loaded.
         self.workspace.activate(PanelKind::Markers);
         Ok(())
+    }
+
+    /// Imports an ERC report into the unified marker database.
+    pub fn load_erc_report(&mut self, report: &ErcReport, run_id: &str) {
+        self.markers.import_erc(
+            report,
+            RunProvenance {
+                run_id: run_id.to_string(),
+                revision: self.marker_revision(),
+            },
+        );
+        self.workspace.activate(PanelKind::Markers);
+    }
+
+    /// Imports an LVS mismatch report into the unified marker database.
+    pub fn load_lvs_report(&mut self, report: &LvsReport, run_id: &str) {
+        self.markers.import_lvs(
+            report,
+            RunProvenance {
+                run_id: run_id.to_string(),
+                revision: self.marker_revision(),
+            },
+        );
+        self.workspace.activate(PanelKind::Markers);
+    }
+
+    fn marker_revision(&self) -> u64 {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.revision.0)
+            .unwrap_or(0)
+    }
+
+    /// Selects a marker everywhere: list, info pane, canvas zoom, and probe.
+    fn select_marker(&mut self, id: MarkerId) {
+        self.marker_selected = Some(id);
+        self.zoom_to_marker(id);
+        self.probe_marker(id);
+        self.markers.set_visited(id, true);
+    }
+
+    /// Moves the selection through the filtered list, wrapping.
+    fn step_marker(&mut self, delta: isize) {
+        let visible: Vec<MarkerId> = self
+            .markers
+            .query(&self.marker_filter)
+            .iter()
+            .map(|marker| marker.id)
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        let index = self
+            .marker_selected
+            .and_then(|id| visible.iter().position(|candidate| *candidate == id));
+        let next = match index {
+            Some(index) => (index as isize + delta).rem_euclid(visible.len() as isize) as usize,
+            None => 0,
+        };
+        self.select_marker(visible[next]);
+    }
+
+    /// Centres the layout canvas on a marker's geometry, when it has one.
+    fn zoom_to_marker(&mut self, id: MarkerId) {
+        let Some(geometry) = self.markers.get(id).and_then(|marker| marker.geometry) else {
+            return;
+        };
+        let Some(layout) = self.layout.as_mut() else {
+            return;
+        };
+        let (center_x, center_y) = geometry.center();
+        layout.viewport.offset_x =
+            layout.viewport.width / 2.0 - center_x as f32 * layout.viewport.scale;
+        layout.viewport.offset_y =
+            layout.viewport.height / 2.0 - center_y as f32 * layout.viewport.scale;
+        if let Some(session) = layout.session.as_ref() {
+            layout.scene =
+                LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+        }
+    }
+
+    /// Cross-probes a marker's anchor net/cell in both views.
+    fn probe_marker(&mut self, id: MarkerId) {
+        let Some(marker) = self.markers.get(id) else {
+            return;
+        };
+        let labels: BTreeSet<String> = std::iter::once(marker.anchor.text().to_string()).collect();
+        self.set_cross_probe(ProbeSource::Schematic, labels);
+    }
+
+    /// Waives the selected marker; the reason comes from the waiver field.
+    fn waive_selected_marker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.marker_selected else {
+            self.last_error = Some("no marker selected".to_string());
+            return;
+        };
+        let reason = self
+            .marker_waiver_reason
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default();
+        match self.markers.waive(id, &reason) {
+            Ok(()) => {
+                self.last_error = None;
+                if let Some(state) = self.marker_waiver_reason.clone() {
+                    state.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+            }
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
+    /// Removes the waiver of the selected marker.
+    fn unwaive_selected_marker(&mut self) {
+        let Some(id) = self.marker_selected else {
+            return;
+        };
+        if self.markers.unwaive(id) {
+            self.last_error = None;
+        }
+    }
+
+    /// Creates the waiver reason input on first render.
+    fn ensure_marker_waiver_reason(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.marker_waiver_reason.is_none() {
+            self.marker_waiver_reason = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    // --- Review findings ---
+
+    /// Loads a reviewer artifact (JSON or SARIF-like), replacing any previous
+    /// one, and opens the Review panel.
+    pub fn load_review(&mut self, text: &str) {
+        match review::parse(text) {
+            Ok(artifact) => {
+                self.review = Some(artifact);
+                self.review_state = ReviewState::new();
+                self.review_error = None;
+                self.workspace.activate(PanelKind::Review);
+            }
+            Err(error) => self.review_error = Some(error.to_string()),
+        }
+    }
+
+    /// Builder form of [`Workbench::load_review`].
+    pub fn with_review(mut self, text: &str) -> Self {
+        self.load_review(text);
+        self
+    }
+
+    /// Creates the review path filter input on first render.
+    fn ensure_review_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review_path.is_none() {
+            self.review_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Applies the typed path filter to the review list.
+    fn apply_review_path(&mut self, cx: &mut Context<Self>) {
+        let path = self
+            .review_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default();
+        self.review_state.filter.path = path;
+    }
+
+    /// Selects a finding and links its design anchor to the canvas probe.
+    fn select_review_finding(&mut self, id: FindingId) {
+        self.review_state.selected = Some(id);
+        let anchor = self
+            .review
+            .as_ref()
+            .and_then(|artifact| artifact.findings.iter().find(|finding| finding.id == id))
+            .and_then(|finding| finding.anchor.clone());
+        if let Some(anchor) = anchor {
+            let labels: BTreeSet<String> = std::iter::once(anchor).collect();
+            self.set_cross_probe(ProbeSource::Schematic, labels);
+        }
+    }
+
+    /// Applies a disposition to every finding of the selected finding's group.
+    fn bulk_review(&mut self, disposition: Disposition) {
+        let Some(selected) = self.review_state.selected else {
+            self.review_error = Some("no finding selected".to_string());
+            return;
+        };
+        let Some(artifact) = self.review.as_ref() else {
+            return;
+        };
+        let Some(finding) = artifact
+            .findings
+            .iter()
+            .find(|finding| finding.id == selected)
+        else {
+            return;
+        };
+        let ids: Vec<FindingId> = artifact
+            .findings
+            .iter()
+            .filter(|candidate| candidate.group == finding.group)
+            .map(|candidate| candidate.id)
+            .collect();
+        self.review_state.bulk(ids, disposition);
+    }
+
+    /// Files the selected finding through the Atlassian CLI.
+    ///
+    /// The draft is deterministic ([`review::draft_issue`]); this only spawns
+    /// the CLI on an explicit click and reports its output.
+    fn file_review_issue(&mut self) {
+        let Some(finding) = self.selected_review_finding() else {
+            self.review_error = Some("no finding selected".to_string());
+            return;
+        };
+        let draft: IssueDraft = review::draft_issue(finding);
+        let space_key = std::env::var("ICSTUDIO_JIRA_SPACE").unwrap_or_else(|_| "IC".to_string());
+        let command = review::jira_command(&draft, &space_key);
+        match std::process::Command::new(&command[0])
+            .args(&command[1..])
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                self.review_error = None;
+                self.last_error = Some(format!("filed issue: {}", draft.title));
+            }
+            Ok(output) => {
+                self.review_error = Some(format!(
+                    "issue not filed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(error) => {
+                self.review_error = Some(format!("cannot run {}: {error}", command[0]));
+            }
+        }
+    }
+
+    /// The selected finding, if one is selected.
+    fn selected_review_finding(&self) -> Option<&review::Finding> {
+        let selected = self.review_state.selected?;
+        self.review
+            .as_ref()?
+            .findings
+            .iter()
+            .find(|finding| finding.id == selected)
     }
 
     /// Builder form of [`Workbench::load_drc_report`], for chaining after
@@ -3560,34 +3841,6 @@ fn read_drc_report(root: &Path, run_id: &str) -> Result<DrcReport, DrcReportErro
     DrcReport::from_json(&text).map_err(DrcReportError::Report)
 }
 
-/// `[minX,minY]..[maxX,maxY]` marker text used by rows and the inspector.
-fn marker_text(rect: &LayoutRect) -> String {
-    format!(
-        "[{},{}]..[{},{}]",
-        rect.min_x, rect.min_y, rect.max_x, rect.max_y
-    )
-}
-
-/// `M1 (1/0), M2 (2/0)` layer text of one violation.
-fn violation_layers(violation: &Violation) -> String {
-    violation
-        .layers
-        .iter()
-        .map(|layer| format!("{} ({}/{})", layer.name, layer.layer, layer.datatype))
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-/// Short row/overlay identity of one violation.
-fn violation_text(index: usize, violation: &Violation) -> String {
-    format!(
-        "#{index} {} \u{00b7} {} \u{00b7} {}",
-        violation.rule,
-        violation.cell,
-        marker_text(&violation.marker)
-    )
-}
-
 /// Fits the whole flattened layout into the fixed canvas viewport.
 fn fitted_layout_viewport(layout: &Layout) -> Viewport {
     match layout_bounds(layout, &layout.top) {
@@ -3624,6 +3877,8 @@ impl Render for Workbench {
         self.ensure_layout_form(window, cx);
         self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
+        self.ensure_marker_waiver_reason(window, cx);
+        self.ensure_review_path(window, cx);
         self.ensure_waveform_inputs(window, cx);
         let focus = self.ensure_focus(cx);
         let window_size = window.bounds().size;
@@ -3659,7 +3914,7 @@ impl Render for Workbench {
             .schematic
             .as_ref()
             .is_some_and(|canvas| canvas.session.is_some());
-        let drc_count = self.drc.as_ref().map(|drc| drc.report.violations.len());
+        let drc_count = Some(self.markers.len()).filter(|count| *count > 0);
         let mode = self.mode();
         let breadcrumb = self.breadcrumb();
         // Commands are resolved before the body elements borrow the canvases.
@@ -3717,7 +3972,9 @@ impl Render for Workbench {
                     layout: self.layout.as_ref(),
                     symbol: self.symbol.as_ref(),
                     waveform: self.waveform.as_ref(),
-                    drc: self.drc.as_ref(),
+                    markers: &self.markers,
+                    marker_selected: self.marker_selected,
+                    marker_layout: self.marker_layout.as_deref(),
                     probe: self.cross_probe.as_ref(),
                     viewport: self.viewport,
                     marquee: self.marquee,
@@ -4951,20 +5208,919 @@ fn signals_panel(waveform: Option<&WaveformView>, cx: &mut Context<Workbench>) -
     content
 }
 
-/// Markers panel content: the DRC marker list or its empty state.
-fn markers_panel(drc: Option<&DrcMarkers>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
-    let mut content = div().flex().flex_col().gap(gpui_kit::px(space.xs));
-    match drc {
-        Some(drc) => content = content.child(drc_marker_list(drc, cx)),
-        None => {
-            content = content.child(empty_state(
-                "sidebar-markers-empty",
-                "No DRC report loaded",
-                "Open a persisted DRC report to review its markers here.",
-            ));
+/// Markers panel content: filter chips, group headers, and the unified
+/// ERC/DRC/LVS marker rows.
+///
+/// Element ids keep the historical `drc-marker-*` names because the headless
+/// tests name these controls; the browser itself is source-agnostic.
+fn markers_panel(
+    db: &MarkerDb,
+    filter: &MarkerFilter,
+    selected: Option<MarkerId>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let content = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Markers"))
+        .child(marker_filters(filter, cx))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    Label::new(format!(
+                        "{} of {} markers",
+                        db.query(filter).len(),
+                        db.len()
+                    ))
+                    .id("marker-count")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(gpui_kit::px(space.hairline))
+                        .child(marker_nav_button(
+                            "marker-prev",
+                            "\u{2039}",
+                            "Previous marker",
+                            cx,
+                        ))
+                        .child(marker_nav_button(
+                            "marker-next",
+                            "\u{203a}",
+                            "Next marker",
+                            cx,
+                        )),
+                ),
+        );
+    if db.is_empty() {
+        return content.child(empty_state(
+            "sidebar-markers-empty",
+            "No markers loaded",
+            "Open a DRC, ERC, or LVS report to review it here.",
+        ));
+    }
+    content.child(marker_list(db, filter, selected, cx))
+}
+
+/// One command a marker filter chip applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerFilterCommand {
+    /// Show every severity (`None`) or only one.
+    Severity(Option<Severity>),
+    /// Toggle a source (`None` shows all).
+    Source(MarkerSource),
+    /// Include or hide waived markers.
+    ToggleWaived,
+}
+
+impl MarkerFilterCommand {
+    fn apply(self, filter: &mut MarkerFilter) {
+        match self {
+            MarkerFilterCommand::Severity(severity) => filter.severity = severity,
+            MarkerFilterCommand::Source(source) => {
+                filter.source = if filter.source == Some(source) {
+                    None
+                } else {
+                    Some(source)
+                };
+            }
+            MarkerFilterCommand::ToggleWaived => {
+                filter.include_waived = !filter.include_waived;
+            }
         }
     }
+}
+
+/// Severity and source filter chips.
+fn marker_filters(filter: &MarkerFilter, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut severities = div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.hairline))
+        .child(marker_filter_chip(
+            "marker-filter-all".to_string(),
+            "All".to_string(),
+            filter.severity.is_none(),
+            MarkerFilterCommand::Severity(None),
+            cx,
+        ));
+    for severity in Severity::ALL {
+        severities = severities.child(marker_filter_chip(
+            format!("marker-filter-{}", severity.label().to_lowercase()),
+            severity.label().to_string(),
+            filter.severity == Some(severity),
+            MarkerFilterCommand::Severity(Some(severity)),
+            cx,
+        ));
+    }
+
+    let mut sources = div().flex().flex_row().gap(gpui_kit::px(space.hairline));
+    for source in MarkerSource::ALL {
+        sources = sources.child(marker_filter_chip(
+            format!("marker-source-{}", source.label().to_lowercase()),
+            source.label().to_string(),
+            filter.source == Some(source),
+            MarkerFilterCommand::Source(source),
+            cx,
+        ));
+    }
+    sources = sources.child(marker_filter_chip(
+        "marker-filter-waived".to_string(),
+        "Waived".to_string(),
+        filter.include_waived,
+        MarkerFilterCommand::ToggleWaived,
+        cx,
+    ));
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(severities)
+        .child(sources)
+}
+
+/// One toggleable filter chip.
+fn marker_filter_chip(
+    id: String,
+    label: String,
+    active: bool,
+    command: MarkerFilterCommand,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.row_height_compact))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.sm))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if active {
+            palette.accent
+        } else {
+            palette.border
+        }))
+        .bg(ink(if active {
+            palette.accent_soft
+        } else {
+            palette.panel_raised
+        }))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(if active {
+            palette.accent
+        } else {
+            palette.muted
+        }))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                command.apply(&mut this.marker_filter);
+                cx.notify();
+            },
+        ))
+        .child(label)
+}
+
+/// Previous/next marker control.
+fn marker_nav_button(
+    id: &'static str,
+    glyph: &'static str,
+    label: &'static str,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(gpui_kit::px(metrics.row_height_compact))
+        .h(gpui_kit::px(metrics.row_height_compact))
+        .rounded(gpui_kit::px(radii.sm))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(palette.muted))
+        .hover(|style| style.bg(ink(palette.hover)))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                let delta = if id == "marker-next" { 1 } else { -1 };
+                this.step_marker(delta);
+                cx.notify();
+            },
+        ))
+        .child(glyph)
+}
+
+/// Severity colour of a marker.
+fn severity_color(severity: Severity) -> u32 {
+    match severity {
+        Severity::Info => palette.accent,
+        Severity::Warning => palette.warning,
+        Severity::Error => palette.error,
+    }
+}
+
+/// Short severity glyph.
+fn severity_glyph(severity: Severity) -> &'static str {
+    match severity {
+        Severity::Info => "i",
+        Severity::Warning => "!",
+        Severity::Error => "\u{00d7}",
+    }
+}
+
+/// Geometry as durable text: a rectangle, a point, or a dash.
+fn marker_geometry_text(geometry: Option<MarkerGeometry>) -> String {
+    match geometry {
+        Some(MarkerGeometry::Rect {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }) => format!("[{min_x},{min_y}]..[{max_x},{max_y}]"),
+        Some(MarkerGeometry::Point { x, y }) => format!("({x},{y})"),
+        None => "\u{2014}".to_string(),
+    }
+}
+
+/// One-line list text: index, rule, source, anchor, geometry.
+fn marker_row_text(index: usize, marker: &Marker) -> String {
+    format!(
+        "#{index} {} \u{00b7} {} \u{00b7} {} \u{00b7} {}",
+        marker.rule,
+        marker.source.label(),
+        marker.anchor.text(),
+        marker_geometry_text(marker.geometry)
+    )
+}
+
+/// Group headers with counts followed by the capped marker rows.
+fn marker_list(
+    db: &MarkerDb,
+    filter: &MarkerFilter,
+    selected: Option<MarkerId>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let counts: BTreeMap<String, usize> = db
+        .groups()
+        .into_iter()
+        .map(|group| (group.label(), group.count))
+        .collect();
+    let queried = db.query(filter);
+    let mut panel = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+    let mut category = String::new();
+    for (index, marker) in queried.iter().take(MAX_DRC_MARKERS).enumerate() {
+        if marker.category() != category {
+            category = marker.category();
+            panel = panel.child(
+                div()
+                    .id(format!("marker-group-{index}"))
+                    .mt(gpui_kit::px(space.xs))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .font_weight(type_.weight_semibold.into())
+                    .text_color(ink(palette.muted))
+                    .child(format!(
+                        "{} ({})",
+                        category,
+                        counts.get(&category).copied().unwrap_or(0)
+                    )),
+            );
+        }
+        panel = panel.child(marker_row(index, marker, db, selected, cx));
+    }
+    if queried.len() > MAX_DRC_MARKERS {
+        panel = panel.child(
+            Label::new(format!(
+                "showing first {MAX_DRC_MARKERS} of {} markers",
+                queried.len()
+            ))
+            .id("drc-marker-cap")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+        );
+    }
+    panel
+}
+
+/// One marker row: severity icon, summary text, and review tag hints.
+fn marker_row(
+    index: usize,
+    marker: &Marker,
+    db: &MarkerDb,
+    selected: Option<MarkerId>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let is_selected = selected == Some(marker.id);
+    let tags = db.tags(marker.id);
+    let text = marker_row_text(index, marker);
+    let id = marker.id;
+    let mut row = div()
+        .id(format!("drc-marker-row-{index}"))
+        .test_support()
+        .role(Role::ListItem)
+        .aria_label(text.clone())
+        .aria_selected(is_selected)
+        .tab_index(0)
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.select_marker(id);
+                cx.notify();
+            },
+        ))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .h(gpui_kit::px(metrics.row_height))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .cursor_pointer()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(gpui_kit::px(space.lg))
+                .h(gpui_kit::px(space.lg))
+                .rounded(gpui_kit::px(radii.sm))
+                .bg(ink(severity_color(marker.severity)))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.on_accent))
+                .child(severity_glyph(marker.severity)),
+        )
+        .child(
+            Label::new(text)
+                .id(format!("drc-marker-row-{index}-label"))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.text)),
+        )
+        .child(div().flex_grow(1.0));
+    for (shown, text) in [(tags.important, "important"), (tags.waived, "waived")] {
+        if shown {
+            row = row.child(
+                Label::new(text)
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.warning)),
+            );
+        }
+    }
+    if is_selected {
+        row.bg(ink(palette.selection))
+    } else {
+        row.hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
+/// Review panel content: counts, filters, grouped findings, detail, and
+/// dispositions.
+fn review_panel(
+    artifact: Option<&ReviewArtifact>,
+    state: &ReviewState,
+    error: Option<&str>,
+    path_input: Option<&Entity<InputState>>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .child(section_header("Review"));
+
+    if let Some(error) = error {
+        content = content.child(
+            Label::new(format!("review: {error}"))
+                .id("review-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    let Some(artifact) = artifact else {
+        return content.child(empty_state(
+            "review-empty",
+            "No review loaded",
+            "Load a reviewer artifact to triage its findings.",
+        ));
+    };
+
+    let counts = state.counts(artifact);
+    content = content
+        .child(
+            Label::new(format!(
+                "{} shown \u{00b7} {} new \u{00b7} {} ignored \u{00b7} {} parked",
+                counts.visible, counts.new, counts.ignored, counts.parked
+            ))
+            .id("review-count")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+        )
+        .child(review_filters(state, cx));
+
+    if let Some(state_input) = path_input {
+        content = content.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_grow(1.0)
+                        .gap(gpui_kit::px(space.hairline))
+                        .child(
+                            Label::new("Path filter")
+                                .text_size(gpui_kit::px(type_.caption))
+                                .text_color(ink(palette.muted)),
+                        )
+                        .child(
+                            div().h(gpui_kit::px(metrics.field_height)).child(
+                                Input::new(state_input)
+                                    .id("review-path-filter")
+                                    .aria_label("Review path filter"),
+                            ),
+                        ),
+                )
+                .child(
+                    Button::new("review-path-apply")
+                        .label("Apply")
+                        .compact()
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.apply_review_path(cx);
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+    }
+
+    // Grouped findings.
+    let visible = state.visible(artifact);
+    let group_counts = artifact.group_counts();
+    let mut list = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+    let mut group = String::new();
+    for (index, finding) in visible.iter().enumerate() {
+        if finding.group != group {
+            group = finding.group.clone();
+            list = list.child(
+                div()
+                    .id(format!("review-group-{index}"))
+                    .mt(gpui_kit::px(space.xs))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .font_weight(type_.weight_semibold.into())
+                    .text_color(ink(palette.muted))
+                    .child(format!(
+                        "{} ({})",
+                        group,
+                        group_counts.get(&group).copied().unwrap_or(0)
+                    )),
+            );
+        }
+        list = list.child(review_row(index, finding, state, cx));
+    }
+    if visible.is_empty() {
+        list = list.child(
+            Label::new("No findings match the filter")
+                .id("review-list-empty")
+                .p(gpui_kit::px(space.md))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        );
+    }
+    content = content.child(list);
+
+    // Detail and dispositions of the selected finding.
+    if let Some(finding) = state
+        .selected
+        .and_then(|id| artifact.findings.iter().find(|finding| finding.id == id))
+    {
+        let ignored = state.ignored(finding.id);
+        let parked = state.parked(finding.id);
+        let draft = review::draft_issue(finding);
+        let mut detail = div()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline))
+            .child(info_row(
+                "review-detail-severity",
+                format!("severity: {}", finding.severity.label()),
+            ))
+            .child(info_row(
+                "review-detail-group",
+                format!("group: {}", finding.group),
+            ))
+            .child(info_row(
+                "review-detail-path",
+                format!("path: {}", finding.location()),
+            ))
+            .child(info_row(
+                "review-detail-message",
+                format!("message: {}", finding.message),
+            ));
+        if let Some(code) = finding.code_body.as_ref() {
+            detail = detail.child(
+                Label::new(code.clone())
+                    .id("review-detail-code")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+        }
+        detail = detail
+            .child(info_row(
+                "review-issue-title",
+                format!("issue: {}", draft.title),
+            ))
+            .child(
+                // A bounded preview: the full body is what gets filed, not
+                // what has to fit in a 288px dock.
+                Label::new(preview_line(&draft.body, 120))
+                    .id("review-issue-body")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.faint)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(gpui_kit::px(space.hairline))
+                    .child(
+                        Button::new("review-ignore")
+                            .label(if ignored { "Unignore" } else { "Ignore" })
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    if let Some(id) = this.review_state.selected {
+                                        if this.review_state.ignored(id) {
+                                            this.review_state.unignore(id);
+                                        } else {
+                                            this.review_state.ignore(id);
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("review-park")
+                            .label(if parked { "Unpark" } else { "Park" })
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    if let Some(id) = this.review_state.selected {
+                                        if this.review_state.parked(id) {
+                                            this.review_state.unpark(id);
+                                        } else {
+                                            this.review_state.park(id);
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("review-baseline")
+                            .label("Set baseline")
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    if let Some(artifact) = this.review.clone() {
+                                        this.review_state.set_baseline(&artifact);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(gpui_kit::px(space.hairline))
+                    .child(
+                        Button::new("review-bulk-ignore")
+                            .label("Ignore group")
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.bulk_review(Disposition::Ignore);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("review-bulk-park")
+                            .label("Park group")
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.bulk_review(Disposition::Park);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("review-file-issue")
+                            .label("File issue")
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.file_review_issue();
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+        content = content.child(inspector_section("Selected finding", detail));
+    }
     content
+}
+
+/// First non-empty line of a long text, bounded for dense panels.
+fn preview_line(text: &str, limit: usize) -> String {
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("");
+    if line.chars().count() <= limit {
+        line.to_string()
+    } else {
+        format!("{}\u{2026}", line.chars().take(limit).collect::<String>())
+    }
+}
+
+/// Review filter chips: diff mode, severity, and ignored inclusion.
+fn review_filters(state: &ReviewState, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let filter = &state.filter;
+    let mut severities = div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.hairline))
+        .child(review_chip(
+            "review-filter-all".to_string(),
+            "All".to_string(),
+            filter.severity.is_none(),
+            ReviewCommand::Severity(None),
+            cx,
+        ));
+    for severity in ReviewSeverity::ALL {
+        severities = severities.child(review_chip(
+            format!("review-filter-{}", severity.as_str()),
+            severity.label().to_string(),
+            filter.severity == Some(severity),
+            ReviewCommand::Severity(Some(severity)),
+            cx,
+        ));
+    }
+    let mut modes = div()
+        .flex()
+        .flex_row()
+        .gap(gpui_kit::px(space.hairline))
+        .child(review_chip(
+            "review-filter-diff".to_string(),
+            "New only".to_string(),
+            filter.new_only,
+            ReviewCommand::ToggleDiff,
+            cx,
+        ))
+        .child(review_chip(
+            "review-filter-ignored".to_string(),
+            "Show ignored".to_string(),
+            filter.include_ignored,
+            ReviewCommand::ToggleIgnored,
+            cx,
+        ));
+    modes = modes.child(review_chip(
+        "review-next".to_string(),
+        "\u{203a}".to_string(),
+        false,
+        ReviewCommand::Next,
+        cx,
+    ));
+    modes = modes.child(review_chip(
+        "review-prev".to_string(),
+        "\u{2039}".to_string(),
+        false,
+        ReviewCommand::Previous,
+        cx,
+    ));
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(severities)
+        .child(modes)
+}
+
+/// One command a review chip applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewCommand {
+    /// Only this severity (`None` shows all).
+    Severity(Option<ReviewSeverity>),
+    /// Toggle new-since-baseline.
+    ToggleDiff,
+    /// Toggle ignored findings.
+    ToggleIgnored,
+    /// Select the next finding.
+    Next,
+    /// Select the previous finding.
+    Previous,
+}
+
+/// One clickable review chip.
+fn review_chip(
+    id: String,
+    label: String,
+    active: bool,
+    command: ReviewCommand,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.row_height_compact))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.sm))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if active {
+            palette.accent
+        } else {
+            palette.border
+        }))
+        .bg(ink(if active {
+            palette.accent_soft
+        } else {
+            palette.panel_raised
+        }))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(if active {
+            palette.accent
+        } else {
+            palette.muted
+        }))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                match command {
+                    ReviewCommand::Severity(severity) => {
+                        this.review_state.filter.severity = severity
+                    }
+                    ReviewCommand::ToggleDiff => {
+                        this.review_state.filter.new_only = !this.review_state.filter.new_only
+                    }
+                    ReviewCommand::ToggleIgnored => {
+                        this.review_state.filter.include_ignored =
+                            !this.review_state.filter.include_ignored
+                    }
+                    ReviewCommand::Next | ReviewCommand::Previous => {
+                        if let Some(artifact) = this.review.clone() {
+                            let delta = if command == ReviewCommand::Next {
+                                1
+                            } else {
+                                -1
+                            };
+                            this.review_state.step(&artifact, delta);
+                            if let Some(id) = this.review_state.selected {
+                                this.select_review_finding(id);
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        ))
+        .child(label)
+}
+
+/// Severity colour of a review finding.
+fn review_severity_color(severity: ReviewSeverity) -> u32 {
+    match severity {
+        ReviewSeverity::Info => palette.accent,
+        ReviewSeverity::Warning => palette.warning,
+        ReviewSeverity::Error => palette.error,
+        ReviewSeverity::Critical => palette.critical,
+    }
+}
+
+/// One finding row: severity chip, message, and disposition tags.
+fn review_row(
+    index: usize,
+    finding: &review::Finding,
+    state: &ReviewState,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let id = finding.id;
+    let selected = state.selected == Some(id);
+    let ignored = state.ignored(id);
+    let parked = state.parked(id);
+    let mut row = div()
+        .id(format!("review-finding-{index}"))
+        .test_support()
+        .role(Role::ListItem)
+        .aria_label(finding.message.clone())
+        .aria_selected(selected)
+        .tab_index(0)
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.select_review_finding(id);
+                cx.notify();
+            },
+        ))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .h(gpui_kit::px(metrics.row_height))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .cursor_pointer()
+        .child(
+            div()
+                .w(gpui_kit::px(space.xs))
+                .h(gpui_kit::px(space.xs))
+                .rounded(gpui_kit::px(radii.full))
+                .bg(ink(review_severity_color(finding.severity))),
+        )
+        .child(
+            Label::new(finding.message.clone())
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.text)),
+        )
+        .child(div().flex_grow(1.0));
+    for (shown, text) in [(parked, "parked"), (ignored, "ignored")] {
+        if shown {
+            row = row.child(
+                Label::new(text)
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.warning)),
+            );
+        }
+    }
+    if selected {
+        row.bg(ink(palette.selection))
+    } else {
+        row.hover(|style| style.bg(ink(palette.hover)))
+    }
 }
 
 /// Stable element id of a panel's tab button.
@@ -4976,6 +6132,7 @@ fn panel_tab_id(panel: PanelKind) -> &'static str {
         PanelKind::Hierarchy => "sidebar-tab-hierarchy",
         PanelKind::Signals => "sidebar-tab-signals",
         PanelKind::Markers => "sidebar-tab-markers",
+        PanelKind::Review => "review-tab",
         PanelKind::Inspector => "inspector-tab",
     }
 }
@@ -5224,11 +6381,21 @@ fn dock_content(
             );
         }
         Some(PanelKind::Markers) => {
-            content = content.child(
-                div()
-                    .p(gpui_kit::px(space.md))
-                    .child(markers_panel(workbench.drc.as_ref(), cx)),
-            );
+            content = content.child(div().p(gpui_kit::px(space.md)).child(markers_panel(
+                &workbench.markers,
+                &workbench.marker_filter,
+                workbench.marker_selected,
+                cx,
+            )));
+        }
+        Some(PanelKind::Review) => {
+            content = content.child(review_panel(
+                workbench.review.as_ref(),
+                &workbench.review_state,
+                workbench.review_error.as_deref(),
+                workbench.review_path.as_ref(),
+                cx,
+            ));
         }
         Some(PanelKind::Inspector) => {
             content = content.child(inspector(
@@ -5242,7 +6409,9 @@ fn dock_content(
                     waveform_x_input: workbench.waveform_x_input.as_ref(),
                     waveform_level_input: workbench.waveform_level_input.as_ref(),
                     waveform_error: workbench.waveform_error.as_deref(),
-                    drc: workbench.drc.as_ref(),
+                    markers: &workbench.markers,
+                    marker_selected: workbench.marker_selected,
+                    marker_waiver_reason: workbench.marker_waiver_reason.as_ref(),
                     cross_probe: workbench.cross_probe.as_ref(),
                     last_error: workbench.last_error.as_deref(),
                     pending_pin: workbench.pending_pin.as_ref(),
@@ -5642,100 +6811,6 @@ fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoE
     panel
 }
 
-/// Bounded DRC marker rows: rule, cell, and marker bbox per violation.
-///
-/// The list is capped at [`MAX_DRC_MARKERS`]; the cap row says how many
-/// markers were omitted. Clicking a row selects it on the canvas and in the
-/// inspector.
-fn drc_marker_list(drc: &DrcMarkers, cx: &mut Context<Workbench>) -> impl IntoElement {
-    let mut panel = div()
-        .flex()
-        .flex_col()
-        .gap(gpui_kit::px(space.xs))
-        .child(section_header("DRC markers"))
-        .child(
-            Label::new(format!("run: {}", drc.run_id))
-                .id("drc-run")
-                .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.muted)),
-        )
-        .child(
-            Label::new(format!("layout: {}", drc.report.layout))
-                .id("drc-report-layout")
-                .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.muted)),
-        );
-
-    for (index, violation) in drc
-        .report
-        .violations
-        .iter()
-        .take(MAX_DRC_MARKERS)
-        .enumerate()
-    {
-        let selected = drc.selected == Some(index);
-        let text = violation_text(index, violation);
-        let mut row = div()
-            .id(format!("drc-marker-row-{index}"))
-            .test_support()
-            .role(Role::ListItem)
-            .aria_label(text.clone())
-            .aria_selected(selected)
-            .tab_index(0)
-            .on_click(cx.listener(
-                move |this: &mut Workbench,
-                      _: &ClickEvent,
-                      _: &mut Window,
-                      cx: &mut Context<Workbench>| {
-                    if let Some(drc) = this.drc.as_mut() {
-                        drc.selected = Some(index);
-                    }
-                    cx.notify();
-                },
-            ))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(gpui_kit::px(space.xs))
-            .h(gpui_kit::px(metrics.row_height))
-            .px(gpui_kit::px(space.xs))
-            .rounded(gpui_kit::px(radii.md))
-            .cursor_pointer()
-            .child(
-                div()
-                    .w(gpui_kit::px(space.xs))
-                    .h(gpui_kit::px(space.xs))
-                    .rounded(gpui_kit::px(radii.full))
-                    .bg(ink(palette.error)),
-            )
-            .child(
-                Label::new(text)
-                    .id(format!("drc-marker-row-{index}-label"))
-                    .text_size(gpui_kit::px(type_.caption))
-                    .text_color(ink(palette.text)),
-            );
-        row = if selected {
-            row.bg(ink(palette.selection))
-        } else {
-            row.hover(|style| style.bg(ink(palette.hover)))
-        };
-        panel = panel.child(row);
-    }
-
-    if drc.report.violations.len() > MAX_DRC_MARKERS {
-        panel = panel.child(
-            Label::new(format!(
-                "showing first {MAX_DRC_MARKERS} of {} markers",
-                drc.report.violations.len()
-            ))
-            .id("drc-marker-cap")
-            .text_size(gpui_kit::px(type_.caption))
-            .text_color(ink(palette.muted)),
-        );
-    }
-    panel
-}
-
 fn hierarchy_row(
     cx: &mut Context<Workbench>,
     selection: Selection,
@@ -5802,7 +6877,9 @@ struct CanvasPanels<'a> {
     layout: Option<&'a LayoutCanvas>,
     symbol: Option<&'a SymbolCanvas>,
     waveform: Option<&'a WaveformView>,
-    drc: Option<&'a DrcMarkers>,
+    markers: &'a MarkerDb,
+    marker_selected: Option<MarkerId>,
+    marker_layout: Option<&'a str>,
     probe: Option<&'a CrossProbe>,
     viewport: CanvasViewport,
     marquee: Option<Marquee>,
@@ -5823,7 +6900,9 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         layout,
         symbol,
         waveform,
-        drc,
+        markers,
+        marker_selected,
+        marker_layout,
         probe,
         viewport,
         marquee,
@@ -5918,7 +6997,15 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
     }
     if let Some(layout) = layout {
         has_canvas = true;
-        row = row.child(layout_canvas(layout, drc, probe, highlights, cx));
+        row = row.child(layout_canvas(
+            layout,
+            markers,
+            marker_selected,
+            marker_layout,
+            probe,
+            highlights,
+            cx,
+        ));
     }
     if let Some(symbol) = symbol {
         has_canvas = true;
@@ -5927,12 +7014,12 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
 
     let mut area = if has_canvas {
         area.child(row)
-    } else if let Some(drc) = drc {
+    } else if !markers.is_empty() {
         // The marker list is still usable without a canvas to overlay.
         area.flex().items_center().justify_center().child(
             Label::new(format!(
-                "DRC report '{}' for layout '{}' \u{2014} no layout is open; open a layout to see markers",
-                drc.run_id, drc.report.layout
+                "{} markers loaded \u{2014} no layout is open; open a layout to see markers",
+                markers.len()
             ))
             .id("drc-canvas-empty")
             .text_size(gpui_kit::px(type_.label))
@@ -6234,7 +7321,9 @@ fn schematic_content(
 /// then the DRC marker overlays on top.
 fn layout_canvas(
     canvas: &LayoutCanvas,
-    drc: Option<&DrcMarkers>,
+    markers: &MarkerDb,
+    marker_selected: Option<MarkerId>,
+    marker_layout: Option<&str>,
     probe: Option<&CrossProbe>,
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
@@ -6273,24 +7362,31 @@ fn layout_canvas(
     }
 
     // Markers are absolute database-unit rectangles, so they map through the
-    // same viewport as the flattened shapes. Only markers of the open layout's
-    // report are overlaid; the list stays available when they do not match.
-    if let Some(drc) = drc
-        && canvas_layout_name(canvas) == Some(drc.report.layout.as_str())
-    {
-        for (index, violation) in drc
-            .report
-            .violations
-            .iter()
-            .take(MAX_DRC_MARKERS)
-            .enumerate()
-        {
-            if let Some(rect) = canvas.viewport.screen_rect(violation.marker) {
+    // same viewport as the flattened shapes. Only DRC markers of the open
+    // layout's report are overlaid; the list stays available otherwise.
+    if marker_layout == canvas_layout_name(canvas) {
+        for (index, marker) in markers.markers().iter().enumerate() {
+            if marker.source != MarkerSource::Drc {
+                continue;
+            }
+            let Some(MarkerGeometry::Rect {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            }) = marker.geometry
+            else {
+                continue;
+            };
+            let Ok(rect) = LayoutRect::new(min_x, min_y, max_x, max_y) else {
+                continue;
+            };
+            if let Some(rect) = canvas.viewport.screen_rect(rect) {
                 area = area.child(drc_marker_overlay(
                     index,
                     rect,
-                    drc.selected == Some(index),
-                    &violation_text(index, violation),
+                    marker_selected == Some(marker.id),
+                    &marker_row_text(index, marker),
                 ));
             }
         }
@@ -7406,7 +8502,9 @@ struct InspectorPanels<'a> {
     waveform_x_input: Option<&'a Entity<InputState>>,
     waveform_level_input: Option<&'a Entity<InputState>>,
     waveform_error: Option<&'a str>,
-    drc: Option<&'a DrcMarkers>,
+    markers: &'a MarkerDb,
+    marker_selected: Option<MarkerId>,
+    marker_waiver_reason: Option<&'a Entity<InputState>>,
     cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
     pending_pin: Option<&'a (String, usize)>,
@@ -7424,7 +8522,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         waveform_x_input,
         waveform_level_input,
         waveform_error,
-        drc,
+        markers,
+        marker_selected,
+        marker_waiver_reason,
         cross_probe,
         last_error,
         pending_pin,
@@ -7907,57 +9007,154 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     // --- Markers ---
-    if let Some(drc) = drc {
-        let mut markers = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
-        markers = markers
-            .child(info_row(
-                "inspector-drc-run",
-                format!("DRC run: {}", drc.run_id),
-            ))
-            .child(info_row(
-                "inspector-drc-layout",
-                format!("report layout: {}", drc.report.layout),
-            ))
-            .child(info_row(
-                "inspector-drc-count",
-                format!("violations: {}", drc.report.violations.len()),
-            ));
-        match drc
-            .selected
-            .and_then(|index| drc.report.violations.get(index))
-        {
-            Some(violation) => {
-                markers = markers
+    if !markers.is_empty() {
+        let mut section = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        section = section.child(info_row(
+            "inspector-drc-count",
+            format!(
+                "markers: {} \u{00b7} {} group(s)",
+                markers.len(),
+                markers.groups().len()
+            ),
+        ));
+        match marker_selected.and_then(|id| markers.get(id)) {
+            Some(marker) => {
+                let tags = markers.tags(marker.id);
+                section = section
+                    .child(info_row(
+                        "inspector-drc-run",
+                        format!("{} run: {}", marker.source.label(), marker.run.run_id),
+                    ))
+                    .child(info_row(
+                        "inspector-drc-layout",
+                        format!("revision: {}", marker.run.revision),
+                    ))
+                    .child(info_row(
+                        "inspector-marker-source",
+                        format!("source: {}", marker.source.label()),
+                    ))
+                    .child(info_row(
+                        "inspector-marker-id",
+                        format!("id: {}", marker.id.short()),
+                    ))
                     .child(info_row(
                         "inspector-drc-rule",
-                        format!("rule: {}", violation.rule),
+                        format!("rule: {}", marker.rule),
                     ))
                     .child(info_row(
                         "inspector-drc-kind",
-                        format!("kind: {}", violation.kind.as_str()),
+                        format!(
+                            "kind: {}",
+                            marker.kind.as_deref().unwrap_or(marker.source.label())
+                        ),
                     ))
                     .child(info_row(
                         "inspector-drc-cell",
-                        format!("cell: {}", violation.cell),
+                        match &marker.anchor {
+                            MarkerAnchor::Net(net) => format!("net: {net}"),
+                            MarkerAnchor::CellPath(path) => format!("cell: {path}"),
+                            MarkerAnchor::None => "anchor: \u{2014}".to_string(),
+                        },
                     ))
                     .child(info_row(
                         "inspector-drc-marker",
-                        format!("marker: {}", marker_text(&violation.marker)),
+                        format!("marker: {}", marker_geometry_text(marker.geometry)),
                     ))
                     .child(info_row(
                         "inspector-drc-layers",
-                        format!("layers: {}", violation_layers(violation)),
+                        format!(
+                            "layers: {}",
+                            if marker.layers.is_empty() {
+                                "none".to_string()
+                            } else {
+                                marker.layers.join(", ")
+                            }
+                        ),
                     ))
                     .child(info_row(
                         "inspector-drc-message",
-                        format!("message: {}", violation.message),
+                        format!("message: {}", marker.message),
+                    ))
+                    .child(info_row(
+                        "inspector-marker-tags",
+                        format!(
+                            "tags: visited={} important={} waived={}",
+                            tags.visited, tags.important, tags.waived
+                        ),
                     ));
+                if let Some(waiver) = markers.waiver(marker.id) {
+                    section = section.child(info_row(
+                        "inspector-marker-waiver",
+                        format!("waiver: {}", waiver.reason),
+                    ));
+                }
             }
             None => {
-                markers = markers.child(info_row("inspector-drc-none", "marker: none"));
+                section = section.child(info_row("inspector-drc-none", "marker: none"));
             }
         }
-        panel = panel.child(inspector_section("Markers", markers));
+        if marker_selected.is_some() {
+            if let Some(state) = marker_waiver_reason {
+                section = section.child(
+                    div().h(gpui_kit::px(metrics.field_height)).child(
+                        Input::new(state)
+                            .id("marker-waiver-reason")
+                            .aria_label("Waiver reason"),
+                    ),
+                );
+            }
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("marker-waive")
+                            .label("Waive")
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.waive_selected_marker(window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("marker-unwaive")
+                            .label("Unwaive")
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.unwaive_selected_marker();
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("marker-important")
+                            .label("Important")
+                            .compact()
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    if let Some(id) = this.marker_selected {
+                                        this.markers.toggle_important(id);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+        }
+        panel = panel.child(inspector_section("Markers", section));
     }
 
     // --- Editing forms ---
@@ -11472,6 +12669,397 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert!(error.contains("workspace"), "{error}");
             // The default arrangement is still usable.
             assert!(window.find("sidebar-tab-hierarchy").visible());
+        })
+        .unwrap();
+    }
+
+    // --- Unified markers and the review findings panel ---
+
+    use icstudio_connectivity::{ErcReport, ErcRule, ErcSeverity, ErcViolation};
+    use icstudio_lvs::{LvsReport, Mismatch, MismatchKind};
+
+    fn erc_fixture() -> ErcReport {
+        ErcReport {
+            violations: vec![
+                ErcViolation {
+                    rule: ErcRule::FloatingPin,
+                    severity: ErcSeverity::Warning,
+                    instances: vec!["R1".to_string()],
+                    net: "out".to_string(),
+                    message: "floating pin".to_string(),
+                    marker: Some(icstudio_connectivity::Marker {
+                        min_x: 0,
+                        min_y: 0,
+                        max_x: 5,
+                        max_y: 5,
+                    }),
+                },
+                ErcViolation {
+                    rule: ErcRule::MultipleDrivers,
+                    severity: ErcSeverity::Error,
+                    instances: vec!["R1".to_string(), "R2".to_string()],
+                    net: "vdd".to_string(),
+                    message: "multiple drivers".to_string(),
+                    marker: None,
+                },
+            ],
+        }
+    }
+
+    fn lvs_fixture() -> LvsReport {
+        LvsReport {
+            layout: "TOP".to_string(),
+            schematic: "amp".to_string(),
+            matched: false,
+            extracted_devices: 2,
+            expected_devices: 3,
+            matched_devices: 2,
+            net_correspondence: BTreeMap::new(),
+            device_correspondence: BTreeMap::new(),
+            mismatches: vec![Mismatch::new(
+                MismatchKind::MissingDevice,
+                "M1 is missing in layout",
+                None,
+                Some("M1".to_string()),
+            )],
+        }
+    }
+
+    fn drc_fixture() -> DrcReport {
+        DrcReport {
+            layout: "TOP".to_string(),
+            violations: vec![
+                Violation {
+                    rule: "M1.WIDTH".to_string(),
+                    kind: RuleKind::MinWidth,
+                    layers: vec![LayerSpec {
+                        name: "M1".to_string(),
+                        layer: 1,
+                        datatype: 0,
+                    }],
+                    marker: LayoutRect::new(100, 100, 300, 200).unwrap(),
+                    cell: "TOP".to_string(),
+                    message: "min_width".to_string(),
+                },
+                Violation {
+                    rule: "M2.SPACE".to_string(),
+                    kind: RuleKind::MinSpacing,
+                    layers: vec![LayerSpec {
+                        name: "M2".to_string(),
+                        layer: 2,
+                        datatype: 0,
+                    }],
+                    marker: LayoutRect::new(400, 100, 460, 140).unwrap(),
+                    cell: "TOP".to_string(),
+                    message: "min_spacing".to_string(),
+                },
+            ],
+            checked_rules: 2,
+            checked_shapes: 2,
+        }
+    }
+
+    /// A workbench with all three marker sources imported and no canvases.
+    fn marker_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let run_id = persist_drc_report(root.path(), &drc_fixture());
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench
+            .load_drc_report(root.path(), &run_id)
+            .expect("DRC report");
+        workbench.load_erc_report(&erc_fixture(), "erc-1");
+        workbench.load_lvs_report(&lvs_fixture(), "lvs-1");
+        let (window, _content) = open_workbench(cx, workbench);
+        (root, window)
+    }
+
+    #[gpui_kit::test]
+    fn unified_marker_browser_imports_all_sources_and_filters(cx: &mut TestAppContext) {
+        let (_root, window) = marker_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // 2 DRC + 2 ERC + 1 LVS.
+            assert_eq!(window.find("marker-count").value(), Some("5 of 5 markers"));
+            assert!(window.find("drc-marker-row-0").visible());
+            let sources: Vec<String> = (0..5)
+                .map(|index| {
+                    window
+                        .find(format!("drc-marker-row-{index}"))
+                        .label()
+                        .expect("row label")
+                        .to_string()
+                })
+                .collect();
+            assert!(
+                sources.iter().any(|label| label.contains("ERC")),
+                "{sources:?}"
+            );
+            assert!(
+                sources.iter().any(|label| label.contains("LVS")),
+                "{sources:?}"
+            );
+
+            // Filter by source...
+            window.click("marker-source-erc", cx);
+            assert_eq!(window.find("marker-count").value(), Some("2 of 5 markers"));
+            window.click("marker-source-erc", cx);
+            // ...and by severity (ERC has the only warning).
+            window.click("marker-filter-warning", cx);
+            assert_eq!(window.find("marker-count").value(), Some("1 of 5 markers"));
+            window.click("marker-filter-all", cx);
+            assert_eq!(window.find("marker-count").value(), Some("5 of 5 markers"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn marker_next_prev_cycles_and_zoom_updates_the_canvas(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let mut workbench = Workbench::open_layout(root.path(), "chip").expect("layout");
+        let (_, run_id) = seeded_report(root.path());
+        workbench
+            .load_drc_report(root.path(), &run_id)
+            .expect("DRC report");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let before = window.find("layout-shape-0").bounds();
+
+            // Selecting the next marker zooms the layout onto it.
+            window.click("marker-next", cx);
+            assert!(window.find("inspector-drc-rule").visible());
+            let after = window.find("layout-shape-0").bounds();
+            assert!(
+                after.origin != before.origin,
+                "zoom must move the canvas: {before:?} -> {after:?}"
+            );
+
+            let first = window
+                .find("inspector-drc-rule")
+                .value()
+                .expect("rule")
+                .to_string();
+            window.click("marker-next", cx);
+            let second = window
+                .find("inspector-drc-rule")
+                .value()
+                .expect("rule")
+                .to_string();
+            assert_ne!(first, second);
+            // Previous wraps back to the first marker.
+            window.click("marker-prev", cx);
+            assert_eq!(
+                window.find("inspector-drc-rule").value(),
+                Some(first.as_str())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waiving_requires_a_reason_and_unwaive_restores(cx: &mut TestAppContext) {
+        let (_root, window) = marker_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("drc-marker-row-0", cx);
+
+            // A blank reason is rejected.
+            window.click("marker-waive", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("waiver error")
+                .to_string();
+            assert!(error.contains("reason"), "{error}");
+            assert_eq!(window.find("marker-count").value(), Some("5 of 5 markers"));
+
+            // A reason waives it and hides it from the active list.
+            window.click("marker-waiver-reason", cx);
+            window.input("accepted for now", cx);
+            window.click("marker-waive", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-marker-waiver").value(),
+                Some("waiver: accepted for now")
+            );
+            assert_eq!(window.find("marker-count").value(), Some("4 of 5 markers"));
+
+            // Showing waived markers and unwaiving restores it.
+            window.click("marker-filter-waived", cx);
+            assert_eq!(window.find("marker-count").value(), Some("5 of 5 markers"));
+            window.click("marker-unwaive", cx);
+            window.click("marker-filter-waived", cx);
+            assert_eq!(window.find("marker-count").value(), Some("5 of 5 markers"));
+        })
+        .unwrap();
+    }
+
+    const REVIEW_FIXTURE: &str = r#"{
+  "findings": [
+    {"severity": "error", "group": "Concurrency", "category": "bug",
+     "path": "rust/foo.rs", "line": 12, "message": "lock held across await",
+     "code": {"title": "await under lock", "body": "let guard = mutex.lock();"},
+     "object": "out"},
+    {"severity": "error", "group": "Concurrency", "category": "bug",
+     "path": "rust/foo.rs", "line": 40, "message": "unbounded channel"},
+    {"severity": "warning", "group": "Style", "path": "rust/bar.rs",
+     "message": "long function"},
+    {"severity": "info", "group": "Style", "path": "rust/bar.rs",
+     "message": "naming"}
+  ],
+  "groups": ["Concurrency", "Style"]
+}"#;
+
+    #[gpui_kit::test]
+    fn review_panel_filters_severity_path_and_diff_mode(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(None, None).with_review(REVIEW_FIXTURE)),
+            )
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("review-count").value(),
+                Some("4 shown \u{00b7} 4 new \u{00b7} 0 ignored \u{00b7} 0 parked")
+            );
+
+            // Severity filter.
+            window.click("review-filter-warning", cx);
+            assert_eq!(
+                window.find("review-finding-0").label(),
+                Some("long function")
+            );
+            assert!(window.try_find("review-finding-1").is_none());
+            window.click("review-filter-all", cx);
+
+            // Path filter (applied from the input).
+            window.click("review-path-filter", cx);
+            window.input("bar", cx);
+            window.click("review-path-apply", cx);
+            assert_eq!(
+                window.find("review-finding-0").label(),
+                Some("long function")
+            );
+            assert!(window.try_find("review-finding-2").is_none());
+
+            // Diff mode: baseline the artifact, then only new findings show.
+            window.click("review-finding-0", cx);
+            window.click("review-baseline", cx);
+            window.click("review-filter-diff", cx);
+            assert!(window.find("review-list-empty").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn review_selection_updates_the_canvas_and_issue_draft(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::LayoutStore::save_at(root.path(), 0, &cross_probe_layout())
+            .expect("save layout");
+        let workbench = Workbench::open_layout(root.path(), "cross")
+            .expect("layout")
+            .with_review(REVIEW_FIXTURE);
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The first finding anchors the net `out`, which lights up the
+            // layout shape under the instance named `out`.
+            window.click("review-finding-0", cx);
+            let shape = window
+                .find("layout-shape-1")
+                .label()
+                .expect("shape label")
+                .to_string();
+            assert!(shape.contains("cross-probe"), "{shape}");
+            assert_eq!(
+                window.find("review-detail-path").value(),
+                Some("path: rust/foo.rs:12")
+            );
+            assert_eq!(
+                window.find("review-detail-severity").value(),
+                Some("severity: Error")
+            );
+            let draft = window
+                .find("review-issue-title")
+                .value()
+                .expect("issue title")
+                .to_string();
+            assert!(draft.contains("Concurrency"), "{draft}");
+            assert!(window.find("review-issue-body").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn review_bulk_dispositions_apply_to_the_group(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| Workbench::new(None, None).with_review(REVIEW_FIXTURE)),
+            )
+            .expect("open test window")
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Bulk-ignore every Concurrency finding.
+            window.click("review-finding-0", cx);
+            window.click("review-bulk-ignore", cx);
+            assert_eq!(
+                window.find("review-count").value(),
+                Some("2 shown \u{00b7} 4 new \u{00b7} 2 ignored \u{00b7} 0 parked")
+            );
+
+            // Bulk-park the Style group: parked findings stay in the list.
+            window.click("review-finding-0", cx);
+            window.click("review-bulk-park", cx);
+            assert_eq!(
+                window.find("review-count").value(),
+                Some("2 shown \u{00b7} 4 new \u{00b7} 2 ignored \u{00b7} 2 parked")
+            );
+
+            // Showing ignored findings brings them back for restoring.
+            window.click("review-filter-ignored", cx);
+            assert_eq!(
+                window.find("review-count").value(),
+                Some("4 shown \u{00b7} 4 new \u{00b7} 2 ignored \u{00b7} 2 parked")
+            );
         })
         .unwrap();
     }

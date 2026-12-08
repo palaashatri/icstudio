@@ -105,16 +105,19 @@ pub enum PanelKind {
     Signals,
     /// DRC markers.
     Markers,
+    /// Reviewer findings and dispositions.
+    Review,
     /// Object inspector and editing forms.
     Inspector,
 }
 
 impl PanelKind {
     /// Panels in deterministic serialization order.
-    pub const ALL: [PanelKind; 4] = [
+    pub const ALL: [PanelKind; 5] = [
         PanelKind::Hierarchy,
         PanelKind::Signals,
         PanelKind::Markers,
+        PanelKind::Review,
         PanelKind::Inspector,
     ];
 
@@ -124,6 +127,7 @@ impl PanelKind {
             PanelKind::Hierarchy => "Hierarchy",
             PanelKind::Signals => "Signals",
             PanelKind::Markers => "Markers",
+            PanelKind::Review => "Review",
             PanelKind::Inspector => "Inspector",
         }
     }
@@ -134,6 +138,7 @@ impl PanelKind {
             PanelKind::Hierarchy => "hierarchy",
             PanelKind::Signals => "signals",
             PanelKind::Markers => "markers",
+            PanelKind::Review => "review",
             PanelKind::Inspector => "inspector",
         }
     }
@@ -149,7 +154,7 @@ impl PanelKind {
     pub fn home(self) -> Dock {
         match self {
             PanelKind::Hierarchy | PanelKind::Signals | PanelKind::Markers => Dock::Left,
-            PanelKind::Inspector => Dock::Right,
+            PanelKind::Review | PanelKind::Inspector => Dock::Right,
         }
     }
 }
@@ -208,22 +213,22 @@ impl Activity {
         let (left, right, bottom) = match self {
             Activity::Hierarchy => (
                 &[PanelKind::Hierarchy, PanelKind::Signals, PanelKind::Markers][..],
-                &[PanelKind::Inspector][..],
+                &[PanelKind::Inspector, PanelKind::Review][..],
                 &[][..],
             ),
             Activity::Design => (
                 &[PanelKind::Hierarchy, PanelKind::Signals][..],
-                &[PanelKind::Inspector][..],
+                &[PanelKind::Inspector, PanelKind::Review][..],
                 &[PanelKind::Markers][..],
             ),
             Activity::Verification => (
                 &[PanelKind::Markers, PanelKind::Hierarchy][..],
-                &[PanelKind::Inspector, PanelKind::Signals][..],
+                &[PanelKind::Inspector, PanelKind::Signals, PanelKind::Review][..],
                 &[][..],
             ),
             Activity::Waveform => (
                 &[PanelKind::Signals, PanelKind::Hierarchy][..],
-                &[PanelKind::Inspector][..],
+                &[PanelKind::Inspector, PanelKind::Review][..],
                 &[PanelKind::Markers][..],
             ),
         };
