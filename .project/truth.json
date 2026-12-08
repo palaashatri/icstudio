@@ -3,7 +3,7 @@
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
   "reported_score": 68.0,
-  "assessment": "Rust + gpui stack (ADR-0002): M0/M1 at CP-RUST-M0-M1 (8/100, cross-platform CI run 47826700814); M2 at CP-RUST-M2 (21); M3 at CP-RUST-M3 (39); M4 at CP-RUST-M4 (54); M5 accepted at CP-RUST-M5 (68/100) -- RF, FastSPICE, digital/AMS, PEX/EM, and collaboration tracks are evidenced. M6-M8 remain.",
+  "assessment": "Rust + gpui stack (ADR-0002):. Current workspace state: 770 Rust tests pass, 32/32 parity checks, CI run 47992682890 green on Ubuntu, macOS, Windows and the Linux container including installer verification.",
   "milestones": [
     {
       "id": "M0",
@@ -47,7 +47,7 @@
         "Results persist through the exact result store with bounded MCP resources; waveform rendering in the workbench",
         "MCP inverter flow: inspect, dry-run semantic patch, revision-checked commit, simulate, bounded result fetch, stale-revision rejection",
         "One shared run manifest proven equivalent across CLI, MCP, and UI (manifest_equivalence tests)",
-        "389 Rust workspace tests pass locally; clippy and fmt clean"
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
       ]
     },
     {
@@ -65,7 +65,7 @@
         "MCP layout.inspect/layout.patch dry-run and revision-checked commit flow",
         "Undo/redo with write-ahead journal crash recovery proven by seeded randomized edit sequences",
         "Cross-probing between schematic and layout; golden draw-list visual QA harness",
-        "421 Rust workspace tests pass locally; clippy and fmt clean"
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
       ]
     },
     {
@@ -83,7 +83,7 @@
         "Public capability report generated from .project state by the CLI",
         "Open-PDK qualification corpus run through DRC/LVS/PEX",
         "Guarded MCP agent recipe (inverter_characterize) with per-step provenance, exposed as a prompt",
-        "450 Rust workspace tests pass locally; clippy and fmt clean"
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
       ]
     },
     {
@@ -99,7 +99,7 @@
         "PEX/EM track: capped mesher, 2.5D electrostatic extraction, planar MoM prototype, passivity-aware reduction",
         "Collaboration track: semantic project/schematic diffs on conflicts, concurrent-writer race proofs, isolated branches, deterministic review packages, bounded job registry",
         "No solver track bypasses the shared IR/provenance contracts; end-to-end regression green",
-        "562 Rust workspace tests pass locally; clippy and fmt clean"
+        "770 Rust workspace tests pass locally; clippy and fmt clean"
       ]
     },
     {

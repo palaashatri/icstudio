@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "name": "CP-RUST-STATE-770",
+  "created_unix": 1796710972,
+  "git_commit": "daa15dc56818c08cf9a9e843bd56182b080fcd59",
+  "capabilities_hash": "db8275b2ff09703b",
+  "truth_hash": "d5397670a5117174",
+  "truth_score": 68.00
+}
