@@ -109,7 +109,13 @@ package version="0.0.0-dev":
         printf '%s  %s\n' "$digest" "$binary" >> "$staging/SHA256SUMS"
         printf '%s\t%s\t%s\n' "$binary" "$target" "$digest" >> "$staging/manifest.tsv"
     done
-    tar -czf "${staging}.tar.gz" -C artifacts "$(basename "$staging")"
+    # Deterministic archive: fixed entry mtimes, sorted names, no gzip name/time.
+    find "$staging" -exec touch -h -t 198001010000 {} +
+    if tar --version 2>/dev/null | grep -q bsdtar; then
+        ( cd artifacts && find "$(basename "$staging")" -print | LC_ALL=C sort | tar -cnf - -T - | gzip -n ) > "${staging}.tar.gz"
+    else
+        ( cd artifacts && find "$(basename "$staging")" -print | LC_ALL=C sort | tar --no-recursion -cf - -T - | gzip -n ) > "${staging}.tar.gz"
+    fi
     ( cd artifacts && if command -v sha256sum >/dev/null 2>&1; then sha256sum "$(basename "${staging}.tar.gz")"; else shasum -a 256 "$(basename "${staging}.tar.gz")"; fi > SHA256SUMS )
     echo "package: artifacts/$(basename "${staging}.tar.gz")"
 
@@ -191,7 +197,13 @@ installers version="0.0.0-dev":
             chmod +x "$staging/install.sh"
             ;;
     esac
-    tar -czf "$out/$name.tar.gz" -C "$out" "$name"
+    # Deterministic archive: fixed entry mtimes, sorted names, no gzip name/time.
+    find "$staging" -exec touch -h -t 198001010000 {} +
+    if tar --version 2>/dev/null | grep -q bsdtar; then
+        ( cd "$out" && find "$name" -print | LC_ALL=C sort | tar -cnf - -T - | gzip -n ) > "$out/$name.tar.gz"
+    else
+        ( cd "$out" && find "$name" -print | LC_ALL=C sort | tar --no-recursion -cf - -T - | gzip -n ) > "$out/$name.tar.gz"
+    fi
     rm -rf "$staging"
     ( cd "$out" && if command -v sha256sum >/dev/null 2>&1; then sha256sum "$name.tar.gz"; else shasum -a 256 "$name.tar.gz"; fi > SHA256SUMS )
     echo "installers: $out/$name.tar.gz"

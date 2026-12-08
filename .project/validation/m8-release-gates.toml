@@ -27,9 +27,9 @@ detail = "Security, recovery, and MCP audits pass with no known critical defect,
 
 [[gate]]
 id = "artifact-reproducibility"
-status = "partially-evidenced"
-evidence = [".project/benchmarks/baseline.toml", ".github/workflows/release-builds.yml"]
-detail = "Tapeout manifests and package installs are byte-identical across runs; a tagged 1.0 release build has not been produced or reproduced."
+status = "evidenced"
+evidence = [".project/validation/artifact-reproducibility.toml", ".project/benchmarks/baseline.toml", ".github/workflows/release-builds.yml", "justfile"]
+detail = "Two clean 1.0.0-rc.1 macOS release builds (target directory removed between builds) produced 12 byte-identical artifacts by SHA-256: the four binaries, manifest.tsv, inner and outer SHA256SUMS, the package archive, the ICStudio.app installer archive, and its SHA256SUMS."
 
 [[gate]]
 id = "capability-tier-matrix"
@@ -50,8 +50,8 @@ evidence = ["rust/icstudio-cli/tests/tapeout.rs", "rust/icstudio-project/src/tap
 detail = "tapeout.verify requires matching hashes, zero DRC violations, matched LVS, and a GDSII round trip."
 
 [summary]
-evidenced = 5
-partially_evidenced = 2
+evidenced = 6
+partially_evidenced = 1
 failed = 0
 release_ready = false
-note = "No gate fails; artifact reproducibility remains partial, so 1.0 is not declared."
+note = "No gate fails. Artifact reproducibility is evidenced for the 1.0.0-rc.1 macOS build; the remaining partial gate is no-critical-defect (no independent external audit), so 1.0 is not declared."

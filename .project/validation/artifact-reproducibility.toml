@@ -1,0 +1,172 @@
+schema_version = 1
+# M8 release gate: artifact reproducibility.
+#
+# Two clean release builds of the 1.0.0-rc.1 macOS artifacts were made with the
+# justfile recipes. The Cargo target directory and the staged output were
+# removed before each build, and no compiled artifact was reused between them.
+# Every staged file and archive was hashed with SHA-256 after each build; the
+# two hash lists are identical.
+#
+# Scope: one machine, one absolute source path, one toolchain. This record does
+# not claim cross-machine reproducibility (see known_limitations).
+# No build timestamps are recorded in this file by design.
+
+milestone = "M8"
+gate = "artifact-reproducibility"
+release_candidate = "1.0.0-rc.1"
+proposed_tag = "v1.0.0-rc.1"
+platform = "macOS aarch64-apple-darwin"
+scope = "same machine, same absolute source path, same toolchain, clean target directory for each build"
+
+[version_injection]
+# The version is a recipe argument; no source file or crate manifest was edited.
+source_edited = false
+mechanism = "justfile recipe argument: `just package 1.0.0-rc.1` and `just installers 1.0.0-rc.1`"
+binary_embedding = "none: no Rust source reads ICSTUDIO_VERSION, and the packaged crates do not use CARGO_PKG_VERSION, so 1.0.0-rc.1 appears only in the staging/archive names and in ICStudio.app/Contents/Info.plist (CFBundleShortVersionString and CFBundleVersion, both verified as 1.0.0-rc.1)"
+known_caveat = "the MCP initialize response reports serverInfo version '0.1.0', hardcoded at rust/icstudio-mcp/src/lib.rs:274, independent of the package version"
+
+[toolchain]
+rustc = "1.100.1 (20ddd0171)"
+cargo = "1.100.1 (3acc79c0c)"
+llvm = "23.1.6"
+host = "aarch64-apple-darwin"
+macos = "27.2.1 (build 26B131)"
+xcode = "27.2 (build 27B52)"
+sdk = "27.2"
+clang = "Apple clang 21.0.0 (clang-2100.4.1.1)"
+linker = "ld64-954.16"
+just = "1.59.0"
+
+[build]
+commands = [
+  "rm -rf rust/target",
+  "just package 1.0.0-rc.1",
+  "just installers 1.0.0-rc.1",
+]
+repeat = "the same commands again after deleting rust/target, the staging directories, and the archives produced by the first build"
+profile = "release"
+locked = true
+incremental = false
+note = "the whole Cargo target directory was deleted before each build, so no compiled artifact was reused"
+
+[packaging]
+# Determinism changes made to the justfile package/installers recipes.
+changes = [
+  "entry mtimes normalized to a fixed epoch (198001010000) before archiving",
+  "entry names sorted with LC_ALL=C",
+  "gzip streams written with `gzip -n` (no file name or timestamp in the header)",
+  "bsdtar archives with -n (no recursion); GNU tar archives with --no-recursion",
+]
+verified_on_this_host = "bsdtar 3.5.3 / Apple gzip 487.40.2 branch only; the GNU tar branch was not exercised"
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/LICENSE"
+kind = "document"
+sha256_build1 = "b13329ac4d1b5d2287078c01cda40db6627ef785d409e7eeadc743171560c0a3"
+sha256_build2 = "b13329ac4d1b5d2287078c01cda40db6627ef785d409e7eeadc743171560c0a3"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/README.md"
+kind = "document"
+sha256_build1 = "93dd304af80c81dde7a829904e1dc79058d958d5a6c0b9340ad9d2b252c41691"
+sha256_build2 = "93dd304af80c81dde7a829904e1dc79058d958d5a6c0b9340ad9d2b252c41691"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/SHA256SUMS"
+kind = "checksum file"
+sha256_build1 = "ec356fce51358184ae81fcbc7f9ef4d68f9153feb51384ffddbf1e30bc1644e2"
+sha256_build2 = "ec356fce51358184ae81fcbc7f9ef4d68f9153feb51384ffddbf1e30bc1644e2"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/icstudio-cli"
+kind = "binary"
+sha256_build1 = "9323f64b0b1758460b796ff6c03ef263dbddf0600315766fd33510900c92bc4a"
+sha256_build2 = "9323f64b0b1758460b796ff6c03ef263dbddf0600315766fd33510900c92bc4a"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/icstudio-mcp"
+kind = "binary"
+sha256_build1 = "9c3e3fbe0239721d5eebd0023e85c9e98ddba2ec09a4b7495cfb0141f6b3d33e"
+sha256_build2 = "9c3e3fbe0239721d5eebd0023e85c9e98ddba2ec09a4b7495cfb0141f6b3d33e"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/icstudio-ui"
+kind = "binary"
+sha256_build1 = "3b08fc792fd730f561b9ff431ff8793ed9b11fbc114af00bd44d8752a0ce8aac"
+sha256_build2 = "3b08fc792fd730f561b9ff431ff8793ed9b11fbc114af00bd44d8752a0ce8aac"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/icstudio-worker"
+kind = "binary"
+sha256_build1 = "0e73035a2ab59fd74cd7d7d55d9ef97acb5eae2d8b6ba26a54e0e3a8b01451f5"
+sha256_build2 = "0e73035a2ab59fd74cd7d7d55d9ef97acb5eae2d8b6ba26a54e0e3a8b01451f5"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/manifest.tsv"
+kind = "metadata"
+sha256_build1 = "c97a76d6928341ae05f0854e97af2bb182e02d9b38f495d7e92009a817bc804a"
+sha256_build2 = "c97a76d6928341ae05f0854e97af2bb182e02d9b38f495d7e92009a817bc804a"
+identical = true
+
+[[artifact]]
+name = "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin.tar.gz"
+kind = "package archive"
+sha256_build1 = "7ff83b4645e5640045a95313ba011eef63c0bba7aa689816ca38852dd894f155"
+sha256_build2 = "7ff83b4645e5640045a95313ba011eef63c0bba7aa689816ca38852dd894f155"
+identical = true
+
+[[artifact]]
+name = "artifacts/SHA256SUMS"
+kind = "checksum file"
+sha256_build1 = "70e96eed4e3edc857efa8041bd27a3bad5a5104cf10b393295161aa495a37c70"
+sha256_build2 = "70e96eed4e3edc857efa8041bd27a3bad5a5104cf10b393295161aa495a37c70"
+identical = true
+
+[[artifact]]
+name = "artifacts/installers/icstudio-1.0.0-rc.1-aarch64-apple-darwin.tar.gz"
+kind = "installer archive (ICStudio.app)"
+sha256_build1 = "9482d7f4be9099449132f72dccfb791488b2a0a4fa4ae4572a1b642c7cd7310c"
+sha256_build2 = "9482d7f4be9099449132f72dccfb791488b2a0a4fa4ae4572a1b642c7cd7310c"
+identical = true
+
+[[artifact]]
+name = "artifacts/installers/SHA256SUMS"
+kind = "checksum file"
+sha256_build1 = "8774d65fd8f49d4dc4b80636b4aa21b18e12cc8e3bc6f59d961a818aa335f3cc"
+sha256_build2 = "8774d65fd8f49d4dc4b80636b4aa21b18e12cc8e3bc6f59d961a818aa335f3cc"
+identical = true
+
+[comparison]
+artifacts_compared = 12
+identical = 12
+differing = 0
+method = "shasum -a 256 over every staged file and archive after each build, then diff of the two hash lists"
+result = "the two hash lists are identical; no residual nondeterminism was observed"
+
+[smoke]
+# Run from the repository root with the second build's staged binaries.
+commands = [
+  "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/icstudio-cli truth",
+  "artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin/icstudio-ui --headless",
+  "cd artifacts/icstudio-1.0.0-rc.1-aarch64-apple-darwin && shasum -a 256 -c SHA256SUMS",
+]
+observed = [
+  "icstudio-cli truth: exit 0; 'ICStudio truth score: 82.00/100', 'reported score: 82.00/100', 'assessment: score counts only accepted checkpoints'",
+  "icstudio-ui --headless: exit 0; 'ICStudio: no project opened'",
+  "SHA256SUMS: icstudio-cli OK, icstudio-mcp OK, icstudio-worker OK, icstudio-ui OK",
+]
+
+[known_limitations]
+items = [
+  "icstudio-ui embeds 834 unique absolute dependency paths (/Users/palaashatri/.cargo/registry/...); icstudio-cli, icstudio-mcp and icstudio-worker embed none. Cross-checkout reproducibility is therefore not demonstrated for icstudio-ui.",
+  "not tested across different machines, users, or source paths; only same-path clean rebuilds are evidenced here",
+  "the Linux GNU tar branch of the deterministic packaging step was not exercised on this macOS host",
+  "the binaries are ad-hoc linker-signed (codesign flags 0x20002: adhoc, linker-signed); no Developer ID signing or notarization is configured",
+]
