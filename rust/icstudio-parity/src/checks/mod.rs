@@ -5,6 +5,7 @@
 
 use crate::Check;
 
+pub mod coupled;
 pub mod drc;
 pub mod em3d;
 pub mod emir;
@@ -51,6 +52,11 @@ pub fn registry() -> Vec<CheckFn> {
         mcp::authorization,
         mcp::injection_resistance,
         mcp::transcript_replay,
+        // M6 coupled demonstrations: each drives several engines end to end.
+        coupled::electrothermal,
+        coupled::ams_bridge,
+        coupled::post_layout_rf,
+        coupled::em_extracted_passive,
     ]
 }
 

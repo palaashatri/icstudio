@@ -17,6 +17,8 @@ use icstudio_platform::{
 };
 use icstudio_project::{ObjectId, Revision};
 
+pub mod tapeout;
+
 /// Usage text (the Java-authoritative command list).
 pub const USAGE: &str = "Usage: icstudio [--project-root PATH] <command> [options]\n\n\
 Commands:\n\
@@ -31,7 +33,9 @@ Commands:\n\
 \x20 checkpoint --name CP-...\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
-\x20 sbom [--output PATH]\n";
+\x20 sbom [--output PATH]\n\
+\x20 tapeout package --path PATH --design NAME\n\
+\x20 tapeout verify --path PATH --design NAME\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -146,6 +150,15 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         "license-check" => licence_check(&root, &mut args, out),
         "sbom" => sbom_command(&root, &mut args, out),
         "simulate" => simulate_command(&root, &mut args, out),
+        "tapeout" => tapeout_command(&root, &mut args, out),
+        "tapeout.package" => {
+            args.insert(0, "package".to_string());
+            tapeout_command(&root, &mut args, out)
+        }
+        "tapeout.verify" => {
+            args.insert(0, "verify".to_string());
+            tapeout_command(&root, &mut args, out)
+        }
         "help" | "--help" | "-h" => {
             writeln!(out, "{USAGE}")?;
             Ok(())
@@ -298,6 +311,44 @@ fn simulate_command(
             Ok(())
         }
         Err(error) => Err(CliError::Failure(error.message().to_string())),
+    }
+}
+
+/// `tapeout package|verify --path <project> --design <name>`.
+fn tapeout_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("tapeout requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("tapeout requires --path"))?;
+    let design =
+        take_option(args, "--design")?.ok_or_else(|| usage("tapeout requires --design"))?;
+    require_empty(args)?;
+    match subcommand.as_str() {
+        "package" => {
+            let manifest = tapeout::package_design(&path, &design).map_err(CliError::Failure)?;
+            writeln!(out, "{}", manifest.to_json())?;
+            Ok(())
+        }
+        "verify" => {
+            let summary = tapeout::verify_design(&path, &design).map_err(CliError::Failure)?;
+            writeln!(out, "{}", summary.to_json())?;
+            if summary.ready {
+                Ok(())
+            } else {
+                Err(CliError::Failure(format!(
+                    "tapeout package '{design}' is not ready: {}",
+                    summary.reasons.join("; ")
+                )))
+            }
+        }
+        other => Err(usage(format!("unknown tapeout command '{other}'"))),
     }
 }
 

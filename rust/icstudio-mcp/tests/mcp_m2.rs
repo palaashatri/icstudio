@@ -149,7 +149,9 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "reliability.solve",
             "photonics.solve",
             "pex.field",
-            "em3d.solve"
+            "em3d.solve",
+            "tapeout.package",
+            "tapeout.verify"
         ]
     );
     for tool in &tools[2..] {

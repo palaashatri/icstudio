@@ -3550,6 +3550,10 @@ name = "icstudio-cli"
 version = "0.1.0"
 dependencies = [
  "icstudio-command",
+ "icstudio-drc",
+ "icstudio-lvs",
+ "icstudio-netlist",
+ "icstudio-pex",
  "icstudio-platform",
  "icstudio-project",
  "icstudio-results",
@@ -3672,6 +3676,9 @@ version = "0.1.0"
 [[package]]
 name = "icstudio-project"
 version = "0.1.0"
+dependencies = [
+ "icstudio-platform",
+]
 
 [[package]]
 name = "icstudio-results"

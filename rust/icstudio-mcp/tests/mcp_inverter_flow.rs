@@ -227,7 +227,9 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "reliability.solve",
             "photonics.solve",
             "pex.field",
-            "em3d.solve"
+            "em3d.solve",
+            "tapeout.package",
+            "tapeout.verify"
         ]
     );
 

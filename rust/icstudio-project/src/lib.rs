@@ -26,6 +26,7 @@ pub use review::{REVIEWS_DIRECTORY, ReviewManifest, ReviewPackage, ReviewPackage
 
 pub mod gds;
 pub mod layout;
+pub mod tapeout;
 pub use layout::{
     Geometry, Instance, Layout, LayoutCell, LayoutError, LayoutShape, Rect, Transform, read_gds,
     write_gds,

@@ -2,8 +2,8 @@
   "tool": "icstudio-parity",
   "toolVersion": "0.1.0",
   "summary": {
-    "checks": 28,
-    "passed": 28,
+    "checks": 32,
+    "passed": 32,
     "failed": 0,
     "convergenceStudies": 6
   },
@@ -52,8 +52,8 @@
     },
     {
       "engine": "pex",
-      "checks": 4,
-      "passed": 4,
+      "checks": 6,
+      "passed": 6,
       "failed": 0
     },
     {
@@ -64,14 +64,14 @@
     },
     {
       "engine": "spice",
-      "checks": 6,
-      "passed": 6,
+      "checks": 7,
+      "passed": 7,
       "failed": 0
     },
     {
       "engine": "thermal",
-      "checks": 1,
-      "passed": 1,
+      "checks": 2,
+      "passed": 2,
       "failed": 0
     }
   ],
@@ -231,6 +231,24 @@
     },
     {
       "engine": "pex",
+      "name": "em_extracted_passive_pole",
+      "expected": 94488567.1231123,
+      "measured": 95389253.51405396,
+      "tolerance": 0.05,
+      "passed": true,
+      "detail": "dominant pole of the lumped matrix circuit (C11 = 1.684383e-15 F, C12 = -5.614610e-16 F) against 1 / (2 pi R C11); criterion |measured - expected| <= 0.05 * |expected|"
+    },
+    {
+      "engine": "pex",
+      "name": "post_layout_rf_bandwidth",
+      "expected": 6067802911.128765,
+      "measured": 5369121268.281916,
+      "tolerance": 0.5,
+      "passed": true,
+      "detail": "back-annotated 50 x 1 um and 20 x 1 um M1 nets into a 5 ohm / 1 pF low pass; bandwidth reduction 11.5%; criterion parasitic < ideal and 2% <= reduction <= 50%"
+    },
+    {
+      "engine": "pex",
       "name": "wire_capacitance",
       "expected": 10,
       "measured": 10,
@@ -264,6 +282,15 @@
       "tolerance": 0.000000000001,
       "passed": true,
       "detail": "symmetric slab at the analytic cutoff: 2 mode(s), effective indices [1.7144418853540628, 1.0000000000009095]"
+    },
+    {
+      "engine": "spice",
+      "name": "ams_a2d_d2a",
+      "expected": 0.000001693147180559945,
+      "measured": 0.0000016999999999999998,
+      "tolerance": 0.0000001,
+      "passed": true,
+      "detail": "A2D sample of a 0.5 V threshold crossing (1 us + tau ln 2) drives a buf whose D2A output charges a 1 us RC; criterion crossing <= transition <= crossing + step and |final output - 1 V| <= 0.1 V"
     },
     {
       "engine": "spice",
@@ -318,6 +345,15 @@
       "tolerance": 0.01,
       "passed": true,
       "detail": "AC |v(out)| at the resonance frequency; criterion |measured - expected| <= 0.01 * |expected|"
+    },
+    {
+      "engine": "thermal",
+      "name": "electrothermal_fixed_point",
+      "expected": 2.499938123393134,
+      "measured": 2.499938120881552,
+      "tolerance": 0.000001,
+      "passed": true,
+      "detail": "self-consistent rise of a temperature-dependent divider resistor on a 100 um slab; criterion rise > 0, every residual above the 1e-9 K solver floor smaller than the previous, final residual <= 1e-6 * first, and |measured - bisection root| <= 1e-6 * root"
     },
     {
       "engine": "thermal",

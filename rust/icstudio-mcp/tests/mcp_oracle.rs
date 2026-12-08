@@ -122,7 +122,9 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "reliability.solve",
             "photonics.solve",
             "pex.field",
-            "em3d.solve"
+            "em3d.solve",
+            "tapeout.package",
+            "tapeout.verify"
         ]
     );
 }

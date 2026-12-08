@@ -6,5 +6,8 @@ license = "MIT"
 description = "ICStudio authoritative project model + deterministic .icst codec (Rust port of icstudio-project, ADR-0002)"
 publish = false
 
+[dependencies]
+icstudio-platform = { path = "../icstudio-platform" }
+
 [lints.rust]
 unsafe_code = "forbid"

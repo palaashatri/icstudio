@@ -22,6 +22,7 @@ pub mod recipe;
 mod reliability;
 pub mod request;
 mod results;
+mod tapeout;
 mod thermal;
 mod tools;
 
@@ -147,6 +148,14 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"em3d.solve\",\"title\":\"Solve 3D FDTD EM\",\
 \"description\":\"Run a bounded 3D Yee-grid FDTD reference simulation on a uniform vacuum box with PEC walls: a soft Gaussian-pulse point source on one E component, point probes recording E/H series, DFT wave impedance at requested frequencies, and resonance peak detection from the probe spectrum. The MCP surface is capped at 32768 cells, 4096 steps, 16 probes, and 16 frequencies; persist stores the full-precision JSON under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"grid\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Yee cells [nx,ny,nz], each at least 2, product at most 32768\"},\"cellsPerWavelength\":{\"type\":\"integer\",\"default\":20,\"description\":\"Cells per wavelength at the highest requested frequency (4 to 64); sets the cell size\"},\"steps\":{\"type\":\"integer\",\"description\":\"Time steps, 1 to 4096 (default 8 x the longest side, at least 256)\"},\"courant\":{\"type\":\"number\",\"default\":0.5,\"description\":\"Courant factor as a fraction of the 3D CFL limit, in (0, 1]\"},\"source\":{\"type\":\"object\",\"properties\":{\"component\":{\"type\":\"string\",\"enum\":[\"ex\",\"ey\",\"ez\"],\"description\":\"Driven electric component (default ey)\"},\"position\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":3,\"description\":\"Source cell (default the grid centre)\"},\"frequencyHz\":{\"type\":\"number\",\"description\":\"Gaussian centre frequency (default the reference frequency)\"},\"amplitude\":{\"type\":\"number\",\"default\":1,\"description\":\"Peak amplitude in V/m\"}},\"additionalProperties\":false},\"probes\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":3,\"maxItems\":3},\"description\":\"Probe cells, at most 16 (default the grid centre)\"},\"frequencies\":{\"type\":\"array\",\"items\":{\"type\":\"number\"},\"description\":\"DFT frequencies in Hz, at most 16 (default the source frequency)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full JSON under <activeProject>/.icstudio/em3d and return persistedRun\"}},\"required\":[\"grid\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"tapeout.package\",\"title\":\"Package tapeout evidence\",\
+\"description\":\"Collect the stored layout GDSII, the schematic netlist, the latest DRC/LVS/PEX/EM/thermal/reliability reports, and the model versions into a deterministic, atomically staged package under <activeProject>/.icstudio/tapeout/<design> with a SHA-256 manifest and a README checklist; returns the design name and file count.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"design\":{\"type\":\"string\",\"description\":\"Stored layout and schematic name\"}},\"required\":[\"design\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"tapeout.verify\",\"title\":\"Verify tapeout package\",\
+\"description\":\"Re-hash every packaged file, reject unlisted files and missing required kinds, require a zero-violation DRC report and a matched LVS report, and require the GDSII to round-trip through the layout reader; returns the bounded gate summary {design, files, allHashesMatch, drcClean, lvsMatched, gdsRoundTrip, ready, reasons}.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"design\":{\"type\":\"string\",\"description\":\"Packaged design name\"}},\"required\":[\"design\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -508,7 +517,8 @@ impl McpServer {
             "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
             | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
             | "digital.simulate" | "em.extract" | "thermal.solve" | "emir.solve"
-            | "reliability.solve" | "photonics.solve" | "pex.field" | "em3d.solve" => {
+            | "reliability.solve" | "photonics.solve" | "pex.field" | "em3d.solve"
+            | "tapeout.package" | "tapeout.verify" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -531,6 +541,8 @@ impl McpServer {
                     "photonics.solve" => self.photonics_solve_tool(id, &arguments),
                     "pex.field" => self.pex_field_tool(id, &arguments),
                     "em3d.solve" => self.em3d_solve_tool(id, &arguments),
+                    "tapeout.package" => self.tapeout_package_tool(id, &arguments),
+                    "tapeout.verify" => self.tapeout_verify_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }
