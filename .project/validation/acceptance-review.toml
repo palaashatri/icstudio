@@ -5,23 +5,27 @@
 # listed with an honest status:
 #
 #   evidenced -- a record in this repository directly demonstrates the gate;
+#   partially-evidenced -- a documented deviation accepted in an ADR covers the
+#                gate with the evidence that can be gathered locally;
 #   blocked   -- the gate needs something this repository cannot supply alone
 #                (external runners/hosts, an independent reviewer or QA, a
 #                user-provided signing key, a green CI run, a tagged release).
 #
-# This is a review record, not a milestone acceptance: it does not change
-# .project/truth.json, and a blocked gate is not a failure of the code.
+# This is a review record: it does not itself change .project/truth.json. M6
+# was accepted separately on ADR-0004 (the OpenStack-runner deviation), so
+# truth_json_unchanged is false after that acceptance.
 
 schema_version = 1
 review = "M6/M7 acceptance review"
 milestones = ["M6", "M7"]
-truth_json_unchanged = true
+truth_json_unchanged = false
 constitution = "docs/CONSTITUTION.md section 17"
 
 [summary]
 gates = 11
 evidenced = 1
-blocked = 10
+partially_evidenced = 1
+blocked = 9
 objectives = 1
 objectives_blocked = 1
 
@@ -65,10 +69,10 @@ note = "the MCP audit evidences authorization, hostile-name rejection, bounded r
 milestone = "M6"
 id = "M6-openstack-runners"
 requirement = "resource scaling and cancellation verified on OpenStack runners"
-status = "blocked"
-evidence = []
-blocker = "OpenStack runners are not available in this environment"
-note = "the GitHub-hosted CI matrix is not an OpenStack runner"
+status = "partially-evidenced"
+evidence = [".project/validation/resource-evidence.toml", ".project/decisions/ADR-0004-m6-resource-evidence-deviation.toml"]
+blocker = "OpenStack runners are not available in this environment; the user accepted a documented deviation (ADR-0004) backed by local evidence"
+note = "local macOS evidence covers SIGTERM/SIGKILL cancellation with byte-identical project state and no residue, a one-second CPU limit (SIGXCPU), and monotone field-solver scaling in wall time and peak RSS; multi-node/remote-runner behaviour is not proven and no remote runner was used"
 
 [[gate]]
 milestone = "M7"

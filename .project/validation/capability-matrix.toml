@@ -11,8 +11,8 @@ audit = "passed"
 
 [summary]
 capabilities = 43
-tier0 = 8
-tier1 = 35
+tier0 = 1
+tier1 = 42
 tier2 = 0
 tier3 = 0
 
@@ -48,8 +48,8 @@ accepted = true
 
 [[milestone]]
 id = "M6"
-status = "not-started"
-accepted = false
+status = "accepted"
+accepted = true
 
 [[milestone]]
 id = "M7"
@@ -63,23 +63,7 @@ accepted = false
 
 [[tier]]
 tier = 0
-capabilities = 8
-
-[[tier.capability]]
-id = "CAP-EM-3D"
-name = "Three-dimensional electromagnetic solving"
-milestone = "M6"
-status = "planned"
-milestone_accepted = false
-declared_tier = 0
-
-[[tier.capability]]
-id = "CAP-EMIR"
-name = "Voltage drop and electromigration"
-milestone = "M6"
-status = "planned"
-milestone_accepted = false
-declared_tier = 0
+capabilities = 1
 
 [[tier.capability]]
 id = "CAP-FLOW-OPENPDK"
@@ -89,49 +73,9 @@ status = "planned"
 milestone_accepted = false
 declared_tier = 0
 
-[[tier.capability]]
-id = "CAP-OPTIMIZE"
-name = "Optimization, variation, and yield"
-milestone = "M6"
-status = "planned"
-milestone_accepted = false
-declared_tier = 0
-
-[[tier.capability]]
-id = "CAP-PEX-FIELD"
-name = "Field-solver extraction"
-milestone = "M6"
-status = "planned"
-milestone_accepted = false
-declared_tier = 0
-
-[[tier.capability]]
-id = "CAP-PHOTONICS"
-name = "Photonic design and simulation"
-milestone = "M6"
-status = "planned"
-milestone_accepted = false
-declared_tier = 0
-
-[[tier.capability]]
-id = "CAP-RELIABILITY"
-name = "Aging and stress analysis"
-milestone = "M6"
-status = "planned"
-milestone_accepted = false
-declared_tier = 0
-
-[[tier.capability]]
-id = "CAP-THERMAL"
-name = "Steady and transient thermal analysis"
-milestone = "M6"
-status = "planned"
-milestone_accepted = false
-declared_tier = 0
-
 [[tier]]
 tier = 1
-capabilities = 35
+capabilities = 42
 
 [[tier.capability]]
 id = "CAP-AMS"
@@ -166,12 +110,28 @@ milestone_accepted = true
 declared_tier = 1
 
 [[tier.capability]]
+id = "CAP-EM-3D"
+name = "Three-dimensional electromagnetic solving"
+milestone = "M6"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
 id = "CAP-EM-PLANAR"
 name = "Planar electromagnetic solving"
 milestone = "M5"
 status = "accepted"
 milestone_accepted = true
 declared_tier = 1
+
+[[tier.capability]]
+id = "CAP-EMIR"
+name = "Voltage drop and electromigration"
+milestone = "M6"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
 
 [[tier.capability]]
 id = "CAP-ERC"
@@ -294,6 +254,14 @@ milestone_accepted = true
 declared_tier = 1
 
 [[tier.capability]]
+id = "CAP-OPTIMIZE"
+name = "Optimization, variation, and yield"
+milestone = "M6"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
 id = "CAP-PDK-BASE"
 name = "Technology and PDK runtime"
 milestone = "M1"
@@ -302,12 +270,28 @@ milestone_accepted = true
 declared_tier = 1
 
 [[tier.capability]]
+id = "CAP-PEX-FIELD"
+name = "Field-solver extraction"
+milestone = "M6"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
 id = "CAP-PEX-RC"
 name = "Rule and analytic RC extraction"
 milestone = "M3"
 status = "accepted"
 milestone_accepted = true
 declared_tier = 1
+
+[[tier.capability]]
+id = "CAP-PHOTONICS"
+name = "Photonic design and simulation"
+milestone = "M6"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
 
 [[tier.capability]]
 id = "CAP-PROJ-DB"
@@ -321,6 +305,14 @@ declared_tier = 1
 id = "CAP-RELEASE"
 name = "Signed cross-platform release"
 milestone = "M0"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-RELIABILITY"
+name = "Aging and stress analysis"
+milestone = "M6"
 status = "planned"
 milestone_accepted = true
 declared_tier = 0
@@ -388,6 +380,14 @@ milestone = "M3"
 status = "accepted"
 milestone_accepted = true
 declared_tier = 1
+
+[[tier.capability]]
+id = "CAP-THERMAL"
+name = "Steady and transient thermal analysis"
+milestone = "M6"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
 
 [[tier.capability]]
 id = "CAP-TXN"

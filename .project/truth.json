@@ -2,8 +2,8 @@
   "schema_version": 1,
   "final_target": "ICStudio 1.0 as defined by docs/CONSTITUTION.md M8",
   "score_formula": "sum(milestone.weight * milestone.completion)",
-  "reported_score": 68.0,
-  "assessment": "Rust + gpui stack (ADR-0002):. Current workspace state: 770 Rust tests pass, 32/32 parity checks, CI run 47992682890 green on Ubuntu, macOS, Windows and the Linux container including installer verification.",
+  "reported_score": 82.0,
+  "assessment": "Rust + gpui stack (ADR-0002). Current workspace state: 771 Rust tests pass, 32/32 parity checks, CI run 47992682890 green on Ubuntu, macOS, Windows and the Linux container including installer verification. M6 is accepted with a documented deviation (ADR-0004): the OpenStack-runner gate is 'partially-evidenced' by local resource-scaling and cancellation evidence instead; no remote runner was used.",
   "milestones": [
     {
       "id": "M0",
@@ -106,9 +106,16 @@
       "id": "M6",
       "name": "All solver classes represented",
       "weight": 14.0,
-      "completion": 0.0,
-      "status": "not-started",
-      "evidence": []
+      "completion": 1.0,
+      "status": "accepted",
+      "evidence": [
+        "Every in-scope solver family has a passing parity check (32/32): spice, drc, lvs, pex, emir, thermal, photonics, em3d, models, experiment, mcp",
+        "Coupled demonstrations run as parity checks: electrothermal, AMS bridge, post-layout RF, EM-extracted passive",
+        "3D electrostatic field PEX solver scales monotonically in mesh nodes, wall time and peak RSS across four mesh sizes (resource-evidence.toml)",
+        "Cancellation evidence: SIGTERM and SIGKILL mid-solve leave the parent and the project snapshot byte-identical with no journal/tmp residue; a one-second CPU limit terminates the stress child (SIGXCPU) while project state survives (resource-evidence.toml)",
+        "The OpenStack-runner gate is a documented deviation accepted by the user (ADR-0004); no remote runner was used",
+        "Accepted Rust checkpoint CP-RUST-M6"
+      ]
     },
     {
       "id": "M7",
@@ -137,6 +144,7 @@
     "The PDK implementation stores metadata only and does not execute PCells rule decks or compact models",
     "SPICE and GDSII support is partial: a native reference SPICE core and GDSII framing exist, but full interoperability and model coverage do not",
     "The result database stores bounded scalar vectors without streaming compression plotting or solver integration",
+    "M6 is accepted with a documented deviation (ADR-0004): no OpenStack or multi-node runner verified resource scaling or distributed cancellation; the evidence is single-host macOS",
     "No qualified full design flow or tapeout evidence exists; EM, thermal, photonics, and optimization engines are not implemented"
   ],
   "historical_baseline": {

@@ -12,6 +12,13 @@
 //! with `ICSTUDIO_BASELINE_KEY` when it is set) and `--verify-baseline PATH`
 //! recomputes the harness, checks the manifest and signature, and fails on
 //! drift.
+//!
+//! Two hidden evidence modes are documented in [`resource`] and absent from
+//! the usage text: `--stress` (a bounded heavy solver workload for
+//! cancellation tests) and `--field-bench SPACING` (one field extraction for
+//! the local scaling table).
+
+mod resource;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -65,12 +72,16 @@ fn record_baseline(path: &std::path::Path) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = resource::hidden_mode(&arguments) {
+        return code;
+    }
     let mut format = "text".to_string();
     let mut audit_path = default_audit_path();
     let mut check_only = false;
     let mut record_baseline_path: Option<PathBuf> = None;
     let mut verify_baseline_path: Option<PathBuf> = None;
-    let mut arguments = std::env::args().skip(1);
+    let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--format" => match arguments.next().as_deref() {
