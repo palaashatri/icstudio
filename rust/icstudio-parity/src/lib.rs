@@ -13,6 +13,7 @@
 //! reference value is computed locally, which is the point of a parity check.
 
 pub mod audit;
+pub mod baseline;
 pub mod checks;
 pub mod convergence;
 pub(crate) mod fixtures;

@@ -1,0 +1,204 @@
+# ICStudio signed benchmark baseline (M7).
+# Generated deterministically by icstudio-parity; do not edit by hand.
+# Record: cargo run -p icstudio-parity -- --record-baseline .project/benchmarks/baseline.toml
+# Sign:   ICSTUDIO_BASELINE_KEY=<key> cargo run -p icstudio-parity -- --record-baseline .project/benchmarks/baseline.toml
+# The real signing key is user-provided; it is never stored in this repository.
+# Harness 0.1.0. Drift: |fresh - recorded| > tolerance * max(|recorded|, 1); exact at tolerance 0.
+schema_version = 1
+tool = "icstudio-parity"
+tool_version = "0.1.0"
+harness = "icstudio-parity registry: one deterministic run, no timestamps, no git metadata"
+signature = "unsigned"
+manifest_sha256 = "022893324e150667114e437e8a6ef233b1e9dad0a26382201eef5036a616f531"
+
+[[check]]
+engine = "drc"
+name = "clean_corpus"
+value = 0
+tolerance = 0
+
+[[check]]
+engine = "drc"
+name = "seeded_enclosure"
+value = 1
+tolerance = 0
+
+[[check]]
+engine = "drc"
+name = "seeded_min_spacing"
+value = 1
+tolerance = 0
+
+[[check]]
+engine = "drc"
+name = "seeded_min_width"
+value = 1
+tolerance = 0
+
+[[check]]
+engine = "em3d"
+name = "one_dimensional_wave_impedance"
+value = 367.90142977415746
+tolerance = 0.05
+
+[[check]]
+engine = "emir"
+name = "exact_ir_drop"
+value = 0.09999999999999987
+tolerance = 0.000000000001
+
+[[check]]
+engine = "emir"
+name = "kcl_at_interior_nodes"
+value = 0
+tolerance = 0.000000000001
+
+[[check]]
+engine = "experiment"
+name = "monte_carlo_reproducibility"
+value = 0
+tolerance = 0
+
+[[check]]
+engine = "lvs"
+name = "inverter_matched"
+value = 1
+tolerance = 0
+
+[[check]]
+engine = "lvs"
+name = "seeded_mutation_detected"
+value = 1
+tolerance = 0
+
+[[check]]
+engine = "mcp"
+name = "authorization"
+value = 14
+tolerance = 0
+
+[[check]]
+engine = "mcp"
+name = "compatibility"
+value = 21
+tolerance = 0
+
+[[check]]
+engine = "mcp"
+name = "injection_resistance"
+value = 4
+tolerance = 0
+
+[[check]]
+engine = "mcp"
+name = "transcript_replay"
+value = 5
+tolerance = 0
+
+[[check]]
+engine = "models"
+name = "square_law_limit"
+value = 0.001037452133344444
+tolerance = 0.02
+
+[[check]]
+engine = "pex"
+name = "back_annotated_net"
+value = 3
+tolerance = 0
+
+[[check]]
+engine = "pex"
+name = "coupling"
+value = 3
+tolerance = 0.000000000001
+
+[[check]]
+engine = "pex"
+name = "em_extracted_passive_pole"
+value = 95389253.51405396
+tolerance = 0.05
+
+[[check]]
+engine = "pex"
+name = "post_layout_rf_bandwidth"
+value = 5369121268.281916
+tolerance = 0.5
+
+[[check]]
+engine = "pex"
+name = "wire_capacitance"
+value = 10
+tolerance = 0.000000000001
+
+[[check]]
+engine = "pex"
+name = "wire_resistance"
+value = 1
+tolerance = 0.000000000001
+
+[[check]]
+engine = "photonics"
+name = "ring_free_spectral_range"
+value = 0.0000000009558857667558548
+tolerance = 0.001
+
+[[check]]
+engine = "photonics"
+name = "slab_cutoff_v_pi_over_2"
+value = 1.5707963267948968
+tolerance = 0.000000000001
+
+[[check]]
+engine = "spice"
+name = "ams_a2d_d2a"
+value = 0.0000016999999999999998
+tolerance = 0.0000001
+
+[[check]]
+engine = "spice"
+name = "current_mirror"
+value = 0.00009614835208436354
+tolerance = 0.02
+
+[[check]]
+engine = "spice"
+name = "diode_kcl"
+value = 0.004307456366131173
+tolerance = 0.01
+
+[[check]]
+engine = "spice"
+name = "divider"
+value = 4.9999999975
+tolerance = 0.00000001
+
+[[check]]
+engine = "spice"
+name = "inverter_switching"
+value = 0.12522729142215838
+tolerance = 0.2
+
+[[check]]
+engine = "spice"
+name = "rc_step"
+value = 0.6339492944557448
+tolerance = 0.02
+
+[[check]]
+engine = "spice"
+name = "rlc_resonance_q"
+value = 3.16227766016838
+tolerance = 0.01
+
+[[check]]
+engine = "thermal"
+name = "electrothermal_fixed_point"
+value = 2.499938120881552
+tolerance = 0.000001
+
+[[check]]
+engine = "thermal"
+name = "slab_resistance"
+value = 10.000000000006935
+tolerance = 0.02

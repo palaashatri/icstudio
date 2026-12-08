@@ -68,6 +68,25 @@ jobs:
         working-directory: rust
         run: cargo test --workspace --locked
 
+      # M7 evidence gates: the capability report and the parity audit are
+      # generated from this run (not hand-written), and the recorded benchmark
+      # baseline must still match the harness within tolerance.
+      - name: Capability evidence
+        run: |
+          cargo run -q --manifest-path rust/Cargo.toml -p icstudio-cli -- capabilities --output artifacts/capability-report.md
+          cargo run -q --manifest-path rust/Cargo.toml -p icstudio-parity -- --audit artifacts/parity-audit.json
+          cargo run -q --manifest-path rust/Cargo.toml -p icstudio-parity -- --verify-baseline .project/benchmarks/baseline.toml
+
+      - name: Upload capability evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: icstudio-evidence-${{ matrix.os }}
+          path: |
+            artifacts/capability-report.md
+            artifacts/parity-audit.json
+          if-no-files-found: error
+          retention-days: 30
+
   linux-container:
     name: Linux container image
     runs-on: ubuntu-latest
