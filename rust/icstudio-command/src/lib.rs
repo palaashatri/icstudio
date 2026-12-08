@@ -399,11 +399,14 @@ impl FileLock {
                 .open(&path)
             {
                 Ok(_) => return Ok(FileLock { path }),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                Err(error) if lock_is_contended(&error) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(io::Error::new(
                             io::ErrorKind::WouldBlock,
-                            format!("timed out waiting for lock {}", path.display()),
+                            format!(
+                                "timed out waiting for lock {} (last error: {error})",
+                                path.display()
+                            ),
                         ));
                     }
                     std::thread::sleep(LOCK_POLL);
@@ -412,6 +415,19 @@ impl FileLock {
             }
         }
     }
+}
+
+/// Whether a failed `create_new` on the lock file means another writer holds,
+/// or is just releasing, the lock.
+///
+/// On Windows a lock file its owner has just removed can stay in a
+/// delete-pending state while another handle (an antivirus scanner, for one)
+/// is still open on it; creating it again then fails with `ERROR_ACCESS_DENIED`
+/// instead of `ERROR_FILE_EXISTS`, so that is contention too. A real
+/// permission problem still surfaces, as the timeout's `last error`.
+fn lock_is_contended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AlreadyExists
+        || (cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied)
 }
 
 impl Drop for FileLock {

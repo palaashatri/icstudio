@@ -283,11 +283,14 @@ impl FileLock {
                 .open(&path)
             {
                 Ok(_) => return Ok(FileLock { path }),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(error) if lock_is_contended(&error) => {
                     if std::time::Instant::now() >= deadline {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
-                            format!("timed out waiting for lock {}", path.display()),
+                            format!(
+                                "timed out waiting for lock {} (last error: {error})",
+                                path.display()
+                            ),
                         ));
                     }
                     std::thread::sleep(LOCK_POLL);
@@ -296,6 +299,19 @@ impl FileLock {
             }
         }
     }
+}
+
+/// Whether a failed `create_new` on the lock file means another writer holds,
+/// or is just releasing, the lock.
+///
+/// On Windows a lock file its owner has just removed can stay in a
+/// delete-pending state while another handle (an antivirus scanner, for one)
+/// is still open on it; creating it again then fails with `ERROR_ACCESS_DENIED`
+/// instead of `ERROR_FILE_EXISTS`, so that is contention too. A real
+/// permission problem still surfaces, as the timeout's `last error`.
+fn lock_is_contended(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::AlreadyExists
+        || (cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 impl Drop for FileLock {
@@ -313,4 +329,29 @@ fn validate_store_name(name: &str) -> Result<(), SchematicError> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lock_is_contended;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn an_existing_lock_file_is_contention_everywhere() {
+        assert!(lock_is_contended(&Error::from(ErrorKind::AlreadyExists)));
+    }
+
+    #[test]
+    fn access_denied_is_contention_only_on_windows() {
+        // Windows reports a delete-pending lock file as access denied.
+        assert_eq!(
+            lock_is_contended(&Error::from(ErrorKind::PermissionDenied)),
+            cfg!(windows)
+        );
+    }
+
+    #[test]
+    fn other_errors_are_not_contention() {
+        assert!(!lock_is_contended(&Error::from(ErrorKind::NotFound)));
+    }
 }
