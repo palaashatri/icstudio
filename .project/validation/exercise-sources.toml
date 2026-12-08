@@ -33,6 +33,12 @@ url = "https://github.com/JimmyL76/VLSI-Design-Labs"
 kind = "student-labs"
 status = "in-progress"
 
+[[source]]
+id = "anoushkaaap-virtuoso-circuits"
+url = "https://github.com/anoushkaaap/Cadence-Virtuoso-Circuits"
+kind = "student-circuits"
+status = "in-progress"
+
 [summary]
-total = 5
+total = 6
 note = "Inventory and replication are in progress; per-exercise results land in cadence-exercise-replication.toml."

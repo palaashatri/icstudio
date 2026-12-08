@@ -22,11 +22,12 @@ model_package = "open_demo_level1 (clean-room demo Level-1 MOSFET cards)"
 "cascode-labs/softworks" = 1
 "silicon-vlsi-org/eda-cadence" = 1
 "JimmyL76/VLSI-Design-Labs" = 1
-total_repositories = 37
+"anoushkaaap/Cadence-Virtuoso-Circuits" = 1
+total_repositories = 38
 
 [summary]
-exercises = 60
-replicated = 5
+exercises = 63
+replicated = 8
 partially_replicated = 14
 unsupported = 36
 not_applicable = 5
@@ -629,3 +630,33 @@ status = "unsupported"
 commands = []
 observed = "Not run: ARM integration, VCS simulation, Design Vision synthesis and Innovus APR are required."
 issue = "ICStudio has no processor integration, bus fabric, synthesis or place-and-route flow."
+
+[[exercise]]
+repo = "anoushkaaap/Cadence-Virtuoso-Circuits"
+title = "CMOS inverter: schematic, analysis, layout (file 'CMOS Inverter' contains only section headings)"
+source = "https://github.com/anoushkaaap/Cadence-Virtuoso-Circuits"
+workflow = "schematic entry/netlist + simulation + layout DRC/LVS/PEX"
+status = "replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis op", "icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis dc --source V_VIN --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/inverter inverter tran 1e-10 2e-8 pulse=V_VIN:0:1.8:0:1e-10:1e-10:5e-9:1e-8", "tools/call {\"name\":\"drc.run\",\"arguments\":{\"layout\":\"inv\",\"rules\":\"<generic 6-rule geometric deck>\",\"persist\":true}}", "tools/call {\"name\":\"lvs.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<generic LVS extraction deck>\",\"persist\":true}}", "tools/call {\"name\":\"pex.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<PEX deck>\",\"persist\":true}}"]
+observed = "op: out=1.8 V at in=0 V. dc: 7 points, output min 0 max 1.8 V; VTC transitions between in=0.9 V (out 1.733 V) and in=1.2 V (out 0.107 V). tran: out toggles 1.8<->0 V. Layout: DRC 0 violations (6 rules, 14 shapes), LVS matched 2/2 devices, PEX 2.15 ohm / 2.96 fF."
+issue = "The repository file is a heading template (Description/Schematic/Analysis/Layout) with no schematic, device sizes, or analysis settings. The equivalent circuit was run with ICStudio demo models and a hand-built layout; no Cadence material was used."
+
+[[exercise]]
+repo = "anoushkaaap/Cadence-Virtuoso-Circuits"
+title = "Current mirror: schematic and analysis (file 'Current Mirror' contains only section headings)"
+source = "https://github.com/anoushkaaap/Cadence-Virtuoso-Circuits"
+workflow = "schematic entry/netlist + simulation (op, dc)"
+status = "replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/mirror --schematic mirror --analysis op", "harness $SCRATCH/mirror mirror dc V_VDD 0.6 1.8 0.3"]
+observed = "op: converged in 8 iterations, n1=out=0.537608 V at VDD=1.8 V. dc sweep of VDD 0.6->1.8 V: n1=out follows 0.4478->0.5376 V, so Iref=Iout=(VDD-n1)/10k = 126.2 uA at 1.8 V (matched devices and equal drain voltages)."
+issue = "The repository file is a heading template (Description/Analysis) with no topology, sizes, or bias values. An NMOS mirror with W/L=2u/0.15u and 10k reference/load resistors was chosen as the equivalent; the diode-connected reference makes Vds equal, so the run shows ideal mirroring but no channel-length-modulation error."
+
+[[exercise]]
+repo = "anoushkaaap/Cadence-Virtuoso-Circuits"
+title = "NAND gate: schematic, testbench and analysis (file 'NAND Gate Implementation' contains only section headings)"
+source = "https://github.com/anoushkaaap/Cadence-Virtuoso-Circuits"
+workflow = "schematic entry/netlist + simulation (op, tran)"
+status = "replicated"
+commands = ["icstudio-cli simulate --path $SCRATCH/nand2 --schematic nand --analysis op", "harness $SCRATCH/nand2 nand tran 1e-10 3.2e-8 nodes=a,b,y pulse=V_VA:0:1.8:0:1e-10:1e-10:3e-9:8e-9 pulse=V_VB:0:1.8:0:1e-10:1e-10:7e-9:1.6e-8"]
+observed = "op: y=1.8 V with a=b=0 V (42 iterations). tran with both inputs pulsing: y min 0 V, max 1.8 V - the output pulls low only while both inputs are high."
+issue = "The repository file is a heading template (Description/Schematic/Testbench + Schematic/Analysis) with no testbench code or input stimuli. The equivalent 2-input NAND was simulated with a pulse stimulus written for this record."
