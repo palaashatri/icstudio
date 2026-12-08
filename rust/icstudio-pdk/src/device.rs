@@ -56,6 +56,18 @@ impl PrimitiveDeviceKind {
             PrimitiveDeviceKind::Diode => "diode",
         }
     }
+
+    /// Parses the stable lower-case name produced by [`Self::canonical_name`].
+    pub fn from_canonical_name(name: &str) -> Option<Self> {
+        match name {
+            "nmos" => Some(PrimitiveDeviceKind::Nmos),
+            "pmos" => Some(PrimitiveDeviceKind::Pmos),
+            "resistor" => Some(PrimitiveDeviceKind::Resistor),
+            "capacitor" => Some(PrimitiveDeviceKind::Capacitor),
+            "diode" => Some(PrimitiveDeviceKind::Diode),
+            _ => None,
+        }
+    }
 }
 
 /// One primitive device descriptor: pins, model name, and default parameters.

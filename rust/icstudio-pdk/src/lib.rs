@@ -8,9 +8,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod device;
+mod pack;
 pub mod qualification;
 
 pub use device::{DevicePackage, PrimitiveDevice, PrimitiveDeviceKind};
+pub use pack::{PdkPack, PdkPackRegistry};
 
 /// Schema version of the PDK metadata format.
 pub const SCHEMA_VERSION: u32 = 1;
