@@ -1,0 +1,63 @@
+schema_version = 1
+# R1 workbench parity review for ADR-0002 phase R1 (gpui workbench parity).
+# Evidence paths are relative to the repository root; each item is backed by code
+# and by tests that run in `cargo test --workspace`.
+
+phase = "R1"
+adr = "ADR-0002"
+stack = "Rust + gpui + gpui-kit"
+reviewed_commit = "45c578f"
+
+[[criterion]]
+id = "gpui-shell"
+statement = "The desktop workbench runs on gpui/gpui-kit, not Swing."
+status = "evidenced"
+evidence = ["rust/icstudio-ui/src/workbench.rs", "rust/icstudio-ui/src/main.rs"]
+test = "rust/icstudio-ui/src/workbench.rs (renders_workbench_with_status)"
+
+[[criterion]]
+id = "engineering-scenes"
+statement = "Schematic, layout, and waveform scenes render on gpui."
+status = "evidenced"
+evidence = [
+  "rust/icstudio-ui/src/schematic_scene.rs",
+  "rust/icstudio-ui/src/layout_scene.rs",
+  "rust/icstudio-ui/src/waveform_view.rs",
+]
+test = "rust/icstudio-ui/src/workbench.rs (schematic/layout/waveform headless tests)"
+
+[[criterion]]
+id = "design-tokens"
+statement = "The workbench uses ICStudio semantic design tokens."
+status = "evidenced"
+evidence = ["rust/icstudio-ui/src/design_system.rs", "rust/icstudio-ui/src/workbench.rs"]
+test = "rust/icstudio-ui/src/workbench.rs (design regression test)"
+
+[[criterion]]
+id = "keyboard-accessibility"
+statement = "Keyboard navigation, shortcuts, and accessibility roles/labels exist."
+status = "evidenced"
+evidence = ["rust/icstudio-ui/src/workbench.rs"]
+test = "rust/icstudio-ui/src/workbench.rs (mode unwind, palette, roles)"
+
+[[criterion]]
+id = "panels"
+statement = "Panels are tabbed and organised per activity."
+status = "partial"
+evidence = ["rust/icstudio-ui/src/workbench.rs"]
+detail = "Tabbed sidebar (Hierarchy/Signals/Markers) and inspector sections exist; full dockable/floatable workspaces and session restore do not."
+blocker = "Docking/workspace persistence is not implemented yet."
+
+[[criterion]]
+id = "retire-swing-surfaces"
+statement = "The Java/Swing UI surfaces are retired."
+status = "evidenced"
+evidence = [".project/decisions/ADR-0002-rust-gpui-pivot.toml", "rust/icstudio-ui"]
+detail = "The Java stack was removed in R3; git history retains it."
+
+[summary]
+evidenced = 5
+partial = 1
+missing = 0
+r1_accepted = false
+note = "R1 is not formally accepted while panel docking/workspace persistence is partial."
