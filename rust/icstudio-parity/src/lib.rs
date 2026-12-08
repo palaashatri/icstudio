@@ -14,6 +14,7 @@
 
 pub mod audit;
 pub mod baseline;
+pub mod capabilities;
 pub mod checks;
 pub mod convergence;
 pub(crate) mod fixtures;

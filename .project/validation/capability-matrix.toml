@@ -1,0 +1,422 @@
+# ICStudio capability matrix (M8 release gate).
+# Generated deterministically by icstudio-parity; do not edit by hand.
+# Tier policy: acceptance of a milestone lifts its capabilities to at least Tier 1;
+# Tier 1 must be exactly the accepted-milestone population.
+schema_version = 1
+tool = "icstudio-parity"
+tool_version = "0.1.0"
+source_capabilities = ".project/capabilities.json"
+source_truth = ".project/truth.json"
+audit = "passed"
+
+[summary]
+capabilities = 43
+tier0 = 8
+tier1 = 35
+tier2 = 0
+tier3 = 0
+
+[[milestone]]
+id = "M0"
+status = "accepted"
+accepted = true
+
+[[milestone]]
+id = "M1"
+status = "accepted"
+accepted = true
+
+[[milestone]]
+id = "M2"
+status = "accepted"
+accepted = true
+
+[[milestone]]
+id = "M3"
+status = "accepted"
+accepted = true
+
+[[milestone]]
+id = "M4"
+status = "accepted"
+accepted = true
+
+[[milestone]]
+id = "M5"
+status = "accepted"
+accepted = true
+
+[[milestone]]
+id = "M6"
+status = "not-started"
+accepted = false
+
+[[milestone]]
+id = "M7"
+status = "not-started"
+accepted = false
+
+[[milestone]]
+id = "M8"
+status = "not-started"
+accepted = false
+
+[[tier]]
+tier = 0
+capabilities = 8
+
+[[tier.capability]]
+id = "CAP-EM-3D"
+name = "Three-dimensional electromagnetic solving"
+milestone = "M6"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-EMIR"
+name = "Voltage drop and electromigration"
+milestone = "M6"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-FLOW-OPENPDK"
+name = "Qualified end-to-end open-PDK flow"
+milestone = "M8"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-OPTIMIZE"
+name = "Optimization, variation, and yield"
+milestone = "M6"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-PEX-FIELD"
+name = "Field-solver extraction"
+milestone = "M6"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-PHOTONICS"
+name = "Photonic design and simulation"
+milestone = "M6"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-RELIABILITY"
+name = "Aging and stress analysis"
+milestone = "M6"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-THERMAL"
+name = "Steady and transient thermal analysis"
+milestone = "M6"
+status = "planned"
+milestone_accepted = false
+declared_tier = 0
+
+[[tier]]
+tier = 1
+capabilities = 35
+
+[[tier.capability]]
+id = "CAP-AMS"
+name = "Analog/mixed-signal co-simulation"
+milestone = "M5"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-CONNECT"
+name = "Connectivity and ERC foundation"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-DIGITAL"
+name = "Four-state event simulation"
+milestone = "M5"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-DRC"
+name = "Design-rule checking"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-EM-PLANAR"
+name = "Planar electromagnetic solving"
+milestone = "M5"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-ERC"
+name = "Electrical and antenna checking"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-EXP"
+name = "Experiment orchestration"
+milestone = "M4"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-FASTSPICE"
+name = "Accelerated circuit simulation"
+milestone = "M5"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-GEO-KERNEL"
+name = "Exact integer geometry"
+milestone = "M1"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 1
+
+[[tier.capability]]
+id = "CAP-INFRA-BOOT"
+name = "Reproducible build and CI"
+milestone = "M0"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-IO-GDS"
+name = "GDSII import and export"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-IO-OASIS"
+name = "OASIS import and export"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-LAY-EDIT"
+name = "Hierarchical layout editing"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-LVS"
+name = "Layout versus schematic"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-MCP-AGENTFLOW"
+name = "End-to-end LLM design flow"
+milestone = "M4"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-MCP-BASE"
+name = "MCP lifecycle and discovery"
+milestone = "M0"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-MCP-JOBS"
+name = "Cancellable solver jobs"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-MCP-MUTATE"
+name = "Transactional semantic design patches"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-MCP-READ"
+name = "Revisioned engineering resources"
+milestone = "M1"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-MODELS"
+name = "Compact-model framework"
+milestone = "M4"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-PDK-BASE"
+name = "Technology and PDK runtime"
+milestone = "M1"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-PEX-RC"
+name = "Rule and analytic RC extraction"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-PROJ-DB"
+name = "Project/library/cell/view database"
+milestone = "M1"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 1
+
+[[tier.capability]]
+id = "CAP-RELEASE"
+name = "Signed cross-platform release"
+milestone = "M0"
+status = "migration-required"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-RF"
+name = "RF periodic analyses"
+milestone = "M5"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-RPC"
+name = "Typed worker protocol"
+milestone = "M1"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-SCH-EDIT"
+name = "Schematic and symbol editing"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-SIM-AC"
+name = "AC analysis"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-SIM-DC"
+name = "DC analysis"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-SIM-NOISE"
+name = "Noise analysis"
+milestone = "M4"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-SIM-OP"
+name = "Operating point analysis"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-SIM-TRAN"
+name = "Transient analysis"
+milestone = "M3"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-TXN"
+name = "Transactions, undo, and crash recovery"
+milestone = "M1"
+status = "implemented"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-VERILOGA"
+name = "Verilog-A compiler and runtime"
+milestone = "M4"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier.capability]]
+id = "CAP-WAVE"
+name = "Waveform and result platform"
+milestone = "M2"
+status = "planned"
+milestone_accepted = true
+declared_tier = 0
+
+[[tier]]
+tier = 2
+capabilities = 0
+
+[[tier]]
+tier = 3
+capabilities = 0
