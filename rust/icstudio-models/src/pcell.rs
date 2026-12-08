@@ -14,6 +14,15 @@
 //! regenerated**; if the generator then fails, its error is returned. An
 //! invalid generated layout is an error and is never cached.
 //!
+//! # PCell ABI
+//!
+//! [`PcellAbi`] is the deterministic parametric-cell interface: a stable name
+//! and an evaluation from a string parameter map to a validated [`Layout`].
+//! Implementations must produce integer-database-unit geometry and identical
+//! output for identical parameters. [`PcellCache::evaluate`] runs a cell
+//! through the content-addressed cache and reports whether the layout was a
+//! cache hit, so a repeated evaluation never re-runs the generator.
+//!
 //! # Package manager
 //!
 //! [`PackageManager`] installs a [`DeviceModelPackage`] as a deterministic
@@ -114,6 +123,92 @@ fn escape_field(value: &str) -> String {
     output
 }
 
+// ---------------------------------------------------------------------------
+// PCell ABI
+// ---------------------------------------------------------------------------
+
+/// Error raised by a PCell evaluation or by the PCell cache.
+///
+/// `pcell` names the cell that rejected the request and `parameter` names the
+/// offending parameter when the failure is parameter-specific, so callers can
+/// report exactly which input was wrong.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcellError {
+    /// Name of the PCell (or of the requested entry) that failed.
+    pub pcell: String,
+    /// Offending parameter, when the failure concerns one.
+    pub parameter: Option<String>,
+    /// Human-readable description.
+    pub message: String,
+}
+
+impl PcellError {
+    /// A non-parameter-specific error.
+    pub fn new(pcell: impl Into<String>, message: impl Into<String>) -> Self {
+        PcellError {
+            pcell: pcell.into(),
+            parameter: None,
+            message: message.into(),
+        }
+    }
+
+    /// A required parameter was not supplied.
+    pub fn missing(pcell: impl Into<String>, parameter: impl Into<String>) -> Self {
+        let parameter = parameter.into();
+        PcellError {
+            pcell: pcell.into(),
+            message: format!("required parameter '{parameter}' is missing"),
+            parameter: Some(parameter),
+        }
+    }
+
+    /// A parameter was supplied but is unknown or has an unusable value.
+    pub fn invalid(
+        pcell: impl Into<String>,
+        parameter: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        PcellError {
+            pcell: pcell.into(),
+            parameter: Some(parameter.into()),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for PcellError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.parameter {
+            Some(parameter) => write!(
+                f,
+                "PCell '{}', parameter '{parameter}': {}",
+                self.pcell, self.message
+            ),
+            None => write!(f, "PCell '{}': {}", self.pcell, self.message),
+        }
+    }
+}
+
+impl std::error::Error for PcellError {}
+
+/// Deterministic parametric cell.
+///
+/// Implementations generate layout geometry in integer database units and
+/// must be pure: the same parameter map always yields an equal [`Layout`].
+/// Parameter names and values are strings so a cell can be keyed, cached, and
+/// serialized without a shared parameter schema; each cell documents the
+/// parameters it accepts and rejects unknown or malformed ones by name.
+pub trait PcellAbi {
+    /// Stable cell name, used for registry lookup and as the cache name.
+    fn name(&self) -> &str;
+
+    /// Evaluates the cell for `parameters`.
+    ///
+    /// Returns a validated layout on success and a [`PcellError`] naming the
+    /// offending parameter on failure.
+    fn evaluate(&self, parameters: &BTreeMap<String, String>) -> Result<Layout, PcellError>;
+}
+
 /// A name usable as one directory component: non-empty, not `.`/`..`, no
 /// separators or control characters.
 fn validate_component(kind: &str, name: &str) -> Result<(), String> {
@@ -175,7 +270,41 @@ impl PcellCache {
         key: &PcellKey,
         generator: impl FnOnce(&PcellKey) -> Result<Layout, String>,
     ) -> Result<(Layout, bool), String> {
-        validate_component("PCell name", &key.name)?;
+        self.get_or_generate_with(key, generator, |message| message)
+    }
+
+    /// Evaluates `cell` for `parameters` through the cache.
+    ///
+    /// The cache key is the cell name plus the parameter map, so a changed
+    /// parameter always misses and a repeated evaluation hits. The boolean is
+    /// `true` when the layout came from the cache; on a hit the cell's
+    /// [`PcellAbi::evaluate`] is not called at all.
+    pub fn evaluate(
+        &mut self,
+        cell: &dyn PcellAbi,
+        parameters: &BTreeMap<String, String>,
+    ) -> Result<(Layout, bool), PcellError> {
+        let key = PcellKey {
+            name: cell.name().to_string(),
+            parameters: parameters.clone(),
+        };
+        let name = cell.name().to_string();
+        self.get_or_generate_with(
+            &key,
+            |_| cell.evaluate(parameters),
+            move |message| PcellError::new(name.clone(), message),
+        )
+    }
+
+    /// Shared cache path, generic over the error type: the generator's error
+    /// is returned unchanged and cache I/O errors are converted with `wrap`.
+    fn get_or_generate_with<E>(
+        &mut self,
+        key: &PcellKey,
+        generator: impl FnOnce(&PcellKey) -> Result<Layout, E>,
+        wrap: impl Fn(String) -> E,
+    ) -> Result<(Layout, bool), E> {
+        validate_component("PCell name", &key.name).map_err(&wrap)?;
         let hash = key.content_hash();
         if let Some(layout) = self.entries.get(&hash) {
             return Ok((layout.clone(), true));
@@ -183,7 +312,7 @@ impl PcellCache {
         let directory = self.root.join(&key.name);
         let gds_path = directory.join(format!("{hash}.gds"));
         let meta_path = directory.join(format!("{hash}.meta"));
-        if let Some(layout) = read_cached(&gds_path, &meta_path, key, &hash)? {
+        if let Some(layout) = read_cached(&gds_path, &meta_path, key, &hash).map_err(&wrap)? {
             self.entries.insert(hash, layout.clone());
             return Ok((layout, true));
         }
@@ -191,12 +320,12 @@ impl PcellCache {
         let layout = generator(key)?;
         layout
             .validate()
-            .map_err(|error| format!("generated PCell layout is invalid: {error}"))?;
+            .map_err(|error| wrap(format!("generated PCell layout is invalid: {error}")))?;
         fs::create_dir_all(&directory)
-            .map_err(|error| format!("cannot create cache directory: {error}"))?;
-        let gds = write_gds(&layout).map_err(|error| error.to_string())?;
-        write_atomic(&gds_path, &gds)?;
-        write_atomic(&meta_path, meta_json(key, &hash).as_bytes())?;
+            .map_err(|error| wrap(format!("cannot create cache directory: {error}")))?;
+        let gds = write_gds(&layout).map_err(|error| wrap(error.to_string()))?;
+        write_atomic(&gds_path, &gds).map_err(&wrap)?;
+        write_atomic(&meta_path, meta_json(key, &hash).as_bytes()).map_err(&wrap)?;
         self.entries.insert(hash, layout.clone());
         Ok((layout, false))
     }

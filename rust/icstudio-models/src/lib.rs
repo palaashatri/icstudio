@@ -82,13 +82,20 @@
 //!   and Signal Processing* 8 (1995): smooth weak-to-strong inversion
 //!   interpolation.
 
+mod device_pcell;
 mod level1;
 mod package;
 mod pcell;
 
+pub use device_pcell::{
+    CapacitorPcell, LayerPair, MAX_FINGERS, MAX_SEGMENTS, MosPcell, MosPolarity, PcellLayers,
+    PcellRegistry, ResistorPcell, layout_digest,
+};
 pub use level1::{MosfetKind, MosfetModel};
 pub use package::{DeviceModel, DeviceModelPackage};
-pub use pcell::{PackageFile, PackageManager, PackageManifest, PcellCache, PcellKey};
+pub use pcell::{
+    PackageFile, PackageManager, PackageManifest, PcellAbi, PcellCache, PcellError, PcellKey,
+};
 
 /// Validation error for a device-model card or package.
 #[derive(Debug, Clone, PartialEq, Eq)]

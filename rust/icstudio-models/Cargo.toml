@@ -7,6 +7,7 @@ description = "ICStudio compact device models: a documented BSIM4-class subset f
 publish = false
 
 [dependencies]
+icstudio-pdk = { path = "../icstudio-pdk" }
 icstudio-platform = { path = "../icstudio-platform" }
 icstudio-project = { path = "../icstudio-project" }
 

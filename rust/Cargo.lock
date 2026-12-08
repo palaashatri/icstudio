@@ -3624,6 +3624,7 @@ dependencies = [
 name = "icstudio-models"
 version = "0.1.0"
 dependencies = [
+ "icstudio-pdk",
  "icstudio-platform",
  "icstudio-project",
 ]
