@@ -9,6 +9,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub mod vcd;
+
+pub use vcd::{
+    VCD_MAX_SAMPLES, VCD_MAX_SIGNALS, VcdScalar, VcdSignal, VcdTrace, read_fst, read_vcd, write_vcd,
+};
+
 /// Maximum samples per signal in the M1 implementation.
 pub const MAX_SAMPLES_PER_SIGNAL: usize = 10_000_000;
 

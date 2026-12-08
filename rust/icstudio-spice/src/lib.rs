@@ -30,6 +30,7 @@ pub mod noise;
 pub mod oracle;
 pub mod rf;
 pub mod simulate;
+pub mod verilog;
 pub mod veriloga;
 
 pub use accuracy::{AccuracyMode, AccuracySettings};
@@ -57,6 +58,7 @@ pub use simulate::{
     device_package, load_circuit, mosfet_model, results_root, run_identity, run_simulation,
     run_simulation_with_accuracy, schematic_library, significant,
 };
+pub use verilog::{VerilogError, parse_verilog};
 pub use veriloga::{
     Evaluation as VerilogAEvaluation, Module as VerilogAModule, VerilogAError,
     parse_module as parse_verilog_a,

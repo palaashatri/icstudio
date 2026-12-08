@@ -587,6 +587,39 @@ impl DigitalTrace {
     pub fn transitions(&self, net: &str) -> &[(f64, Logic)] {
         self.transitions.get(net).map(Vec::as_slice).unwrap_or(&[])
     }
+
+    /// Serializes every recorded net as a VCD waveform.
+    ///
+    /// The VCD format itself lives in `icstudio-results` (this crate depends on
+    /// it, so the reverse would be a cycle); this adapter only maps the
+    /// four-state [`Logic`] values onto `VcdScalar`. Only nets with recorded
+    /// transitions are written.
+    pub fn to_vcd(&self) -> String {
+        use icstudio_results::vcd::{VcdScalar, VcdSignal, VcdTrace, write_vcd};
+
+        let trace = VcdTrace {
+            signals: self
+                .transitions
+                .iter()
+                .map(|(net, changes)| VcdSignal {
+                    name: net.clone(),
+                    changes: changes
+                        .iter()
+                        .map(|(time, value)| {
+                            let value = match value {
+                                Logic::Zero => VcdScalar::Zero,
+                                Logic::One => VcdScalar::One,
+                                Logic::X => VcdScalar::X,
+                                Logic::Z => VcdScalar::Z,
+                            };
+                            (*time, value)
+                        })
+                        .collect(),
+                })
+                .collect(),
+        };
+        write_vcd(&trace)
+    }
 }
 
 /// One queued net transition.
