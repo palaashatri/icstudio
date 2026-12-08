@@ -12,6 +12,7 @@ pub mod project;
 pub mod schematic_scene;
 pub mod waveform_view;
 pub mod workbench;
+pub mod workspace;
 
 pub use cross_probe::{instance_labels, matching_instances, matching_shapes, shape_labels};
 pub use draw_list::{DrawList, DrawPrimitive, check_golden, layout_draw_list, schematic_draw_list};

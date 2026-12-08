@@ -270,6 +270,8 @@ pub struct Metrics {
     pub toolbar_height: f32,
     /// Height of the status bar.
     pub status_bar_height: f32,
+    /// Height of the bottom dock when it holds panels.
+    pub bottom_dock_height: f32,
     /// Width of the left sidebar.
     pub sidebar_width: f32,
     /// Width of the right inspector.
@@ -324,6 +326,7 @@ pub const METRICS: Metrics = Metrics {
     menu_bar_height: 26.0,
     toolbar_height: 38.0,
     status_bar_height: 26.0,
+    bottom_dock_height: 180.0,
     sidebar_width: 252.0,
     inspector_width: 288.0,
     tab_height: 28.0,

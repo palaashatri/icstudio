@@ -41,6 +41,7 @@ use crate::schematic_scene::{
     PIN_RADIUS, PinSide, SceneInstance, ScenePin, SchematicScene, WireSegment, voltage_text,
 };
 use crate::waveform_view::{PLOT_PADDING, WaveformPoint, WaveformView};
+use crate::workspace::{Activity, Dock, PanelKind, Workspace, WorkspaceFile};
 
 /// Placeholder text shown in the empty engineering canvas.
 pub const CANVAS_PLACEHOLDER: &str =
@@ -118,44 +119,6 @@ impl SchematicCanvas {
     /// Adds or removes one instance from the selection (shift-click).
     fn toggle_selected(&mut self, name: &str) {
         self.selected.toggle(name);
-    }
-}
-
-/// A tab of the left sidebar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarTab {
-    /// Project/design hierarchy, layout cell tree, and layers.
-    Hierarchy,
-    /// Waveform signals of the loaded result set.
-    Signals,
-    /// DRC marker rows of the loaded report.
-    Markers,
-}
-
-impl SidebarTab {
-    /// Tabs in display order.
-    const ALL: [SidebarTab; 3] = [
-        SidebarTab::Hierarchy,
-        SidebarTab::Signals,
-        SidebarTab::Markers,
-    ];
-
-    /// Visible tab text.
-    fn label(self) -> &'static str {
-        match self {
-            SidebarTab::Hierarchy => "Hierarchy",
-            SidebarTab::Signals => "Signals",
-            SidebarTab::Markers => "Markers",
-        }
-    }
-
-    /// Stable element id of the tab button.
-    fn id(self) -> &'static str {
-        match self {
-            SidebarTab::Hierarchy => "sidebar-tab-hierarchy",
-            SidebarTab::Signals => "sidebar-tab-signals",
-            SidebarTab::Markers => "sidebar-tab-markers",
-        }
     }
 }
 
@@ -656,16 +619,19 @@ enum Menu {
     Simulate,
     /// Documentation.
     Help,
+    /// Panel layout, activity presets, and workspaces.
+    Workspace,
 }
 
 impl Menu {
     /// Menus in display order.
-    const ALL: [Menu; 5] = [
+    const ALL: [Menu; 6] = [
         Menu::File,
         Menu::Edit,
         Menu::View,
         Menu::Simulate,
         Menu::Help,
+        Menu::Workspace,
     ];
 
     /// Visible menu text.
@@ -676,6 +642,7 @@ impl Menu {
             Menu::View => "View",
             Menu::Simulate => "Simulate",
             Menu::Help => "Help",
+            Menu::Workspace => "Workspace",
         }
     }
 
@@ -687,6 +654,7 @@ impl Menu {
             Menu::View => "menu-view",
             Menu::Simulate => "menu-simulate",
             Menu::Help => "menu-help",
+            Menu::Workspace => "menu-workspace",
         }
     }
 
@@ -703,6 +671,13 @@ impl Menu {
             ],
             Menu::Simulate => &[MenuAction::Simulate],
             Menu::Help => &[MenuAction::ShowHelp],
+            Menu::Workspace => &[
+                MenuAction::PresetHierarchy,
+                MenuAction::PresetDesign,
+                MenuAction::PresetVerification,
+                MenuAction::PresetWaveform,
+                MenuAction::ResetLayout,
+            ],
         }
     }
 }
@@ -740,6 +715,16 @@ enum MenuAction {
     MeasureMode,
     /// Enter Probe mode.
     ProbeMode,
+    /// Apply the Hierarchy activity preset.
+    PresetHierarchy,
+    /// Apply the Design activity preset.
+    PresetDesign,
+    /// Apply the Verification activity preset.
+    PresetVerification,
+    /// Apply the Waveform activity preset.
+    PresetWaveform,
+    /// Restore the default panel layout.
+    ResetLayout,
     /// Run the opened schematic.
     Simulate,
     /// Show the keyboard shortcut sheet.
@@ -748,7 +733,7 @@ enum MenuAction {
 
 impl MenuAction {
     /// Every command, in palette order.
-    const ALL: [MenuAction; 15] = [
+    const ALL: [MenuAction; 20] = [
         MenuAction::OpenProject,
         MenuAction::Undo,
         MenuAction::Redo,
@@ -762,6 +747,11 @@ impl MenuAction {
         MenuAction::WireMode,
         MenuAction::MeasureMode,
         MenuAction::ProbeMode,
+        MenuAction::PresetHierarchy,
+        MenuAction::PresetDesign,
+        MenuAction::PresetVerification,
+        MenuAction::PresetWaveform,
+        MenuAction::ResetLayout,
         MenuAction::Simulate,
         MenuAction::ShowHelp,
     ];
@@ -782,6 +772,11 @@ impl MenuAction {
             MenuAction::WireMode => "Wire mode",
             MenuAction::MeasureMode => "Measure mode",
             MenuAction::ProbeMode => "Probe mode",
+            MenuAction::PresetHierarchy => "Hierarchy activity",
+            MenuAction::PresetDesign => "Design activity",
+            MenuAction::PresetVerification => "Verification activity",
+            MenuAction::PresetWaveform => "Waveform activity",
+            MenuAction::ResetLayout => "Reset panel layout",
             MenuAction::Simulate => "Run operating point",
             MenuAction::ShowHelp => "Keyboard shortcuts",
         }
@@ -803,6 +798,11 @@ impl MenuAction {
             MenuAction::WireMode => "",
             MenuAction::MeasureMode => "",
             MenuAction::ProbeMode => "n",
+            MenuAction::PresetHierarchy
+            | MenuAction::PresetDesign
+            | MenuAction::PresetVerification
+            | MenuAction::PresetWaveform
+            | MenuAction::ResetLayout => "",
             MenuAction::Simulate => "\u{2318}\u{21A9}",
             MenuAction::ShowHelp => "?",
         }
@@ -822,6 +822,11 @@ impl MenuAction {
             | MenuAction::WireMode
             | MenuAction::MeasureMode
             | MenuAction::ProbeMode => "Modes",
+            MenuAction::PresetHierarchy
+            | MenuAction::PresetDesign
+            | MenuAction::PresetVerification
+            | MenuAction::PresetWaveform
+            | MenuAction::ResetLayout => "Workspace",
             MenuAction::Simulate => "Simulate",
             MenuAction::ShowHelp => "Help",
         }
@@ -843,6 +848,11 @@ impl MenuAction {
             MenuAction::WireMode => "mode tool connect pin net route",
             MenuAction::MeasureMode => "mode tool ruler distance point",
             MenuAction::ProbeMode => "mode tool net highlight group probe attach",
+            MenuAction::PresetHierarchy => "workspace layout panel dock preset browser",
+            MenuAction::PresetDesign => "workspace layout panel dock preset canvas",
+            MenuAction::PresetVerification => "workspace layout panel dock preset markers check",
+            MenuAction::PresetWaveform => "workspace layout panel dock preset signals plot",
+            MenuAction::ResetLayout => "workspace layout panel dock default restore",
             MenuAction::Simulate => "run spice operating point analysis",
             MenuAction::ShowHelp => "keys bindings cheat sheet overlay",
         }
@@ -864,6 +874,11 @@ impl MenuAction {
             MenuAction::WireMode => "menu-item-mode-wire",
             MenuAction::MeasureMode => "menu-item-mode-measure",
             MenuAction::ProbeMode => "menu-item-mode-probe",
+            MenuAction::PresetHierarchy => "menu-item-preset-hierarchy",
+            MenuAction::PresetDesign => "menu-item-preset-design",
+            MenuAction::PresetVerification => "menu-item-preset-verification",
+            MenuAction::PresetWaveform => "menu-item-preset-waveform",
+            MenuAction::ResetLayout => "menu-item-reset-layout",
             MenuAction::Simulate => "menu-item-simulate",
             MenuAction::ShowHelp => "menu-item-help",
         }
@@ -885,6 +900,11 @@ impl MenuAction {
             MenuAction::WireMode => "mode-wire",
             MenuAction::MeasureMode => "mode-measure",
             MenuAction::ProbeMode => "mode-probe",
+            MenuAction::PresetHierarchy => "preset-hierarchy",
+            MenuAction::PresetDesign => "preset-design",
+            MenuAction::PresetVerification => "preset-verification",
+            MenuAction::PresetWaveform => "preset-waveform",
+            MenuAction::ResetLayout => "reset-layout",
             MenuAction::Simulate => "simulate",
             MenuAction::ShowHelp => "help",
         }
@@ -1006,8 +1026,14 @@ pub struct Workbench {
     last_error: Option<String>,
     /// Last cross-probe derived from a canvas selection.
     cross_probe: Option<CrossProbe>,
-    /// Active left-sidebar tab.
-    sidebar_tab: SidebarTab,
+    /// Docked panel layout of this session.
+    workspace: Workspace,
+    /// Named user workspaces.
+    saved_workspaces: BTreeMap<String, Workspace>,
+    /// Last workspace persistence or restore error.
+    workspace_error: Option<String>,
+    /// Workspace name input, created on first render.
+    workspace_name: Option<Entity<InputState>>,
     /// Zoom/pan of the schematic canvas.
     viewport: CanvasViewport,
     /// Last canvas position in canvas-local pixels; the palette places there.
@@ -1186,7 +1212,10 @@ impl Workbench {
             drc: None,
             last_error: None,
             cross_probe: None,
-            sidebar_tab: SidebarTab::Hierarchy,
+            workspace: Workspace::default_layout(),
+            saved_workspaces: BTreeMap::new(),
+            workspace_error: None,
+            workspace_name: None,
             viewport: CanvasViewport::default(),
             last_canvas_position: None,
             pending_pin: None,
@@ -1330,7 +1359,7 @@ impl Workbench {
             selected: None,
         });
         // The marker browser is the reason the report was loaded.
-        self.sidebar_tab = SidebarTab::Markers;
+        self.workspace.activate(PanelKind::Markers);
         Ok(())
     }
 
@@ -2336,18 +2365,49 @@ impl Workbench {
 
     /// Window-space origin of the centre canvas.
     ///
-    /// The shell is a fixed column (title, menu, toolbar) over a fixed row
-    /// (sidebar, canvas, inspector), so the origin is exact token arithmetic.
-    fn canvas_origin() -> (f32, f32) {
+    /// The shell is a fixed column (title, menu, toolbar) over a row whose
+    /// left edge is the left dock, so the origin is exact token arithmetic.
+    fn canvas_origin(&self) -> (f32, f32) {
         (
-            metrics.sidebar_width,
+            self.left_dock_width(),
             metrics.title_bar_height + metrics.menu_bar_height + metrics.toolbar_height,
         )
     }
 
+    /// Width of the left dock, zero when it holds no panels.
+    fn left_dock_width(&self) -> f32 {
+        if self.workspace.dock(Dock::Left).is_empty() {
+            space.zero
+        } else {
+            metrics.sidebar_width
+        }
+    }
+
+    /// Width of the right dock, zero when it holds no panels.
+    fn right_dock_width(&self) -> f32 {
+        if self.workspace.dock(Dock::Right).is_empty() {
+            space.zero
+        } else {
+            metrics.inspector_width
+        }
+    }
+
+    /// Height of the bottom dock, zero when empty and only its tabs when
+    /// collapsed.
+    fn bottom_dock_height(&self) -> f32 {
+        let area = self.workspace.dock(Dock::Bottom);
+        if area.is_empty() {
+            space.zero
+        } else if area.collapsed {
+            metrics.tab_height + space.sm
+        } else {
+            metrics.bottom_dock_height
+        }
+    }
+
     /// Converts a window position to canvas-local pixels.
     fn canvas_local(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> (f32, f32) {
-        let (origin_x, origin_y) = Self::canvas_origin();
+        let (origin_x, origin_y) = self.canvas_origin();
         (
             f32::from(position.x) - origin_x,
             f32::from(position.y) - origin_y,
@@ -2525,17 +2585,19 @@ impl Workbench {
             MenuAction::ZoomOut => self.zoom(1.0 / ds::zoom::STEP),
             MenuAction::ZoomFit => self.zoom_fit(),
             MenuAction::CycleSidebar => {
-                self.sidebar_tab = match self.sidebar_tab {
-                    SidebarTab::Hierarchy => SidebarTab::Signals,
-                    SidebarTab::Signals => SidebarTab::Markers,
-                    SidebarTab::Markers => SidebarTab::Hierarchy,
-                };
+                let left = self.workspace.dock_mut(Dock::Left);
+                left.move_active(1);
             }
             MenuAction::SelectMode => self.set_mode(CanvasMode::Select),
             MenuAction::MoveMode => self.set_mode(CanvasMode::Move),
             MenuAction::WireMode => self.set_mode(CanvasMode::Wire),
             MenuAction::MeasureMode => self.set_mode(CanvasMode::Measure),
             MenuAction::ProbeMode => self.set_mode(CanvasMode::Probe),
+            MenuAction::PresetHierarchy => self.apply_activity(Activity::Hierarchy),
+            MenuAction::PresetDesign => self.apply_activity(Activity::Design),
+            MenuAction::PresetVerification => self.apply_activity(Activity::Verification),
+            MenuAction::PresetWaveform => self.apply_activity(Activity::Waveform),
+            MenuAction::ResetLayout => self.workspace = Workspace::default_layout(),
             MenuAction::Simulate => self.simulate_open_schematic(),
             MenuAction::ShowHelp => self.help_open = true,
         }
@@ -2596,7 +2658,7 @@ impl Workbench {
             (false, true) => ActiveCanvas::Layout,
             (true, false) => ActiveCanvas::Schematic,
             (true, true) => {
-                let (origin_x, _) = Self::canvas_origin();
+                let (origin_x, _) = self.canvas_origin();
                 if f32::from(position.x) - origin_x >= self.layout_canvas_left() {
                     ActiveCanvas::Layout
                 } else {
@@ -2733,14 +2795,115 @@ impl Workbench {
     pub fn with_results(mut self, results: ResultSet) -> Self {
         self.waveform = Some(WaveformView::new(results));
         // The signal list lives in the Signals tab; open it with the results.
-        self.sidebar_tab = SidebarTab::Signals;
+        self.workspace.activate(PanelKind::Signals);
         self
     }
 
-    /// Load a project read-only from a root directory.
+    /// Load a project read-only from a root directory, restoring the
+    /// persisted workspace layout (a corrupt file falls back to the default
+    /// preset and is reported in `workspace_error`).
     pub fn open(root: &Path) -> Result<Self, crate::project::ProjectStoreError> {
         let snapshot = crate::project::ProjectStore::open_snapshot(root)?;
-        Ok(Self::new(Some(snapshot), Some(root.to_path_buf())))
+        let mut workbench = Self::new(Some(snapshot), Some(root.to_path_buf()));
+        workbench.restore_workspace(root);
+        Ok(workbench)
+    }
+
+    /// Restores `.icstudio/workspace.json`, falling back to the default
+    /// preset with a visible error when the file is unreadable or invalid.
+    fn restore_workspace(&mut self, root: &Path) {
+        match crate::workspace::load(root) {
+            Ok(Some(file)) => {
+                self.workspace = file.current;
+                self.saved_workspaces = file.saved;
+                self.workspace_error = None;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                self.workspace = Workspace::default_layout();
+                self.workspace_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Current layout plus the named workspaces, as persisted.
+    fn workspace_file(&self) -> WorkspaceFile {
+        WorkspaceFile {
+            current: self.workspace.clone(),
+            saved: self.saved_workspaces.clone(),
+        }
+    }
+
+    /// Persists the workspace under the project root.
+    ///
+    /// Without a project root the workspaces stay in memory for the session;
+    /// that is the documented fallback, not a silent failure.
+    fn persist_workspace(&mut self) {
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        match crate::workspace::save(&root, &self.workspace_file()) {
+            Ok(()) => self.workspace_error = None,
+            Err(error) => self.workspace_error = Some(error.to_string()),
+        }
+    }
+
+    /// Applies one activity preset to the panel layout.
+    fn apply_activity(&mut self, activity: Activity) {
+        self.workspace.apply_activity(activity);
+    }
+
+    /// Saves the current layout under `name` and persists it.
+    fn save_workspace(&mut self, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim();
+        if name.is_empty() {
+            self.workspace_error = Some("workspace name is empty".to_string());
+            cx.notify();
+            return;
+        }
+        self.saved_workspaces
+            .insert(name.to_string(), self.workspace.clone());
+        self.persist_workspace();
+        cx.notify();
+    }
+
+    /// Restores the named workspace.
+    fn load_workspace(&mut self, name: &str, cx: &mut Context<Self>) {
+        match self.saved_workspaces.get(name).cloned() {
+            Some(workspace) => {
+                self.workspace = workspace;
+                self.persist_workspace();
+            }
+            None => {
+                self.workspace_error = Some(format!("no saved workspace '{name}'"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Deletes the named workspace.
+    fn delete_workspace(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.saved_workspaces.remove(name).is_none() {
+            self.workspace_error = Some(format!("no saved workspace '{name}'"));
+        } else {
+            self.persist_workspace();
+        }
+        cx.notify();
+    }
+
+    /// Creates the workspace name input on first render.
+    fn ensure_workspace_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace_name.is_none() {
+            self.workspace_name = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Name currently typed into the workspace field.
+    fn workspace_name_value(&self, cx: &Context<Self>) -> String {
+        self.workspace_name
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
     }
 
     /// Headless summary identical to `ICStudio` headless output.
@@ -2877,17 +3040,19 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_form(window, cx);
         self.ensure_layout_form(window, cx);
+        self.ensure_workspace_name(window, cx);
         let focus = self.ensure_focus(cx);
         let window_size = window.bounds().size;
         self.canvas_size = (
-            (f32::from(window_size.width) - metrics.sidebar_width - metrics.inspector_width)
+            (f32::from(window_size.width) - self.left_dock_width() - self.right_dock_width())
                 .max(metrics.canvas_width),
             (f32::from(window_size.height)
                 - metrics.title_bar_height
                 - metrics.menu_bar_height
                 - metrics.toolbar_height
-                - metrics.status_bar_height)
-                .max(metrics.canvas_height),
+                - metrics.status_bar_height
+                - self.bottom_dock_height())
+            .max(metrics.canvas_height),
         );
         if self.needs_fit {
             self.needs_fit = false;
@@ -2956,55 +3121,37 @@ impl Render for Workbench {
                 cx,
             ));
 
+        let body = div()
+            .flex()
+            .flex_row()
+            .flex_grow(1.0)
+            .min_h(gpui_kit::px(space.zero))
+            .child(dock_area(self, Dock::Left, cx))
+            .child(canvas(
+                CanvasPanels {
+                    schematic: self.schematic.as_ref(),
+                    layout: self.layout.as_ref(),
+                    waveform: self.waveform.as_ref(),
+                    drc: self.drc.as_ref(),
+                    probe: self.cross_probe.as_ref(),
+                    viewport: self.viewport,
+                    marquee: self.marquee,
+                    pending_pin: self.pending_pin.as_ref(),
+                    mode,
+                    measure: self.measure_start.zip(self.measure_end),
+                    highlights: &self.highlights,
+                },
+                cx,
+            ))
+            .child(dock_area(self, Dock::Right, cx));
         root = root.child(
             div()
                 .flex()
-                .flex_row()
+                .flex_col()
                 .flex_grow(1.0)
                 .min_h(gpui_kit::px(space.zero))
-                .child(sidebar(
-                    SidebarPanels {
-                        tab: self.sidebar_tab,
-                        snapshot: self.snapshot.as_ref(),
-                        selection: self.selection.as_ref(),
-                        layout: self.layout.as_ref(),
-                        drc: self.drc.as_ref(),
-                        waveform: self.waveform.as_ref(),
-                        highlights: &self.highlights,
-                    },
-                    cx,
-                ))
-                .child(canvas(
-                    CanvasPanels {
-                        schematic: self.schematic.as_mut(),
-                        layout: self.layout.as_mut(),
-                        waveform: self.waveform.as_ref(),
-                        drc: self.drc.as_ref(),
-                        probe: self.cross_probe.as_ref(),
-                        viewport: self.viewport,
-                        marquee: self.marquee,
-                        pending_pin: self.pending_pin.as_ref(),
-                        mode,
-                        measure: self.measure_start.zip(self.measure_end),
-                        highlights: &self.highlights,
-                    },
-                    cx,
-                ))
-                .child(inspector(
-                    InspectorPanels {
-                        snapshot: self.snapshot.as_ref(),
-                        selection: self.selection.as_ref(),
-                        schematic: self.schematic.as_mut(),
-                        layout: self.layout.as_mut(),
-                        waveform: self.waveform.as_ref(),
-                        drc: self.drc.as_ref(),
-                        cross_probe: self.cross_probe.as_ref(),
-                        last_error: self.last_error.as_deref(),
-                        pending_pin: self.pending_pin.as_ref(),
-                        highlights: &self.highlights,
-                    },
-                    cx,
-                )),
+                .child(body)
+                .child(dock_area(self, Dock::Bottom, cx)),
         );
 
         let measure = self
@@ -3709,7 +3856,7 @@ fn toolbar(
                      _: &ClickEvent,
                      _: &mut Window,
                      cx: &mut Context<Workbench>| {
-                        this.sidebar_tab = SidebarTab::Markers;
+                        this.workspace.activate(PanelKind::Markers);
                         cx.notify();
                     },
                 )),
@@ -4107,38 +4254,166 @@ fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
 }
 
 /// Borrowed panels the left sidebar renders.
-struct SidebarPanels<'a> {
-    tab: SidebarTab,
-    snapshot: Option<&'a ProjectSnapshot>,
-    selection: Option<&'a Selection>,
-    layout: Option<&'a LayoutCanvas>,
-    drc: Option<&'a DrcMarkers>,
-    waveform: Option<&'a WaveformView>,
-    highlights: &'a HighlightGroups,
+/// Hierarchy panel content: the project tree (libraries -> cells -> views)
+/// plus the open layout's cell tree, in `BTreeMap` (lexicographic) then walk
+/// order so rows are deterministic.
+fn hierarchy_panel(
+    snapshot: Option<&ProjectSnapshot>,
+    selection: Option<&Selection>,
+    layout: Option<&LayoutCanvas>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Project"));
+
+    match snapshot {
+        Some(snapshot) => {
+            let counts = snapshot.hierarchy_counts();
+            content = content.child(
+                Label::new(format!(
+                    "{} libraries \u{00b7} {} cells \u{00b7} {} views",
+                    counts.libraries, counts.cells, counts.views
+                ))
+                .id("hierarchy-counts")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+            );
+
+            let is_selected = |kind: SelectionKind, id: ObjectId| {
+                selection.is_some_and(|s| s.kind == kind && s.id == id)
+            };
+
+            for library in snapshot.libraries.values() {
+                content = content.child(hierarchy_row(
+                    cx,
+                    Selection {
+                        kind: SelectionKind::Library,
+                        name: library.name.clone(),
+                        path: library.name.clone(),
+                        id: library.id,
+                    },
+                    library.name.clone(),
+                    0,
+                    is_selected(SelectionKind::Library, library.id),
+                ));
+                for cell in library.cells.values() {
+                    content = content.child(hierarchy_row(
+                        cx,
+                        Selection {
+                            kind: SelectionKind::Cell,
+                            name: cell.name.clone(),
+                            path: format!("{}/{}", library.name, cell.name),
+                            id: cell.id,
+                        },
+                        format!("{}/{}", library.name, cell.name),
+                        1,
+                        is_selected(SelectionKind::Cell, cell.id),
+                    ));
+                    for view in cell.views.values() {
+                        content = content.child(hierarchy_row(
+                            cx,
+                            Selection {
+                                kind: SelectionKind::View,
+                                name: view.name.clone(),
+                                path: format!("{}/{}/{}", library.name, cell.name, view.name),
+                                id: view.id,
+                            },
+                            format!("{}/{}/{}", library.name, cell.name, view.name),
+                            2,
+                            is_selected(SelectionKind::View, view.id),
+                        ));
+                    }
+                }
+            }
+        }
+        None => {
+            content = content.child(empty_state(
+                "sidebar-hierarchy-empty",
+                "No project open",
+                "Open a project to browse its libraries, cells, and views.",
+            ));
+        }
+    }
+
+    if let Some(layout) = layout {
+        content = content.child(layout_tree(layout, cx));
+    }
+    content
 }
 
-/// Left browser: tabbed panes for the project hierarchy, waveform signals,
-/// and DRC markers.
-fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
-    let SidebarPanels {
-        tab,
-        snapshot,
-        selection,
-        layout,
-        drc,
-        waveform,
-        highlights,
-    } = panels;
+/// Signals panel content: the waveform signal list or its empty state.
+fn signals_panel(waveform: Option<&WaveformView>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+    let mut content = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    match waveform {
+        Some(view) => content = content.child(waveform_signal_list(view, cx)),
+        None => {
+            content = content.child(empty_state(
+                "sidebar-signals-empty",
+                "No results loaded",
+                "Open a result set to list and toggle its signals here.",
+            ));
+        }
+    }
+    content
+}
 
-    // Substitution: gpui-kit's TabBar is styled by the gpui-component theme
-    // palette, while ICStudio owns its tokens (ADR-0002). The tab strip is
-    // therefore primitives with Role::Tab and aria-selected, keeping the same
-    // keyboard semantics (tab_index) without importing a second visual system.
+/// Markers panel content: the DRC marker list or its empty state.
+fn markers_panel(drc: Option<&DrcMarkers>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+    let mut content = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    match drc {
+        Some(drc) => content = content.child(drc_marker_list(drc, cx)),
+        None => {
+            content = content.child(empty_state(
+                "sidebar-markers-empty",
+                "No DRC report loaded",
+                "Open a persisted DRC report to review its markers here.",
+            ));
+        }
+    }
+    content
+}
+
+/// Stable element id of a panel's tab button.
+///
+/// The browser tab ids predate docking and are kept because the headless
+/// tests and the accessibility tree name those tabs.
+fn panel_tab_id(panel: PanelKind) -> &'static str {
+    match panel {
+        PanelKind::Hierarchy => "sidebar-tab-hierarchy",
+        PanelKind::Signals => "sidebar-tab-signals",
+        PanelKind::Markers => "sidebar-tab-markers",
+        PanelKind::Inspector => "inspector-tab",
+    }
+}
+
+/// One dock area: tab strip, dock controls, and the active panel.
+///
+/// gpui-kit's TabBar is styled by the gpui-component theme palette while
+/// ICStudio owns its tokens (ADR-0002), so the strip is primitives with
+/// Role::Tab and aria-selected, keeping keyboard semantics (tab_index).
+fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let area = workbench.workspace.dock(dock);
+    let dock_id = format!("dock-{}", dock.as_str());
+    if area.tabs.is_empty() {
+        return div()
+            .id(dock_id)
+            .test_support()
+            .w(gpui_kit::px(space.zero))
+            .h(gpui_kit::px(space.zero));
+    }
+
     let mut tabs = div()
-        .id("sidebar-tabs")
+        .id(if dock == Dock::Left {
+            "sidebar-tabs".to_string()
+        } else {
+            format!("{dock_id}-tabs")
+        })
         .test_support()
         .role(Role::TabList)
-        .aria_label("Browser tabs")
+        .aria_label(format!("{} dock tabs", dock.label()))
         .flex()
         .flex_row()
         .items_end()
@@ -4150,13 +4425,14 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
         .border_b(gpui_kit::px(space.hairline))
         .border_color(ink(palette.border));
 
-    for candidate in SidebarTab::ALL {
-        let selected = candidate == tab;
+    for (index, panel) in area.tabs.iter().enumerate() {
+        let panel = *panel;
+        let selected = index == area.active;
         let item = div()
-            .id(candidate.id())
+            .id(panel_tab_id(panel))
             .test_support()
             .role(Role::Tab)
-            .aria_label(candidate.label())
+            .aria_label(panel.label())
             .aria_selected(selected)
             .tab_index(0)
             .flex()
@@ -4172,11 +4448,11 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
                       _: &ClickEvent,
                       _: &mut Window,
                       cx: &mut Context<Workbench>| {
-                    this.sidebar_tab = candidate;
+                    this.workspace.activate(panel);
                     cx.notify();
                 },
             ))
-            .child(candidate.label());
+            .child(panel.label());
         tabs = tabs.child(if selected {
             item.bg(ink(palette.panel_raised))
                 .border_color(ink(palette.border))
@@ -4189,132 +4465,200 @@ fn sidebar(panels: SidebarPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoE
         });
     }
 
+    // Dock controls: collapse, reorder the active tab, and dock/undock it.
+    let active = area.active_panel();
+    let collapsed = area.collapsed;
+    let home =
+        active.is_some_and(|panel| workbench.workspace.panel_dock(panel) == Some(panel.home()));
+    let control = |id: String, label: &'static str, aria: String| {
+        div()
+            .id(id)
+            .test_support()
+            .role(Role::Button)
+            .aria_label(aria)
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(gpui_kit::px(metrics.row_height_compact))
+            .h(gpui_kit::px(metrics.row_height_compact))
+            .rounded(gpui_kit::px(radii.sm))
+            .cursor_pointer()
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+            .child(label)
+    };
+    tabs = tabs
+        .child(div().flex_grow(1.0))
+        .child(
+            control(
+                format!("dock-collapse-{}", dock.as_str()),
+                if collapsed { "\u{25b8}" } else { "\u{25be}" },
+                format!("{} content", if collapsed { "Show" } else { "Hide" }),
+            )
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    let area = this.workspace.dock_mut(dock);
+                    area.collapsed = !area.collapsed;
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            control(
+                format!("dock-tab-prev-{}", dock.as_str()),
+                "\u{2039}",
+                "Move tab left".to_string(),
+            )
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.workspace.dock_mut(dock).move_active(-1);
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            control(
+                format!("dock-tab-next-{}", dock.as_str()),
+                "\u{203a}",
+                "Move tab right".to_string(),
+            )
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.workspace.dock_mut(dock).move_active(1);
+                    cx.notify();
+                },
+            )),
+        )
+        .child(
+            control(
+                format!("dock-undock-{}", dock.as_str()),
+                if home { "\u{2913}" } else { "\u{2911}" },
+                format!(
+                    "{} {}",
+                    if home { "Undock" } else { "Dock" },
+                    active.map(PanelKind::label).unwrap_or("panel")
+                ),
+            )
+            .on_click(cx.listener(
+                move |this: &mut Workbench,
+                      _: &ClickEvent,
+                      _: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    if let Some(panel) = active {
+                        this.workspace.toggle_docked(panel);
+                    }
+                    cx.notify();
+                },
+            )),
+        );
+
+    let mut panel = div()
+        .id(dock_id)
+        .test_support()
+        .role(Role::Navigation)
+        .aria_label(format!("{} dock", dock.label()))
+        .flex()
+        .flex_col()
+        .bg(ink(palette.panel));
+    panel = match dock {
+        Dock::Left => panel
+            .w(gpui_kit::px(metrics.sidebar_width))
+            .h_full()
+            .border_r(gpui_kit::px(space.hairline))
+            .border_color(ink(palette.border)),
+        Dock::Right => panel
+            .w(gpui_kit::px(metrics.inspector_width))
+            .h_full()
+            .border_l(gpui_kit::px(space.hairline))
+            .border_color(ink(palette.border)),
+        Dock::Bottom => panel
+            .w_full()
+            .h(gpui_kit::px(if collapsed {
+                metrics.tab_height + space.sm
+            } else {
+                metrics.bottom_dock_height
+            }))
+            .border_t(gpui_kit::px(space.hairline))
+            .border_color(ink(palette.border)),
+    };
+    panel = panel.child(tabs);
+    if !collapsed {
+        panel = panel.child(dock_content(workbench, dock, cx));
+    }
+    if dock == Dock::Left {
+        panel = panel.child(highlight_legend(&workbench.highlights, cx));
+        panel = panel.child(workspace_controls(workbench, cx));
+    }
+    panel
+}
+
+/// Content of a dock's active tab. Inactive tabs are rebuilt when activated.
+fn dock_content(
+    workbench: &Workbench,
+    dock: Dock,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let active = workbench.workspace.dock(dock).active_panel();
     let mut content = div()
-        .id("sidebar-content")
+        .id(format!("dock-{}-content", dock.as_str()))
         .flex()
         .flex_col()
         .flex_grow(1.0)
-        .gap(gpui_kit::px(space.xs))
-        .p(gpui_kit::px(space.md))
         .overflow_y_scroll();
-
-    match tab {
-        SidebarTab::Hierarchy => {
-            content = content.child(section_header("Project"));
-            match snapshot {
-                Some(snapshot) => {
-                    let counts = snapshot.hierarchy_counts();
-                    content = content.child(
-                        Label::new(format!(
-                            "{} libraries \u{00b7} {} cells \u{00b7} {} views",
-                            counts.libraries, counts.cells, counts.views
-                        ))
-                        .id("hierarchy-counts")
-                        .text_size(gpui_kit::px(type_.caption))
-                        .text_color(ink(palette.muted)),
-                    );
-
-                    let is_selected = |kind: SelectionKind, id: ObjectId| {
-                        selection.is_some_and(|s| s.kind == kind && s.id == id)
-                    };
-
-                    for library in snapshot.libraries.values() {
-                        content = content.child(hierarchy_row(
-                            cx,
-                            Selection {
-                                kind: SelectionKind::Library,
-                                name: library.name.clone(),
-                                path: library.name.clone(),
-                                id: library.id,
-                            },
-                            library.name.clone(),
-                            0,
-                            is_selected(SelectionKind::Library, library.id),
-                        ));
-                        for cell in library.cells.values() {
-                            content = content.child(hierarchy_row(
-                                cx,
-                                Selection {
-                                    kind: SelectionKind::Cell,
-                                    name: cell.name.clone(),
-                                    path: format!("{}/{}", library.name, cell.name),
-                                    id: cell.id,
-                                },
-                                format!("{}/{}", library.name, cell.name),
-                                1,
-                                is_selected(SelectionKind::Cell, cell.id),
-                            ));
-                            for view in cell.views.values() {
-                                content = content.child(hierarchy_row(
-                                    cx,
-                                    Selection {
-                                        kind: SelectionKind::View,
-                                        name: view.name.clone(),
-                                        path: format!(
-                                            "{}/{}/{}",
-                                            library.name, cell.name, view.name
-                                        ),
-                                        id: view.id,
-                                    },
-                                    format!("{}/{}/{}", library.name, cell.name, view.name),
-                                    2,
-                                    is_selected(SelectionKind::View, view.id),
-                                ));
-                            }
-                        }
-                    }
-                }
-                None => {
-                    content = content.child(empty_state(
-                        "sidebar-hierarchy-empty",
-                        "No project open",
-                        "Open a project to browse its libraries, cells, and views.",
-                    ));
-                }
-            }
-            if let Some(layout) = layout {
-                content = content.child(layout_tree(layout, cx));
-            }
+    match active {
+        Some(PanelKind::Hierarchy) => {
+            content = content.child(div().p(gpui_kit::px(space.md)).child(hierarchy_panel(
+                workbench.snapshot.as_ref(),
+                workbench.selection.as_ref(),
+                workbench.layout.as_ref(),
+                cx,
+            )));
         }
-        SidebarTab::Signals => match waveform {
-            Some(view) => {
-                content = content.child(waveform_signal_list(view, cx));
-            }
-            None => {
-                content = content.child(empty_state(
-                    "sidebar-signals-empty",
-                    "No results loaded",
-                    "Open a result set to list and toggle its signals here.",
-                ));
-            }
-        },
-        SidebarTab::Markers => {
-            if let Some(drc) = drc {
-                content = content.child(drc_marker_list(drc, cx));
-            } else {
-                content = content.child(empty_state(
-                    "sidebar-markers-empty",
-                    "No DRC report loaded",
-                    "Open a persisted DRC report to review its markers here.",
-                ));
-            }
+        Some(PanelKind::Signals) => {
+            content = content.child(
+                div()
+                    .p(gpui_kit::px(space.md))
+                    .child(signals_panel(workbench.waveform.as_ref(), cx)),
+            );
         }
+        Some(PanelKind::Markers) => {
+            content = content.child(
+                div()
+                    .p(gpui_kit::px(space.md))
+                    .child(markers_panel(workbench.drc.as_ref(), cx)),
+            );
+        }
+        Some(PanelKind::Inspector) => {
+            content = content.child(inspector(
+                InspectorPanels {
+                    snapshot: workbench.snapshot.as_ref(),
+                    selection: workbench.selection.as_ref(),
+                    schematic: workbench.schematic.as_ref(),
+                    layout: workbench.layout.as_ref(),
+                    waveform: workbench.waveform.as_ref(),
+                    drc: workbench.drc.as_ref(),
+                    cross_probe: workbench.cross_probe.as_ref(),
+                    last_error: workbench.last_error.as_deref(),
+                    pending_pin: workbench.pending_pin.as_ref(),
+                    highlights: &workbench.highlights,
+                },
+                cx,
+            ));
+        }
+        None => {}
     }
-
-    div()
-        .id("sidebar")
-        .role(Role::Navigation)
-        .aria_label("Design browser")
-        .flex()
-        .flex_col()
-        .w(gpui_kit::px(metrics.sidebar_width))
-        .h_full()
-        .bg(ink(palette.panel))
-        .border_r(gpui_kit::px(space.hairline))
-        .border_color(ink(palette.border))
-        .child(tabs)
-        .child(content)
-        .child(highlight_legend(highlights, cx))
+    content
 }
 
 /// Net-highlight legend: eight group swatches, the active group, and clear
@@ -4453,6 +4797,148 @@ fn section_header(title: &'static str) -> impl IntoElement {
         .font_weight(type_.weight_semibold.into())
         .text_color(ink(palette.muted))
         .child(title)
+}
+
+/// Named-workspace controls in the left dock footer: activity label, name
+/// field, save/load/delete, saved workspaces, and the last error.
+fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let mut controls = div()
+        .id("workspace-controls")
+        .test_support()
+        .role(Role::Group)
+        .aria_label("Workspaces")
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .border_t(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    Label::new(format!(
+                        "activity: {}",
+                        workbench.workspace.activity.label()
+                    ))
+                    .id("workspace-activity")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .font_weight(type_.weight_semibold.into())
+                    .text_color(ink(palette.accent)),
+                )
+                .child(
+                    Label::new(format!("{} saved", workbench.saved_workspaces.len()))
+                        .id("workspace-saved-count")
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                ),
+        );
+
+    if let Some(state) = workbench.workspace_name.as_ref() {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("workspace-name")
+                    .aria_label("Workspace name"),
+            ),
+        );
+    }
+
+    controls = controls.child(
+        div()
+            .flex()
+            .flex_row()
+            .gap(gpui_kit::px(space.xs))
+            .child(
+                Button::new("workspace-save")
+                    .label("Save")
+                    .compact()
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         _: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            let name = this.workspace_name_value(cx);
+                            this.save_workspace(&name, cx);
+                        },
+                    )),
+            )
+            .child(
+                Button::new("workspace-load")
+                    .label("Load")
+                    .compact()
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         _: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            let name = this.workspace_name_value(cx);
+                            this.load_workspace(&name, cx);
+                        },
+                    )),
+            )
+            .child(
+                Button::new("workspace-delete")
+                    .label("Delete")
+                    .compact()
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         _: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            let name = this.workspace_name_value(cx);
+                            this.delete_workspace(&name, cx);
+                        },
+                    )),
+            ),
+    );
+
+    if !workbench.saved_workspaces.is_empty() {
+        let mut list = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
+        for name in workbench.saved_workspaces.keys() {
+            let workspace = name.clone();
+            list = list.child(
+                div()
+                    .id(format!("workspace-chip-{name}"))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("Load workspace {name}"))
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .h(gpui_kit::px(metrics.row_height_compact))
+                    .px(gpui_kit::px(space.xs))
+                    .rounded(gpui_kit::px(radii.sm))
+                    .cursor_pointer()
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.text))
+                    .hover(|style| style.bg(ink(palette.hover)))
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            this.load_workspace(&workspace, cx);
+                        },
+                    ))
+                    .child(name.clone()),
+            );
+        }
+        controls = controls.child(list);
+    }
+
+    if let Some(error) = workbench.workspace_error.as_deref() {
+        controls = controls.child(
+            Label::new(format!("workspace: {error}"))
+                .id("workspace-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
 }
 
 /// Cell tree of the open layout: one row per cell occurrence with the direct
@@ -4717,8 +5203,8 @@ fn hierarchy_row(
 
 /// Borrowed canvases the centre region renders.
 struct CanvasPanels<'a> {
-    schematic: Option<&'a mut SchematicCanvas>,
-    layout: Option<&'a mut LayoutCanvas>,
+    schematic: Option<&'a SchematicCanvas>,
+    layout: Option<&'a LayoutCanvas>,
     waveform: Option<&'a WaveformView>,
     drc: Option<&'a DrcMarkers>,
     probe: Option<&'a CrossProbe>,
@@ -5131,7 +5617,7 @@ fn marquee_overlay(viewport: CanvasViewport, marquee: Marquee) -> impl IntoEleme
 /// them, each clickable to cross-probe its net or instance.
 fn schematic_content(
     mut area: gpui_kit::Div,
-    schematic: &mut SchematicCanvas,
+    schematic: &SchematicCanvas,
     probe: Option<&CrossProbe>,
     viewport: CanvasViewport,
     pending_pin: Option<&(String, usize)>,
@@ -5161,7 +5647,7 @@ fn schematic_content(
 /// Layout canvas: absolutely positioned, clickable shape boxes in draw order,
 /// then the DRC marker overlays on top.
 fn layout_canvas(
-    canvas: &mut LayoutCanvas,
+    canvas: &LayoutCanvas,
     drc: Option<&DrcMarkers>,
     probe: Option<&CrossProbe>,
     highlights: &HighlightGroups,
@@ -5856,8 +6342,8 @@ fn pin_annotation(
 struct InspectorPanels<'a> {
     snapshot: Option<&'a ProjectSnapshot>,
     selection: Option<&'a Selection>,
-    schematic: Option<&'a mut SchematicCanvas>,
-    layout: Option<&'a mut LayoutCanvas>,
+    schematic: Option<&'a SchematicCanvas>,
+    layout: Option<&'a LayoutCanvas>,
     waveform: Option<&'a WaveformView>,
     drc: Option<&'a DrcMarkers>,
     cross_probe: Option<&'a CrossProbe>,
@@ -5879,8 +6365,6 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         pending_pin,
         highlights,
     } = panels;
-    let mut schematic = schematic;
-    let mut layout = layout;
 
     let mut panel = div()
         .id("inspector")
@@ -5957,7 +6441,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         }
     }
 
-    if let Some(canvas) = schematic.as_deref_mut() {
+    if let Some(canvas) = schematic.as_ref() {
         properties = properties.child(info_row(
             "inspector-schematic-name",
             format!("schematic: {}", canvas.scene.name()),
@@ -6032,7 +6516,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         }
     }
 
-    if let Some(canvas) = layout.as_deref_mut() {
+    if let Some(canvas) = layout.as_ref() {
         properties = properties.child(info_row(
             "inspector-layout-name",
             format!("layout: {}", canvas.scene.top()),
@@ -6122,7 +6606,6 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 continue;
             };
             let instances = schematic
-                .as_deref()
                 .map(|canvas| {
                     canvas
                         .scene
@@ -6133,7 +6616,6 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 })
                 .unwrap_or(0);
             let shapes = layout
-                .as_deref()
                 .map(|canvas| {
                     crate::cross_probe::matching_shapes(
                         &canvas.scene,
@@ -6172,7 +6654,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     // --- Simulation ---
     let mut simulation = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
     let mut has_simulation = false;
-    if let Some(canvas) = schematic.as_deref_mut()
+    if let Some(canvas) = schematic.as_ref()
         && let Some(summary) = canvas.simulation.as_ref()
     {
         has_simulation = true;
@@ -6340,10 +6822,7 @@ fn inspector_section(title: &'static str, body: impl IntoElement) -> impl IntoEl
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
 /// [`InputState`]s; a button reads them and runs the corresponding
 /// revision-checked workbench action.
-fn schematic_editor(
-    schematic: &mut SchematicCanvas,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
+fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
     let mut section = div()
         .flex()
         .flex_col()
@@ -6469,7 +6948,7 @@ fn schematic_editor(
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
 /// [`InputState`]s; every button reads them and runs the corresponding
 /// revision-checked workbench action.
-fn layout_editor(canvas: &mut LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
     let section = div()
         .flex()
         .flex_col()
@@ -8628,6 +9107,226 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert!(summary.contains("out"), "{summary}");
             assert!(summary.contains("schematic: 2 instance(s)"), "{summary}");
             assert!(summary.contains("layout: 1 shape(s)"), "{summary}");
+        })
+        .unwrap();
+    }
+
+    // --- Dockable panels, presets, and workspaces ---
+
+    /// Creates a minimal on-disk project so `Workbench::open` can restore a
+    /// workspace from the project root.
+    fn project_root() -> TempRoot {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "workspace-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        root
+    }
+
+    #[gpui_kit::test]
+    fn preset_switching_changes_the_panel_layout(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Default (Hierarchy): the browser panels share the left dock.
+            assert!(
+                window
+                    .within("dock-left")
+                    .try_find("sidebar-tab-markers")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("dock-bottom")
+                    .try_find("sidebar-tab-markers")
+                    .is_none()
+            );
+
+            // Design: Markers moves to the bottom dock.
+            window.click("menu-workspace", cx);
+            window.click("menu-item-preset-design", cx);
+            assert!(
+                window
+                    .within("dock-bottom")
+                    .try_find("sidebar-tab-markers")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("dock-left")
+                    .try_find("sidebar-tab-markers")
+                    .is_none()
+            );
+            assert_eq!(
+                window.find("workspace-activity").value(),
+                Some("activity: Design")
+            );
+
+            // Verification: Signals joins the inspector in the right dock.
+            window.click("menu-workspace", cx);
+            window.click("menu-item-preset-verification", cx);
+            assert!(
+                window
+                    .within("dock-right")
+                    .try_find("sidebar-tab-signals")
+                    .is_some()
+            );
+
+            // Reset returns to the default arrangement.
+            window.click("menu-workspace", cx);
+            window.click("menu-item-reset-layout", cx);
+            assert!(
+                window
+                    .within("dock-left")
+                    .try_find("sidebar-tab-hierarchy")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("dock-right")
+                    .try_find("sidebar-tab-signals")
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn undock_dock_reorder_and_collapse_round_trip(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Collapse hides the active panel's content but keeps its tabs.
+            assert!(window.find("sidebar-hierarchy-empty").visible());
+            window.click("dock-collapse-left", cx);
+            assert!(window.try_find("sidebar-hierarchy-empty").is_none());
+            window.click("dock-collapse-left", cx);
+            assert!(window.find("sidebar-hierarchy-empty").visible());
+
+            // Reordering moves the active tab and keeps it active.
+            let hierarchy_x = window.find("sidebar-tab-hierarchy").bounds().origin.x;
+            window.click("dock-tab-next-left", cx);
+            assert_eq!(window.find("sidebar-tab-hierarchy").selected(), Some(true));
+            assert!(
+                window.find("sidebar-tab-hierarchy").bounds().origin.x > hierarchy_x,
+                "the active tab moved one slot right"
+            );
+            assert!(
+                window.find("sidebar-tab-signals").bounds().origin.x
+                    < window.find("sidebar-tab-hierarchy").bounds().origin.x,
+                "the next tab moved ahead of the active one"
+            );
+            window.click("dock-tab-prev-left", cx);
+            assert_eq!(
+                window.find("sidebar-tab-hierarchy").bounds().origin.x,
+                hierarchy_x
+            );
+
+            // Undock the active tab into the bottom dock...
+            window.click("dock-undock-left", cx);
+            assert!(
+                window
+                    .within("dock-bottom")
+                    .try_find("sidebar-tab-hierarchy")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("dock-left")
+                    .try_find("sidebar-tab-hierarchy")
+                    .is_none()
+            );
+            // ...and dock it back home.
+            window.click("dock-undock-bottom", cx);
+            assert!(
+                window
+                    .within("dock-left")
+                    .try_find("sidebar-tab-hierarchy")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("dock-bottom")
+                    .try_find("sidebar-tab-hierarchy")
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn workspace_save_and_restore_round_trip_through_the_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = project_root();
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Apply the Waveform preset and save it under a name.
+            window.click("menu-workspace", cx);
+            window.click("menu-item-preset-waveform", cx);
+            window.click("workspace-name", cx);
+            window.input("wave review", cx);
+            window.click("workspace-save", cx);
+            assert!(window.try_find("workspace-error").is_none());
+        })
+        .unwrap();
+
+        // The file holds the current layout and the named workspace.
+        let file = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(file.current, Activity::Waveform.preset());
+        assert!(file.saved.contains_key("wave review"), "{file:?}");
+        assert_eq!(
+            crate::workspace::workspace_path(root.path()),
+            root.path().join(".icstudio").join("workspace.json")
+        );
+
+        // A fresh session restores the layout and the named workspaces.
+        let restored = Workbench::open(root.path()).expect("reopen project");
+        assert_eq!(restored.workspace, Activity::Waveform.preset());
+        assert!(restored.saved_workspaces.contains_key("wave review"));
+    }
+
+    #[gpui_kit::test]
+    fn corrupt_workspace_file_falls_back_to_the_default_with_an_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = project_root();
+        std::fs::create_dir_all(root.path().join(".icstudio")).expect("state dir");
+        std::fs::write(
+            crate::workspace::workspace_path(root.path()),
+            "{ this is not a workspace",
+        )
+        .expect("corrupt workspace");
+
+        let workbench = Workbench::open(root.path()).expect("open still succeeds");
+        assert_eq!(workbench.workspace, Workspace::default_layout());
+        assert!(workbench.workspace_error.is_some());
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let error = window
+                .find("workspace-error")
+                .value()
+                .expect("workspace error label")
+                .to_string();
+            assert!(error.contains("workspace"), "{error}");
+            // The default arrangement is still usable.
+            assert!(window.find("sidebar-tab-hierarchy").visible());
         })
         .unwrap();
     }

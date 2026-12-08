@@ -20,6 +20,8 @@ icstudio-schematic = { path = "../icstudio-schematic" }
 icstudio-results = { path = "../icstudio-results" }
 # Shared simulation workflow (same run manifest as the CLI and MCP gateway).
 icstudio-spice = { path = "../icstudio-spice" }
+# Strict JSON reader for the persisted workspace layout.
+icstudio-platform = { path = "../icstudio-platform" }
 
 [dev-dependencies]
 # Headless UI integration testing; feature unifies with the normal dependency in tests.

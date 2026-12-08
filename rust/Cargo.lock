@@ -3715,6 +3715,7 @@ dependencies = [
  "icstudio-cli",
  "icstudio-drc",
  "icstudio-mcp",
+ "icstudio-platform",
  "icstudio-project",
  "icstudio-results",
  "icstudio-schematic",

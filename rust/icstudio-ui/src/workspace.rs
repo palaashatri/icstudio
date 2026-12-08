@@ -1,0 +1,808 @@
+//! Docked panel layout, activity presets, named workspaces, and session
+//! restore.
+//!
+//! This module is pure data: it has no gpui types. The workbench paints what
+//! a [`Workspace`] resolves to, and the same model round-trips through
+//! `<project root>/.icstudio/workspace.json` deterministically.
+//!
+//! The file is UI session state, never design data: it lives beside the
+//! project (like the DRC reports) and never enters the authoritative project
+//! model.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use icstudio_platform::json::{self, JsonValue};
+
+/// Schema version of the workspace file.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// Directory under the project root that holds UI session state.
+const STATE_DIRECTORY: &str = ".icstudio";
+/// File name of the persisted workspace.
+const WORKSPACE_FILE: &str = "workspace.json";
+
+/// A workspace error: unreadable, invalid, or unsupported file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceError(pub String);
+
+impl std::fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WorkspaceError {}
+
+fn error(message: impl Into<String>) -> WorkspaceError {
+    WorkspaceError(message.into())
+}
+
+/// Where a dock area sits around the canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Dock {
+    /// Left column (the browser).
+    Left,
+    /// Right column (the inspector).
+    Right,
+    /// Bottom row above the status bar.
+    Bottom,
+}
+
+impl Dock {
+    /// Docks in deterministic serialization order.
+    pub const ALL: [Dock; 3] = [Dock::Left, Dock::Right, Dock::Bottom];
+
+    /// Visible dock name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Dock::Left => "Left",
+            Dock::Right => "Right",
+            Dock::Bottom => "Bottom",
+        }
+    }
+
+    /// Stable lowercase key used in ids and JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Dock::Left => "left",
+            Dock::Right => "right",
+            Dock::Bottom => "bottom",
+        }
+    }
+
+    /// Parses the durable form.
+    pub fn parse(text: &str) -> Option<Dock> {
+        Dock::ALL.into_iter().find(|dock| dock.as_str() == text)
+    }
+
+    /// Index into `Workspace::docks`.
+    pub fn index(self) -> usize {
+        match self {
+            Dock::Left => 0,
+            Dock::Right => 1,
+            Dock::Bottom => 2,
+        }
+    }
+
+    /// The dock an undock gesture moves to.
+    pub fn next(self) -> Dock {
+        match self {
+            Dock::Left => Dock::Right,
+            Dock::Right => Dock::Bottom,
+            Dock::Bottom => Dock::Left,
+        }
+    }
+}
+
+/// One dockable panel of the workbench chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PanelKind {
+    /// Project hierarchy and layout cell tree.
+    Hierarchy,
+    /// Waveform signals.
+    Signals,
+    /// DRC markers.
+    Markers,
+    /// Object inspector and editing forms.
+    Inspector,
+}
+
+impl PanelKind {
+    /// Panels in deterministic serialization order.
+    pub const ALL: [PanelKind; 4] = [
+        PanelKind::Hierarchy,
+        PanelKind::Signals,
+        PanelKind::Markers,
+        PanelKind::Inspector,
+    ];
+
+    /// Visible panel name.
+    pub fn label(self) -> &'static str {
+        match self {
+            PanelKind::Hierarchy => "Hierarchy",
+            PanelKind::Signals => "Signals",
+            PanelKind::Markers => "Markers",
+            PanelKind::Inspector => "Inspector",
+        }
+    }
+
+    /// Stable lowercase key used in ids and JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PanelKind::Hierarchy => "hierarchy",
+            PanelKind::Signals => "signals",
+            PanelKind::Markers => "markers",
+            PanelKind::Inspector => "inspector",
+        }
+    }
+
+    /// Parses the durable form.
+    pub fn parse(text: &str) -> Option<PanelKind> {
+        PanelKind::ALL
+            .into_iter()
+            .find(|panel| panel.as_str() == text)
+    }
+
+    /// The dock this panel belongs to in the default arrangement.
+    pub fn home(self) -> Dock {
+        match self {
+            PanelKind::Hierarchy | PanelKind::Signals | PanelKind::Markers => Dock::Left,
+            PanelKind::Inspector => Dock::Right,
+        }
+    }
+}
+
+/// Activity presets: the arrangement a task starts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Activity {
+    /// Browsing the design hierarchy.
+    Hierarchy,
+    /// Drawing on the canvas.
+    Design,
+    /// Reviewing DRC/LVS markers.
+    Verification,
+    /// Reading waveforms.
+    Waveform,
+}
+
+impl Activity {
+    /// Activities in deterministic serialization order.
+    pub const ALL: [Activity; 4] = [
+        Activity::Hierarchy,
+        Activity::Design,
+        Activity::Verification,
+        Activity::Waveform,
+    ];
+
+    /// Visible activity name.
+    pub fn label(self) -> &'static str {
+        match self {
+            Activity::Hierarchy => "Hierarchy",
+            Activity::Design => "Design",
+            Activity::Verification => "Verification",
+            Activity::Waveform => "Waveform",
+        }
+    }
+
+    /// Stable lowercase key used in ids and JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Activity::Hierarchy => "hierarchy",
+            Activity::Design => "design",
+            Activity::Verification => "verification",
+            Activity::Waveform => "waveform",
+        }
+    }
+
+    /// Parses the durable form.
+    pub fn parse(text: &str) -> Option<Activity> {
+        Activity::ALL
+            .into_iter()
+            .find(|activity| activity.as_str() == text)
+    }
+
+    /// Panel arrangement of this activity.
+    pub fn preset(self) -> Workspace {
+        let (left, right, bottom) = match self {
+            Activity::Hierarchy => (
+                &[PanelKind::Hierarchy, PanelKind::Signals, PanelKind::Markers][..],
+                &[PanelKind::Inspector][..],
+                &[][..],
+            ),
+            Activity::Design => (
+                &[PanelKind::Hierarchy, PanelKind::Signals][..],
+                &[PanelKind::Inspector][..],
+                &[PanelKind::Markers][..],
+            ),
+            Activity::Verification => (
+                &[PanelKind::Markers, PanelKind::Hierarchy][..],
+                &[PanelKind::Inspector, PanelKind::Signals][..],
+                &[][..],
+            ),
+            Activity::Waveform => (
+                &[PanelKind::Signals, PanelKind::Hierarchy][..],
+                &[PanelKind::Inspector][..],
+                &[PanelKind::Markers][..],
+            ),
+        };
+        Workspace {
+            activity: self,
+            docks: [
+                DockArea::new(Dock::Left, left),
+                DockArea::new(Dock::Right, right),
+                DockArea::new(Dock::Bottom, bottom),
+            ],
+        }
+    }
+}
+
+/// One dock area: tab order, active tab, and collapsed state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockArea {
+    /// Which edge of the canvas this area occupies.
+    pub dock: Dock,
+    /// Panels as tabs, in display order.
+    pub tabs: Vec<PanelKind>,
+    /// Index of the active tab (0 when empty).
+    pub active: usize,
+    /// Whether the content is folded away, leaving only the tab strip.
+    pub collapsed: bool,
+}
+
+impl DockArea {
+    /// An expanded dock holding `tabs` with the first one active.
+    pub fn new(dock: Dock, tabs: &[PanelKind]) -> Self {
+        DockArea {
+            dock,
+            tabs: tabs.to_vec(),
+            active: 0,
+            collapsed: false,
+        }
+    }
+
+    /// Active panel, if the dock has tabs.
+    pub fn active_panel(&self) -> Option<PanelKind> {
+        self.tabs.get(self.active).copied()
+    }
+
+    /// Whether `panel` is a tab here.
+    pub fn contains(&self, panel: PanelKind) -> bool {
+        self.tabs.contains(&panel)
+    }
+
+    /// Whether the dock has no tabs.
+    pub fn is_empty(&self) -> bool {
+        self.tabs.is_empty()
+    }
+
+    /// Makes `panel` active; `false` when it is not a tab.
+    pub fn activate(&mut self, panel: PanelKind) -> bool {
+        match self.tabs.iter().position(|tab| *tab == panel) {
+            Some(index) => {
+                self.active = index;
+                self.collapsed = false;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Moves the active tab by `delta` slots (wrapping) and keeps it active.
+    pub fn move_active(&mut self, delta: isize) {
+        let count = self.tabs.len();
+        if count < 2 {
+            return;
+        }
+        let index = (self.active as isize + delta).rem_euclid(count as isize) as usize;
+        let panel = self.tabs.remove(self.active);
+        self.tabs.insert(index, panel);
+        self.active = index;
+    }
+
+    /// Adds `panel` as the active tab.
+    pub fn push(&mut self, panel: PanelKind) {
+        if let Some(index) = self.tabs.iter().position(|tab| *tab == panel) {
+            self.active = index;
+        } else {
+            self.tabs.push(panel);
+            self.active = self.tabs.len() - 1;
+        }
+        self.collapsed = false;
+    }
+
+    /// Removes `panel`, keeping the active index in range.
+    pub fn remove(&mut self, panel: PanelKind) {
+        if let Some(index) = self.tabs.iter().position(|tab| *tab == panel) {
+            self.tabs.remove(index);
+            if self.active > index || self.active >= self.tabs.len() {
+                self.active = self.active.saturating_sub(1);
+            }
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+    }
+}
+
+/// One workspace: its activity and the three dock areas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Workspace {
+    /// Activity this arrangement was chosen for.
+    pub activity: Activity,
+    /// Left, right, and bottom docks (indexed by [`Dock::index`]).
+    pub docks: [DockArea; 3],
+}
+
+impl Workspace {
+    /// The default arrangement (the Hierarchy activity).
+    pub fn default_layout() -> Self {
+        Activity::Hierarchy.preset()
+    }
+
+    /// Preset of one activity.
+    pub fn preset(activity: Activity) -> Self {
+        activity.preset()
+    }
+
+    /// One dock area.
+    pub fn dock(&self, dock: Dock) -> &DockArea {
+        &self.docks[dock.index()]
+    }
+
+    /// Mutable dock area.
+    pub fn dock_mut(&mut self, dock: Dock) -> &mut DockArea {
+        &mut self.docks[dock.index()]
+    }
+
+    /// Dock holding `panel`, if any.
+    pub fn panel_dock(&self, panel: PanelKind) -> Option<Dock> {
+        self.docks
+            .iter()
+            .find(|area| area.contains(panel))
+            .map(|area| area.dock)
+    }
+
+    /// Moves `panel` into `dock` as the active tab.
+    pub fn place(&mut self, panel: PanelKind, dock: Dock) {
+        for area in &mut self.docks {
+            area.remove(panel);
+        }
+        self.dock_mut(dock).push(panel);
+    }
+
+    /// Dock/undock toggle: a panel in its home dock moves to the bottom dock;
+    /// anywhere else it returns home.
+    pub fn toggle_docked(&mut self, panel: PanelKind) {
+        let home = panel.home();
+        match self.panel_dock(panel) {
+            Some(dock) if dock == home => self.place(panel, Dock::Bottom),
+            _ => self.place(panel, home),
+        }
+    }
+
+    /// Activates `panel` wherever it is; `false` when it is not docked.
+    pub fn activate(&mut self, panel: PanelKind) -> bool {
+        self.docks.iter_mut().any(|area| area.activate(panel))
+    }
+
+    /// Switches to an activity preset.
+    pub fn apply_activity(&mut self, activity: Activity) {
+        *self = activity.preset();
+    }
+
+    /// Durable JSON of this workspace alone (used by the file writer).
+    fn to_json(&self, indent: &str) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "{indent}{{");
+        let _ = writeln!(
+            out,
+            "{indent}  \"activity\": {},",
+            quote(self.activity.as_str())
+        );
+        let _ = writeln!(out, "{indent}  \"docks\": [");
+        for (index, area) in self.docks.iter().enumerate() {
+            let active = match area.active_panel() {
+                Some(panel) => quote(panel.as_str()),
+                None => "null".to_string(),
+            };
+            let tabs = area
+                .tabs
+                .iter()
+                .map(|panel| quote(panel.as_str()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let comma = if index + 1 == self.docks.len() {
+                ""
+            } else {
+                ","
+            };
+            let _ = writeln!(
+                out,
+                "{indent}    {{\"dock\": {}, \"collapsed\": {}, \"active\": {active}, \"tabs\": [{tabs}]}}{comma}",
+                quote(area.dock.as_str()),
+                area.collapsed,
+            );
+        }
+        let _ = writeln!(out, "{indent}  ]");
+        let _ = writeln!(out, "{indent}}}");
+        out
+    }
+
+    /// Parses one workspace object.
+    fn from_json(value: &JsonValue) -> Result<Workspace, WorkspaceError> {
+        let activity = value
+            .get("activity")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| error("workspace is missing its activity"))?;
+        let activity = Activity::parse(activity)
+            .ok_or_else(|| error(format!("unknown activity '{activity}'")))?;
+        let docks = value
+            .get("docks")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| error("workspace is missing its docks"))?;
+        if docks.len() != Dock::ALL.len() {
+            return Err(error(format!(
+                "workspace must list {} docks, found {}",
+                Dock::ALL.len(),
+                docks.len()
+            )));
+        }
+
+        let mut parsed: [Option<DockArea>; 3] = std::array::from_fn(|_| None);
+        let mut seen: Vec<PanelKind> = Vec::new();
+        for item in docks {
+            let dock = item
+                .get("dock")
+                .and_then(JsonValue::as_str)
+                .and_then(Dock::parse)
+                .ok_or_else(|| error("dock entry has no valid dock name"))?;
+            if parsed[dock.index()].is_some() {
+                return Err(error(format!("dock '{}' is listed twice", dock.as_str())));
+            }
+            let collapsed = matches!(item.get("collapsed"), Some(JsonValue::Bool(true)));
+            let mut area = DockArea {
+                dock,
+                tabs: Vec::new(),
+                active: 0,
+                collapsed,
+            };
+            let tabs = item
+                .get("tabs")
+                .and_then(JsonValue::as_array)
+                .ok_or_else(|| error(format!("dock '{}' has no tabs", dock.as_str())))?;
+            for tab in tabs {
+                let name = tab
+                    .as_str()
+                    .ok_or_else(|| error("a dock tab is not a string"))?;
+                let panel = PanelKind::parse(name)
+                    .ok_or_else(|| error(format!("unknown panel '{name}'")))?;
+                if seen.contains(&panel) {
+                    return Err(error(format!("panel '{}' is docked twice", panel.as_str())));
+                }
+                seen.push(panel);
+                area.tabs.push(panel);
+            }
+            if let Some(active) = item.get("active")
+                && !matches!(active, JsonValue::Null)
+            {
+                let name = active
+                    .as_str()
+                    .ok_or_else(|| error("active tab is not a string"))?;
+                let panel = PanelKind::parse(name)
+                    .ok_or_else(|| error(format!("unknown active panel '{name}'")))?;
+                area.active = area
+                    .tabs
+                    .iter()
+                    .position(|tab| *tab == panel)
+                    .ok_or_else(|| {
+                        error(format!("active panel '{name}' is not a tab of its dock"))
+                    })?;
+            }
+            if area.active >= area.tabs.len().max(1) {
+                return Err(error("active tab is out of range"));
+            }
+            parsed[dock.index()] = Some(area);
+        }
+        let left = parsed[0]
+            .take()
+            .ok_or_else(|| error("left dock is missing"))?;
+        let right = parsed[1]
+            .take()
+            .ok_or_else(|| error("right dock is missing"))?;
+        let bottom = parsed[2]
+            .take()
+            .ok_or_else(|| error("bottom dock is missing"))?;
+        Ok(Workspace {
+            activity,
+            docks: [left, right, bottom],
+        })
+    }
+}
+
+/// Everything persisted to the workspace file: the live layout and the named
+/// user workspaces.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceFile {
+    /// Layout restored on the next open.
+    pub current: Workspace,
+    /// Named user workspaces, sorted by name.
+    pub saved: BTreeMap<String, Workspace>,
+}
+
+impl Default for WorkspaceFile {
+    fn default() -> Self {
+        WorkspaceFile {
+            current: Workspace::default_layout(),
+            saved: BTreeMap::new(),
+        }
+    }
+}
+
+impl WorkspaceFile {
+    /// Named workspace by name.
+    pub fn get(&self, name: &str) -> Option<&Workspace> {
+        self.saved.get(name)
+    }
+
+    /// Saves (or replaces) a named workspace.
+    pub fn remember(&mut self, name: &str, workspace: Workspace) {
+        self.saved.insert(name.to_string(), workspace);
+    }
+
+    /// Removes a named workspace; `false` when it did not exist.
+    pub fn forget(&mut self, name: &str) -> bool {
+        self.saved.remove(name).is_some()
+    }
+
+    /// Deterministic JSON: fixed key order, docks in left/right/bottom order,
+    /// saved workspaces sorted by name.
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        let _ = writeln!(out, "  \"schemaVersion\": {SCHEMA_VERSION},");
+        out.push_str("  \"current\": ");
+        out.push_str(&self.current.to_json("  "));
+        out.push_str(",\n");
+        if self.saved.is_empty() {
+            out.push_str("  \"saved\": {}\n");
+        } else {
+            out.push_str("  \"saved\": {\n");
+            let count = self.saved.len();
+            for (index, (name, workspace)) in self.saved.iter().enumerate() {
+                let comma = if index + 1 == count { "" } else { "," };
+                let _ = write!(out, "    {}: {}", quote(name), workspace.to_json("    "));
+                if !comma.is_empty() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str("  }\n");
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    /// Parses a workspace file.
+    pub fn parse(text: &str) -> Result<WorkspaceFile, WorkspaceError> {
+        let value =
+            json::parse(text).map_err(|parse| error(format!("invalid workspace JSON: {parse}")))?;
+        let schema = value
+            .get("schemaVersion")
+            .and_then(JsonValue::as_i64)
+            .ok_or_else(|| error("workspace is missing schemaVersion"))?;
+        if schema != SCHEMA_VERSION {
+            return Err(error(format!(
+                "unsupported workspace schemaVersion {schema} (expected {SCHEMA_VERSION})"
+            )));
+        }
+        let current = value
+            .get("current")
+            .ok_or_else(|| error("workspace is missing its current layout"))
+            .and_then(Workspace::from_json)?;
+        let mut saved = BTreeMap::new();
+        if let Some(JsonValue::Object(object)) = value.get("saved") {
+            for (name, workspace) in object.iter() {
+                saved.insert(name.to_string(), Workspace::from_json(workspace)?);
+            }
+        }
+        Ok(WorkspaceFile { current, saved })
+    }
+}
+
+/// Path of the workspace file under a project root.
+pub fn workspace_path(root: &Path) -> PathBuf {
+    root.join(STATE_DIRECTORY).join(WORKSPACE_FILE)
+}
+
+/// Loads the workspace of a project root; `None` when no file exists.
+pub fn load(root: &Path) -> Result<Option<WorkspaceFile>, WorkspaceError> {
+    let path = workspace_path(root);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => WorkspaceFile::parse(&text)
+            .map(Some)
+            .map_err(|error| WorkspaceError(format!("{}: {error}", path.display()))),
+        Err(read) if read.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(read) => Err(WorkspaceError(format!(
+            "cannot read '{}': {read}",
+            path.display()
+        ))),
+    }
+}
+
+/// Writes the workspace of a project root (atomically: temp file then rename).
+pub fn save(root: &Path, file: &WorkspaceFile) -> Result<(), WorkspaceError> {
+    let path = workspace_path(root);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|create| {
+            WorkspaceError(format!("cannot create '{}': {create}", parent.display()))
+        })?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, file.to_json()).map_err(|write| {
+        WorkspaceError(format!("cannot write '{}': {write}", temporary.display()))
+    })?;
+    std::fs::rename(&temporary, &path)
+        .map_err(|rename| WorkspaceError(format!("cannot replace '{}': {rename}", path.display())))
+}
+
+/// JSON string literal with the standard escapes.
+fn quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if (other as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", other as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_arrange_each_activity_differently() {
+        let arrangements: Vec<String> = Activity::ALL
+            .into_iter()
+            .map(|activity| {
+                let workspace = activity.preset();
+                workspace
+                    .docks
+                    .iter()
+                    .map(|area| {
+                        format!(
+                            "{}:{}",
+                            area.dock.as_str(),
+                            area.tabs
+                                .iter()
+                                .map(|panel| panel.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect();
+        let unique: std::collections::BTreeSet<&String> = arrangements.iter().collect();
+        assert_eq!(unique.len(), Activity::ALL.len(), "{arrangements:?}");
+        // Every panel is docked exactly once in every preset.
+        for activity in Activity::ALL {
+            let workspace = activity.preset();
+            for panel in PanelKind::ALL {
+                assert!(
+                    workspace.panel_dock(panel).is_some(),
+                    "{activity:?} {panel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn json_round_trips_and_is_deterministic() {
+        let mut file = WorkspaceFile::default();
+        let mut waveform = Activity::Waveform.preset();
+        waveform.dock_mut(Dock::Left).collapsed = true;
+        waveform.dock_mut(Dock::Bottom).active = 0;
+        file.remember("wave review", waveform);
+        file.remember("aaa", Activity::Design.preset());
+        let text = file.to_json();
+        assert_eq!(text, file.to_json());
+        let parsed = WorkspaceFile::parse(&text).expect("round-trip");
+        assert_eq!(parsed, file);
+        // Saved workspaces are written in name order.
+        let first = text.find("\"aaa\"").expect("aaa");
+        let second = text.find("\"wave review\"").expect("wave");
+        assert!(first < second, "{text}");
+    }
+
+    #[test]
+    fn place_move_and_toggle_keep_one_tab_per_panel() {
+        let mut workspace = Workspace::default_layout();
+        assert_eq!(workspace.panel_dock(PanelKind::Hierarchy), Some(Dock::Left));
+        workspace.place(PanelKind::Hierarchy, Dock::Bottom);
+        assert_eq!(
+            workspace.panel_dock(PanelKind::Hierarchy),
+            Some(Dock::Bottom)
+        );
+        assert!(!workspace.dock(Dock::Left).contains(PanelKind::Hierarchy));
+
+        workspace.dock_mut(Dock::Bottom).move_active(-1);
+        assert_eq!(
+            workspace.dock(Dock::Bottom).active_panel(),
+            Some(PanelKind::Hierarchy)
+        );
+
+        // Undock a home panel to the bottom, then dock it back home.
+        workspace.toggle_docked(PanelKind::Inspector);
+        assert_eq!(
+            workspace.panel_dock(PanelKind::Inspector),
+            Some(Dock::Bottom)
+        );
+        workspace.toggle_docked(PanelKind::Inspector);
+        assert_eq!(
+            workspace.panel_dock(PanelKind::Inspector),
+            Some(Dock::Right)
+        );
+    }
+
+    #[test]
+    fn corrupt_files_are_rejected_with_a_reason() {
+        assert!(WorkspaceFile::parse("not json").is_err());
+        assert!(WorkspaceFile::parse("{}").is_err());
+        let wrong_schema = WorkspaceFile::default()
+            .to_json()
+            .replace("\"schemaVersion\": 1", "\"schemaVersion\": 2");
+        assert!(WorkspaceFile::parse(&wrong_schema).is_err());
+        let duplicate = WorkspaceFile::default()
+            .to_json()
+            .replace("\"dock\": \"right\"", "\"dock\": \"left\"");
+        assert!(WorkspaceFile::parse(&duplicate).is_err());
+        let unknown = WorkspaceFile::default()
+            .to_json()
+            .replace("\"hierarchy\"", "\"netlist\"");
+        assert!(WorkspaceFile::parse(&unknown).is_err());
+    }
+
+    #[test]
+    fn file_round_trips_through_the_project_root() {
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-workspace-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("create root");
+        assert_eq!(load(&root).expect("missing file is fine"), None);
+
+        let mut file = WorkspaceFile {
+            current: Activity::Verification.preset(),
+            saved: BTreeMap::new(),
+        };
+        file.remember("review", Activity::Waveform.preset());
+        save(&root, &file).expect("save");
+        assert_eq!(load(&root).expect("load"), Some(file));
+        assert_eq!(
+            std::fs::read_to_string(workspace_path(&root)).expect("read"),
+            WorkspaceFile::parse(&std::fs::read_to_string(workspace_path(&root)).expect("read"))
+                .expect("parse")
+                .to_json()
+        );
+
+        std::fs::write(workspace_path(&root), "{ broken").expect("corrupt");
+        assert!(load(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
