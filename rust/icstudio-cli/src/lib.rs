@@ -45,7 +45,15 @@ Commands:\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
-\x20 help\n";
+\x20 help\n\
+\x20 schematic list --path PATH\n\
+\x20 schematic show --path PATH --name NAME\n\
+\x20 schematic create --path PATH --name NAME [--port P ...]\n\
+\x20 layout list --path PATH\n\
+\x20 layout show --path PATH --name NAME\n\
+\x20 results list --path PATH\n\
+\x20 results show --path PATH --run ID\n\
+\x20 results export --path PATH --run ID --output FILE [--threshold N]\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -79,6 +87,24 @@ impl From<icstudio_project::ProjectStoreError> for CliError {
 impl From<icstudio_platform::EvidenceError> for CliError {
     fn from(error: icstudio_platform::EvidenceError) -> Self {
         CliError::Failure(error.0)
+    }
+}
+
+impl From<icstudio_schematic::SchematicError> for CliError {
+    fn from(error: icstudio_schematic::SchematicError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_project::LayoutStoreError> for CliError {
+    fn from(error: icstudio_project::LayoutStoreError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_results::ResultError> for CliError {
+    fn from(error: icstudio_results::ResultError) -> Self {
+        CliError::Failure(error.to_string())
     }
 }
 
@@ -160,6 +186,9 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         "license-check" => licence_check(&root, &mut args, out),
         "sbom" => sbom_command(&root, &mut args, out),
         "simulate" => simulate_command(&root, &mut args, out),
+        "schematic" => schematic_command(&root, &mut args, out),
+        "layout" => layout_command(&root, &mut args, out),
+        "results" => results_command(&root, &mut args, out),
         "tapeout" => tapeout_command(&root, &mut args, out),
         "tapeout.package" => {
             args.insert(0, "package".to_string());
@@ -847,6 +876,417 @@ fn tapeout_command(
     }
 }
 
+/// Maximum entries listed by one bounded schematic or layout summary.
+const MAX_SUMMARY_ENTRIES: usize = 64;
+/// Maximum signals described by one bounded result read (as in the MCP resource).
+const MAX_RESULT_SIGNALS: usize = 16;
+/// Maximum preview points per signal in one bounded result read.
+const MAX_RESULT_PREVIEW_POINTS: usize = 256;
+
+/// Removes every `name value` pair, preserving the order values were given.
+fn take_all_options(args: &mut Vec<String>, name: &str) -> Result<Vec<String>, CliError> {
+    let mut values = Vec::new();
+    while let Some(value) = take_option(args, name)? {
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn json_string(value: &str) -> String {
+    format!("\"{}\"", escape(value))
+}
+
+/// `schematic list|show|create --path PATH ...`.
+fn schematic_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("schematic requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("schematic requires --path"))?;
+    match subcommand.as_str() {
+        "list" => {
+            require_empty(args)?;
+            let mut entries = Vec::new();
+            for name in icstudio_schematic::SchematicStore::list(&path)? {
+                let schematic = icstudio_schematic::SchematicStore::open(&path, &name)?;
+                entries.push(format!(
+                    "{{\"name\":{},\"revision\":{}}}",
+                    json_string(schematic.name()),
+                    schematic.revision()
+                ));
+            }
+            writeln!(out, "{{\"schematics\":[{}]}}", entries.join(","))?;
+            Ok(())
+        }
+        "show" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("schematic show requires --name"))?;
+            require_empty(args)?;
+            let available = icstudio_schematic::SchematicStore::list(&path)?;
+            if !available.contains(&name) {
+                return Err(CliError::Failure(format!(
+                    "unknown schematic '{name}'; available: {}",
+                    bounded_names(&available)
+                )));
+            }
+            let schematic = icstudio_schematic::SchematicStore::open(&path, &name)?;
+            writeln!(out, "{}", schematic_summary_json(&schematic))?;
+            Ok(())
+        }
+        "create" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("schematic create requires --name"))?;
+            let ports = take_all_options(args, "--port")?;
+            require_empty(args)?;
+            let mut schematic = icstudio_schematic::Schematic::new(name.clone())?;
+            for port in ports {
+                schematic = schematic.with_port(port)?;
+            }
+            let available = icstudio_schematic::SchematicStore::list(&path)?;
+            if available.contains(&name) {
+                return Err(CliError::Failure(format!(
+                    "schematic '{name}' already exists; available: {}",
+                    bounded_names(&available)
+                )));
+            }
+            // A new schematic is based on expected revision 0; the store
+            // assigns revision 1 to the first save.
+            let saved = icstudio_schematic::SchematicStore::save(&path, 0, &schematic)?;
+            writeln!(out, "{}", schematic_summary_json(&saved))?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown schematic command '{other}'"))),
+    }
+}
+
+/// Bounded schematic JSON: `name`, `revision`, `ports`, and `instances`,
+/// mirroring the MCP `schematic.inspect` summary shape.
+fn schematic_summary_json(schematic: &icstudio_schematic::Schematic) -> String {
+    let ports = schematic
+        .ports()
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|port| json_string(port))
+        .collect::<Vec<_>>();
+    let instances = schematic
+        .instances()
+        .values()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(schematic_instance_json)
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":{},\"revision\":{},\"ports\":[{}],\"instances\":[{}]}}",
+        json_string(schematic.name()),
+        schematic.revision(),
+        ports.join(","),
+        instances.join(",")
+    )
+}
+
+fn schematic_instance_json(instance: &icstudio_schematic::Instance) -> String {
+    let terminals = instance
+        .terminals()
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|terminal| json_string(terminal))
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":{},\"master\":{},\"terminals\":[{}],\"modelOrValue\":{},\"parameters\":{}}}",
+        json_string(instance.name()),
+        json_string(&instance.master().text()),
+        terminals.join(","),
+        json_string(instance.model_or_value()),
+        parameters_json(instance.parameters())
+    )
+}
+
+fn parameters_json(parameters: &std::collections::BTreeMap<String, String>) -> String {
+    let members = parameters
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|(name, value)| format!("{}:{}", json_string(name), json_string(value)))
+        .collect::<Vec<_>>();
+    format!("{{{}}}", members.join(","))
+}
+
+/// `layout list|show --path PATH ...`.
+fn layout_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("layout requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("layout requires --path"))?;
+    match subcommand.as_str() {
+        "list" => {
+            require_empty(args)?;
+            let mut entries = Vec::new();
+            for name in icstudio_project::LayoutStore::list(&path)? {
+                let revision = icstudio_project::LayoutStore::revision(&path, &name)?;
+                entries.push(format!(
+                    "{{\"name\":{},\"revision\":{revision}}}",
+                    json_string(&name)
+                ));
+            }
+            writeln!(out, "{{\"layouts\":[{}]}}", entries.join(","))?;
+            Ok(())
+        }
+        "show" => {
+            let name =
+                take_option(args, "--name")?.ok_or_else(|| usage("layout show requires --name"))?;
+            require_empty(args)?;
+            let available = icstudio_project::LayoutStore::list(&path)?;
+            if !available.contains(&name) {
+                return Err(CliError::Failure(format!(
+                    "unknown layout '{name}'; available: {}",
+                    bounded_names(&available)
+                )));
+            }
+            let (layout, revision) = icstudio_project::LayoutStore::open(&path, &name)?;
+            writeln!(out, "{}", layout_summary_json(&layout, revision))?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown layout command '{other}'"))),
+    }
+}
+
+/// Bounded layout JSON: `name`, `top`, `revision`, and per-cell shape and
+/// instance counts, mirroring the MCP `layout.inspect` summary shape.
+fn layout_summary_json(layout: &icstudio_project::Layout, revision: u64) -> String {
+    let cells = layout
+        .cells
+        .values()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|cell| {
+            format!(
+                "{{\"name\":{},\"shapes\":{},\"instances\":{}}}",
+                json_string(&cell.name),
+                cell.shapes.len(),
+                cell.instances.len()
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":{},\"top\":{},\"revision\":{revision},\"cells\":[{}]}}",
+        json_string(&layout.name),
+        json_string(&layout.top),
+        cells.join(",")
+    )
+}
+
+/// `results list|show|export --path PATH ...`.
+fn results_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("results requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("results requires --path"))?;
+    match subcommand.as_str() {
+        "list" => {
+            require_empty(args)?;
+            let runs = icstudio_results::ResultStore::list(&icstudio_spice::results_root(&path))?;
+            let entries = runs.iter().map(|run| json_string(run)).collect::<Vec<_>>();
+            writeln!(out, "{{\"runIds\":[{}]}}", entries.join(","))?;
+            Ok(())
+        }
+        "show" => {
+            let run =
+                take_option(args, "--run")?.ok_or_else(|| usage("results show requires --run"))?;
+            require_empty(args)?;
+            let results = load_result_run(&path, &run)?;
+            writeln!(out, "{}", bounded_result_json(&results))?;
+            Ok(())
+        }
+        "export" => {
+            let run = take_option(args, "--run")?
+                .ok_or_else(|| usage("results export requires --run"))?;
+            let output = take_option(args, "--output")?
+                .ok_or_else(|| usage("results export requires --output"))?;
+            let threshold = optional_threshold(args)?;
+            require_empty(args)?;
+            let results = load_result_run(&path, &run)?;
+            let text = icstudio_results::write_vcd(&icstudio_results::float_signals_to_vcd_trace(
+                &results, threshold,
+            ));
+            let destination = resolve(root, &output);
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    CliError::Failure(format!("cannot write VCD '{output}': {error}"))
+                })?;
+            }
+            std::fs::write(&destination, &text).map_err(|error| {
+                CliError::Failure(format!("cannot write VCD '{output}': {error}"))
+            })?;
+            let samples: usize = results
+                .signals()
+                .values()
+                .map(|signal| signal.values.len())
+                .sum();
+            writeln!(
+                out,
+                "{{\"output\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
+                json_string(&output),
+                results.signals().len(),
+                samples,
+                text.len()
+            )?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown results command '{other}'"))),
+    }
+}
+
+/// Loads one persisted run, naming the missing run and listing what exists.
+fn load_result_run(project: &Path, run: &str) -> Result<icstudio_results::ResultSet, CliError> {
+    let runs = icstudio_results::ResultStore::list(&icstudio_spice::results_root(project))?;
+    if !valid_run_id(run) || !runs.iter().any(|candidate| candidate == run) {
+        return Err(CliError::Failure(format!(
+            "unknown result run '{run}'; available: {}",
+            bounded_names(&runs)
+        )));
+    }
+    let directory = icstudio_spice::results_root(project).join(run);
+    Ok(icstudio_results::ResultStore::open(&directory)?)
+}
+
+/// Whether `run` is one safe path component naming a stored run.
+fn valid_run_id(run: &str) -> bool {
+    !run.is_empty()
+        && run.len() <= 256
+        && run != "."
+        && run != ".."
+        && !run
+            .chars()
+            .any(|character| character == '/' || character == '\\' || character.is_control())
+}
+
+fn optional_threshold(args: &mut Vec<String>) -> Result<Option<f64>, CliError> {
+    let Some(text) = take_option(args, "--threshold")? else {
+        return Ok(None);
+    };
+    let value = text.parse::<f64>().map_err(|_| {
+        usage(format!(
+            "--threshold requires a finite number, found '{text}'"
+        ))
+    })?;
+    if !value.is_finite() {
+        return Err(usage(format!(
+            "--threshold requires a finite number, found '{text}'"
+        )));
+    }
+    Ok(Some(value))
+}
+
+/// Bounded result JSON like the MCP `icstudio://result/{runId}` resource:
+/// at most [`MAX_RESULT_SIGNALS`] signals with statistics and at most
+/// [`MAX_RESULT_PREVIEW_POINTS`] preview points each. Non-finite values are
+/// rendered as JSON `null`.
+fn bounded_result_json(results: &icstudio_results::ResultSet) -> String {
+    let manifest = results.manifest();
+    let signal_count = results.signals().len();
+    let mut signals = Vec::new();
+    for signal in results.signals().values().take(MAX_RESULT_SIGNALS) {
+        let values = &signal.values;
+        let preview = decimate_result(&signal.axis, values, MAX_RESULT_PREVIEW_POINTS)
+            .into_iter()
+            .map(|(x, y)| format!("[{},{}]", result_json_number(x), result_json_number(y)))
+            .collect::<Vec<_>>();
+        signals.push(format!(
+            "{{\"name\":\"{}\",\"unit\":\"{}\",\"samples\":{},\"min\":{},\"max\":{},\"first\":{},\"last\":{},\"preview\":[{}]}}",
+            escape(&signal.name),
+            escape(&signal.unit),
+            values.len(),
+            optional_result_number(values.iter().copied().reduce(f64::min)),
+            optional_result_number(values.iter().copied().reduce(f64::max)),
+            optional_result_number(values.first().copied()),
+            optional_result_number(values.last().copied()),
+            preview.join(",")
+        ));
+    }
+    format!(
+        "{{\"manifest\":{},\"summary\":\"{}\",\"signalCount\":{},\"truncated\":{},\"signals\":[{}]}}",
+        result_manifest_json(manifest),
+        escape(&icstudio_results::ResultStore::summary(results)),
+        signal_count,
+        signal_count > MAX_RESULT_SIGNALS,
+        signals.join(",")
+    )
+}
+
+fn result_manifest_json(manifest: &icstudio_results::RunManifest) -> String {
+    format!(
+        "{{\"runId\":\"{}\",\"projectId\":\"{}\",\"projectRevision\":{},\"analysis\":\"{}\",\"inputHash\":\"{}\",\"solver\":\"{}\",\"solverVersion\":\"{}\"}}",
+        escape(&manifest.run_id),
+        escape(&manifest.project_id),
+        manifest.project_revision,
+        escape(&manifest.analysis),
+        escape(&manifest.input_hash),
+        escape(&manifest.solver),
+        escape(&manifest.solver_version)
+    )
+}
+
+/// Uniform-stride decimation of `(axis, values)` to at most `maximum` points.
+fn decimate_result(axis: &[f64], values: &[f64], maximum: usize) -> Vec<(f64, f64)> {
+    let samples = axis.len().min(values.len());
+    result_sample_indices(samples, maximum)
+        .into_iter()
+        .map(|index| (axis[index], values[index]))
+        .collect()
+}
+
+/// Uniform-stride indices into `len` samples, endpoints included.
+fn result_sample_indices(len: usize, maximum: usize) -> Vec<usize> {
+    if len == 0 || maximum == 0 {
+        return Vec::new();
+    }
+    let kept = len.min(maximum);
+    if kept == 1 {
+        return vec![0];
+    }
+    (0..kept)
+        .map(|index| ((index as f64) * ((len - 1) as f64) / ((kept - 1) as f64)).round() as usize)
+        .collect()
+}
+
+fn optional_result_number(value: Option<f64>) -> String {
+    value
+        .map(result_json_number)
+        .unwrap_or_else(|| "null".to_string())
+}
+
+/// A finite JSON number; non-finite values become `null`.
+fn result_json_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_string();
+    }
+    let plain = format!("{value}");
+    if plain.len() <= 24 {
+        plain
+    } else {
+        format!("{value:e}")
+    }
+}
+
 /// A finite numeric option value.
 fn required_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> {
     let text =
@@ -1043,6 +1483,9 @@ mod tests {
             "sbom",
             "simulate",
             "tapeout",
+            "schematic",
+            "layout",
+            "results",
             "help",
         ] {
             assert!(
@@ -1058,6 +1501,19 @@ mod tests {
             "--netlist PATH",
             "--solver dense|sparse",
             "--adaptive",
+        ] {
+            assert!(USAGE.contains(text), "USAGE omits '{text}'");
+        }
+        // Every dispatched schematic/layout/results subcommand is documented.
+        for text in [
+            "schematic list --path PATH",
+            "schematic show --path PATH --name NAME",
+            "schematic create --path PATH --name NAME [--port P ...]",
+            "layout list --path PATH",
+            "layout show --path PATH --name NAME",
+            "results list --path PATH",
+            "results show --path PATH --run ID",
+            "results export --path PATH --run ID --output FILE [--threshold N]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -2295,6 +2751,491 @@ mod tests {
             run_capture(&["--project-root", root.to_str().unwrap(), "license-check"]);
         assert_eq!(status, 1);
         assert!(err.contains("workspace licence is not MIT"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A fresh temporary project root for the schematic/layout/results tests.
+    fn new_commands_project(label: &str) -> PathBuf {
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            label,
+            icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+        )
+        .expect("create project");
+        directory
+    }
+
+    #[test]
+    fn schematic_create_list_show_and_unknown() {
+        let root = new_commands_project("schematicdemo");
+        let path = root.to_string_lossy().to_string();
+
+        // An empty project lists no schematics.
+        let (status, out, err) = run_capture(&["schematic", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("schematics")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Create out of sorted order: `beta` first, then `amp` with ports.
+        // Creation saves through SchematicStore at expected revision 0, which
+        // the store assigns to revision 1.
+        let (status, out, err) =
+            run_capture(&["schematic", "create", "--path", &path, "--name", "beta"]);
+        assert_eq!(status, 0, "{err}");
+        let created = summary(&out);
+        assert_eq!(
+            created.get("name").and_then(|value| value.as_str()),
+            Some("beta")
+        );
+        assert_eq!(
+            created.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "create",
+            "--path",
+            &path,
+            "--name",
+            "amp",
+            "--port",
+            "in",
+            "--port",
+            "out",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let created = summary(&out);
+        assert_eq!(
+            created.get("name").and_then(|value| value.as_str()),
+            Some("amp")
+        );
+        let ports: Vec<&str> = created
+            .get("ports")
+            .and_then(|value| value.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_str())
+            .collect();
+        assert_eq!(ports, ["in", "out"]);
+
+        // List is sorted by name and carries each revision.
+        let (status, out, err) = run_capture(&["schematic", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let entries = listed
+            .get("schematics")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        let names: Vec<Option<&str>> = entries
+            .iter()
+            .map(|entry| entry.get("name").and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(names, [Some("amp"), Some("beta")]);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.get("revision").and_then(|value| value.as_i64()) == Some(1))
+        );
+
+        // Show returns the bounded summary with ports and instances.
+        let (status, out, err) =
+            run_capture(&["schematic", "show", "--path", &path, "--name", "amp"]);
+        assert_eq!(status, 0, "{err}");
+        let shown = summary(&out);
+        assert_eq!(
+            shown.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            shown
+                .get("instances")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Creating an existing schematic is an error naming what exists.
+        let (status, out, err) =
+            run_capture(&["schematic", "create", "--path", &path, "--name", "amp"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("schematic 'amp' already exists"), "{err}");
+        assert!(err.contains("amp"), "{err}");
+
+        // An unknown schematic names the missing item and lists what exists.
+        let (status, out, err) =
+            run_capture(&["schematic", "show", "--path", &path, "--name", "missing"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown schematic 'missing'"), "{err}");
+        assert!(err.contains("amp"), "{err}");
+        assert!(err.contains("beta"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn sample_layout() -> icstudio_project::Layout {
+        use icstudio_project::{Geometry, LayoutShape, Rect, Transform};
+
+        let mut cells = std::collections::BTreeMap::new();
+        cells.insert(
+            "SUB".to_string(),
+            icstudio_project::LayoutCell {
+                name: "SUB".to_string(),
+                shapes: Vec::new(),
+                instances: Vec::new(),
+            },
+        );
+        cells.insert(
+            "TOP".to_string(),
+            icstudio_project::LayoutCell {
+                name: "TOP".to_string(),
+                shapes: vec![LayoutShape {
+                    layer: 1,
+                    datatype: 0,
+                    geometry: Geometry::Rectangle(Rect::new(0, 0, 10, 10).unwrap()),
+                }],
+                instances: vec![icstudio_project::Instance {
+                    name: "U1".to_string(),
+                    cell: "SUB".to_string(),
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                }],
+            },
+        );
+        icstudio_project::Layout {
+            name: "alpha".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[test]
+    fn layout_list_show_and_unknown() {
+        let root = new_commands_project("layoutdemo");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
+
+        let (status, out, err) = run_capture(&["layout", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let entries = listed
+            .get("layouts")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].get("name").and_then(|value| value.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(
+            entries[0].get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+
+        let (status, out, err) =
+            run_capture(&["layout", "show", "--path", &path, "--name", "alpha"]);
+        assert_eq!(status, 0, "{err}");
+        let shown = summary(&out);
+        assert_eq!(
+            shown.get("name").and_then(|value| value.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(
+            shown.get("top").and_then(|value| value.as_str()),
+            Some("TOP")
+        );
+        assert_eq!(
+            shown.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let cells = shown
+            .get("cells")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(cells.len(), 2);
+        let sub = cells
+            .iter()
+            .find(|cell| cell.get("name").and_then(|value| value.as_str()) == Some("SUB"))
+            .expect("SUB cell");
+        assert_eq!(sub.get("shapes").and_then(|value| value.as_i64()), Some(0));
+        assert_eq!(
+            sub.get("instances").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let top = cells
+            .iter()
+            .find(|cell| cell.get("name").and_then(|value| value.as_str()) == Some("TOP"))
+            .expect("TOP cell");
+        assert_eq!(top.get("shapes").and_then(|value| value.as_i64()), Some(1));
+        assert_eq!(
+            top.get("instances").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+
+        let (status, out, err) =
+            run_capture(&["layout", "show", "--path", &path, "--name", "missing"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout 'missing'"), "{err}");
+        assert!(err.contains("alpha"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn sample_result_set(
+        run_id: &str,
+        signals: Vec<icstudio_results::Signal>,
+    ) -> icstudio_results::ResultSet {
+        icstudio_results::ResultSet::new(
+            icstudio_results::RunManifest {
+                run_id: run_id.to_string(),
+                project_id: "0123456789abcdef0123456789abcdef".to_string(),
+                project_revision: 1,
+                analysis: "tran".to_string(),
+                input_hash: "deadbeef".to_string(),
+                solver: "test".to_string(),
+                solver_version: "0.1.0".to_string(),
+            },
+            signals,
+        )
+        .expect("result set")
+    }
+
+    #[test]
+    fn results_list_show_export_round_trip_and_unknown() {
+        fn value_at(set: &icstudio_results::ResultSet, name: &str, time: f64) -> f64 {
+            let signal = &set.signals()[name];
+            let index = signal
+                .axis
+                .iter()
+                .position(|candidate| *candidate == time)
+                .unwrap_or_else(|| panic!("no sample at {time} for {name}"));
+            signal.values[index]
+        }
+
+        let root = new_commands_project("resultsdemo");
+        let path = root.to_string_lossy().to_string();
+        let results_root = root.join(".icstudio").join("results");
+        let small = sample_result_set(
+            "run-1",
+            vec![
+                icstudio_results::Signal {
+                    name: "v(out)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0],
+                    values: vec![-1.0, 0.25, 1.0, f64::NAN],
+                },
+                icstudio_results::Signal {
+                    name: "clk".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0],
+                    values: vec![0.0, 0.0, 1.0, 1.0],
+                },
+            ],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("run-1"), &small)
+            .expect("save small run");
+        // A run exercising the show bounds: 20 signals, 300 samples each.
+        let many_signals: Vec<icstudio_results::Signal> = (0..20)
+            .map(|index| {
+                let axis: Vec<f64> = (0..300).map(|sample| sample as f64).collect();
+                let values: Vec<f64> = axis.iter().map(|sample| sample * 2.0).collect();
+                icstudio_results::Signal {
+                    name: format!("s{index:02}"),
+                    unit: "V".to_string(),
+                    axis,
+                    values,
+                }
+            })
+            .collect();
+        icstudio_results::ResultStore::save(
+            &results_root.join("run-many"),
+            &sample_result_set("run-many", many_signals),
+        )
+        .expect("save many run");
+
+        // List returns the sorted run ids.
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let runs: Vec<Option<&str>> = listed
+            .get("runIds")
+            .and_then(|value| value.as_array())
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str())
+            .collect();
+        assert_eq!(runs, [Some("run-1"), Some("run-many")]);
+
+        // Show is bounded: at most 16 signals, at most 256 preview points.
+        let (status, out, err) =
+            run_capture(&["results", "show", "--path", &path, "--run", "run-many"]);
+        assert_eq!(status, 0, "{err}");
+        let shown = summary(&out);
+        assert_eq!(
+            shown
+                .get("manifest")
+                .and_then(|manifest| manifest.get("runId"))
+                .and_then(|value| value.as_str()),
+            Some("run-many")
+        );
+        assert_eq!(
+            shown.get("signalCount").and_then(|value| value.as_i64()),
+            Some(20)
+        );
+        assert!(matches!(
+            shown.get("truncated"),
+            Some(icstudio_platform::json::JsonValue::Bool(true))
+        ));
+        let shown_signals = shown
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(shown_signals.len(), 16);
+        for signal in shown_signals {
+            let preview = signal
+                .get("preview")
+                .and_then(|value| value.as_array())
+                .unwrap();
+            assert_eq!(preview.len(), 256);
+            assert_eq!(preview[0].as_array().unwrap()[0].as_f64(), Some(0.0));
+            assert_eq!(preview[255].as_array().unwrap()[0].as_f64(), Some(299.0));
+            assert_eq!(preview[255].as_array().unwrap()[1].as_f64(), Some(598.0));
+        }
+
+        // Show of the small run carries per-signal statistics.
+        let (status, out, err) =
+            run_capture(&["results", "show", "--path", &path, "--run", "run-1"]);
+        assert_eq!(status, 0, "{err}");
+        let shown = summary(&out);
+        let clk = shown
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .unwrap()
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("clk"))
+            .expect("clk signal")
+            .clone();
+        assert_eq!(clk.get("samples").and_then(|value| value.as_i64()), Some(4));
+        assert_eq!(clk.get("min").and_then(|value| value.as_f64()), Some(0.0));
+        assert_eq!(clk.get("max").and_then(|value| value.as_f64()), Some(1.0));
+
+        // Export writes VCD under --project-root and reports its size; reading
+        // it back reproduces the digitized waveform at the original times.
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "run-1",
+            "--output",
+            "waves/out.vcd",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let exported = summary(&out);
+        assert_eq!(
+            exported.get("output").and_then(|value| value.as_str()),
+            Some("waves/out.vcd")
+        );
+        assert_eq!(
+            exported.get("signals").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            exported.get("samples").and_then(|value| value.as_i64()),
+            Some(8)
+        );
+        let destination = root.join("waves").join("out.vcd");
+        assert_eq!(
+            exported.get("bytes").and_then(|value| value.as_i64()),
+            Some(std::fs::metadata(&destination).unwrap().len() as i64)
+        );
+        let imported = icstudio_results::read_vcd(
+            &std::fs::read_to_string(&destination).expect("read exported VCD"),
+        )
+        .expect("import exported VCD");
+        assert_eq!(value_at(&imported, "top.clk", 0.0), 0.0);
+        assert_eq!(value_at(&imported, "top.clk", 10.0), 0.0);
+        assert_eq!(value_at(&imported, "top.clk", 20.0), 1.0);
+        assert_eq!(value_at(&imported, "top.clk", 30.0), 1.0);
+        assert_eq!(value_at(&imported, "top.v(out)", 0.0), 0.0);
+        assert_eq!(value_at(&imported, "top.v(out)", 10.0), 1.0);
+        assert_eq!(value_at(&imported, "top.v(out)", 20.0), 1.0);
+        assert!(value_at(&imported, "top.v(out)", 30.0).is_nan());
+
+        // An explicit threshold changes the digitization.
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "run-1",
+            "--output",
+            "waves/threshold.vcd",
+            "--threshold",
+            "0.75",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("signals")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let thresholded = icstudio_results::read_vcd(
+            &std::fs::read_to_string(root.join("waves").join("threshold.vcd"))
+                .expect("read threshold VCD"),
+        )
+        .expect("import threshold VCD");
+        assert_eq!(value_at(&thresholded, "top.v(out)", 10.0), 0.0);
+        assert_eq!(value_at(&thresholded, "top.v(out)", 20.0), 1.0);
+
+        // Unknown runs name the missing id and list what exists, for both
+        // show and export, and export writes nothing.
+        let (status, out, err) =
+            run_capture(&["results", "show", "--path", &path, "--run", "missing"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown result run 'missing'"), "{err}");
+        assert!(err.contains("run-1"), "{err}");
+
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "missing",
+            "--output",
+            "waves/nope.vcd",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown result run 'missing'"), "{err}");
+        assert!(!root.join("waves").join("nope.vcd").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -12,6 +12,7 @@ icstudio-command = { path = "../icstudio-command" }
 icstudio-netlist = { path = "../icstudio-netlist" }
 icstudio-platform = { path = "../icstudio-platform" }
 icstudio-project = { path = "../icstudio-project" }
+icstudio-results = { path = "../icstudio-results" }
 icstudio-schematic = { path = "../icstudio-schematic" }
 icstudio-spice = { path = "../icstudio-spice" }
 
@@ -19,7 +20,6 @@ icstudio-spice = { path = "../icstudio-spice" }
 icstudio-drc = { path = "../icstudio-drc" }
 icstudio-lvs = { path = "../icstudio-lvs" }
 icstudio-pex = { path = "../icstudio-pex" }
-icstudio-results = { path = "../icstudio-results" }
 
 [lints.rust]
 unsafe_code = "forbid"
