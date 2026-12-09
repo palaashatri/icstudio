@@ -24,8 +24,8 @@ use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal};
 use icstudio_schematic::{Schematic, SchematicError, SchematicStore, netlist};
 
 use crate::{
-    AccuracyMode, Circuit, Element, MosfetModel, NoiseResult, SimError, TransientSolution,
-    from_netlist, from_netlist_with_model_package,
+    AccuracyMode, AdaptiveOptions, Circuit, Element, MosfetModel, NoiseResult, SimError,
+    SolverKind, TransientSolution, from_netlist, from_netlist_with_model_package,
 };
 
 /// Structural primitive-device package used when a request does not name one.
@@ -240,10 +240,20 @@ pub struct SimulationRequest {
     pub model_package: String,
     /// Whether to store the exact result set under the project.
     pub persist: bool,
+    /// Real linear solver for the Newton loop ([`SolverKind::Dense`] by
+    /// default; AC and noise analysis stay on the dense complex LU even when
+    /// this is [`SolverKind::Sparse`]).
+    pub solver: SolverKind,
+    /// Adaptive LTE step control for a transient analysis. Only valid with
+    /// [`Analysis::Tran`]; enabling it for any other analysis is a malformed
+    /// request. Tolerances are derived from the run's accuracy mode (see
+    /// [`adaptive_options_for_accuracy`]).
+    pub adaptive: bool,
 }
 
 impl SimulationRequest {
-    /// A request with the default packages and no persistence.
+    /// A request with the default packages, the dense solver, fixed-step
+    /// transient, and no persistence.
     pub fn new(schematic_name: impl Into<String>, analysis: Analysis) -> Self {
         SimulationRequest {
             schematic_name: schematic_name.into(),
@@ -251,6 +261,8 @@ impl SimulationRequest {
             device_package: DEFAULT_DEVICE_PACKAGE.to_string(),
             model_package: DEFAULT_MODEL_PACKAGE.to_string(),
             persist: false,
+            solver: SolverKind::Dense,
+            adaptive: false,
         }
     }
 
@@ -341,6 +353,71 @@ impl SimulationRequest {
     pub fn with_persist(mut self, persist: bool) -> Self {
         self.persist = persist;
         self
+    }
+
+    /// Selects the real linear solver of the Newton loop.
+    pub fn with_solver(mut self, solver: SolverKind) -> Self {
+        self.solver = solver;
+        self
+    }
+
+    /// Enables adaptive LTE step control for a transient analysis when
+    /// `adaptive` is true (the default is fixed-step). Enabling it for a
+    /// non-transient analysis is rejected by the shared runner.
+    pub fn with_adaptive(mut self, adaptive: bool) -> Self {
+        self.adaptive = adaptive;
+        self
+    }
+}
+
+/// Adaptive LTE tolerances and step bounds derived from an accuracy mode.
+///
+/// The LTE tolerances are derived from the mode's Newton tolerances:
+///
+/// - `reltol` and `vntol` are loosened by 1000 and capped at the library
+///   defaults (1e-3 and 1e-6), so liberal and moderate land on the caps and
+///   conservative gets 1e-6 / 1e-9;
+/// - `abstol` is loosened by 100000 and clamped to `[1e-4, 1e-3]` A, giving
+///   liberal 1e-3 A and moderate/conservative 1e-4 A.
+///
+/// The loosening is not cosmetic: the LTE estimate is a second divided
+/// difference of accepted solutions, so at the modes' own tolerances it is
+/// dominated by Newton iteration noise and rejects steps no matter how
+/// small they get -- and for branch currents the noise *grows* as the step
+/// shrinks, because Newton resolves them only to their KCL row term scale,
+/// which the capacitor companion conductances (`C/h`) inflate. The
+/// `abstol` floor therefore sits well above the library default (1e-9 A):
+/// branch-current LTE is a guard against gross discontinuities, while the
+/// voltage tolerances above do the actual step control. The remaining
+/// bounds are expressed relative to the requested run:
+///
+/// - the initial step is the requested transient `time_step` (clamped by the
+///   adaptive controller to `[min_step, max_step]` below);
+/// - `max_step` is the whole `stop_time`, so the controller may coarsen up to
+///   (but never past) the end of the run;
+/// - `min_step` is one millionth of the smaller of `time_step` and
+///   `stop_time`, which bounds how far below the requested resolution the
+///   controller can refine before it reports exhaustion instead of looping;
+/// - `max_steps` keeps the library default cap on attempted steps.
+///
+/// Invalid `time_step`/`stop_time` values are not repaired here:
+/// [`Circuit::transient_adaptive`](crate::Circuit::transient_adaptive)
+/// validates them and reports the error.
+pub fn adaptive_options_for_accuracy(
+    accuracy: AccuracyMode,
+    time_step: f64,
+    stop_time: f64,
+) -> AdaptiveOptions {
+    let settings = accuracy.settings();
+    let defaults = AdaptiveOptions::default();
+    AdaptiveOptions {
+        reltol: (settings.reltol * 1e3).min(defaults.reltol),
+        vntol: (settings.vntol * 1e3).min(defaults.vntol),
+        // Loosened by 1e5 and clamped to [1e-4, 1e-3] A: see the doc above.
+        abstol: (settings.abstol * 1e5).clamp(1e-4, 1e-3),
+        min_step: time_step.min(stop_time) * 1e-6,
+        max_step: stop_time,
+        max_steps: defaults.max_steps,
     }
 }
 
@@ -505,6 +582,24 @@ pub struct NoiseSummary {
     pub integrated_input_variance: f64,
 }
 
+/// Bounded adaptive-transient counters of an adaptive [`Analysis::Tran`] run.
+///
+/// Only counts and the accepted step extent are carried: no per-step data
+/// leaves the engine through a summary.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdaptiveSummary {
+    /// Attempted steps accepted by the LTE controller.
+    pub accepted: usize,
+    /// Attempted steps rejected (LTE violation or Newton failure) and retried
+    /// at a smaller step.
+    pub rejected: usize,
+    /// Smallest accepted step in seconds (the final landing step may be
+    /// shorter than the configured minimum).
+    pub min_step: f64,
+    /// Largest accepted step in seconds.
+    pub max_step: f64,
+}
+
 /// Bounded, deterministic simulation summary shared by every caller.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SimulationSummary {
@@ -512,6 +607,8 @@ pub struct SimulationSummary {
     run_id: String,
     persisted_run: Option<String>,
     accuracy: AccuracyMode,
+    solver: SolverKind,
+    adaptive: Option<AdaptiveSummary>,
     iterations: usize,
     converged: bool,
     warning: Option<String>,
@@ -540,6 +637,16 @@ impl SimulationSummary {
     /// Accuracy mode the analysis ran under.
     pub fn accuracy(&self) -> AccuracyMode {
         self.accuracy
+    }
+
+    /// Real linear solver the Newton loop ran under (`"dense"` or `"sparse"`).
+    pub fn solver(&self) -> SolverKind {
+        self.solver
+    }
+
+    /// Adaptive LTE counters, for an adaptive transient run only.
+    pub fn adaptive(&self) -> Option<&AdaptiveSummary> {
+        self.adaptive.as_ref()
     }
 
     /// Newton iterations spent by the analysis (the operating-point solve for
@@ -589,14 +696,15 @@ impl SimulationSummary {
         };
         format!(
             "\"accuracy\":{{\"mode\":\"{}\",\"reltol\":{},\"abstol\":{},\"vntol\":{},\
-\"maxIterations\":{}}},\"iterations\":{},\"converged\":{}{warning}",
+\"maxIterations\":{}}},\"iterations\":{},\"converged\":{},\"solver\":\"{}\"{warning}",
             self.accuracy.name(),
             format_voltage(settings.reltol),
             format_voltage(settings.abstol),
             format_voltage(settings.vntol),
             settings.max_iterations,
             self.iterations,
-            self.converged
+            self.converged,
+            self.solver.name()
         )
     }
 
@@ -640,10 +748,20 @@ impl SimulationSummary {
                     ),
                     None => String::new(),
                 };
+                let adaptive = match &self.adaptive {
+                    Some(adaptive) => format!(
+                        ",\"adaptive\":{{\"accepted\":{},\"rejected\":{},\"minStep\":{},\"maxStep\":{}}}",
+                        adaptive.accepted,
+                        adaptive.rejected,
+                        format_voltage(adaptive.min_step),
+                        format_voltage(adaptive.max_step)
+                    ),
+                    None => String::new(),
+                };
                 let signals = sweep.signals.iter().map(signal_json).collect::<Vec<_>>();
                 format!(
                     "{{\"analysis\":\"{}\",\"runId\":\"{}\",{accuracy},\"points\":{},\
-\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{noise},\"signals\":[{}]{persisted}}}",
+\"sampled\":{},\"start\":{},\"stop\":{},\"truncated\":{}{adaptive}{noise},\"signals\":[{}]{persisted}}}",
                     escape(&self.analysis),
                     escape(&self.run_id),
                     sweep.points,
@@ -913,12 +1031,14 @@ pub fn run_simulation_with_accuracy(
     request: &SimulationRequest,
     accuracy: AccuracyMode,
 ) -> Result<SimulationSummary, SimulationError> {
-    let (circuit, canonical) = load_bound(
+    validate_adaptive(request.adaptive, &request.analysis)?;
+    let (mut circuit, canonical) = load_bound(
         root,
         &request.schematic_name,
         &request.device_package,
         &request.model_package,
     )?;
+    circuit.set_solver(request.solver);
     // Node and source defaults are filled in before hashing, so an omitted
     // default and its explicit value are the same run.
     let analysis = request.analysis.resolve(&circuit)?;
@@ -931,7 +1051,20 @@ pub fn run_simulation_with_accuracy(
         &analysis,
         accuracy,
         request.persist,
+        request.solver,
+        request.adaptive,
     )
+}
+
+/// Rejects adaptive step control for every analysis but transient: a
+/// malformed request (`SimulationErrorKind::Request`), never a solver run.
+fn validate_adaptive(adaptive: bool, analysis: &Analysis) -> Result<(), SimulationError> {
+    if adaptive && !matches!(analysis, Analysis::Tran { .. }) {
+        return Err(SimulationError::request(
+            "adaptive is only supported for tran analysis",
+        ));
+    }
+    Ok(())
 }
 
 /// Runs an analysis on an already-parsed structural netlist, for example the
@@ -951,8 +1084,41 @@ pub fn run_netlist_simulation(
     accuracy: AccuracyMode,
     persist: bool,
 ) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_solver(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        SolverKind::Dense,
+        false,
+    )
+}
+
+/// [`run_netlist_simulation`] under an explicit linear `solver` and, for a
+/// transient analysis, optional adaptive LTE step control.
+///
+/// The solver and adaptive flag are part of the run identity exactly as in
+/// [`run_simulation_with_accuracy`], so a netlist run and a stored-schematic
+/// run of the same circuit and configuration share one run id.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_solver(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+) -> Result<SimulationSummary, SimulationError> {
+    validate_adaptive(adaptive, analysis)?;
     let canonical = SpiceWriter::canonical_text(netlist)?;
-    let circuit = crate::netlist::from_netlist_with_model_package(netlist, models)?;
+    let mut circuit = crate::netlist::from_netlist_with_model_package(netlist, models)?;
+    circuit.set_solver(solver);
     let analysis = analysis.resolve(&circuit)?;
     run_bound(
         root,
@@ -963,6 +1129,8 @@ pub fn run_netlist_simulation(
         &analysis,
         accuracy,
         persist,
+        solver,
+        adaptive,
     )
 }
 
@@ -978,14 +1146,21 @@ fn run_bound(
     analysis: &Analysis,
     accuracy: AccuracyMode,
     persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
 ) -> Result<SimulationSummary, SimulationError> {
+    validate_adaptive(adaptive, analysis)?;
     // The model package and accuracy mode change the electrical result and
     // the analysis parameters change the sampled data, so all are part of the
-    // identity.
+    // identity. The solver kind and the adaptive flag change the numerical
+    // path (and therefore the sampled data), so they are folded in too:
+    // different configurations never collide, identical ones keep one id.
     let run_input = format!(
-        "{canonical}model-package: {}\naccuracy: {}\n{}",
+        "{canonical}model-package: {}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{}",
         model_package_name,
         accuracy.name(),
+        solver.name(),
+        adaptive,
         analysis.identity_text()
     );
     let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
@@ -1003,6 +1178,8 @@ fn run_bound(
         run_id,
         persisted_run: None,
         accuracy,
+        solver,
+        adaptive: None,
         iterations: 0,
         converged: true,
         warning: None,
@@ -1132,9 +1309,31 @@ fn run_bound(
             time_step,
             stop_time,
         } => {
-            let (waveforms, iterations) =
-                circuit.transient_with_iterations(*time_step, *stop_time)?;
-            summary.iterations = iterations;
+            // Adaptive exhaustion (max_steps spent, or a step that cannot
+            // meet its LTE tolerance at min_step) surfaces from
+            // `transient_adaptive` as a `SimError`, which converts to a
+            // runtime `SimulationError` (`-32001` on the MCP surface) exactly
+            // like a fixed-step solver failure.
+            let waveforms = if adaptive {
+                let options = adaptive_options_for_accuracy(accuracy, *time_step, *stop_time);
+                let solution = circuit.transient_adaptive(*time_step, *stop_time, options)?;
+                summary.iterations = solution.iterations;
+                summary.adaptive = Some(AdaptiveSummary {
+                    accepted: solution.accepted,
+                    rejected: solution.rejected,
+                    min_step: solution.min_step_used,
+                    max_step: solution.max_step_used,
+                });
+                TransientSolution {
+                    times: solution.times,
+                    traces: solution.traces,
+                }
+            } else {
+                let (waveforms, iterations) =
+                    circuit.transient_with_iterations(*time_step, *stop_time)?;
+                summary.iterations = iterations;
+                waveforms
+            };
             summary.sweep = Some(transient_summary(&waveforms));
             if persist {
                 stored = Some(waveforms.result_set(manifest.clone())?);

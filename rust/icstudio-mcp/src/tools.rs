@@ -16,9 +16,9 @@ use icstudio_schematic::{
 use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
-    SimulationErrorKind, SimulationRequest, Sparams, device_model_package, device_package,
-    load_circuit, run_netlist_simulation, run_simulation_with_accuracy, schematic_library,
-    significant,
+    SimulationErrorKind, SimulationRequest, SolverKind, Sparams, device_model_package,
+    device_package, load_circuit, run_netlist_simulation_with_solver, run_simulation_with_accuracy,
+    schematic_library, significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -209,6 +209,24 @@ impl McpServer {
             Ok(None) => AccuracyMode::Moderate,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let solver = match optional_string(arguments, "solver") {
+            Ok(Some(name)) => match SolverKind::parse(&name) {
+                Some(kind) => kind,
+                None => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!("unknown solver '{name}'; expected 'dense' or 'sparse'"),
+                    );
+                }
+            },
+            Ok(None) => SolverKind::Dense,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let adaptive = match optional_bool(arguments, "adaptive") {
+            Ok(adaptive) => adaptive,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         let analysis = match analysis.as_str() {
             "op" => Analysis::Op,
             "dc" => {
@@ -307,6 +325,9 @@ impl McpServer {
                 );
             }
         };
+        if adaptive && analysis.name() != "tran" {
+            return error_response(id, -32602, "adaptive is only supported for tran analysis");
+        }
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
@@ -342,8 +363,8 @@ impl McpServer {
                 );
             };
             let top = netlist.top().to_string();
-            return match run_netlist_simulation(
-                active, &netlist, &top, &models, &analysis, accuracy, persist,
+            return match run_netlist_simulation_with_solver(
+                active, &netlist, &top, &models, &analysis, accuracy, persist, solver, adaptive,
             ) {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
@@ -370,6 +391,8 @@ impl McpServer {
             device_package: package_name,
             model_package: model_package_name,
             persist,
+            solver,
+            adaptive,
         };
         match run_simulation_with_accuracy(active, &request, accuracy) {
             Ok(summary) => tool_result(id, &summary.to_json()),

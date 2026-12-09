@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Circuit, SimError, TransientState, invalid};
+use crate::{AccuracyMode, Circuit, GMIN, SimError, TransientState, invalid};
 
 /// Tolerances and bounds for [`Circuit::transient_adaptive`].
 ///
@@ -109,16 +109,18 @@ impl AdaptiveOptions {
 /// on the requested stop time. `traces` has one entry per node (ground
 /// included as an all-zero trace), exactly like
 /// [`crate::TransientSolution`], so each value is a node voltage in volts.
-/// `accepted`/`rejected` count the attempted steps and `min_step_used`/
-/// `max_step_used` report the smallest and largest accepted step (the final
-/// step may be shorter than `min_step` so the run lands exactly on the stop
-/// time).
+/// `accepted`/`rejected` count the attempted steps, `iterations` counts the
+/// Newton iterations spent across every attempt (accepted and rejected), and
+/// `min_step_used`/`max_step_used` report the smallest and largest accepted
+/// step (the final step may be shorter than `min_step` so the run lands
+/// exactly on the stop time).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptiveTransientSolution {
     pub times: Vec<f64>,
     pub traces: BTreeMap<String, Vec<f64>>,
     pub accepted: usize,
     pub rejected: usize,
+    pub iterations: usize,
     pub min_step_used: f64,
     pub max_step_used: f64,
 }
@@ -209,6 +211,7 @@ impl Circuit {
         }
         let mut accepted = 0usize;
         let mut rejected = 0usize;
+        let mut iterations = 0usize;
         let mut min_step_used = f64::INFINITY;
         let mut max_step_used = 0.0f64;
 
@@ -233,14 +236,17 @@ impl Circuit {
                 committed: &committed,
                 previous: &x_prev,
             };
-            let attempt = self.newton(
+            let attempt = self.newton_with_accuracy(
                 x_prev.clone(),
                 Some(target),
                 1.0,
+                GMIN,
+                AccuracyMode::default(),
                 Some(&transient),
                 |system, iteration| self.stamp_transient_companions(system, &x_prev, h, iteration),
             );
-            let solution = match attempt {
+            iterations += attempt.iterations;
+            let solution = match attempt.solution {
                 Ok(solution) => solution,
                 Err(error) => {
                     rejected += 1;
@@ -303,6 +309,7 @@ impl Circuit {
             traces,
             accepted,
             rejected,
+            iterations,
             min_step_used,
             max_step_used,
         })

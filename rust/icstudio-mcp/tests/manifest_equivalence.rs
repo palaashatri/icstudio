@@ -868,3 +868,138 @@ fn netlist_simulate_rejects_both_neither_traversal_and_missing() {
 
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// Sparse solver equivalence: CLI, MCP, and the SDK agree byte-for-byte on
+/// the sparse operating point of the stored inverter, the sparse node
+/// voltages match the dense ones at full precision (1e-9), and the sparse
+/// run id differs from the dense one on every surface.
+#[test]
+fn cli_mcp_and_sdk_share_one_sparse_op_run_manifest() {
+    let root = inverter_project();
+    let path = root.to_string_lossy().to_string();
+
+    let direct_sparse = icstudio_spice::run_simulation(
+        &root,
+        &SimulationRequest::op("inverter").with_solver(icstudio_spice::SolverKind::Sparse),
+    )
+    .expect("direct sparse op run");
+    let direct_dense = icstudio_spice::run_simulation(
+        &root,
+        &SimulationRequest::op("inverter").with_solver(icstudio_spice::SolverKind::Dense),
+    )
+    .expect("direct dense op run");
+    assert_ne!(direct_sparse.run_id(), direct_dense.run_id());
+    assert_eq!(direct_sparse.solver(), icstudio_spice::SolverKind::Sparse);
+    assert_eq!(
+        direct_sparse.node_voltages().len(),
+        direct_dense.node_voltages().len()
+    );
+    for ((dense_node, dense_voltage), (sparse_node, sparse_voltage)) in direct_dense
+        .node_voltages()
+        .iter()
+        .zip(direct_sparse.node_voltages())
+    {
+        assert_eq!(dense_node, sparse_node);
+        let tolerance = 1e-9 * dense_voltage.abs().max(1.0);
+        assert!(
+            (dense_voltage - sparse_voltage).abs() <= tolerance,
+            "node {dense_node}: dense {dense_voltage}, sparse {sparse_voltage}"
+        );
+    }
+
+    let cli = run_cli(&[
+        "simulate".to_string(),
+        "--path".to_string(),
+        path,
+        "--schematic".to_string(),
+        "inverter".to_string(),
+        "--analysis".to_string(),
+        "op".to_string(),
+        "--solver".to_string(),
+        "sparse".to_string(),
+    ]);
+    let mcp = run_mcp(
+        &root,
+        "{\"name\":\"inverter\",\"analysis\":\"op\",\"solver\":\"sparse\"}",
+    );
+    assert_eq!(cli, direct_sparse.to_json(), "CLI sparse summary");
+    assert_eq!(mcp, direct_sparse.to_json(), "MCP sparse summary");
+    assert_eq!(cli, mcp, "CLI and MCP sparse summaries");
+    let parsed = parse(&mcp).expect("sparse summary is JSON");
+    assert_eq!(
+        parsed.get("runId").and_then(JsonValue::as_str),
+        Some(direct_sparse.run_id())
+    );
+    assert_eq!(
+        parsed.get("solver").and_then(JsonValue::as_str),
+        Some("sparse")
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// Adaptive transient equivalence: CLI `--adaptive`, MCP `"adaptive":true`,
+/// and the SDK `with_adaptive(true)` request produce one run id and
+/// byte-identical bounded summaries, distinct from the fixed-step run.
+#[test]
+fn cli_mcp_and_sdk_share_one_adaptive_tran_run_manifest() {
+    let root = inverter_project();
+    let path = root.to_string_lossy().to_string();
+
+    let direct_adaptive = icstudio_spice::run_simulation(
+        &root,
+        &SimulationRequest::tran("inverter", 1e-11, 1e-9).with_adaptive(true),
+    )
+    .expect("direct adaptive tran run");
+    let direct_fixed =
+        icstudio_spice::run_simulation(&root, &SimulationRequest::tran("inverter", 1e-11, 1e-9))
+            .expect("direct fixed tran run");
+    assert_ne!(direct_adaptive.run_id(), direct_fixed.run_id());
+    let counters = direct_adaptive.adaptive().expect("adaptive counters");
+    assert!(counters.accepted > 0);
+    assert!(counters.min_step <= counters.max_step);
+    assert!(direct_fixed.adaptive().is_none());
+
+    let cli = run_cli(&[
+        "simulate".to_string(),
+        "--path".to_string(),
+        path,
+        "--schematic".to_string(),
+        "inverter".to_string(),
+        "--analysis".to_string(),
+        "tran".to_string(),
+        "--stop-time".to_string(),
+        "1e-9".to_string(),
+        "--time-step".to_string(),
+        "1e-11".to_string(),
+        "--adaptive".to_string(),
+    ]);
+    let mcp = run_mcp(
+        &root,
+        "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\
+         \"timeStep\":1e-11,\"adaptive\":true}",
+    );
+    assert_eq!(cli, direct_adaptive.to_json(), "CLI adaptive summary");
+    assert_eq!(mcp, direct_adaptive.to_json(), "MCP adaptive summary");
+    assert_eq!(cli, mcp, "CLI and MCP adaptive summaries");
+    let parsed = parse(&mcp).expect("adaptive summary is JSON");
+    assert_eq!(
+        parsed.get("runId").and_then(JsonValue::as_str),
+        Some(direct_adaptive.run_id())
+    );
+    assert_eq!(
+        parsed.get("solver").and_then(JsonValue::as_str),
+        Some("dense")
+    );
+    let adaptive = parsed.get("adaptive").expect("adaptive block");
+    assert_eq!(
+        adaptive.get("accepted").and_then(JsonValue::as_i64),
+        Some(counters.accepted as i64)
+    );
+    assert_eq!(
+        adaptive.get("rejected").and_then(JsonValue::as_i64),
+        Some(counters.rejected as i64)
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}

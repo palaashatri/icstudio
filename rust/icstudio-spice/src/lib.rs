@@ -55,12 +55,14 @@ pub use oracle::{
 };
 pub use rf::Sparams;
 pub use simulate::{
-    Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary, MAX_SUMMARY_NODES,
-    MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, SOLVER, SOLVER_VERSION, SignalSummary,
-    SimulationError, SimulationErrorKind, SimulationRequest, SimulationSummary, SweepSummary,
-    UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS, build_run_manifest, device_model_package,
-    device_package, load_circuit, mosfet_model, results_root, run_identity, run_netlist_simulation,
-    run_simulation, run_simulation_with_accuracy, schematic_library, significant,
+    AdaptiveSummary, Analysis, DEFAULT_DEVICE_PACKAGE, DEFAULT_MODEL_PACKAGE, DcSummary,
+    MAX_SUMMARY_NODES, MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, SOLVER,
+    SOLVER_VERSION, SignalSummary, SimulationError, SimulationErrorKind, SimulationRequest,
+    SimulationSummary, SweepSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
+    adaptive_options_for_accuracy, build_run_manifest, device_model_package, device_package,
+    load_circuit, mosfet_model, results_root, run_identity, run_netlist_simulation,
+    run_netlist_simulation_with_solver, run_simulation, run_simulation_with_accuracy,
+    schematic_library, significant,
 };
 pub use verilog::{VerilogError, parse_verilog};
 pub use veriloga::{

@@ -41,7 +41,8 @@ Commands:\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
-\x20   [--package PACKAGE]\n\
+\x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive]\n\
+\x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n";
@@ -290,6 +291,10 @@ fn commit_mutation(
 /// `--package` selects the compact device-model package (default
 /// [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]); the structural device package is
 /// the shared default because the CLI has no separate option for it.
+/// `--solver dense|sparse` selects the real linear solver (default dense) and
+/// `--adaptive` enables adaptive LTE step control for a transient analysis
+/// only; using it with any other analysis is a usage error. Both are part of
+/// the shared run identity, so a non-default configuration gets its own id.
 ///
 /// Analysis parameters: `--source/--start/--stop/--step` (dc; `--source`
 /// accepts either the schematic instance name or the netlisted name),
@@ -324,6 +329,15 @@ fn simulate_command(
         take_option(args, "--analysis")?.ok_or_else(|| usage("simulate requires --analysis"))?;
     let package = take_option(args, "--package")?
         .unwrap_or_else(|| icstudio_spice::DEFAULT_MODEL_PACKAGE.to_string());
+    let solver = match take_option(args, "--solver")? {
+        Some(name) => icstudio_spice::SolverKind::parse(&name).ok_or_else(|| {
+            usage(format!(
+                "unknown solver '{name}'; expected 'dense' or 'sparse'"
+            ))
+        })?,
+        None => icstudio_spice::SolverKind::Dense,
+    };
+    let adaptive = take_flag(args, "--adaptive");
     let persist = take_flag(args, "--persist");
     let mut dc_context: Option<DcContext> = None;
     let analysis = match analysis_name.as_str() {
@@ -335,13 +349,14 @@ fn simulate_command(
             let start = required_number(args, "--start")?;
             let stop = required_number(args, "--stop")?;
             let step = required_number(args, "--step")?;
-            let circuit = source_circuit(
+            let mut circuit = source_circuit(
                 &path,
                 schematic.as_deref(),
                 netlist_path.as_deref(),
                 netlist_arg.as_deref(),
                 &package,
             )?;
+            circuit.set_solver(solver);
             let (source, swept_node) = resolve_independent_source(&circuit, &requested)?;
             dc_context = Some(DcContext {
                 circuit,
@@ -397,6 +412,9 @@ fn simulate_command(
             )));
         }
     };
+    if adaptive && analysis_name != "tran" {
+        return Err(usage("adaptive is only supported for tran analysis"));
+    }
     require_empty(args)?;
     let summary = match (&schematic, &netlist_path, &netlist_arg) {
         (Some(name), None, None) => {
@@ -406,6 +424,8 @@ fn simulate_command(
                 device_package: icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
                 model_package: package,
                 persist,
+                solver,
+                adaptive,
             };
             icstudio_spice::run_simulation(&path, &request)
         }
@@ -417,7 +437,7 @@ fn simulate_command(
                 ))
             })?;
             let top = netlist.top().to_string();
-            icstudio_spice::run_netlist_simulation(
+            icstudio_spice::run_netlist_simulation_with_solver(
                 &path,
                 &netlist,
                 &top,
@@ -425,6 +445,8 @@ fn simulate_command(
                 &analysis,
                 icstudio_spice::AccuracyMode::Moderate,
                 persist,
+                solver,
+                adaptive,
             )
         }
         _ => {
@@ -1034,6 +1056,8 @@ mod tests {
             "--source NAME",
             "--output-node NODE",
             "--netlist PATH",
+            "--solver dense|sparse",
+            "--adaptive",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -1390,6 +1414,248 @@ mod tests {
             .unwrap();
         SchematicStore::save(&directory, 0, &inverter).expect("save schematic");
         directory
+    }
+
+    /// A project root holding a stored RC step: a pulse source (0 until a
+    /// 1 ms delay, then a 10 us ramp to 1 V) through 1 k into 1 uF (tau
+    /// 1 ms).
+    fn rc_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-rc-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "rc-demo",
+            icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let rc = Schematic::new("rc")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "pulse:0,1,1m,10u,10u,20,40")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &rc).expect("save schematic");
+        directory
+    }
+
+    /// The `last` value of one named sweep signal in a summary.
+    fn signal_last(parsed: &icstudio_platform::json::JsonValue, name: &str) -> f64 {
+        parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some(name))
+            .and_then(|signal| signal.get("last"))
+            .and_then(|value| value.as_f64())
+            .unwrap_or_else(|| panic!("signal '{name}' has no last value"))
+    }
+
+    #[test]
+    fn simulate_sparse_op_matches_dense_voltages_with_a_different_run_id() {
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+        ];
+        let (status, dense_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let dense = summary(&dense_out);
+        assert_eq!(
+            dense.get("solver").and_then(|value| value.as_str()),
+            Some("dense")
+        );
+
+        let mut sparse_args: Vec<&str> = base.to_vec();
+        sparse_args.extend(["--solver", "sparse"]);
+        let (status, sparse_out, err) = run_capture(&sparse_args);
+        assert_eq!(status, 0, "{err}");
+        let sparse = summary(&sparse_out);
+        assert_eq!(
+            sparse.get("solver").and_then(|value| value.as_str()),
+            Some("sparse")
+        );
+        let dense_run = dense.get("runId").and_then(|value| value.as_str()).unwrap();
+        let sparse_run = sparse
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .unwrap();
+        assert_ne!(dense_run, sparse_run);
+        // Identical configuration, identical id and text.
+        let (status, again, err) = run_capture(&sparse_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again, sparse_out);
+
+        // Node voltages agree. The summary JSON carries six significant
+        // digits, so the CLI-level bound is the rounding unit; the
+        // full-precision 1e-9 equivalence is asserted on the shared
+        // summaries in icstudio-spice and the MCP manifest tests.
+        for node in ["vdd", "in", "out"] {
+            let difference = (node_voltage(&dense, node) - node_voltage(&sparse, node)).abs();
+            assert!(difference <= 2e-6, "node {node}: difference {difference}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_adaptive_tran_reports_counts_and_matches_the_fixed_final() {
+        let root = rc_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "rc",
+            "--analysis",
+            "tran",
+            "--stop-time",
+            "6e-3",
+            "--time-step",
+            "1e-5",
+        ];
+        let (status, fixed_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let fixed = summary(&fixed_out);
+        assert!(fixed.get("adaptive").is_none(), "{fixed_out}");
+        assert_eq!(
+            fixed.get("solver").and_then(|value| value.as_str()),
+            Some("dense")
+        );
+
+        let mut adaptive_args: Vec<&str> = base.to_vec();
+        adaptive_args.push("--adaptive");
+        let (status, adaptive_out, err) = run_capture(&adaptive_args);
+        assert_eq!(status, 0, "{err}");
+        let adaptive = summary(&adaptive_out);
+        assert_eq!(
+            adaptive.get("solver").and_then(|value| value.as_str()),
+            Some("dense")
+        );
+        assert_ne!(
+            adaptive.get("runId").and_then(|value| value.as_str()),
+            fixed.get("runId").and_then(|value| value.as_str())
+        );
+        let counters = adaptive.get("adaptive").expect("adaptive counters");
+        let accepted = counters
+            .get("accepted")
+            .and_then(|value| value.as_i64())
+            .unwrap();
+        let rejected = counters
+            .get("rejected")
+            .and_then(|value| value.as_i64())
+            .unwrap();
+        let min_step = counters
+            .get("minStep")
+            .and_then(|value| value.as_f64())
+            .unwrap();
+        let max_step = counters
+            .get("maxStep")
+            .and_then(|value| value.as_f64())
+            .unwrap();
+        assert!(accepted > 0, "accepted {accepted}");
+        assert!(rejected > 0, "rejected {rejected}");
+        assert!(
+            min_step > 0.0 && min_step <= max_step,
+            "{min_step}..{max_step}"
+        );
+        // Bounded preview logic is unchanged.
+        assert!(
+            adaptive
+                .get("signals")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .iter()
+                .all(|signal| signal
+                    .get("preview")
+                    .and_then(|value| value.as_array())
+                    .unwrap()
+                    .len()
+                    <= 16)
+        );
+        // Final RC output agrees with the fixed-step reference.
+        let difference = (signal_last(&fixed, "out") - signal_last(&adaptive, "out")).abs();
+        assert!(difference < 5e-3, "final difference {difference}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_rejects_a_bad_solver_and_adaptive_on_non_tran() {
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "inverter",
+        ];
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--analysis", "op", "--solver", "iterative"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("unknown solver 'iterative'; expected 'dense' or 'sparse'"),
+            "{err}"
+        );
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--analysis", "op", "--adaptive"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("adaptive is only supported for tran"), "{err}");
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend([
+            "--analysis",
+            "ac",
+            "--start-frequency",
+            "1e3",
+            "--stop-frequency",
+            "1e9",
+            "--points",
+            "5",
+            "--adaptive",
+        ]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("adaptive is only supported for tran"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

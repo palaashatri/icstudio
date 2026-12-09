@@ -193,6 +193,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
         "points",
         "outputNode",
         "inputSource",
+        "solver",
+        "adaptive",
     ] {
         assert!(
             matches!(properties.get(parameter), Some(JsonValue::Object(_))),
@@ -550,6 +552,134 @@ fn simulate_accepts_an_accuracy_mode_and_reports_it() {
         conservative.get("points").and_then(JsonValue::as_i64),
         Some(3)
     );
+}
+
+#[test]
+fn simulate_sparse_solver_and_adaptive_tran() {
+    let root = inverter_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                70,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"op\",\"solver\":\"sparse\"}",
+            ),
+            tool_call(
+                71,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"op\"}",
+            ),
+            tool_call(
+                72,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"op\",\"solver\":\"iterative\"}",
+            ),
+            tool_call(
+                73,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"op\",\"adaptive\":true}",
+            ),
+            tool_call(
+                74,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\
+                 \"timeStep\":1e-11,\"adaptive\":true}",
+            ),
+            tool_call(
+                75,
+                "simulate",
+                "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":1e-9,\
+                 \"timeStep\":1e-11,\"solver\":\"sparse\",\"adaptive\":true}",
+            ),
+        ],
+    );
+    // Sparse op: solver reported, node voltages present, run id differs
+    // from the dense default.
+    let sparse = structured(&responses[0]);
+    assert_eq!(
+        sparse.get("solver").and_then(JsonValue::as_str),
+        Some("sparse")
+    );
+    assert_eq!(node_voltage(sparse, "vdd"), 1.8);
+    assert_eq!(node_voltage(sparse, "in"), 0.9);
+    let dense = structured(&responses[1]);
+    assert_eq!(
+        dense.get("solver").and_then(JsonValue::as_str),
+        Some("dense")
+    );
+    assert_ne!(
+        sparse.get("runId").and_then(JsonValue::as_str),
+        dense.get("runId").and_then(JsonValue::as_str)
+    );
+    for node in ["vdd", "in", "out"] {
+        let difference = (node_voltage(sparse, node) - node_voltage(dense, node)).abs();
+        // Six-significant-digit JSON: rounding unit bound (the full-precision
+        // 1e-9 equivalence is asserted in icstudio-spice/manifest tests).
+        assert!(difference <= 2e-6, "node {node}: {difference}");
+    }
+    // Bad solver value and adaptive-on-op are malformed requests.
+    assert_eq!(error_code(&responses[2]), -32602);
+    assert!(
+        error_message(&responses[2]).contains("iterative"),
+        "{}",
+        error_message(&responses[2])
+    );
+    assert_eq!(error_code(&responses[3]), -32602);
+    assert!(
+        error_message(&responses[3]).contains("adaptive is only supported for tran"),
+        "{}",
+        error_message(&responses[3])
+    );
+    // Adaptive tran: bounded counters present, final `out` near the steady
+    // operating point the constant-input inverter sits at.
+    let adaptive = structured(&responses[4]);
+    assert_eq!(
+        adaptive.get("solver").and_then(JsonValue::as_str),
+        Some("dense")
+    );
+    let counters = adaptive.get("adaptive").expect("adaptive counters");
+    assert!(
+        counters
+            .get("accepted")
+            .and_then(JsonValue::as_i64)
+            .unwrap()
+            > 0
+    );
+    assert!(
+        counters
+            .get("rejected")
+            .and_then(JsonValue::as_i64)
+            .is_some()
+    );
+    let min_step = counters.get("minStep").and_then(JsonValue::as_f64).unwrap();
+    let max_step = counters.get("maxStep").and_then(JsonValue::as_f64).unwrap();
+    assert!(min_step > 0.0 && min_step <= max_step);
+    assert!(adaptive.get("points").and_then(JsonValue::as_i64).unwrap() > 1);
+    // Sparse+adaptive is its own configuration (and run id).
+    let sparse_adaptive = structured(&responses[5]);
+    assert_eq!(
+        sparse_adaptive.get("solver").and_then(JsonValue::as_str),
+        Some("sparse")
+    );
+    assert!(sparse_adaptive.get("adaptive").is_some());
+    assert_ne!(
+        sparse_adaptive.get("runId").and_then(JsonValue::as_str),
+        adaptive.get("runId").and_then(JsonValue::as_str)
+    );
+
+    // Without an active project a well-formed sparse call is -32003.
+    let orphan = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &orphan,
+        &[tool_call(
+            76,
+            "simulate",
+            "{\"name\":\"inverter\",\"analysis\":\"op\",\"solver\":\"sparse\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
 }
 
 fn resources_list(id: u64) -> String {
