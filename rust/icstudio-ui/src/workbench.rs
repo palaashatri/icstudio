@@ -31,7 +31,7 @@ use icstudio_project::{
 };
 use icstudio_results::{ResultSet, ResultStore, float_signals_to_vcd_trace, read_vcd, write_vcd};
 use icstudio_schematic::{
-    DeviceKind, Instance, Master, PatchOp, PinBinding, PinDirection, PinRef, PinShape,
+    DeviceKind, Instance, Master, NetLabel, PatchOp, PinBinding, PinDirection, PinRef, PinShape,
     SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError,
     SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire,
 };
@@ -54,7 +54,8 @@ use crate::review::{
 };
 use crate::schematic_scene::{
     PIN_RADIUS, PinSide, Point as ScenePoint, SceneInstance, SceneLabel, ScenePin, SchematicScene,
-    SymbolShape as DeviceShape, WireSegment, canvas_position_to_ir, voltage_text,
+    SymbolShape as DeviceShape, WireSegment, canvas_position_to_ir, ir_position_to_canvas,
+    orthogonal_wire_points, voltage_text,
 };
 use crate::staged::{CommonField, FieldKind, StagedEdit, common_field, infer_kind};
 use crate::symbol_scene::{
@@ -222,6 +223,8 @@ struct SchematicCanvas {
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
+    /// Index into the scene labels of the selected net label, if any.
+    selected_label: Option<usize>,
 }
 
 impl SchematicCanvas {
@@ -378,6 +381,56 @@ impl Marquee {
         let (bx, by, bw, bh) = self.rect();
         x < bx + bw && x + width > bx && y < by + bh && y + height > by
     }
+}
+
+/// An in-progress Move-mode drag of one schematic instance, in scene
+/// coordinates.
+///
+/// gpui-kit 0.12 has no canvas drag gesture with cancellation: its
+/// `on_drag`/`on_drag_move` API carries drag-and-drop payloads between
+/// elements and offers no Esc-cancel hook, so the workbench tracks the
+/// pointer manually with `on_mouse_down`/`on_mouse_move`/`on_mouse_up`
+/// (the same pattern as the rubber-band marquee). The preview is repainted
+/// through [`SchematicScene::layout_with_preview`]; nothing is committed
+/// to the store until the pointer is released.
+#[derive(Debug, Clone, PartialEq)]
+struct DragMove {
+    /// Instance being dragged.
+    name: String,
+    /// Pointer scene position minus the instance origin, at grab time.
+    grab_offset: (f32, f32),
+    /// Instance canvas origin when the drag started.
+    original: ScenePoint,
+    /// Current snapped preview origin (canvas coordinates).
+    preview: ScenePoint,
+    /// Pointer scene position when the drag started.
+    start_pointer: (f32, f32),
+    /// Whether the pointer moved past the click jitter threshold.
+    moved: bool,
+}
+
+/// An in-progress press-drag-release wire gesture, in scene coordinates.
+#[derive(Debug, Clone, PartialEq)]
+struct WireDrag {
+    /// Pin the press landed on: (instance name, pin index).
+    from: (String, usize),
+    /// Scene position where the press started.
+    start: (f32, f32),
+    /// Latest pointer scene position.
+    current: (f32, f32),
+}
+
+/// Inline net-label editor opened by double-clicking empty canvas.
+#[derive(Debug, Clone, PartialEq)]
+struct LabelEdit {
+    /// Scene anchor point.
+    scene: (f32, f32),
+    /// Canvas-local pixel position of the editor.
+    local: (f32, f32),
+    /// IR anchor the committed label will carry (canvas units minus the
+    /// scene margin, unrounded to the instance grid: label anchors are
+    /// bounded but not grid-snapped).
+    ir: (i64, i64),
 }
 
 /// One device offered by the schematic palette.
@@ -1155,9 +1208,9 @@ impl CanvasMode {
     /// Status-bar description of what the next click does.
     fn hint(self) -> &'static str {
         match self {
-            CanvasMode::Select => "click selects, drag bands, shift-click adds",
-            CanvasMode::Move => "arrows nudge the selected shape",
-            CanvasMode::Wire => "click a pin, then a second pin",
+            CanvasMode::Select => "click selects, drag bands, double-click labels",
+            CanvasMode::Move => "drag the instance, or arrows nudge it",
+            CanvasMode::Wire => "click or drag from a pin to a second pin",
             CanvasMode::Measure => "click two points to measure",
             CanvasMode::Probe => "click a net to highlight it; 0-7 picks the group",
         }
@@ -1288,6 +1341,17 @@ pub struct Workbench {
     pending_pin: Option<(String, usize)>,
     /// Net merge waiting for confirmation of a safety warning.
     pending_merge: Option<PendingMerge>,
+    /// Move-mode instance drag in progress, if any.
+    drag_move: Option<DragMove>,
+    /// Wire-mode press-drag-release gesture in progress, if any.
+    wire_drag: Option<WireDrag>,
+    /// Pin whose synthesised click event must be ignored because a
+    /// press-drag-release wire gesture already consumed it.
+    suppress_next_pin_click: Option<(String, usize)>,
+    /// Inline label editor opened on empty canvas, if any.
+    label_edit: Option<LabelEdit>,
+    /// Text field backing the inline label editor, created on first render.
+    label_input: Option<Entity<InputState>>,
     /// Whether the keyboard-shortcut overlay is open.
     help_open: bool,
     /// Open top-level menu, if any.
@@ -1608,6 +1672,11 @@ impl Workbench {
             last_canvas_position: None,
             pending_pin: None,
             pending_merge: None,
+            drag_move: None,
+            wire_drag: None,
+            suppress_next_pin_click: None,
+            label_edit: None,
+            label_input: None,
             help_open: false,
             open_menu: None,
             marquee: None,
@@ -1684,6 +1753,9 @@ impl Workbench {
     /// wires, and labels still render, with IR positions taking precedence
     /// over any sidecar entry.
     pub fn with_schematic(mut self, schematic: Schematic) -> Self {
+        self.drag_move = None;
+        self.wire_drag = None;
+        self.label_edit = None;
         let scene = SchematicScene::layout(&schematic);
         self.last_error = scene.warnings().first().cloned();
         self.schematic = Some(SchematicCanvas {
@@ -1694,6 +1766,7 @@ impl Workbench {
             ephemeral: Some(schematic),
             simulation: None,
             placements: BTreeMap::new(),
+            selected_label: None,
         });
         self.needs_fit = true;
         self
@@ -1711,6 +1784,9 @@ impl Workbench {
     }
 
     fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
+        self.drag_move = None;
+        self.wire_drag = None;
+        self.label_edit = None;
         // Placement is UI session state; a corrupt sidecar keeps the
         // auto-layout and surfaces the error instead of failing the open.
         // The scene applies IR > sidecar > grid precedence, so sidecar
@@ -1735,6 +1811,7 @@ impl Workbench {
             ephemeral: None,
             simulation: None,
             placements,
+            selected_label: None,
         });
         self.needs_fit = true;
         self.last_error = placement_error.or(scene_warning);
@@ -3748,6 +3825,9 @@ impl Workbench {
     fn adopt_schematic_state(&mut self, saved: Schematic) {
         let mut warning = None;
         if let Some(canvas) = self.schematic.as_mut() {
+            // Label indices refer to the pre-patch scene; a commit
+            // re-selects explicitly where wanted (label editor commit).
+            canvas.selected_label = None;
             // IR > sidecar > grid: sidecar placements survive a save for
             // instances the IR has not placed, and IR positions (for
             // example a Move-mode nudge) are never shadowed by a stale
@@ -4017,6 +4097,7 @@ impl Workbench {
     fn select_instance(&mut self, name: &str, shift: bool) {
         self.last_error = None;
         if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_label = None;
             if shift {
                 canvas.toggle_selected(name);
             } else {
@@ -4029,6 +4110,13 @@ impl Workbench {
     /// Click on a pin: the first sets the pending wire end, the second
     /// connects the two terminals.
     fn pin_clicked(&mut self, instance: &str, index: usize) {
+        // A press-drag-release wire gesture already connected this pin on
+        // mouse-up; the click gpui synthesises for that release must not
+        // arm it again as a fresh click-click pending pin.
+        if self.suppress_next_pin_click == Some((instance.to_string(), index)) {
+            self.suppress_next_pin_click = None;
+            return;
+        }
         match self.pending_pin.take() {
             None => self.pending_pin = Some((instance.to_string(), index)),
             Some(first) if first == (instance.to_string(), index) => {}
@@ -4214,9 +4302,14 @@ impl Workbench {
         self.pending_merge = None;
     }
 
-    /// Delete key: the selected layout shape, else every selected instance.
+    /// Delete key: the selected net label, else the selected layout
+    /// shape, else every selected instance.
     fn delete_selection(&mut self) {
-        if self.selected_shape_key().is_some() {
+        if self.selected_label_index().is_some()
+            && matches!(self.active_canvas(), ActiveCanvas::Schematic)
+        {
+            self.remove_selected_label();
+        } else if self.selected_shape_key().is_some() {
             self.remove_selected_shape();
         } else {
             self.remove_selected();
@@ -4362,6 +4455,458 @@ impl Workbench {
                 Err(error) => self.last_error = Some(error),
             },
             None => self.last_error = None,
+        }
+    }
+
+    /// The open schematic value, whether store-backed or ephemeral.
+    fn schematic_source(&self) -> Option<Schematic> {
+        let canvas = self.schematic.as_ref()?;
+        match canvas.session.as_ref() {
+            Some(session) => Some(session.schematic.clone()),
+            None => canvas.ephemeral.clone(),
+        }
+    }
+
+    /// Repaints the schematic scene from the committed schematic and
+    /// placements, discarding any drag preview.
+    fn rebuild_schematic_scene(&mut self) {
+        let Some(source) = self.schematic_source() else {
+            return;
+        };
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.scene = SchematicScene::layout_with_positions(&source, &canvas.placements);
+        }
+    }
+
+    /// Starts a Move-mode drag of `name` at a window position.
+    fn begin_drag_move(&mut self, name: &str, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        let scene = self.canvas_to_scene(position);
+        let Some(origin) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.scene.instance(name))
+            .map(|instance| {
+                let rect = instance.rect();
+                ScenePoint::new(rect.x, rect.y)
+            })
+        else {
+            return;
+        };
+        self.select_instance(name, false);
+        self.drag_move = Some(DragMove {
+            name: name.to_string(),
+            grab_offset: (scene.0 - origin.x, scene.1 - origin.y),
+            original: origin,
+            preview: origin,
+            start_pointer: scene,
+            moved: false,
+        });
+    }
+
+    /// Moves the drag preview to a window position, snapped to the
+    /// [`SCHEMATIC_GRID`] through the viewport mapping (so zoom is
+    /// respected) and clamped so the canvas origin stays non-negative.
+    fn update_drag_move(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        let scene = self.canvas_to_scene(position);
+        let Some(source) = self.schematic_source() else {
+            return;
+        };
+        let Some(drag) = self.drag_move.as_mut() else {
+            return;
+        };
+        let dx = scene.0 - drag.start_pointer.0;
+        let dy = scene.1 - drag.start_pointer.1;
+        if dx * dx + dy * dy > 4.0 {
+            drag.moved = true;
+        }
+        if !drag.moved {
+            return;
+        }
+        let candidate = ScenePoint::new(scene.0 - drag.grab_offset.0, scene.1 - drag.grab_offset.1);
+        let (ir_x, ir_y) = canvas_position_to_ir(candidate);
+        let preview = ScenePoint::new(
+            ir_position_to_canvas((ir_x.max(0), ir_y.max(0))).x,
+            ir_position_to_canvas((ir_x.max(0), ir_y.max(0))).y,
+        );
+        if preview == drag.preview {
+            return;
+        }
+        drag.preview = preview;
+        let name = drag.name.clone();
+        let placements = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.scene =
+                SchematicScene::layout_with_preview(&source, &placements, Some((&name, preview)));
+        }
+    }
+
+    /// Releases a Move-mode drag at a window position.
+    ///
+    /// A drag that never moved past the jitter threshold commits nothing
+    /// (the click that follows still selects). A moved drag commits
+    /// exactly one `set_position` patch through the revision-checked
+    /// store for a store-backed schematic, or one placement-sidecar
+    /// write for an ephemeral schematic (the same paths as the arrow
+    /// nudge in [`move_selected_instance`](Workbench::move_selected_instance)).
+    fn finish_drag_move(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        if self.drag_move.is_none() {
+            return;
+        }
+        self.update_drag_move(position);
+        let Some(drag) = self.drag_move.take() else {
+            return;
+        };
+        if !drag.moved {
+            self.rebuild_schematic_scene();
+            return;
+        }
+        let from_store = self
+            .schematic
+            .as_ref()
+            .is_some_and(|canvas| canvas.session.is_some());
+        if from_store {
+            let target = canvas_position_to_ir(drag.preview);
+            let current = self
+                .schematic_source()
+                .and_then(|source| source.position(&drag.name))
+                .unwrap_or_else(|| canvas_position_to_ir(drag.original));
+            if target == current
+                && self
+                    .schematic_source()
+                    .and_then(|source| source.position(&drag.name))
+                    .is_some()
+            {
+                self.rebuild_schematic_scene();
+                return;
+            }
+            match PatchOp::set_position(&drag.name, target) {
+                Ok(operation) => {
+                    if self.apply_patch(vec![operation]).is_ok()
+                        && let Some(canvas) = self.schematic.as_mut()
+                    {
+                        canvas.placements.remove(&drag.name);
+                    } else {
+                        self.rebuild_schematic_scene();
+                    }
+                }
+                Err(error) => {
+                    self.last_error = Some(error.to_string());
+                    self.rebuild_schematic_scene();
+                }
+            }
+            return;
+        }
+        // Ephemeral path: no store revision to check, so the placement
+        // sidecar carries the preview, exactly as a nudge does.
+        let Some(source) = self.schematic_source() else {
+            return;
+        };
+        let schematic_name = source.name().to_string();
+        let placements = {
+            let Some(canvas) = self.schematic.as_mut() else {
+                return;
+            };
+            canvas.placements.insert(drag.name.clone(), drag.preview);
+            canvas.scene = SchematicScene::layout_with_positions(&source, &canvas.placements);
+            canvas.placements.clone()
+        };
+        match self.project_root.clone() {
+            Some(root) => match crate::placement::save(&root, &schematic_name, &placements) {
+                Ok(()) => self.last_error = None,
+                Err(error) => self.last_error = Some(error),
+            },
+            None => self.last_error = None,
+        }
+    }
+
+    /// Cancels a Move-mode drag, repainting the committed position.
+    fn cancel_drag_move(&mut self) {
+        if self.drag_move.take().is_some() {
+            self.rebuild_schematic_scene();
+        }
+    }
+
+    /// The pin nearest a scene point, within a pin-dot radius, if any.
+    fn pin_at_scene(&self, scene: (f32, f32)) -> Option<(String, usize)> {
+        let canvas = self.schematic.as_ref()?;
+        let mut best: Option<(String, usize)> = None;
+        let mut best_distance = f32::MAX;
+        for instance in canvas.scene.instances() {
+            for pin in instance.pins() {
+                let position = pin.position();
+                let dx = position.x - scene.0;
+                let dy = position.y - scene.1;
+                let distance = dx * dx + dy * dy;
+                if distance <= 144.0 && distance < best_distance {
+                    best_distance = distance;
+                    best = Some((instance.name().to_string(), pin.index()));
+                }
+            }
+        }
+        best
+    }
+
+    /// Starts a Wire-mode press-drag-release gesture from a pin.
+    fn begin_wire_drag(
+        &mut self,
+        pin: (String, usize),
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        let scene = self.canvas_to_scene(position);
+        self.wire_drag = Some(WireDrag {
+            from: pin,
+            start: scene,
+            current: scene,
+        });
+    }
+
+    /// Tracks the pointer of a wire drag to a window position.
+    fn update_wire_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        let scene = self.canvas_to_scene(position);
+        if let Some(drag) = self.wire_drag.as_mut() {
+            drag.current = scene;
+        }
+    }
+
+    /// Releases a wire drag at a window position.
+    ///
+    /// A press released without moving is a plain click: nothing happens
+    /// here and the click-click pin gesture proceeds unchanged. A moved
+    /// drag released over another pin connects the two pins through the
+    /// same paths as click-click ([`connect_pins`](Workbench::connect_pins):
+    /// a graphical wire for two empty terminals, the merge flow
+    /// otherwise, with a warned merge held for confirmation).
+    fn finish_wire_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        if self.wire_drag.is_none() {
+            return;
+        }
+        self.update_wire_drag(position);
+        let Some(drag) = self.wire_drag.take() else {
+            return;
+        };
+        let dx = drag.current.0 - drag.start.0;
+        let dy = drag.current.1 - drag.start.1;
+        if dx * dx + dy * dy <= 4.0 {
+            return;
+        }
+        match self.pin_at_scene(drag.current) {
+            Some(target) if target != drag.from => {
+                self.suppress_next_pin_click = Some(target.clone());
+                self.pending_pin = None;
+                self.connect_pins(drag.from, target);
+            }
+            _ => {}
+        }
+    }
+
+    /// Cancels a wire drag without touching the pending click-click pin.
+    fn cancel_wire_drag(&mut self) {
+        self.wire_drag = None;
+    }
+
+    /// Creates the inline label text field on first use.
+    fn ensure_label_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.label_input.is_none() {
+            self.label_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Opens the inline label editor at a scene point (double-click on
+    /// empty canvas), focusing its text field.
+    fn open_label_edit(&mut self, scene: (f32, f32), window: &mut Window, cx: &mut Context<Self>) {
+        if self.schematic_source().is_none() {
+            self.last_error = Some("no schematic is open".to_string());
+            return;
+        }
+        self.ensure_label_input(window, cx);
+        if let Some(state) = self.label_input.clone() {
+            state.update(cx, |state, cx| state.set_value("", window, cx));
+            let focus = state.read(cx).presentation().focus_handle().clone();
+            focus.focus(window, cx);
+        }
+        let local = self.viewport.map(scene.0, scene.1);
+        self.label_edit = Some(LabelEdit {
+            scene,
+            local,
+            ir: (
+                (scene.0 - crate::schematic_scene::MARGIN).round() as i64,
+                (scene.1 - crate::schematic_scene::MARGIN).round() as i64,
+            ),
+        });
+        self.clear_selected_label();
+        self.marquee = None;
+    }
+
+    /// Index into the scene labels of the selected net label, if any.
+    fn selected_label_index(&self) -> Option<usize> {
+        self.schematic
+            .as_ref()
+            .and_then(|canvas| canvas.selected_label)
+    }
+
+    /// Clears the selected net label, if any.
+    fn clear_selected_label(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_label = None;
+        }
+    }
+
+    /// Cancels the inline label editor without committing anything.
+    fn cancel_label_edit(&mut self) {
+        self.label_edit = None;
+    }
+
+    /// Commits the inline label editor through one revision-checked
+    /// `add_label` patch (or the ephemeral in-memory patch), selecting
+    /// the new label. An empty text or an invalid/unused net keeps the
+    /// editor open and records the error.
+    fn commit_label_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = self.label_edit.take() else {
+            return;
+        };
+        let text = self
+            .label_input
+            .as_ref()
+            .map(|state| state.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let fail = |this: &mut Workbench, message: String| {
+            this.last_error = Some(message);
+            this.label_edit = Some(edit.clone());
+        };
+        if text.is_empty() {
+            fail(self, "label text is empty".to_string());
+            return;
+        }
+        let label = match NetLabel::new(text, edit.ir) {
+            Ok(label) => label,
+            Err(error) => {
+                fail(self, error.to_string());
+                return;
+            }
+        };
+        match self.add_label(label.clone()) {
+            Ok(()) => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    let anchor = ir_position_to_canvas(label.position);
+                    canvas.selected_label = canvas.scene.labels().iter().position(|existing| {
+                        existing.net() == label.net && existing.position() == anchor
+                    });
+                }
+                if let Some(state) = self.label_input.clone() {
+                    state.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+            }
+            Err(error) => {
+                fail(self, error.to_string());
+            }
+        }
+    }
+
+    /// Adds one net label through the patch path: revision-checked store
+    /// save for a store-backed schematic, in-memory patch for an
+    /// ephemeral one (mirroring [`add_wire_between`](Workbench::add_wire_between)).
+    fn add_label(&mut self, label: NetLabel) -> Result<(), SchematicError> {
+        let operation = PatchOp::add_label(label)?;
+        if self.schematic_in_session().is_some() {
+            return self.apply_patch(vec![operation]);
+        }
+        let Some(source) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.ephemeral.clone())
+        else {
+            return Err(record_error(&mut self.last_error, no_schematic()));
+        };
+        match SchematicPatch::new(vec![operation]).apply(&source) {
+            Ok(next) => {
+                let scene = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
+                    self.last_error = scene.warnings().first().cloned();
+                    canvas.scene = scene;
+                    canvas.ephemeral = Some(next);
+                }
+                Ok(())
+            }
+            Err(error) => Err(record_error(&mut self.last_error, error)),
+        }
+    }
+
+    /// Selects the scene label at `index` for Delete, clearing the
+    /// instance selection so Delete cannot remove both kinds.
+    fn select_label(&mut self, index: usize) {
+        self.last_error = None;
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_label = Some(index);
+            canvas.selected.clear();
+        }
+    }
+
+    /// Removes the selected net label through one patch.
+    fn remove_selected_label(&mut self) {
+        let Some(index) = self.selected_label_index() else {
+            self.last_error = Some("no label selected".to_string());
+            return;
+        };
+        let Some(scene_label) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.scene.labels().get(index).cloned())
+        else {
+            self.clear_selected_label();
+            self.last_error = Some("no label selected".to_string());
+            return;
+        };
+        let Some(source) = self.schematic_source() else {
+            self.clear_selected_label();
+            self.last_error = Some("no schematic is open".to_string());
+            return;
+        };
+        let anchor = scene_label.position();
+        let Some(label) = source
+            .labels()
+            .iter()
+            .find(|candidate| {
+                candidate.net == scene_label.net()
+                    && ir_position_to_canvas(candidate.position) == anchor
+            })
+            .cloned()
+        else {
+            self.clear_selected_label();
+            self.last_error = Some("selected label is not in the schematic".to_string());
+            return;
+        };
+        let operation = match PatchOp::remove_label(label) {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                return;
+            }
+        };
+        if self.schematic_in_session().is_some() {
+            let _ = self.apply_patch(vec![operation]);
+            return;
+        }
+        match SchematicPatch::new(vec![operation]).apply(&source) {
+            Ok(next) => {
+                let scene = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
+                    self.last_error = scene.warnings().first().cloned();
+                    canvas.scene = scene;
+                    canvas.ephemeral = Some(next);
+                }
+                self.clear_selected_label();
+            }
+            Err(error) => self.last_error = Some(error.to_string()),
         }
     }
 
@@ -4592,6 +5137,19 @@ impl Workbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The inline label editor owns the keyboard while it is open: the
+        // text field holds focus, so the shell-focus gate below would
+        // swallow its Enter/Escape. Escape cancels the editor, Enter
+        // commits it, and every other key reaches the text field.
+        if self.label_edit.is_some() {
+            match event.keystroke.key.as_str() {
+                "escape" => self.cancel_label_edit(),
+                "enter" => self.commit_label_edit(window, cx),
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
         if !self
             .focus
             .as_ref()
@@ -4686,12 +5244,18 @@ impl Workbench {
                     self.help_open = false;
                 } else if self.waveform_drag.is_some() {
                     self.waveform_drag = None;
+                } else if self.drag_move.is_some() {
+                    self.cancel_drag_move();
+                } else if self.wire_drag.is_some() {
+                    self.cancel_wire_drag();
                 } else if self.pending_merge.is_some() {
                     self.pending_merge = None;
                 } else if self.pending_pin.is_some() {
                     self.pending_pin = None;
                 } else if self.marquee.is_some() {
                     self.marquee = None;
+                } else if self.selected_label_index().is_some() {
+                    self.clear_selected_label();
                 } else if self.mode() != CanvasMode::Select {
                     self.set_mode(CanvasMode::Select);
                 } else if let Some(canvas) = self.schematic.as_mut() {
@@ -4785,6 +5349,10 @@ impl Workbench {
         }
         self.pending_pin = None;
         self.pending_merge = None;
+        self.cancel_drag_move();
+        self.cancel_wire_drag();
+        self.suppress_next_pin_click = None;
+        self.cancel_label_edit();
         self.marquee = None;
         self.measure_start = None;
         self.measure_end = None;
@@ -5705,6 +6273,7 @@ impl Render for Workbench {
         self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
         self.ensure_project_path(window, cx);
+        self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
         self.ensure_multi_inputs(window, cx);
@@ -5835,6 +6404,9 @@ impl Render for Workbench {
                     waveform_export_error: self.waveform_export_error.as_deref(),
                     waveform_export_confirmation: self.waveform_export_confirmation.as_deref(),
                     project_open: self.project_root.is_some(),
+                    wire_drag: self.wire_drag.clone(),
+                    label_edit: self.label_edit.clone(),
+                    label_input: self.label_input.as_ref(),
                 },
                 cx,
             ))
@@ -8868,6 +9440,15 @@ fn dock_content(
                     pending_pin: workbench.pending_pin.as_ref(),
                     pending_merge: workbench.pending_merge.as_ref(),
                     highlights: &workbench.highlights,
+                    selected_label: workbench
+                        .schematic
+                        .as_ref()
+                        .and_then(|canvas| {
+                            canvas
+                                .selected_label
+                                .and_then(|index| canvas.scene.labels().get(index))
+                        })
+                        .map(|label| label.net().to_string()),
                 },
                 cx,
             ));
@@ -9478,6 +10059,12 @@ struct CanvasPanels<'a> {
     waveform_export_confirmation: Option<&'a str>,
     /// Whether a project root is open (automatic VCD persist applies).
     project_open: bool,
+    /// Press-drag-release wire gesture in progress, for its preview.
+    wire_drag: Option<WireDrag>,
+    /// Inline label editor open on the schematic canvas, if any.
+    label_edit: Option<LabelEdit>,
+    /// Text field backing the inline label editor.
+    label_input: Option<&'a Entity<InputState>>,
 }
 
 /// Centre canvas: the open layout and/or schematic, else the DRC
@@ -9509,6 +10096,9 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_export_error,
         waveform_export_confirmation,
         project_open,
+        wire_drag,
+        label_edit,
+        label_input,
     } = panels;
 
     let area = div()
@@ -9536,6 +10126,30 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                         this.measure_start = None;
                         this.measure_end = None;
                     }
+                    // Double-clicking empty schematic canvas in Select mode
+                    // opens the inline net-label editor there. `click_count`
+                    // is the real gpui mouse-down field; a press on an
+                    // instance, a pin, or an existing label never opens it.
+                    if event.click_count >= 2
+                        && this.mode() == CanvasMode::Select
+                        && active == ActiveCanvas::Schematic
+                    {
+                        let scene = this.canvas_to_scene(event.position);
+                        let empty = this.schematic.as_ref().is_some_and(|canvas| {
+                            canvas.scene.hit_test(scene.0, scene.1).is_none()
+                                && this.pin_at_scene(scene).is_none()
+                                && !canvas.scene.labels().iter().any(|label| {
+                                    let anchor = label.position();
+                                    scene.0 >= anchor.x
+                                        && scene.0 <= anchor.x + label.net().len() as f32 * 8.0
+                                        && scene.1 >= anchor.y - 2.0
+                                        && scene.1 <= anchor.y + 16.0
+                                })
+                        });
+                        if empty {
+                            this.open_label_edit(scene, window, cx);
+                        }
+                    }
                     if this.mode() == CanvasMode::Measure {
                         let engineering = this.engineering_at(active, local.0, local.1);
                         let point = MeasurePoint { local, engineering };
@@ -9547,6 +10161,67 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                         }
                     }
                     cx.notify();
+                },
+            ),
+        )
+        // Drag tracking lives on the canvas-area ancestor so moves and
+        // releases are seen wherever they cross instance boxes (the same
+        // bubbling the marquee and focus handling already rely on).
+        .on_mouse_move(cx.listener(
+            |this: &mut Workbench,
+             event: &MouseMoveEvent,
+             _: &mut Window,
+             cx: &mut Context<Workbench>| {
+                if this.drag_move.is_some() {
+                    this.update_drag_move(event.position);
+                    cx.notify();
+                } else if this.wire_drag.is_some() {
+                    this.update_wire_drag(event.position);
+                    cx.notify();
+                }
+            },
+        ))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 event: &MouseUpEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    let mut changed = false;
+                    if this.drag_move.is_some() {
+                        this.finish_drag_move(event.position);
+                        changed = true;
+                    }
+                    if this.wire_drag.is_some() {
+                        this.finish_wire_drag(event.position);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                },
+            ),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(
+                |this: &mut Workbench,
+                 event: &MouseUpEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    let mut changed = false;
+                    if this.drag_move.is_some() {
+                        this.finish_drag_move(event.position);
+                        changed = true;
+                    }
+                    if this.wire_drag.is_some() {
+                        this.finish_wire_drag(event.position);
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                 },
             ),
         )
@@ -9656,7 +10331,133 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
     if let Some((start, end)) = measure {
         area = area.child(measure_overlay(start, end));
     }
+    if let Some(drag) = &wire_drag
+        && let Some(schematic) = schematic
+        && let Some(anchor) = schematic.scene.pin_anchor(&drag.from.0, drag.from.1)
+    {
+        area = area.child(wire_drag_overlay(
+            anchor,
+            ScenePoint::new(drag.current.0, drag.current.1),
+            viewport,
+        ));
+    }
+    if let (Some(edit), Some(input)) = (&label_edit, label_input) {
+        area = area.child(label_editor(edit, input, cx));
+    }
     area
+}
+
+/// Rubber-band preview of a press-drag-release wire gesture: the
+/// orthogonal polyline from the pressed pin to the pointer.
+fn wire_drag_overlay(
+    from: ScenePoint,
+    to: ScenePoint,
+    viewport: CanvasViewport,
+) -> impl IntoElement {
+    let mut preview = div()
+        .id("wire-drag-preview")
+        .test_support()
+        .absolute()
+        .top(gpui_kit::px(space.zero))
+        .left(gpui_kit::px(space.zero))
+        .size_full();
+    let points = orthogonal_wire_points(from, to);
+    for pair in points.windows(2) {
+        let (x1, y1) = viewport.map(pair[0].x, pair[0].y);
+        let (x2, y2) = viewport.map(pair[1].x, pair[1].y);
+        preview = preview.child(
+            div()
+                .absolute()
+                .left(gpui_kit::px(x1.min(x2)))
+                .top(gpui_kit::px(y1.min(y2)))
+                .w(gpui_kit::px((x2 - x1).abs().max(space.hairline * 2.0)))
+                .h(gpui_kit::px((y2 - y1).abs().max(space.hairline * 2.0)))
+                .bg(ink(palette.warning)),
+        );
+    }
+    preview
+}
+
+/// Inline net-label editor: a text field at the double-clicked point with
+/// commit/cancel buttons. Enter commits and Escape cancels (handled on
+/// the container and again at the shell, both guarded by taking the
+/// editor state exactly once).
+fn label_editor(
+    edit: &LabelEdit,
+    input: &Entity<InputState>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .id("schematic-label-editor")
+        .test_support()
+        .absolute()
+        .left(gpui_kit::px(edit.local.0))
+        .top(gpui_kit::px(edit.local.1))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border_strong))
+        .bg(ink(palette.panel_raised))
+        .on_key_down(cx.listener(
+            |this: &mut Workbench,
+             event: &KeyDownEvent,
+             window: &mut Window,
+             cx: &mut Context<Workbench>| {
+                match event.keystroke.key.as_str() {
+                    "escape" => {
+                        this.cancel_label_edit();
+                        cx.notify();
+                    }
+                    "enter" => {
+                        this.commit_label_edit(window, cx);
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            },
+        ))
+        .child(
+            div()
+                .w(gpui_kit::px(160.0))
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(input)
+                        .id("schematic-label-input")
+                        .aria_label("Label net name"),
+                ),
+        )
+        .child(
+            Button::new("schematic-label-commit")
+                .label("Add label")
+                .compact()
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.commit_label_edit(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("schematic-label-cancel")
+                .label("Cancel")
+                .compact()
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.cancel_label_edit();
+                        cx.notify();
+                    },
+                )),
+        )
 }
 
 /// L-shaped ruler between two clicked points with a numeric readout.
@@ -9931,10 +10732,18 @@ fn schematic_content(
     }
     // Labels paint last so their text stays readable over boxes and wires.
     // Like wire segments they take cross-probe/highlight colouring from
-    // their net name; there is no label selection state to highlight.
+    // their net name; in Select mode a click selects the label.
     for (index, label) in schematic.scene.labels().iter().enumerate() {
         let probed = probe.is_some_and(|probe| probe.labels.contains(label.net()));
-        area = area.child(net_label(label, index, probed, viewport, highlights));
+        area = area.child(net_label(
+            label,
+            index,
+            schematic.selected_label == Some(index),
+            probed,
+            viewport,
+            highlights,
+            cx,
+        ));
     }
     area
 }
@@ -9942,12 +10751,18 @@ fn schematic_content(
 /// One net label at its IR anchor position: the net name as text, coloured
 /// by highlight group or cross-probe exactly like a wire segment of the
 /// same net, and dimmed while an unrelated highlight group is active.
+///
+/// The gpui-kit `Label` element has no click handler, so the text sits in
+/// a clickable wrapper (sized from the net name) that selects the label
+/// in Select mode; the wrapper also carries the selected state.
 fn net_label(
     label: &SceneLabel,
     index: usize,
+    selected: bool,
     cross_probed: bool,
     viewport: CanvasViewport,
     highlights: &HighlightGroups,
+    cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let position = label.position();
     let (x, y) = viewport.map(position.x, position.y);
@@ -9956,15 +10771,46 @@ fn net_label(
     let color = match group {
         Some(group) => highlights.color(group),
         None if cross_probed => palette.probe,
+        None if selected => palette.selection_border,
         None => palette.text,
     };
-    let mut element = Label::new(label.net().to_string())
-        .id(format!("schematic-label-{index}"))
+    let width = (label.net().chars().count() as f32 * 7.0 + 8.0).max(16.0);
+    let click_index = index;
+    let mut element = div()
+        .id(format!("schematic-label-hit-{index}"))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("label {}", label.net()))
+        .aria_selected(selected)
+        .cursor_pointer()
         .absolute()
         .left(gpui_kit::px(x))
         .top(gpui_kit::px(y))
-        .text_size(gpui_kit::px(type_.caption))
-        .text_color(ink(color));
+        .w(gpui_kit::px(viewport.map_len(width)))
+        .h(gpui_kit::px(viewport.map_len(18.0)))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.focus_shell(window, cx);
+                if this.mode() == CanvasMode::Select {
+                    this.select_label(click_index);
+                }
+                cx.notify();
+            },
+        ))
+        .child(
+            Label::new(label.net().to_string())
+                .id(format!("schematic-label-{index}"))
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(color)),
+        );
+    if selected {
+        element = element
+            .border(gpui_kit::px(space.hairline))
+            .border_color(ink(palette.selection_border));
+    }
     if dimmed {
         element = element.opacity(ds::opacity::DIM);
     }
@@ -11112,6 +11958,22 @@ fn instance_box(
     let dimmed = !highlights.is_empty() && group.is_none();
     let highlight_color = group.map(|group| highlights.color(group));
     let click_name = name.clone();
+    let drag_name = name.clone();
+    let on_mouse_down = cx.listener(
+        move |this: &mut Workbench,
+              event: &MouseDownEvent,
+              window: &mut Window,
+              cx: &mut Context<Workbench>| {
+            this.focus_shell(window, cx);
+            // Move mode only: pressing the card starts a drag (the click
+            // that follows a press without movement still just selects).
+            // Pin presses bubble here too, which is harmless in Move mode.
+            if this.mode() == CanvasMode::Move {
+                this.begin_drag_move(&drag_name, event.position);
+                cx.notify();
+            }
+        },
+    );
     let on_click = cx.listener(
         move |this: &mut Workbench,
               event: &ClickEvent,
@@ -11144,6 +12006,7 @@ fn instance_box(
         .aria_label(label)
         .aria_selected(selected)
         .tab_index(0)
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
         .on_click(on_click)
         .absolute()
         .left(gpui_kit::px(left))
@@ -11236,6 +12099,22 @@ fn pin_dot(
     let pending =
         pending_pin.is_some_and(|(name, armed)| name == instance.name() && *armed == index);
     let instance_name = instance.name().to_string();
+    let pin_drag = (instance_name.clone(), index);
+    let on_pin_mouse_down = cx.listener(
+        move |this: &mut Workbench,
+              event: &MouseDownEvent,
+              window: &mut Window,
+              cx: &mut Context<Workbench>| {
+            this.focus_shell(window, cx);
+            // Wire mode only: pressing a pin starts a press-drag-release
+            // gesture. A press released without moving falls through to
+            // the click-click gesture in the pin's on_click below.
+            if this.mode() == CanvasMode::Wire {
+                this.begin_wire_drag(pin_drag.clone(), event.position);
+                cx.notify();
+            }
+        },
+    );
     let terminal = pin.terminal().to_string();
     let group = highlights.group_of(pin.terminal());
     let fill = if pending {
@@ -11274,6 +12153,7 @@ fn pin_dot(
                 cx.notify();
             },
         ))
+        .on_mouse_down(MouseButton::Left, on_pin_mouse_down)
         .absolute()
         .left(gpui_kit::px(dot_x))
         .top(gpui_kit::px(dot_y))
@@ -11345,6 +12225,8 @@ struct InspectorPanels<'a> {
     pending_pin: Option<&'a (String, usize)>,
     pending_merge: Option<&'a PendingMerge>,
     highlights: &'a HighlightGroups,
+    /// Net name of the selected schematic label, if any.
+    selected_label: Option<String>,
 }
 
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -11370,6 +12252,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         pending_pin,
         pending_merge,
         highlights,
+        selected_label,
     } = panels;
 
     let mut panel = div()
@@ -11835,10 +12718,16 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     // --- Cross-probe ---
-    if cross_probe.is_some() || pending_pin.is_some() {
+    if cross_probe.is_some() || pending_pin.is_some() || selected_label.is_some() {
         let mut probe = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
         if let Some(cross_probe) = cross_probe {
             probe = probe.child(info_row("inspector-cross-probe", cross_probe.describe()));
+        }
+        if let Some(net) = selected_label {
+            probe = probe.child(info_row(
+                "inspector-selected-label",
+                format!("label: {net} (Delete removes it)"),
+            ));
         }
         if let Some((instance, index)) = pending_pin {
             probe = probe.child(info_row(
@@ -15513,14 +16402,14 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
             assert_eq!(
                 window.find("status-mode-hint").value(),
-                Some("click selects, drag bands, shift-click adds")
+                Some("click selects, drag bands, double-click labels")
             );
 
             window.click("mode-wire", cx);
             assert_eq!(window.find("status-mode").value(), Some("mode: Wire"));
             assert_eq!(
                 window.find("status-mode-hint").value(),
-                Some("click a pin, then a second pin")
+                Some("click or drag from a pin to a second pin")
             );
 
             window.click("mode-measure", cx);
@@ -16081,6 +16970,250 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(stored.instances()["R1"].terminals()[1], "");
         assert_eq!(stored.instances()["R2"].terminals()[0], "");
         assert_eq!(stored.labels().len(), 1);
+    }
+
+    /// Dispatches one raw mouse-down at a window position through the
+    /// same `PlatformInput` path gpui-kit's test helpers use, so a test
+    /// can interleave events (such as Escape) inside a drag gesture.
+    fn mouse_down_at(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        click_count: usize,
+    ) {
+        use gpui_kit::InputEvent as _;
+        window.dispatch_event(
+            gpui_kit::MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    }
+
+    /// Dispatches one raw mouse-move at a window position.
+    fn mouse_move_at(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        pressed: bool,
+    ) {
+        use gpui_kit::InputEvent as _;
+        window.dispatch_event(
+            gpui_kit::MouseMoveEvent {
+                position,
+                pressed_button: pressed.then_some(MouseButton::Left),
+                modifiers: Default::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    }
+
+    /// Dispatches one raw mouse-up at a window position.
+    fn mouse_up_at(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        use gpui_kit::InputEvent as _;
+        window.dispatch_event(
+            gpui_kit::MouseUpEvent {
+                button: MouseButton::Left,
+                position,
+                modifiers: Default::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    }
+
+    #[gpui_kit::test]
+    fn drag_move_instance_commits_one_set_position(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let before = window.find("schematic-instance-M1").bounds();
+            window.click("mode-move", cx);
+            let from = before.center();
+            let to = point(from.x + px(200.0), from.y);
+            window.drag(from, to, cx);
+            let after = window.find("schematic-instance-M1").bounds();
+            assert!(
+                after.origin.x > before.origin.x,
+                "drag preview/release moved the instance: {before:?} -> {after:?}"
+            );
+            assert_eq!(after.origin.y, before.origin.y);
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        // Exactly one revision-checked set_position commit: revision 1 -> 2,
+        // on the 50-unit grid, one horizontal step right of the origin slot.
+        let stored = stored(root.path(), 2);
+        let position = stored.position("M1").expect("dragged IR position");
+        assert_eq!(position.0 % SCHEMATIC_GRID, 0, "{position:?}");
+        assert!(position.0 > 0, "{position:?}");
+        assert_eq!(position.1, 0, "{position:?}");
+        let placements = crate::placement::load(root.path(), "amp").expect("placement sidecar");
+        assert_eq!(placements.get("M1"), None);
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_drag_move_without_a_revision_change(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let before = window.find("schematic-instance-M1").bounds();
+            window.click("mode-move", cx);
+            let from = before.center();
+            let to = point(from.x + px(200.0), from.y);
+            mouse_down_at(window, cx, from, 1);
+            mouse_move_at(window, cx, to, true);
+            let during = window.find("schematic-instance-M1").bounds();
+            assert!(
+                during.origin.x > before.origin.x,
+                "live drag preview moved the instance: {before:?} -> {during:?}"
+            );
+
+            // Escape cancels the drag: the preview reverts and the
+            // following release commits nothing.
+            window.press("escape", cx);
+            assert_eq!(
+                window.find("schematic-instance-M1").bounds().origin,
+                before.origin
+            );
+            mouse_up_at(window, cx, to);
+            assert_eq!(
+                window.find("schematic-instance-M1").bounds().origin,
+                before.origin
+            );
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        // No commit happened: the store is untouched at revision 1.
+        let stored = stored(root.path(), 1);
+        assert_eq!(stored.position("M1"), None);
+    }
+
+    #[gpui_kit::test]
+    fn drag_wire_between_empty_terminals_creates_wire(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, wire_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Press-drag-release from R1's empty pin to R2's empty pin
+            // creates the graphical wire in one revision-checked save.
+            window.click("mode-wire", cx);
+            window.drag_to("schematic-pin-R1-1", "schematic-pin-R2-0", cx);
+            assert!(window.try_find("wire-drag-preview").is_none());
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2, "one revision-checked save");
+        assert_eq!(
+            stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 1,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+            }]
+        );
+        assert_eq!(stored.instances()["R1"].terminals()[1], "");
+        assert_eq!(stored.instances()["R2"].terminals()[0], "");
+    }
+
+    /// Double-clicks empty canvas near the grid's top-left corner, where
+    /// the fitted scene never reaches, opening the label editor.
+    fn double_click_empty_canvas(window: &mut Window, cx: &mut gpui_kit::App) {
+        window.click_with_options(
+            "canvas-grid",
+            gpui_kit::test::ClickOptions::new()
+                .with_offset(point(px(12.0), px(12.0)))
+                .with_count(2),
+            cx,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn label_add_select_delete_round_trip_through_store(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Double-click empty canvas: the inline editor opens there.
+            double_click_empty_canvas(window, cx);
+            assert!(window.find("schematic-label-input").visible());
+
+            // Enter commits through one add_label patch; the new label is
+            // selected and shown in the inspector.
+            window.input("out", cx);
+            window.press("enter", cx);
+            assert!(window.try_find("schematic-label-input").is_none());
+            assert_eq!(window.find("schematic-label-0").value(), Some("out"));
+            assert_eq!(window.find("schematic-label-hit-0").selected(), Some(true));
+            assert_eq!(
+                window.find("inspector-selected-label").value(),
+                Some("label: out (Delete removes it)")
+            );
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = SchematicStore::open(root.path(), "amp").expect("reopen schematic");
+            assert_eq!(stored.revision(), 2);
+            assert_eq!(stored.labels().len(), 1);
+            assert_eq!(stored.labels()[0].net, "out");
+
+            // Clicking the label selects it (and focuses the shell);
+            // Delete removes it through one remove_label patch.
+            window.click("schematic-label-hit-0", cx);
+            assert_eq!(window.find("schematic-label-hit-0").selected(), Some(true));
+            window.press("delete", cx);
+            assert!(window.try_find("schematic-label-hit-0").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = stored(root.path(), 3);
+        assert!(stored.labels().is_empty(), "{:?}", stored.labels());
+    }
+
+    #[gpui_kit::test]
+    fn label_editor_escape_cancels_without_committing(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            double_click_empty_canvas(window, cx);
+            assert!(window.find("schematic-label-input").visible());
+            window.input("out", cx);
+            window.press("escape", cx);
+            assert!(window.try_find("schematic-label-input").is_none());
+            assert!(window.try_find("schematic-label-hit-0").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = stored(root.path(), 1);
+        assert!(stored.labels().is_empty(), "{:?}", stored.labels());
     }
 
     #[gpui_kit::test]

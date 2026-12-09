@@ -592,7 +592,23 @@ impl SchematicScene {
         schematic: &Schematic,
         positions: &BTreeMap<String, Point>,
     ) -> Self {
-        let instances = layout_instances(schematic, positions);
+        Self::layout_with_preview(schematic, positions, None)
+    }
+
+    /// Like [`layout_with_positions`](SchematicScene::layout_with_positions),
+    /// but one instance's canvas origin is overridden by `preview`
+    /// (instance name and canvas-space top-left corner), ahead of its IR
+    /// position, the sidecar, and the grid. The workbench uses this to
+    /// repaint a dragged instance at its snapped preview position without
+    /// committing anything to the IR; the committed layout is always the
+    /// plain [`layout_with_positions`](SchematicScene::layout_with_positions)
+    /// result.
+    pub fn layout_with_preview(
+        schematic: &Schematic,
+        positions: &BTreeMap<String, Point>,
+        preview: Option<(&str, Point)>,
+    ) -> Self {
+        let instances = layout_instances(schematic, positions, preview);
         let mut wires = route_nets(&instances);
         let (graphical_wires, warnings) = resolve_graphical_wires(&instances, schematic.wires());
         for wire in &graphical_wires {
@@ -721,6 +737,7 @@ impl SchematicScene {
 fn layout_instances(
     schematic: &Schematic,
     positions: &BTreeMap<String, Point>,
+    preview: Option<(&str, Point)>,
 ) -> Vec<SceneInstance> {
     // `BTreeMap` iteration is instance-name order, which fixes the grid slots.
     schematic
@@ -736,18 +753,22 @@ fn layout_instances(
                 INSTANCE_WIDTH,
                 INSTANCE_HEIGHT,
             );
-            // Precedence: IR position, then the sidecar, then the grid slot.
-            let rect = match schematic.position(instance.name()) {
-                Some(position) => {
-                    let origin = ir_position_to_canvas(position);
-                    Rect::new(origin.x, origin.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
-                }
-                None => positions
-                    .get(instance.name())
-                    .map(|position| {
-                        Rect::new(position.x, position.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
-                    })
-                    .unwrap_or(grid),
+            // Precedence: drag preview, then IR position, then the sidecar,
+            // then the grid slot.
+            let rect = match preview.filter(|(name, _)| *name == instance.name()) {
+                Some((_, origin)) => Rect::new(origin.x, origin.y, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+                None => match schematic.position(instance.name()) {
+                    Some(position) => {
+                        let origin = ir_position_to_canvas(position);
+                        Rect::new(origin.x, origin.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+                    }
+                    None => positions
+                        .get(instance.name())
+                        .map(|position| {
+                            Rect::new(position.x, position.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+                        })
+                        .unwrap_or(grid),
+                },
             };
             let master = instance.master().text();
             SceneInstance {
@@ -1354,6 +1375,40 @@ mod tests {
         assert_eq!(
             canvas_position_to_ir(Point::new(MARGIN + 26.0, MARGIN + 26.0)),
             (50, 50)
+        );
+    }
+
+    #[test]
+    fn drag_preview_overrides_ir_position_and_pins_follow() {
+        let schematic = graphical_fixture();
+        let preview = Point::new(MARGIN + 500.0, MARGIN + 250.0);
+        let scene = SchematicScene::layout_with_preview(
+            &schematic,
+            &BTreeMap::new(),
+            Some(("R1", preview)),
+        );
+        let moved = scene.instance("R1").expect("R1");
+        assert_eq!(
+            moved.rect(),
+            Rect::new(preview.x, preview.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+        );
+        // Pins follow the previewed box, so wires resolve against it.
+        for pin in moved.pins() {
+            assert!(
+                pin.position().x == preview.x || pin.position().x == preview.x + INSTANCE_WIDTH
+            );
+            assert!(
+                pin.position().y >= preview.y && pin.position().y <= preview.y + INSTANCE_HEIGHT
+            );
+        }
+        // The other instance keeps its IR position, and the plain layout is
+        // unaffected by the preview.
+        assert_eq!(scene.instance("R2").expect("R2").rect().x, MARGIN + 400.0);
+        let plain = SchematicScene::layout(&schematic);
+        assert_eq!(plain.instance("R1").expect("R1").rect().x, MARGIN);
+        assert_eq!(
+            SchematicScene::layout_with_preview(&schematic, &BTreeMap::new(), None),
+            plain
         );
     }
 
