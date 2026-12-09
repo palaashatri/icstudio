@@ -23,7 +23,9 @@ use crate::extract::{ExtractedDevice, Extraction};
 use crate::netlist::{ExpectedDevice, ExpectedGraph};
 use crate::report::{Mismatch, MismatchKind};
 
-/// Relative tolerance for extracted W/L against netlist parameters.
+/// Relative tolerance for extracted W/L and R/C values against the netlist
+/// parameters: two values match when they differ by at most 5% of the larger
+/// magnitude.
 pub const PARAMETER_TOLERANCE: f64 = 0.05;
 
 const MAX_REFINEMENT_ROUNDS: usize = 8;
@@ -293,22 +295,20 @@ pub(crate) fn match_graphs(
             )),
             Some(x) => {
                 let expected_device = &x_devices[x];
-                let parameters_match =
-                    parameters_within_tolerance(device, expected_device, dbu_in_meters);
-                if parameters_match {
-                    matched_devices += 1;
-                } else {
-                    mismatches.push(Mismatch::new(
+                match parameter_mismatch(device, expected_device, dbu_in_meters) {
+                    None => matched_devices += 1,
+                    Some(parameter) => mismatches.push(Mismatch::new(
                         MismatchKind::ParameterMismatch,
                         format!(
-                            "device '{}' matches '{}' but W/L is outside the {:.0}% tolerance",
+                            "device '{}' matches '{}' but {} is outside the {:.0}% tolerance",
                             device.id,
                             expected_device.name,
+                            parameter,
                             PARAMETER_TOLERANCE * 100.0
                         ),
                         Some(device.to_json(e_nets)),
                         Some(expected_device.to_json()),
-                    ));
+                    )),
                 }
             }
         }
@@ -471,6 +471,9 @@ fn pair_score(
                 -4
             };
         }
+        if let (Some(value), Some(expected_value)) = (extracted.value, expected.value) {
+            score += if close(value, expected_value) { 2 } else { -4 };
+        }
         best = best.max(score);
     }
     best
@@ -525,12 +528,13 @@ fn alignments(extracted: &ExtractedDevice, expected: &ExpectedDevice) -> Vec<Vec
     }
 }
 
-/// Whether every W/L both sides declare is within [`PARAMETER_TOLERANCE`].
-fn parameters_within_tolerance(
+/// The first parameter both sides declare that is outside
+/// [`PARAMETER_TOLERANCE`]: `W/L` for MOSFETs, `value` for R/C.
+fn parameter_mismatch(
     extracted: &ExtractedDevice,
     expected: &ExpectedDevice,
     dbu_in_meters: f64,
-) -> bool {
+) -> Option<&'static str> {
     let width = match (extracted_width(extracted, dbu_in_meters), expected.width) {
         (Some(actual), Some(wanted)) => close(actual, wanted),
         _ => true,
@@ -539,15 +543,29 @@ fn parameters_within_tolerance(
         (Some(actual), Some(wanted)) => close(actual, wanted),
         _ => true,
     };
-    width && length
+    if !width || !length {
+        return Some("W/L");
+    }
+    let value = match (extracted.value, expected.value) {
+        (Some(actual), Some(wanted)) => close(actual, wanted),
+        _ => true,
+    };
+    if !value {
+        return Some("value");
+    }
+    None
 }
 
 fn extracted_width(device: &ExtractedDevice, dbu_in_meters: f64) -> Option<f64> {
-    some_positive(device.width_dbu, dbu_in_meters)
+    device
+        .width_dbu
+        .and_then(|value| some_positive(value, dbu_in_meters))
 }
 
 fn extracted_length(device: &ExtractedDevice, dbu_in_meters: f64) -> Option<f64> {
-    some_positive(device.length_dbu, dbu_in_meters)
+    device
+        .length_dbu
+        .and_then(|value| some_positive(value, dbu_in_meters))
 }
 
 fn some_positive(value: i64, dbu_in_meters: f64) -> Option<f64> {

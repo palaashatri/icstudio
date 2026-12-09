@@ -10,6 +10,8 @@
 //! gate<TAB>POLY<TAB>3<TAB>0
 //! diff<TAB>NDIFF<TAB>4<TAB>0
 //! label<TAB>IN<TAB>5<TAB>0
+//! resistor<TAB>RPOLY<TAB>6<TAB>0<TAB>100
+//! capacitor<TAB>CMIM<TAB>7<TAB>0<TAB>1000
 //! ```
 //!
 //! # Extraction conventions
@@ -21,17 +23,33 @@
 //! they touch or overlap, and a contact merges every shape it touches.
 //! Diffusion is cut by every gate rectangle before the union, because the
 //! channel under a gate is not a conductor, so the two sides of a MOSFET stay
-//! separate nets.
+//! separate nets. Resistor bodies and capacitor markers are devices, not
+//! conductors: they never merge the nets they touch.
 //!
 //! A MOSFET is one gate rectangle overlapping one diffusion rectangle. The
 //! overlap is the channel: `L = min(extent_x, extent_y)` and
 //! `W = max(extent_x, extent_y)` in database units. The diffusion is split
 //! along the thin axis; the lower-coordinate side is reported as `drain` and
-//! the higher as `source` (matching accepts the symmetric swap). The bounded
-//! extractor recognises MOSFETs only: the deck has no two-terminal device
-//! directive, so no resistors or capacitors are extracted. The `bulk`
+//! the higher as `source` (matching accepts the symmetric swap). The `bulk`
 //! terminal is not extracted (no body-contact geometry is modelled); the
 //! netlist's bulk net is left unconstrained during matching.
+//!
+//! A resistor is one shape on a `resistor` layer. Its longer axis is the
+//! length `L` and the shorter axis the width `W` (ties along X). The two end
+//! terminals are the nearest touching shapes at or beyond each end edge, and
+//! the value is `SHEET_OHMS * L / W` in ohms, where `L` and `W` are converted
+//! from database units to micrometres with the layout database unit (the
+//! ratio is unit-independent). Ends that are not approached from outside the
+//! body yield no device.
+//!
+//! A capacitor needs a shape on a `capacitor` layer as its marker. Every pair
+//! of conducting shapes that overlap both the marker and each other, on
+//! different nets, contributes `FF_PER_UM2 * area` femtofarads where `area` is
+//! the plate overlap inside the marker, in square micrometres; overlaps
+//! between the same net pair are summed. When no plates overlap, a marker
+//! overlapping exactly two nets contributes its own area instead. Values are
+//! reported in farads. Capacitors on the same net pair under different
+//! markers are not merged.
 //!
 //! # Labels
 //!
@@ -45,9 +63,13 @@
 //! # Matching
 //!
 //! The netlist top circuit becomes a comparison graph (device kind, terminal
-//! net names, model, W/L). Net correspondence starts from labels/ports,
-//! refines by device signature, then backtracks over small graphs; W/L is
-//! compared in meters with a 5% relative tolerance.
+//! net names, model, W/L, and R/C value parsed with the SPICE value rules).
+//! Net correspondence starts from labels/ports, refines by device signature,
+//! then backtracks over small graphs; W/L and R/C values are compared in SI
+//! units with a 5% relative tolerance. Two-terminal devices match by kind and
+//! terminal-net correspondence in either orientation, and a value outside the
+//! tolerance is reported as a `parameter_mismatch` while a contradictory
+//! terminal connection is reported as a `net_mismatch`.
 //!
 //! No proprietary rule decks or foundry material are used; the deck and the
 //! extraction are generic geometric operations over public GDSII concepts.

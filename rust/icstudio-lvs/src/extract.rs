@@ -1,4 +1,4 @@
-//! Flattening, net extraction, and MOSFET recognition.
+//! Flattening, net extraction, and device recognition.
 //!
 //! The hierarchy is walked from the top cell carrying the chain of instance
 //! transforms, exactly like the DRC engine. Paths and polygons are reduced to
@@ -9,7 +9,9 @@
 //! layer/datatype merge when they touch or overlap. A contact merges every
 //! shape it touches, so it bridges the layers it is drawn across. Diffusion is
 //! cut by gate shapes before the union: the channel under a gate is not a
-//! conductor, so the two sides of a MOSFET stay separate nets.
+//! conductor, so the two sides of a MOSFET stay separate nets. Resistor bodies
+//! and capacitor markers are devices, not conductors, so they never merge the
+//! nets they touch.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -20,6 +22,11 @@ use crate::LvsError;
 use crate::deck::{Role, RuleDeck};
 use crate::report::{Mismatch, MismatchKind};
 
+/// Length of one micrometre in metres, the unit of deck densities.
+const MICRON_METERS: f64 = 1e-6;
+/// One femtofarad in farads.
+const FEMTOFARAD: f64 = 1e-15;
+
 /// Terminal role of an extracted device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TerminalRole {
@@ -27,6 +34,10 @@ pub enum TerminalRole {
     Gate,
     Source,
     Bulk,
+    /// First terminal of a two-terminal device (SPICE `n+`, higher end).
+    Plus,
+    /// Second terminal of a two-terminal device (SPICE `n-`, lower end).
+    Minus,
 }
 
 impl TerminalRole {
@@ -37,6 +48,8 @@ impl TerminalRole {
             TerminalRole::Gate => "gate",
             TerminalRole::Source => "source",
             TerminalRole::Bulk => "bulk",
+            TerminalRole::Plus => "plus",
+            TerminalRole::Minus => "minus",
         }
     }
 }
@@ -67,18 +80,24 @@ impl ExtractedNet {
 }
 
 /// One recognised device.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ExtractedDevice {
-    /// Deterministic id, `M0`, `M1`, ... in geometric order.
+    /// Deterministic id: `M0`, `M1`, ... for MOSFETs, `R0`, ... for resistors,
+    /// `C0`, ... for capacitors, each in geometric order.
     pub id: String,
-    /// Device class; the bounded extractor recognises MOSFETs only.
+    /// Device class.
     pub kind: DeviceKind,
     /// Terminals in role order.
     pub terminals: Vec<(TerminalRole, usize)>,
-    /// Channel width in database units.
-    pub width_dbu: i64,
-    /// Channel length in database units.
-    pub length_dbu: i64,
+    /// Channel width in database units (MOSFETs only).
+    pub width_dbu: Option<i64>,
+    /// Channel length in database units (MOSFETs only).
+    pub length_dbu: Option<i64>,
+    /// Model name: the deck binding name for R/C, `None` for MOSFETs.
+    pub model: Option<String>,
+    /// Device value in SI units: ohms for resistors, farads for capacitors,
+    /// `None` for MOSFETs.
+    pub value: Option<f64>,
 }
 
 impl ExtractedDevice {
@@ -105,17 +124,33 @@ impl ExtractedDevice {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"id\":\"{}\",\"kind\":\"{}\",\"model\":null,\"w\":{},\"l\":{},\"terminals\":{{{terminals}}}}}",
+            "{{\"id\":\"{}\",\"kind\":\"{}\",\"model\":{},\"w\":{},\"l\":{},\"value\":{},\"terminals\":{{{terminals}}}}}",
             crate::report::escape(&self.id),
             self.kind.canonical_name(),
-            self.width_dbu,
-            self.length_dbu
+            optional_text(&self.model),
+            optional_number(self.width_dbu.map(|value| value as f64)),
+            optional_number(self.length_dbu.map(|value| value as f64)),
+            optional_number(self.value),
         )
     }
 }
 
+fn optional_text(value: &Option<String>) -> String {
+    match value {
+        Some(text) => format!("\"{}\"", crate::report::escape(text)),
+        None => "null".to_string(),
+    }
+}
+
+fn optional_number(value: Option<f64>) -> String {
+    match value {
+        Some(number) => format!("{number}"),
+        None => "null".to_string(),
+    }
+}
+
 /// Everything the extractor produced from one layout.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Extraction {
     /// Nets in deterministic order.
     pub nets: Vec<ExtractedNet>,
@@ -139,7 +174,7 @@ struct FlatShape {
 pub fn extract(layout: &Layout, deck: &RuleDeck) -> Result<Extraction, LvsError> {
     layout.validate()?;
     let shapes = flatten(layout, deck)?;
-    Ok(build(shapes, deck))
+    Ok(build(shapes, deck, layout.dbu_in_meters))
 }
 
 fn flatten(layout: &Layout, deck: &RuleDeck) -> Result<Vec<FlatShape>, LvsError> {
@@ -399,7 +434,18 @@ struct DeviceSeed {
     length: i64,
 }
 
-fn build(shapes: Vec<FlatShape>, deck: &RuleDeck) -> Extraction {
+/// One recognised two-terminal device before ids are assigned.
+struct TwoTerminalSeed {
+    body: Rect,
+    first: usize,
+    second: usize,
+    value: f64,
+    model: String,
+    shape: usize,
+    plates: (usize, usize),
+}
+
+fn build(shapes: Vec<FlatShape>, deck: &RuleDeck, dbu_in_meters: f64) -> Extraction {
     let role_of = |index: usize| deck.layers()[shapes[index].spec].role;
     let gates: Vec<usize> = (0..shapes.len())
         .filter(|index| role_of(*index) == Role::Gate)
@@ -411,14 +457,16 @@ fn build(shapes: Vec<FlatShape>, deck: &RuleDeck) -> Extraction {
         .filter(|index| role_of(*index) == Role::Label)
         .collect();
 
-    // One node per non-label shape; diffusion contributes one node per piece
-    // left after every gate rectangle is cut out.
+    // One node per conducting shape; diffusion contributes one node per piece
+    // left after every gate rectangle is cut out. Labels, resistor bodies, and
+    // capacitor markers are not connectivity nodes: a resistor is a device
+    // between its end nets, not a short, and a capacitor marker is dielectric.
     let mut nodes: Vec<Node> = Vec::new();
     let mut diff_pieces: Vec<Vec<usize>> = vec![Vec::new(); shapes.len()];
     let mut shape_node: Vec<Option<usize>> = vec![None; shapes.len()];
     for (index, shape) in shapes.iter().enumerate() {
         match role_of(index) {
-            Role::Label => {}
+            Role::Label | Role::Resistor | Role::Capacitor => {}
             Role::Diff => {
                 let mut pieces = vec![shape.rect];
                 for gate in &gates {
@@ -568,7 +616,9 @@ fn build(shapes: Vec<FlatShape>, deck: &RuleDeck) -> Extraction {
         });
     }
 
-    // Device recognition: a gate rectangle crossing a diffusion rectangle.
+    let mut devices: Vec<ExtractedDevice> = Vec::new();
+
+    // MOSFET recognition: a gate rectangle crossing a diffusion rectangle.
     let mut seeds: Vec<DeviceSeed> = Vec::new();
     for &gate in &gates {
         for &diff in &diffs {
@@ -624,10 +674,8 @@ fn build(shapes: Vec<FlatShape>, deck: &RuleDeck) -> Extraction {
             b.diff,
         ))
     });
-    let devices = seeds
-        .into_iter()
-        .enumerate()
-        .map(|(index, seed)| ExtractedDevice {
+    for (index, seed) in seeds.into_iter().enumerate() {
+        devices.push(ExtractedDevice {
             id: format!("M{index}"),
             kind: DeviceKind::Mosfet,
             // The lower-coordinate diffusion side is reported as drain and the
@@ -637,16 +685,234 @@ fn build(shapes: Vec<FlatShape>, deck: &RuleDeck) -> Extraction {
                 (TerminalRole::Gate, seed.gate_net),
                 (TerminalRole::Source, seed.second),
             ],
-            width_dbu: seed.width,
-            length_dbu: seed.length,
-        })
-        .collect();
+            width_dbu: Some(seed.width),
+            length_dbu: Some(seed.length),
+            model: None,
+            value: None,
+        });
+    }
+
+    // Resistor recognition: a body shape connects the nets at its two short
+    // ends. The long axis is X on ties.
+    let mut resistor_seeds: Vec<TwoTerminalSeed> = Vec::new();
+    for (index, shape) in shapes.iter().enumerate() {
+        if role_of(index) != Role::Resistor {
+            continue;
+        }
+        let spec = &deck.layers()[shape.spec];
+        let sheet = spec
+            .density
+            .expect("resistor bindings carry a sheet resistance");
+        let body = shape.rect;
+        let extent_x = body.max_x - body.min_x;
+        let extent_y = body.max_y - body.min_y;
+        if extent_x <= 0 || extent_y <= 0 {
+            continue;
+        }
+        let horizontal = extent_x >= extent_y;
+        let (length, width) = if horizontal {
+            (extent_x, extent_y)
+        } else {
+            (extent_y, extent_x)
+        };
+        let Some(first) = end_net(&nodes, &net_of_node, body, horizontal, 0) else {
+            continue;
+        };
+        let Some(second) = end_net(&nodes, &net_of_node, body, horizontal, 1) else {
+            continue;
+        };
+        let length_um = length as f64 * dbu_in_meters / MICRON_METERS;
+        let width_um = width as f64 * dbu_in_meters / MICRON_METERS;
+        resistor_seeds.push(TwoTerminalSeed {
+            body,
+            first,
+            second,
+            value: sheet * length_um / width_um,
+            model: spec.name.clone(),
+            shape: index,
+            plates: (first, second),
+        });
+    }
+    resistor_seeds.sort_by_key(|seed| (seed.body.min_x, seed.body.min_y, seed.shape, seed.plates));
+    for (index, seed) in resistor_seeds.into_iter().enumerate() {
+        devices.push(ExtractedDevice {
+            id: format!("R{index}"),
+            kind: DeviceKind::Resistor,
+            terminals: vec![
+                (TerminalRole::Plus, seed.first),
+                (TerminalRole::Minus, seed.second),
+            ],
+            width_dbu: None,
+            length_dbu: None,
+            model: Some(seed.model),
+            value: Some(seed.value),
+        });
+    }
+
+    // Capacitor recognition: a marker shape on the capacitor layer. Plate
+    // pairs that overlap under the marker contribute their overlap area;
+    // a marker without overlapping plates but overlapping exactly two nets
+    // contributes its own area.
+    let scale = dbu_in_meters / MICRON_METERS;
+    let mut capacitor_seeds: Vec<TwoTerminalSeed> = Vec::new();
+    for (index, shape) in shapes.iter().enumerate() {
+        if role_of(index) != Role::Capacitor {
+            continue;
+        }
+        let spec = &deck.layers()[shape.spec];
+        let density = spec
+            .density
+            .expect("capacitor bindings carry an areal capacitance");
+        let marker = shape.rect;
+        if rect_area(marker) == 0 {
+            continue;
+        }
+        let plates: Vec<usize> = (0..nodes.len())
+            .filter(|node| overlap(nodes[*node].rect, marker).is_some())
+            .collect();
+        let mut areas: BTreeMap<(usize, usize), i128> = BTreeMap::new();
+        for first in 0..plates.len() {
+            for second in first + 1..plates.len() {
+                let (a, b) = (plates[first], plates[second]);
+                let (net_a, net_b) = (net_of_node[a], net_of_node[b]);
+                if net_a == net_b {
+                    continue;
+                }
+                let Some(plate_overlap) = overlap(nodes[a].rect, nodes[b].rect) else {
+                    continue;
+                };
+                let Some(area) = overlap(plate_overlap, marker) else {
+                    continue;
+                };
+                let key = (net_a.min(net_b), net_a.max(net_b));
+                *areas.entry(key).or_default() += rect_area(area);
+            }
+        }
+        if !areas.is_empty() {
+            for ((first, second), area_dbu2) in areas {
+                let area_um2 = area_dbu2 as f64 * scale * scale;
+                capacitor_seeds.push(TwoTerminalSeed {
+                    body: marker,
+                    first,
+                    second,
+                    value: density * area_um2 * FEMTOFARAD,
+                    model: spec.name.clone(),
+                    shape: index,
+                    plates: (first, second),
+                });
+            }
+            continue;
+        }
+        let net_set: BTreeSet<usize> = plates.iter().map(|node| net_of_node[*node]).collect();
+        if net_set.len() != 2 {
+            continue;
+        }
+        let mut iter = net_set.iter();
+        let first = *iter.next().expect("two nets");
+        let second = *iter.next().expect("two nets");
+        let area_um2 = rect_area(marker) as f64 * scale * scale;
+        capacitor_seeds.push(TwoTerminalSeed {
+            body: marker,
+            first,
+            second,
+            value: density * area_um2 * FEMTOFARAD,
+            model: spec.name.clone(),
+            shape: index,
+            plates: (first, second),
+        });
+    }
+    capacitor_seeds.sort_by_key(|seed| (seed.body.min_x, seed.body.min_y, seed.shape, seed.plates));
+    for (index, seed) in capacitor_seeds.into_iter().enumerate() {
+        devices.push(ExtractedDevice {
+            id: format!("C{index}"),
+            kind: DeviceKind::Capacitor,
+            terminals: vec![
+                (TerminalRole::Plus, seed.first),
+                (TerminalRole::Minus, seed.second),
+            ],
+            width_dbu: None,
+            length_dbu: None,
+            model: Some(seed.model),
+            value: Some(seed.value),
+        });
+    }
 
     Extraction {
         nets,
         devices,
         conflicts,
     }
+}
+
+/// Net attached to one short end of a device body.
+///
+/// `horizontal` means the long axis is X. A node is a candidate when it
+/// touches the body and its centre lies at or beyond the end edge; the
+/// candidate with the largest overlap along the short axis wins, then the one
+/// nearest the end, then the first in node order.
+fn end_net(
+    nodes: &[Node],
+    net_of_node: &[usize],
+    body: Rect,
+    horizontal: bool,
+    side: usize,
+) -> Option<usize> {
+    let mut best: Option<(i64, i128, usize)> = None;
+    for (node, entry) in nodes.iter().enumerate() {
+        let rect = entry.rect;
+        if !touches(body, rect) {
+            continue;
+        }
+        let (overlap, reach) = if horizontal {
+            let overlap = axis_overlap(rect.min_y, rect.max_y, body.min_y, body.max_y);
+            let centre2 = i128::from(rect.min_x) + i128::from(rect.max_x);
+            if side == 0 {
+                if centre2 > i128::from(body.min_x) * 2 {
+                    continue;
+                }
+                (overlap, i128::from(rect.max_x))
+            } else {
+                if centre2 < i128::from(body.max_x) * 2 {
+                    continue;
+                }
+                (overlap, -i128::from(rect.min_x))
+            }
+        } else {
+            let overlap = axis_overlap(rect.min_x, rect.max_x, body.min_x, body.max_x);
+            let centre2 = i128::from(rect.min_y) + i128::from(rect.max_y);
+            if side == 0 {
+                if centre2 > i128::from(body.min_y) * 2 {
+                    continue;
+                }
+                (overlap, i128::from(rect.max_y))
+            } else {
+                if centre2 < i128::from(body.max_y) * 2 {
+                    continue;
+                }
+                (overlap, -i128::from(rect.min_y))
+            }
+        };
+        if overlap <= 0 {
+            continue;
+        }
+        if best.is_none_or(|(best_overlap, best_reach, _)| {
+            (overlap, reach) > (best_overlap, best_reach)
+        }) {
+            best = Some((overlap, reach, net_of_node[node]));
+        }
+    }
+    best.map(|(_, _, net)| net)
+}
+
+/// Length of the closed-interval intersection of two 1-D extents.
+fn axis_overlap(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> i64 {
+    (a_max.min(b_max) - a_min.max(b_min)).max(0)
+}
+
+/// Exact area of a rectangle in square database units.
+fn rect_area(rect: Rect) -> i128 {
+    (i128::from(rect.max_x) - i128::from(rect.min_x))
+        * (i128::from(rect.max_y) - i128::from(rect.min_y))
 }
 
 fn side_net(

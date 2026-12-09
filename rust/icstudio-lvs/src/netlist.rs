@@ -5,7 +5,8 @@
 //! Voltage sources and subcircuit instances are not physical devices: sources
 //! are stimuli and subcircuits must already be flattened by the netlister, so
 //! both are skipped. Resistors and capacitors keep their two terminals and
-//! value. MOSFET parameters are read case-insensitively as SPICE SI values.
+//! their value, parsed with the SPICE SI rules ([`parse_si`]). MOSFET
+//! parameters are read case-insensitively as SPICE SI values.
 
 use std::collections::BTreeMap;
 
@@ -19,7 +20,7 @@ pub struct ExpectedDevice {
     /// Instance name from the netlist.
     pub name: String,
     pub kind: DeviceKind,
-    /// Model name (MOSFET) or value (R/C).
+    /// Model name (MOSFET) or value text (R/C).
     pub model: String,
     /// Terminal net names in SPICE order.
     pub terminals: Vec<String>,
@@ -27,6 +28,10 @@ pub struct ExpectedDevice {
     pub width: Option<f64>,
     /// Channel length in meters, when `l` is given.
     pub length: Option<f64>,
+    /// Two-terminal value in SI units (ohms for R, farads for C), parsed from
+    /// the SPICE value text with [`parse_si`]; `None` for MOSFETs or when the
+    /// text is not a SPICE value.
+    pub value: Option<f64>,
 }
 
 impl ExpectedDevice {
@@ -39,12 +44,13 @@ impl ExpectedDevice {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"name\":\"{}\",\"kind\":\"{}\",\"model\":\"{}\",\"w\":{},\"l\":{},\"terminals\":[{terminals}]}}",
+            "{{\"name\":\"{}\",\"kind\":\"{}\",\"model\":\"{}\",\"w\":{},\"l\":{},\"value\":{},\"terminals\":[{terminals}]}}",
             crate::report::escape(&self.name),
             self.kind.canonical_name(),
             crate::report::escape(&self.model),
             optional_number(self.width),
-            optional_number(self.length)
+            optional_number(self.length),
+            optional_number(self.value)
         )
     }
 }
@@ -96,6 +102,7 @@ impl ExpectedGraph {
                         terminals: instance.terminals.clone(),
                         width: parameter_meters(&instance.parameters, "w"),
                         length: parameter_meters(&instance.parameters, "l"),
+                        value: None,
                     });
                 }
                 DeviceKind::Resistor | DeviceKind::Capacitor => {
@@ -114,6 +121,7 @@ impl ExpectedGraph {
                         terminals: instance.terminals.clone(),
                         width: None,
                         length: None,
+                        value: parse_si(&instance.model_or_value),
                     });
                 }
                 DeviceKind::VoltageSource | DeviceKind::Subcircuit => {}

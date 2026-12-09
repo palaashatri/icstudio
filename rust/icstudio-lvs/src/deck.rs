@@ -8,10 +8,16 @@
 //! - `gate<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
 //! - `diff<TAB>NAME<TAB>LAYER<TAB>DATATYPE`
 //! - `label<TAB>NAME<TAB>LAYER<TAB>DATATYPE` (a shape on this layer names a net)
+//! - `resistor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>SHEET_OHMS`
+//! - `capacitor<TAB>NAME<TAB>LAYER<TAB>DATATYPE<TAB>FF_PER_UM2`
 //!
 //! Blank lines are ignored. Names must be unique across all directives, and a
 //! layer/datatype pair may be bound to only one directive: a flattened shape is
-//! exactly one of conductor, contact, gate, diff, or label.
+//! exactly one of conductor, contact, gate, diff, label, resistor, or
+//! capacitor.
+//!
+//! `SHEET_OHMS` is ohms per square and `FF_PER_UM2` femtofarads per square
+//! micrometre; both must be finite and non-negative.
 
 use std::collections::BTreeMap;
 
@@ -30,6 +36,10 @@ pub enum Role {
     Gate,
     Diff,
     Label,
+    /// Resistor body: two-terminal device with sheet resistance.
+    Resistor,
+    /// Capacitor marker: two-terminal device with areal capacitance.
+    Capacitor,
 }
 
 impl Role {
@@ -41,21 +51,27 @@ impl Role {
             Role::Gate => "gate",
             Role::Diff => "diff",
             Role::Label => "label",
+            Role::Resistor => "resistor",
+            Role::Capacitor => "capacitor",
         }
     }
 }
 
 /// One named layer/datatype binding.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LayerSpec {
     pub role: Role,
     pub name: String,
     pub layer: u16,
     pub datatype: u16,
+    /// Electrical density of the binding: sheet resistance in ohms per
+    /// square for [`Role::Resistor`], areal capacitance in femtofarads per
+    /// square micrometre for [`Role::Capacitor`], `None` for other roles.
+    pub density: Option<f64>,
 }
 
 /// Compiled extraction deck: bindings in source order plus a geometry index.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RuleDeck {
     layers: Vec<LayerSpec>,
     index: BTreeMap<(u16, u16), usize>,
@@ -113,11 +129,13 @@ impl RuleDeck {
                 "gate" => Role::Gate,
                 "diff" => Role::Diff,
                 "label" => Role::Label,
+                "resistor" => Role::Resistor,
+                "capacitor" => Role::Capacitor,
                 other => {
                     return Err(LvsError::line(
                         line_number,
                         format!(
-                            "unknown directive '{other}'; expected conductor, contact, gate, diff, or label"
+                            "unknown directive '{other}'; expected conductor, contact, gate, diff, label, resistor, or capacitor"
                         ),
                     ));
                 }
@@ -136,16 +154,28 @@ impl RuleDeck {
         fields: &[&str],
         line: usize,
     ) -> Result<(), LvsError> {
-        if fields.len() != 4 {
+        let carries_density = matches!(role, Role::Resistor | Role::Capacitor);
+        let expected_fields = if carries_density { 5 } else { 4 };
+        if fields.len() != expected_fields {
             return Err(LvsError::line(
                 line,
                 format!(
-                    "{} directive must have 4 fields, found {}",
+                    "{} directive must have {expected_fields} fields, found {}",
                     role.as_str(),
                     fields.len()
                 ),
             ));
         }
+        let density = if carries_density {
+            let field = match role {
+                Role::Resistor => "sheet resistance",
+                Role::Capacitor => "capacitance",
+                _ => unreachable!("only resistor and capacitor bindings carry a density"),
+            };
+            Some(parse_density(fields[4], field, line)?)
+        } else {
+            None
+        };
         let name = fields[1];
         validate_name(name, role.as_str(), line)?;
         if self.layers.iter().any(|spec| spec.name == name) {
@@ -173,6 +203,7 @@ impl RuleDeck {
             name: name.to_string(),
             layer,
             datatype,
+            density,
         });
         Ok(())
     }
@@ -228,6 +259,25 @@ fn parse_u16(text: &str, field: &str, line: usize) -> Result<u16, LvsError> {
             format!("invalid {field} '{text}'; expected 0..=65535"),
         )
     })
+}
+
+fn parse_density(text: &str, field: &str, line: usize) -> Result<f64, LvsError> {
+    let value: f64 = text.parse().map_err(|_| {
+        LvsError::line(line, format!("invalid {field} '{text}'; expected a number"))
+    })?;
+    if !value.is_finite() {
+        return Err(LvsError::line(
+            line,
+            format!("{field} must be finite, found '{text}'"),
+        ));
+    }
+    if value < 0.0 {
+        return Err(LvsError::line(
+            line,
+            format!("{field} must be non-negative, found '{text}'"),
+        ));
+    }
+    Ok(value)
 }
 
 #[cfg(test)]
@@ -293,7 +343,7 @@ gate\tPOLY\t3\t0\ndiff\tNDIFF\t4\t0\nlabel\tPIN\t5\t0\n"
         let text = format!("{HEADER_LINE}\nfrobnicate\tM1\t1\t0\n");
         assert_eq!(
             RuleDeck::compile(&text).unwrap_err().0,
-            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, or label"
+            "line 2: unknown directive 'frobnicate'; expected conductor, contact, gate, diff, label, resistor, or capacitor"
         );
         let text = format!("{HEADER_LINE}\nconductor\tM1\tx\t0\n");
         assert_eq!(
@@ -322,6 +372,63 @@ gate\tPOLY\t3\t0\ndiff\tNDIFF\t4\t0\nlabel\tPIN\t5\t0\n"
         assert_eq!(
             RuleDeck::compile(&text).unwrap_err().0,
             "line 2: conductor name must not be empty"
+        );
+    }
+
+    #[test]
+    fn resistor_and_capacitor_directives_carry_a_density() {
+        let text =
+            format!("{HEADER_LINE}\nresistor\tRPOLY\t20\t0\t100\ncapacitor\tCMIM\t21\t0\t1000\n");
+        let deck = RuleDeck::compile(&text).unwrap();
+        assert_eq!(deck.layers().len(), 2);
+        let resistor = deck.spec(20, 0).unwrap();
+        assert_eq!(resistor.role, Role::Resistor);
+        assert_eq!(resistor.name, "RPOLY");
+        assert_eq!(resistor.density, Some(100.0));
+        let capacitor = deck.spec(21, 0).unwrap();
+        assert_eq!(capacitor.role, Role::Capacitor);
+        assert_eq!(capacitor.density, Some(1000.0));
+        assert_eq!(deck.indices(Role::Resistor), [0]);
+        assert_eq!(deck.indices(Role::Capacitor), [1]);
+    }
+
+    #[test]
+    fn malformed_resistor_and_capacitor_directives_name_the_line() {
+        let text = format!("{HEADER_LINE}\nresistor\tRPOLY\t20\t0\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: resistor directive must have 5 fields, found 4"
+        );
+        let text = format!("{HEADER_LINE}\ncapacitor\tCMIM\t21\t0\tmany\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: invalid capacitance 'many'; expected a number"
+        );
+        let text = format!("{HEADER_LINE}\nresistor\tRPOLY\t20\t0\t-1\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: sheet resistance must be non-negative, found '-1'"
+        );
+        let text = format!("{HEADER_LINE}\ncapacitor\tCMIM\t21\t0\tinf\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 2: capacitance must be finite, found 'inf'"
+        );
+    }
+
+    #[test]
+    fn resistor_and_capacitor_names_and_layers_are_unique() {
+        let text =
+            format!("{HEADER_LINE}\nresistor\tRPOLY\t20\t0\t100\ncapacitor\tRPOLY\t21\t0\t1\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 3: duplicate layer name 'RPOLY'"
+        );
+        let text =
+            format!("{HEADER_LINE}\nresistor\tRPOLY\t20\t0\t100\ncapacitor\tCMIM\t20\t0\t1\n");
+        assert_eq!(
+            RuleDeck::compile(&text).unwrap_err().0,
+            "line 3: layer/datatype 20/0 is already bound to resistor 'RPOLY'"
         );
     }
 }
