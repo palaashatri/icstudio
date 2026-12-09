@@ -5735,14 +5735,15 @@ impl Workbench {
         }
         // The waveform canvas owns the arrows and its letter shortcuts while
         // it is the visible canvas (see the waveform section of the help).
-        // Cursors are hidden and inert in eye mode: their keys are consumed
-        // here so they cannot fall through to the schematic shortcuts below.
+        // Cursors are hidden and inert in eye and histogram modes: their
+        // keys are consumed here so they cannot fall through to the
+        // schematic shortcuts below.
         if self.waveform_active() && !command {
             if matches!(key, "left" | "right" | "a" | "b" | "x" | "s")
                 && self
                     .waveform
                     .as_ref()
-                    .is_some_and(|view| view.in_eye_mode())
+                    .is_some_and(|view| view.cursors_hidden())
             {
                 cx.notify();
                 return;
@@ -6116,7 +6117,7 @@ impl Workbench {
 
     /// Starts a cursor drag at `position`: the nearest cursor becomes active
     /// and moves there. Alt temporarily frees snapping. Cursors are hidden
-    /// and inert in eye mode, so drags never start there.
+    /// and inert in eye and histogram modes, so drags never start there.
     fn begin_waveform_drag(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
@@ -6125,7 +6126,7 @@ impl Workbench {
         if self
             .waveform
             .as_ref()
-            .is_some_and(|view| view.in_eye_mode())
+            .is_some_and(|view| view.cursors_hidden())
         {
             return;
         }
@@ -6147,7 +6148,7 @@ impl Workbench {
     }
 
     /// Continues a drag: moves the dragged cursor (both while shared).
-    /// Inert in eye mode (see [`Self::begin_waveform_drag`]).
+    /// Inert in eye and histogram modes (see [`Self::begin_waveform_drag`]).
     fn drag_waveform_cursor(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
@@ -6156,7 +6157,7 @@ impl Workbench {
         if self
             .waveform
             .as_ref()
-            .is_some_and(|view| view.in_eye_mode())
+            .is_some_and(|view| view.cursors_hidden())
         {
             return;
         }
@@ -6339,14 +6340,20 @@ impl Workbench {
     }
 
     /// Applies the exact-X field to the active cursor (never snapped).
-    /// Cursors are hidden and inert in eye mode, so this is rejected there.
+    /// Cursors are hidden and inert in eye and histogram modes, so this is
+    /// rejected there (naming the active mode).
     fn apply_waveform_x(&mut self, cx: &mut Context<Self>) {
-        if self
-            .waveform
-            .as_ref()
-            .is_some_and(|view| view.in_eye_mode())
-        {
-            self.waveform_error = Some("cursors are hidden in eye mode".to_string());
+        let hidden = self.waveform.as_ref().and_then(|view| {
+            if view.in_histogram_mode() {
+                Some("cursors are hidden in histogram mode")
+            } else if view.in_eye_mode() {
+                Some("cursors are hidden in eye mode")
+            } else {
+                None
+            }
+        });
+        if let Some(message) = hidden {
+            self.waveform_error = Some(message.to_string());
             cx.notify();
             return;
         }
@@ -6386,11 +6393,12 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Makes `id` the active waveform cursor. Inert in eye mode, where the
-    /// cursors are hidden (their positions are preserved for the restore).
+    /// Makes `id` the active waveform cursor. Inert in eye and histogram
+    /// modes, where the cursors are hidden (their positions are preserved
+    /// for the restore).
     fn set_waveform_cursor(&mut self, id: CursorId, cx: &mut Context<Self>) {
         if let Some(view) = self.waveform.as_mut()
-            && !view.in_eye_mode()
+            && !view.cursors_hidden()
         {
             view.set_active_cursor(id);
         }
@@ -6410,6 +6418,28 @@ impl Workbench {
                 return;
             };
             view.toggle_eye_mode()
+        };
+        match result {
+            Ok(_) => self.waveform_error = None,
+            Err(error) => self.waveform_error = Some(error.0),
+        }
+    }
+
+    /// Toggles histogram mode on the waveform view.
+    ///
+    /// Entering validates the selected (or first visible) signal in the
+    /// pure model: a signal with no finite samples (or no visible signal)
+    /// records its named error in `waveform_error` (rendered as
+    /// `error: <message>`) and the previous plot mode stays on screen.
+    /// Measurements are unaffected either way: they always compute on the
+    /// raw samples, as in eye mode. A successful toggle clears any stale
+    /// waveform error.
+    fn toggle_waveform_histogram(&mut self) {
+        let result = {
+            let Some(view) = self.waveform.as_mut() else {
+                return;
+            };
+            view.toggle_histogram_mode()
         };
         match result {
             Ok(_) => self.waveform_error = None,
@@ -12349,9 +12379,26 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
 }
 
 /// Cursor X values, their distance, and the placement mode under the plot.
-/// In eye mode the cursors are hidden, so the strip says so instead of
-/// showing X values that cannot be moved until eye mode is left.
+/// In eye and histogram modes the cursors are hidden, so the strip says so
+/// instead of showing X values that cannot be moved until the mode is left
+/// (histogram mode, which takes plot precedence, is named first when both
+/// are on).
 fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
+    if view.in_histogram_mode() {
+        return div()
+            .id("waveform-cursor-strip")
+            .test_support()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.md))
+            .child(
+                Label::new("Histogram: cursors hidden")
+                    .id("waveform-cursor-histogram-label")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+    }
     if view.in_eye_mode() {
         return div()
             .id("waveform-cursor-strip")
@@ -12459,11 +12506,12 @@ fn waveform_chip(
 
 /// Cursor mode toggles: active cursor, shared/independent X, snap/free, plus
 /// the plot layout (overlay/strips) and vertical scale (linear/dB) modes and
-/// the eye-diagram toggle.
+/// the eye-diagram and histogram toggles.
 ///
-/// In eye mode the cursor chips are inert (the cursors are hidden until eye
-/// mode is left, with their positions preserved); the layout/scale chips
-/// still select the mode the plot returns to when eye mode is toggled off.
+/// In eye and histogram modes the cursor chips are inert (the cursors are
+/// hidden until the mode is left, with their positions preserved); the
+/// layout/scale chips still select the mode the plot returns to when the
+/// overlay mode is toggled off.
 fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let pair = view.cursors();
     let active = pair.active();
@@ -12472,6 +12520,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
     let layout = view.layout_mode();
     let scale = view.scale_mode();
     let eye = view.in_eye_mode();
+    let histogram_mode = view.in_histogram_mode();
     div()
         .id("waveform-cursor-controls")
         .test_support()
@@ -12487,7 +12536,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             cx,
             |workbench| {
                 if let Some(view) = workbench.waveform.as_mut()
-                    && !view.in_eye_mode()
+                    && !view.cursors_hidden()
                 {
                     view.set_active_cursor(CursorId::A);
                 }
@@ -12500,7 +12549,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             cx,
             |workbench| {
                 if let Some(view) = workbench.waveform.as_mut()
-                    && !view.in_eye_mode()
+                    && !view.cursors_hidden()
                 {
                     view.set_active_cursor(CursorId::B);
                 }
@@ -12517,7 +12566,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             cx,
             |workbench| {
                 if let Some(view) = workbench.waveform.as_mut()
-                    && !view.in_eye_mode()
+                    && !view.cursors_hidden()
                 {
                     view.toggle_cursor_shared();
                 }
@@ -12530,7 +12579,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             cx,
             |workbench| {
                 if let Some(view) = workbench.waveform.as_mut()
-                    && !view.in_eye_mode()
+                    && !view.cursors_hidden()
                 {
                     view.toggle_cursor_snap();
                 }
@@ -12589,6 +12638,15 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
                 workbench.toggle_waveform_eye();
             },
         ))
+        .child(waveform_chip(
+            "waveform-histogram".to_string(),
+            "Histogram".to_string(),
+            histogram_mode,
+            cx,
+            |workbench| {
+                workbench.toggle_waveform_histogram();
+            },
+        ))
 }
 
 /// Axes, legend, one staircase polyline per visible signal, and the A/B
@@ -12606,19 +12664,38 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
 /// overlapping periods accumulate into the eye density. The eye is
 /// linear-only and full-height regardless of the scale/layout modes, which
 /// apply again unchanged when eye mode is left.
+///
+/// In histogram mode the traces, strip decorations, eye series, and cursors
+/// are instead replaced by one bar per bin of the histogram target signal
+/// (see [`WaveformView::active_histogram`]), sized by bin count against the
+/// tallest bin, with min/max value labels on the value axis and a
+/// max-count label on the count axis. Histogram mode takes precedence over
+/// an active eye diagram; toggling it off restores the scale/layout/eye
+/// rendering exactly. Cursors are hidden and inert in both overlay modes
+/// (documented on [`WaveformView::cursors_hidden`]); measurements still
+/// compute on the raw samples either way.
 fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let width = metrics.waveform_width;
     let height = metrics.waveform_height;
     let eye = view.in_eye_mode();
+    let histogram_mode = view.in_histogram_mode();
+    let active_histogram = if histogram_mode {
+        view.active_histogram()
+    } else {
+        None
+    };
+    let histogram_name = active_histogram
+        .as_ref()
+        .map(|(name, _histogram)| name.clone());
     let eye_name = view.eye_signal().map(str::to_string);
-    let eye_cycles = if eye {
+    let eye_cycles = if eye && !histogram_mode {
         eye_name
             .as_deref()
             .and_then(|name| view.eye_series(name).ok())
     } else {
         None
     };
-    let plotted = if eye {
+    let plotted = if eye || histogram_mode {
         BTreeMap::new()
     } else {
         view.plot_rect(width, height)
@@ -12711,8 +12788,11 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         );
 
     // Legend: one entry per visible signal; hidden signals leave no entry.
-    // In eye mode only the eye target is legended (it is the only trace).
-    let legend_names: Vec<&str> = if eye {
+    // In eye mode only the eye target is legended, and in histogram mode
+    // only the histogram target (each is the only painted series).
+    let legend_names: Vec<&str> = if histogram_mode {
+        histogram_name.as_deref().into_iter().collect()
+    } else if eye {
         eye_name.as_deref().into_iter().collect()
     } else {
         view.visible()
@@ -12855,13 +12935,88 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         }
     }
 
+    // Histogram mode: one rect bar per bin of the histogram target, laid
+    // out left-to-right over the value range and rising from the bottom
+    // axis to a height proportional to its count against the tallest bin,
+    // in the target's signal colour. The value axis carries min/max labels
+    // at its ends and the count axis the maximum count at its top.
+    if let Some((name, hist)) = &active_histogram {
+        let color_index = view
+            .visible()
+            .iter()
+            .position(|candidate| candidate == &name.as_str())
+            .or_else(|| {
+                view.signals()
+                    .iter()
+                    .position(|candidate| *candidate == name.as_str())
+            })
+            .unwrap_or(0);
+        let color = waveform_color(color_index);
+        let inner_width = (width - 2.0 * PLOT_PADDING).max(0.0);
+        let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
+        let max_count = hist.counts.iter().max().copied().unwrap_or(0);
+        let bin_count = hist.counts.len();
+        if bin_count > 0 && max_count > 0 {
+            let slot = inner_width / bin_count as f32;
+            let bar_width = (slot - 1.0).max(space.hairline);
+            for (index, count) in hist.counts.iter().enumerate() {
+                let bar_height = *count as f32 / max_count as f32 * inner_height;
+                plot = plot.child(
+                    div()
+                        .id(format!("waveform-histogram-bar-{name}-{index}"))
+                        .test_support()
+                        .absolute()
+                        .left(gpui_kit::px(PLOT_PADDING + index as f32 * slot))
+                        .top(gpui_kit::px(PLOT_PADDING + inner_height - bar_height))
+                        .w(gpui_kit::px(bar_width))
+                        .h(gpui_kit::px(bar_height))
+                        .bg(ink(color)),
+                );
+            }
+        }
+        let unit = view
+            .signal(name)
+            .map(|signal| signal.unit.as_str())
+            .unwrap_or("");
+        let label_left = (width - PLOT_PADDING - space.xl * 9.0).max(PLOT_PADDING);
+        let axis_top = (height - PLOT_PADDING - type_.caption).max(PLOT_PADDING);
+        plot = plot
+            .child(
+                Label::new(waveform_histogram_axis_label(name, "min", hist.min, unit))
+                    .id(format!("waveform-histogram-min-{name}"))
+                    .absolute()
+                    .left(gpui_kit::px(PLOT_PADDING))
+                    .top(gpui_kit::px(axis_top))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            )
+            .child(
+                Label::new(waveform_histogram_axis_label(name, "max", hist.max, unit))
+                    .id(format!("waveform-histogram-max-{name}"))
+                    .absolute()
+                    .left(gpui_kit::px(label_left))
+                    .top(gpui_kit::px(axis_top))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            )
+            .child(
+                Label::new(format!("{name} max count {max_count}"))
+                    .id(format!("waveform-histogram-count-max-{name}"))
+                    .absolute()
+                    .left(gpui_kit::px(label_left))
+                    .top(gpui_kit::px(PLOT_PADDING))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+    }
+
     // Strips mode: a separator in each padding gap between bands and the
     // band's min/max axis labels at its right edge, above the traces.
     // `strip_ranges` is empty in overlay mode, so this paints nothing there.
     // The band coordinates are normalized mathematical ones (0 bottom), the
     // same space `plot_rect` inverts, so labels sit exactly at band edges.
     let strips = view.strip_ranges();
-    if !eye && !strips.is_empty() {
+    if !eye && !histogram_mode && !strips.is_empty() {
         let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
         let y_pixel = |normalized_y: f64| PLOT_PADDING + (1.0 - normalized_y as f32) * inner_height;
         for (index, pair) in strips.windows(2).enumerate() {
@@ -12910,9 +13065,13 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
 
     // Cursors above the traces: a full-height vertical line plus its letter
     // and X value. Shared mode draws one line (A's) but keeps both labels,
-    // stacked, so the link is visible. Hidden in eye mode (inert there too;
-    // see the drag/key handlers), with positions preserved for the restore.
-    for id in [CursorId::A, CursorId::B].into_iter().filter(|_| !eye) {
+    // stacked, so the link is visible. Hidden in eye and histogram modes
+    // (inert there too; see the drag/key handlers), with positions
+    // preserved for the restore.
+    for id in [CursorId::A, CursorId::B]
+        .into_iter()
+        .filter(|_| !eye && !histogram_mode)
+    {
         let x = view.cursor_x(id);
         let Some(px) = view.plot_x(x, width) else {
             continue;
@@ -12974,6 +13133,16 @@ fn waveform_strip_label(strip: &StripRange, scale: ScaleMode, unit: &str, upper:
             format!("{} {edge} {}", strip.signal, metric(value))
         }
         ScaleMode::Linear => format!("{} {edge} {} {unit}", strip.signal, metric(value)),
+    }
+}
+
+/// One histogram value-axis label: `v(out) min 0 V`, or without the unit
+/// when the signal has none.
+fn waveform_histogram_axis_label(name: &str, edge: &str, value: f64, unit: &str) -> String {
+    if unit.is_empty() {
+        format!("{name} {edge} {}", metric(value))
+    } else {
+        format!("{name} {edge} {} {unit}", metric(value))
     }
 }
 
@@ -16051,6 +16220,166 @@ mod tests {
                 window.find("waveform-measure-value").value(),
                 Some("max = 2 V")
             );
+        })
+        .unwrap();
+    }
+
+    /// `v(out)` holds 50 samples at the mid value 0.5, 10 at each extreme
+    /// (0 and 1), and 5 at each quarter value (0.25, 0.75): with the
+    /// default 9 bins over [0, 1] the middle bin towers over the empty
+    /// neighbouring bins and the two edge bins stand equally tall.
+    fn histogram_waveform_results() -> icstudio_results::ResultSet {
+        let mut out_values = vec![0.5_f64; 50];
+        out_values.extend(vec![0.0; 10]);
+        out_values.extend(vec![1.0; 10]);
+        out_values.extend(vec![0.25; 5]);
+        out_values.extend(vec![0.75; 5]);
+        let out_axis: Vec<f64> = (0..out_values.len()).map(|index| index as f64).collect();
+        waveform_results([
+            icstudio_results::Signal {
+                name: "v(in)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0, 2.0, 3.0],
+                values: vec![0.0, 1.0, 0.0, 1.0],
+            },
+            icstudio_results::Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: out_axis,
+                values: out_values,
+            },
+        ])
+    }
+
+    #[gpui_kit::test]
+    fn waveform_histogram_toggle_paints_bars_with_expected_ordering_and_restores_trace(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, histogram_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("waveform-histogram").selected(), Some(false));
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+
+            // Select v(out): its histogram is the one painted.
+            window.click("waveform-select-v(out)", cx);
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 1 V")
+            );
+            let overlay = window.find("waveform-segment-v(out)-0").bounds();
+
+            // Histogram on: bars replace the traces, the cursors are
+            // hidden, and measurements still compute on the raw samples.
+            window.click("waveform-histogram", cx);
+            assert_eq!(window.find("waveform-histogram").selected(), Some(true));
+            assert!(window.try_find("waveform-segment-v(out)-0").is_none());
+            assert!(window.try_find("waveform-segment-v(in)-0").is_none());
+            assert!(window.try_find("waveform-cursor-a").is_none());
+            assert!(window.try_find("waveform-cursor-a-x").is_none());
+            assert_eq!(
+                window.find("waveform-cursor-histogram-label").value(),
+                Some("Histogram: cursors hidden")
+            );
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 1 V")
+            );
+
+            // Height ordering follows the counts (50 mid, 10 at each edge,
+            // 0 in the neighbouring bins), and the axis labels name the
+            // value range and the maximum count.
+            let middle = window.find("waveform-histogram-bar-v(out)-4").bounds();
+            let edge_lo = window.find("waveform-histogram-bar-v(out)-0").bounds();
+            let edge_hi = window.find("waveform-histogram-bar-v(out)-8").bounds();
+            let empty = window.find("waveform-histogram-bar-v(out)-1").bounds();
+            assert!(
+                middle.size.height > edge_lo.size.height,
+                "middle bin towers over the edge bins"
+            );
+            assert_eq!(edge_lo.size.height, edge_hi.size.height);
+            assert!(
+                edge_lo.size.height > empty.size.height,
+                "edge bins stand above the empty bins"
+            );
+            assert_eq!(
+                window.find("waveform-histogram-min-v(out)").value(),
+                Some("v(out) min 0 V")
+            );
+            assert_eq!(
+                window.find("waveform-histogram-max-v(out)").value(),
+                Some("v(out) max 1 V")
+            );
+            assert_eq!(
+                window.find("waveform-histogram-count-max-v(out)").value(),
+                Some("v(out) max count 50")
+            );
+
+            // Histogram off: the previous overlay trace returns exactly.
+            window.click("waveform-histogram", cx);
+            assert_eq!(window.find("waveform-histogram").selected(), Some(false));
+            assert!(window.try_find("waveform-histogram-bar-v(out)-4").is_none());
+            let restored = window.find("waveform-segment-v(out)-0").bounds();
+            assert_eq!(restored.origin, overlay.origin);
+            assert_eq!(restored.size, overlay.size);
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_histogram_of_a_sine_shows_the_bimodal_edge_peaks(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, eye_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("waveform-histogram", cx);
+            assert_eq!(window.find("waveform-histogram").selected(), Some(true));
+
+            // 241 sine samples over [-1, 1] with the default 16 bins: the
+            // arcsine density peaks at both edges, so the first and last
+            // bars stand well above the middle bins around zero.
+            let edge_lo = window.find("waveform-histogram-bar-v(in)-0").bounds();
+            let edge_hi = window.find("waveform-histogram-bar-v(in)-15").bounds();
+            let middle_lo = window.find("waveform-histogram-bar-v(in)-7").bounds();
+            let middle_hi = window.find("waveform-histogram-bar-v(in)-8").bounds();
+            assert!(
+                edge_lo.size.height > middle_lo.size.height,
+                "low edge peak above the middle bins"
+            );
+            assert!(
+                edge_lo.size.height > middle_hi.size.height,
+                "low edge peak above the middle bins"
+            );
+            assert!(
+                edge_hi.size.height > middle_lo.size.height,
+                "high edge peak above the middle bins"
+            );
+            assert!(
+                edge_hi.size.height > middle_hi.size.height,
+                "high edge peak above the middle bins"
+            );
+            assert_eq!(
+                window.find("waveform-histogram-min-v(in)").value(),
+                Some("v(in) min -1 V")
+            );
+            assert_eq!(
+                window.find("waveform-histogram-max-v(in)").value(),
+                Some("v(in) max 1 V")
+            );
+            let count_label = window
+                .find("waveform-histogram-count-max-v(in)")
+                .value()
+                .expect("count label")
+                .to_string();
+            assert!(count_label.starts_with("v(in) max count "), "{count_label}");
+
+            // Toggling back restores the sine trace.
+            window.click("waveform-histogram", cx);
+            assert_eq!(window.find("waveform-histogram").selected(), Some(false));
+            assert!(window.try_find("waveform-histogram-bar-v(in)-0").is_none());
+            assert!(window.find("waveform-segment-v(in)-0").visible());
         })
         .unwrap();
     }

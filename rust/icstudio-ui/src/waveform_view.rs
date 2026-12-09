@@ -43,6 +43,12 @@ pub const MAX_EYE_PERIODS: usize = 64;
 /// omitted), so a dense capture cannot produce an unbounded eye.
 pub const MAX_EYE_POINTS: usize = 100_000;
 
+/// Largest explicit histogram bin count accepted by [`histogram`].
+pub const MAX_HISTOGRAM_BINS: usize = 4096;
+
+/// Upper clamp of the default histogram bin count (see [`histogram`]).
+pub const MAX_DEFAULT_HISTOGRAM_BINS: usize = 128;
+
 /// Vertical scale applied before normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScaleMode {
@@ -150,6 +156,35 @@ pub struct SignalStats {
     pub rms: f64,
 }
 
+/// Distribution of one signal's finite samples over equal-width value bins.
+///
+/// Produced by [`histogram`]. `edges` has one more entry than `counts`
+/// (`counts[i]` counts the samples in `[edges[i], edges[i + 1])`, with the
+/// maximum sample falling in the last bin), except that a constant signal
+/// yields a single bin whose two edges are both that constant value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Histogram {
+    /// Bin edges from `min` to `max`, inclusive at both ends.
+    pub edges: Vec<f64>,
+    /// Sample count per bin.
+    pub counts: Vec<u64>,
+    /// Smallest finite sample.
+    pub min: f64,
+    /// Largest finite sample.
+    pub max: f64,
+    /// Arithmetic mean of the finite samples.
+    pub mean: f64,
+    /// Median of the finite samples: the middle value of the sorted finite
+    /// samples, or the average of the two middle values for an even count.
+    pub median: f64,
+    /// Population standard deviation of the finite samples,
+    /// `sqrt(sum((x - mean)^2) / n)` over the `n` finite samples (0 for a
+    /// single sample or a constant signal).
+    pub stddev: f64,
+    /// Samples excluded because they were not finite (NaN or infinite).
+    pub skipped_non_finite: u64,
+}
+
 /// Active measurement template and the level fraction its thresholds use.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasurementSelection {
@@ -184,6 +219,12 @@ pub struct WaveformView {
     eye: bool,
     /// Signal fixed as the eye target when eye mode was entered.
     eye_signal: Option<String>,
+    /// Histogram overlay on/off. Kept separate from `scale`/`layout`/`eye`
+    /// so toggling the histogram off restores the previous rendering
+    /// (including an active eye diagram) exactly.
+    histogram: bool,
+    /// Signal fixed as the histogram target when histogram mode was entered.
+    histogram_signal: Option<String>,
 }
 
 impl WaveformView {
@@ -200,6 +241,8 @@ impl WaveformView {
             layout: LayoutMode::default(),
             eye: false,
             eye_signal: None,
+            histogram: false,
+            histogram_signal: None,
         };
         if let Some((min, max)) = view.x_range() {
             view.cursors.set_x(CursorId::A, min + 0.5 * (max - min));
@@ -763,6 +806,97 @@ impl WaveformView {
         })
     }
 
+    // -- Histogram ----------------------------------------------------------
+
+    /// Whether histogram mode is on. Histogram mode is a display overlay
+    /// separate from the scale, layout, and eye modes: turning it off
+    /// restores whichever of those was active before (an active eye
+    /// diagram included) exactly, and cursors and measurements are
+    /// unaffected (cursors are merely hidden and inert while it is on,
+    /// exactly as in eye mode).
+    pub fn in_histogram_mode(&self) -> bool {
+        self.histogram
+    }
+
+    /// Signal fixed as the histogram target when histogram mode was
+    /// entered, if any.
+    ///
+    /// The target is the primary signal at entry (the selected signal when
+    /// visible, else the first visible one) and stays fixed while histogram
+    /// mode is on, even if the selection or visibility changes afterwards.
+    pub fn histogram_signal(&self) -> Option<&str> {
+        self.histogram_signal.as_deref()
+    }
+
+    /// Whether the cursors are hidden: in eye mode or histogram mode.
+    pub fn cursors_hidden(&self) -> bool {
+        self.eye || self.histogram
+    }
+
+    /// Enters or leaves histogram mode, returning the new state.
+    ///
+    /// Entering validates the primary signal first: when it has no finite
+    /// samples the error is returned and histogram mode stays off, so the
+    /// previous plot mode is untouched. Leaving histogram mode always
+    /// succeeds and restores the previous scale/layout/eye rendering.
+    /// While histogram mode is on it takes precedence in the plot over an
+    /// active eye diagram (which resumes unchanged when histogram mode is
+    /// left).
+    pub fn set_histogram_mode(&mut self, on: bool) -> Result<bool, WaveformError> {
+        if on == self.histogram {
+            return Ok(self.histogram);
+        }
+        if !on {
+            self.histogram = false;
+            self.histogram_signal = None;
+            return Ok(false);
+        }
+        let Some(name) = self.primary_signal_name() else {
+            return Err(WaveformError(
+                "no visible signal for a histogram".to_string(),
+            ));
+        };
+        // Validate (and discard) the histogram: entering histogram mode
+        // must not paint bars for a signal with no finite samples.
+        let signal = self.signal(&name).expect("primary signal exists");
+        histogram(signal, None)?;
+        self.histogram_signal = Some(name);
+        self.histogram = true;
+        Ok(true)
+    }
+
+    /// Flips histogram mode; see [`Self::set_histogram_mode`].
+    pub fn toggle_histogram_mode(&mut self) -> Result<bool, WaveformError> {
+        self.set_histogram_mode(!self.histogram)
+    }
+
+    /// [`histogram`] of the named signal, naming the signal in the error
+    /// when it is unknown, mirroring [`Self::eye_series`].
+    pub fn signal_histogram(
+        &self,
+        name: &str,
+        bins: Option<usize>,
+    ) -> Result<Histogram, WaveformError> {
+        let Some(signal) = self.signal(name) else {
+            return Err(WaveformError(format!(
+                "signal '{name}' not found for a histogram"
+            )));
+        };
+        histogram(signal, bins)
+    }
+
+    /// The active histogram as `(signal, histogram)` with the default bin
+    /// count, or `None` when histogram mode is off (or its fixed target no
+    /// longer yields a histogram).
+    pub fn active_histogram(&self) -> Option<(String, Histogram)> {
+        if !self.histogram {
+            return None;
+        }
+        let name = self.histogram_signal.as_deref()?;
+        let data = self.signal_histogram(name, None).ok()?;
+        Some((name.to_string(), data))
+    }
+
     // -- Cursors ------------------------------------------------------------
 
     /// A/B cursor pair of this view.
@@ -1223,6 +1357,106 @@ fn finite_range(signal: &Signal) -> Option<(f64, f64)> {
         });
     }
     range
+}
+
+/// Histogram of `signal`'s sample values over equal-width bins between its
+/// finite minimum and maximum.
+///
+/// Non-finite samples (NaN, infinities) are excluded from every statistic
+/// and counted in [`Histogram::skipped_non_finite`]. An explicit `bins`
+/// must be in `1..=4096` ([`MAX_HISTOGRAM_BINS`]); `Some(0)` and larger
+/// counts are an error. With `None` the bin count defaults to
+/// `ceil(sqrt(n))` clamped to `[1, 128]`, where `n` is the number of finite
+/// samples. A constant signal yields a single bin containing every finite
+/// sample (its two edges are both the constant). A signal with no finite
+/// samples is an error naming the signal.
+///
+/// Statistics are over the finite samples only, with the definitions
+/// documented on [`Histogram`]: the median is the middle sorted value (the
+/// average of the two middle values for an even count) and the standard
+/// deviation is the population deviation about the mean.
+pub fn histogram(signal: &Signal, bins: Option<usize>) -> Result<Histogram, WaveformError> {
+    if let Some(bins) = bins
+        && (bins == 0 || bins > MAX_HISTOGRAM_BINS)
+    {
+        return Err(WaveformError(format!(
+            "histogram bin count {bins} for signal '{}' is outside 1..={MAX_HISTOGRAM_BINS}",
+            signal.name
+        )));
+    }
+    let mut finite: Vec<f64> = Vec::with_capacity(signal.values.len());
+    let mut skipped_non_finite: u64 = 0;
+    for value in &signal.values {
+        if value.is_finite() {
+            finite.push(*value);
+        } else {
+            skipped_non_finite += 1;
+        }
+    }
+    if finite.is_empty() {
+        return Err(WaveformError(format!(
+            "signal '{}' has no finite samples for a histogram",
+            signal.name
+        )));
+    }
+    let n = finite.len();
+    let bin_count = match bins {
+        Some(bins) => bins,
+        None => ((n as f64).sqrt().ceil() as usize).clamp(1, MAX_DEFAULT_HISTOGRAM_BINS),
+    };
+    let mut sorted = finite.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let min = sorted[0];
+    let max = sorted[n - 1];
+    let mean = finite.iter().sum::<f64>() / n as f64;
+    let median = if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    };
+    let stddev = (finite
+        .iter()
+        .map(|value| (value - mean) * (value - mean))
+        .sum::<f64>()
+        / n as f64)
+        .sqrt();
+
+    if max <= min {
+        return Ok(Histogram {
+            edges: vec![min, max],
+            counts: vec![n as u64],
+            min,
+            max,
+            mean,
+            median,
+            stddev,
+            skipped_non_finite,
+        });
+    }
+    let width = (max - min) / bin_count as f64;
+    let mut edges = Vec::with_capacity(bin_count + 1);
+    for index in 0..=bin_count {
+        if index == bin_count {
+            edges.push(max);
+        } else {
+            edges.push(min + width * index as f64);
+        }
+    }
+    let mut counts = vec![0u64; bin_count];
+    for value in &finite {
+        let index = (((value - min) / width) as usize).min(bin_count - 1);
+        counts[index] += 1;
+    }
+    Ok(Histogram {
+        edges,
+        counts,
+        min,
+        max,
+        mean,
+        median,
+        stddev,
+        skipped_non_finite,
+    })
 }
 
 /// Equal strip bands in normalized mathematical space (`0` bottom, `1` top):
@@ -2127,5 +2361,168 @@ mod tests {
         let total: usize = capped.iter().map(Vec::len).sum();
         assert_eq!(total, 10);
         assert_eq!(capped.len(), 1);
+    }
+
+    /// Signal with a unit axis over `values`, for histogram fixtures.
+    fn hist_signal(name: &str, values: Vec<f64>) -> Signal {
+        let axis: Vec<f64> = (0..values.len()).map(|index| index as f64).collect();
+        Signal {
+            name: name.to_string(),
+            unit: "V".to_string(),
+            axis,
+            values,
+        }
+    }
+
+    #[test]
+    fn histogram_of_a_uniform_distribution_has_equal_counts() {
+        // 100 distinct integers: the default count is ceil(sqrt(100)) = 10
+        // bins of width 9.9, each holding exactly 10 samples (the maximum
+        // sample lands in the last bin).
+        let signal = hist_signal("v(in)", (0..100).map(f64::from).collect());
+        let hist = histogram(&signal, None).expect("histogram");
+        assert_eq!(hist.counts, vec![10; 10]);
+        assert_eq!(hist.edges.len(), 11);
+        assert_eq!(hist.edges[0], 0.0);
+        assert_eq!(hist.edges[10], 99.0);
+        assert_eq!((hist.min, hist.max), (0.0, 99.0));
+        close(hist.mean, 49.5);
+        assert_eq!(hist.skipped_non_finite, 0);
+    }
+
+    #[test]
+    fn histogram_of_a_constant_signal_is_a_single_bin() {
+        let signal = hist_signal("v(const)", vec![2.5; 5]);
+        for bins in [None, Some(1), Some(10)] {
+            let hist = histogram(&signal, bins).expect("histogram");
+            assert_eq!(hist.counts, vec![5], "bins {bins:?}");
+            assert_eq!(hist.edges, vec![2.5, 2.5], "bins {bins:?}");
+            assert_eq!(
+                (hist.min, hist.max, hist.mean, hist.median),
+                (2.5, 2.5, 2.5, 2.5)
+            );
+            assert_eq!(hist.stddev, 0.0);
+        }
+    }
+
+    #[test]
+    fn histogram_skips_and_counts_non_finite_samples() {
+        let signal = hist_signal(
+            "v(in)",
+            vec![1.0, f64::NAN, 2.0, f64::INFINITY, 3.0, f64::NEG_INFINITY],
+        );
+        let hist = histogram(&signal, Some(3)).expect("histogram");
+        assert_eq!(hist.skipped_non_finite, 3);
+        assert_eq!(hist.counts.iter().sum::<u64>(), 3);
+        assert_eq!(hist.counts, vec![1, 1, 1]);
+        assert_eq!(
+            (hist.min, hist.max, hist.mean, hist.median),
+            (1.0, 3.0, 2.0, 2.0)
+        );
+    }
+
+    #[test]
+    fn histogram_bins_override_validation_and_default_clamp() {
+        let signal = hist_signal("v(in)", (0..100).map(f64::from).collect());
+        let hist = histogram(&signal, Some(4)).expect("explicit bins");
+        assert_eq!(hist.counts.len(), 4);
+        assert_eq!(hist.edges.len(), 5);
+        assert_eq!(hist.counts.iter().sum::<u64>(), 100);
+        assert_eq!(
+            histogram(&signal, Some(MAX_HISTOGRAM_BINS))
+                .expect("max bins")
+                .counts
+                .len(),
+            MAX_HISTOGRAM_BINS
+        );
+
+        let zero = histogram(&signal, Some(0)).unwrap_err();
+        assert!(zero.0.contains("bin count 0"), "{zero}");
+        let too_many = histogram(&signal, Some(MAX_HISTOGRAM_BINS + 1)).unwrap_err();
+        assert!(
+            too_many.0.contains(&format!("{}", MAX_HISTOGRAM_BINS + 1)),
+            "{too_many}"
+        );
+
+        // Default bins clamp to 128 on a large signal, and to 1 on a single
+        // sample.
+        let large = hist_signal("v(big)", (0..20_000).map(f64::from).collect());
+        let hist = histogram(&large, None).expect("large histogram");
+        assert_eq!(hist.counts.len(), MAX_DEFAULT_HISTOGRAM_BINS);
+        assert_eq!(hist.counts.iter().sum::<u64>(), 20_000);
+        let single = hist_signal("v(one)", vec![7.0]);
+        assert_eq!(histogram(&single, None).expect("single").counts, vec![1]);
+    }
+
+    #[test]
+    fn histogram_median_and_stddev_match_the_documented_definitions() {
+        // Even count: median averages the two middle sorted values (2, 3);
+        // stddev is the population deviation sqrt(5/4) about the mean 2.5.
+        let signal = hist_signal("v(in)", vec![4.0, 1.0, 3.0, 2.0]);
+        let hist = histogram(&signal, None).expect("histogram");
+        close(hist.mean, 2.5);
+        close(hist.median, 2.5);
+        close(hist.stddev, (5.0f64 / 4.0).sqrt());
+
+        // Odd count: median is the middle sorted value; stddev about the
+        // mean 3 is sqrt((4 + 4 + 0) / 3).
+        let signal = hist_signal("v(in)", vec![5.0, 1.0, 3.0]);
+        let hist = histogram(&signal, None).expect("histogram");
+        close(hist.median, 3.0);
+        close(hist.stddev, (8.0f64 / 3.0).sqrt());
+    }
+
+    #[test]
+    fn histogram_without_finite_samples_is_a_named_error() {
+        let signal = hist_signal("v(in)", vec![f64::NAN, f64::INFINITY]);
+        let error = histogram(&signal, None).unwrap_err();
+        assert!(error.0.contains("v(in)"), "{error}");
+        assert!(error.0.contains("no finite samples"), "{error}");
+        let empty = hist_signal("v(empty)", Vec::new());
+        let error = histogram(&empty, None).unwrap_err();
+        assert!(error.0.contains("v(empty)"), "{error}");
+    }
+
+    #[test]
+    fn histogram_mode_fixes_its_target_and_restores_eye_scale_and_layout() {
+        let mut view = eye_fixture();
+        view.select("v(clk)");
+        view.set_scale_mode(ScaleMode::LogDb);
+        view.set_layout_mode(LayoutMode::Strips);
+        let underlying = view.normalized();
+        assert!(!view.in_histogram_mode());
+        assert!(!view.cursors_hidden());
+
+        // Eye underneath: the histogram toggle leaves it untouched.
+        assert_eq!(view.toggle_eye_mode(), Ok(true));
+        assert_eq!(view.toggle_histogram_mode(), Ok(true));
+        assert!(view.in_histogram_mode());
+        assert!(view.in_eye_mode());
+        assert!(view.cursors_hidden());
+        // The selected visible signal is fixed as the target at entry.
+        assert_eq!(view.histogram_signal(), Some("v(clk)"));
+        let (name, hist) = view.active_histogram().expect("active histogram");
+        assert_eq!(name, "v(clk)");
+        assert_eq!(hist.counts.iter().sum::<u64>(), 601);
+
+        // Changing the selection afterwards does not retarget the bars.
+        view.select("v(ramp)");
+        assert_eq!(view.histogram_signal(), Some("v(clk)"));
+
+        // Toggling off restores eye, scale, and layout rendering exactly.
+        assert_eq!(view.toggle_histogram_mode(), Ok(false));
+        assert!(!view.in_histogram_mode());
+        assert_eq!(view.histogram_signal(), None);
+        assert_eq!(view.active_histogram(), None);
+        assert!(view.in_eye_mode());
+        assert_eq!(view.scale_mode(), ScaleMode::LogDb);
+        assert_eq!(view.layout_mode(), LayoutMode::Strips);
+        assert_eq!(view.normalized(), underlying);
+
+        // No visible signal: entering fails and histogram mode stays off.
+        view.hide_all();
+        let error = view.toggle_histogram_mode().unwrap_err();
+        assert!(error.0.contains("no visible signal"), "{error}");
+        assert!(!view.in_histogram_mode());
     }
 }

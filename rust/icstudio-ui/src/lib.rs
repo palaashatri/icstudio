@@ -34,7 +34,7 @@ pub use waveform_measure::{
     MeasurementPreview, MeasurementTemplate, preview as measurement_preview,
 };
 pub use waveform_view::{
-    CursorId, CursorPair, CursorReadout, CursorSnap, LayoutMode, MeasurementSelection, ScaleMode,
-    SignalStats, StripRange, WaveformPoint, WaveformView,
+    CursorId, CursorPair, CursorReadout, CursorSnap, Histogram, LayoutMode, MeasurementSelection,
+    ScaleMode, SignalStats, StripRange, WaveformPoint, WaveformView, histogram,
 };
 pub use workbench::{DrcReportError, Workbench};
