@@ -1,0 +1,13 @@
+ICSTUDIO_SCHEMATIC	1
+schematic	nand_high	0
+port	a
+port	b
+port	y
+instance	CL	primitive:capacitor	y,0	1p	
+instance	MN1	primitive:mosfet	y,a,mid,0	nmos	w=2u;l=0.15u
+instance	MN2	primitive:mosfet	mid,b,0,0	nmos	w=2u;l=0.15u
+instance	MP1	primitive:mosfet	y,a,vdd,vdd	pmos	w=2u;l=0.15u
+instance	MP2	primitive:mosfet	y,b,vdd,vdd	pmos	w=2u;l=0.15u
+instance	VA	primitive:voltage_source	a,0	1.8	
+instance	VB	primitive:voltage_source	b,0	1.8	
+instance	VDD	primitive:voltage_source	vdd,0	1.8	

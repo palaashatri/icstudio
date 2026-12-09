@@ -1,0 +1,9 @@
+ICSTUDIO_LVS	1
+conductor	METAL	10	0
+contact	VIA	11	0
+gate	POLY	12	0
+diff	DIFF	13	0
+label	in	14	0
+label	out	15	0
+label	vdd	16	0
+label	vss	17	0
