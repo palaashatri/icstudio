@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 
 use icstudio_netlist::{Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape};
-use icstudio_results::{ResultStore, read_vcd};
+use icstudio_results::{ResultStore, float_signals_to_vcd_trace, read_vcd, write_vcd};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
@@ -616,6 +616,84 @@ impl McpServer {
             Err(error) => error_response(id, -32001, &error.to_string()),
         }
     }
+
+    /// `waveform.export_vcd`: digitize one persisted result run to a one-bit
+    /// VCD file at a project-relative output path.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `runId`/`output`/`threshold`
+    /// fields. A run id that names no stored run, or a stored result that
+    /// fails to decode, is an execution failure (`-32001`), as is a failed
+    /// write. With no active project the tool reports `-32003`. Samples
+    /// digitize through [`float_signals_to_vcd_trace`]: `1` at or above the
+    /// threshold (the caller's, or each signal's finite min/max midpoint by
+    /// default), `0` below, `x` for NaN, with axis values as VCD timescale
+    /// units. The structured result is
+    /// `{output, signals, samples, bytes, thresholdUsed}`, where
+    /// `thresholdUsed` is the caller's threshold or `null` when the
+    /// per-signal default applied. Nothing is persisted to the result store.
+    pub(crate) fn waveform_export_vcd_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let output = match required_string(arguments, "output") {
+            Ok(output) => output,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_vcd_output_path(&output) {
+            return error_response(id, -32602, &message);
+        }
+        let threshold = match optional_threshold(arguments) {
+            Ok(threshold) => threshold,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let text = write_vcd(&float_signals_to_vcd_trace(&results, threshold));
+        let destination = active.join(Path::new(&output));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(id, -32001, &format!("cannot write VCD '{output}': {error}"));
+        }
+        if let Err(error) = std::fs::write(&destination, &text) {
+            return error_response(id, -32001, &format!("cannot write VCD '{output}': {error}"));
+        }
+        let samples: usize = results
+            .signals()
+            .values()
+            .map(|signal| signal.values.len())
+            .sum();
+        let threshold_used = match threshold {
+            Some(value) => format!("{value}"),
+            None => "null".to_string(),
+        };
+        tool_result(
+            id,
+            &format!(
+                "{{\"output\":{},\"signals\":{},\"samples\":{},\"bytes\":{},\"thresholdUsed\":{}}}",
+                json_string(&output),
+                results.signals().len(),
+                samples,
+                text.len(),
+                threshold_used
+            ),
+        )
+    }
 }
 
 fn schematic_summary(schematic: &Schematic) -> String {
@@ -824,6 +902,56 @@ fn validate_vcd_path(value: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Validates a `waveform.export_vcd` `output` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+fn validate_vcd_output_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("output path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "output path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "output path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "output path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "output path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the optional `waveform.export_vcd` `threshold`: absent is `None`
+/// (the per-signal midpoint default); a present value must be a finite
+/// number.
+fn optional_threshold(object: &JsonValue) -> Result<Option<f64>, String> {
+    match object.get("threshold") {
+        Some(value) => match value.as_f64() {
+            Some(number) if number.is_finite() => Ok(Some(number)),
+            _ => Err("threshold must be a finite number".to_string()),
+        },
+        None => Ok(None),
+    }
 }
 
 /// Parses SPICE netlist text, ignoring inline `;` comments.

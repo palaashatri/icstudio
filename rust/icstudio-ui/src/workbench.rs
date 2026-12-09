@@ -29,7 +29,7 @@ use icstudio_lvs::LvsReport;
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
 };
-use icstudio_results::{ResultSet, ResultStore, read_vcd};
+use icstudio_results::{ResultSet, ResultStore, float_signals_to_vcd_trace, read_vcd, write_vcd};
 use icstudio_schematic::{
     DeviceKind, Instance, Master, PatchOp, PinBinding, PinDirection, PinShape, Schematic,
     SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch,
@@ -1225,6 +1225,18 @@ pub struct Workbench {
     vcd_path_input: Option<Entity<InputState>>,
     /// Typed VCD path in the centre waveform panel, created on first render.
     waveform_vcd_path_input: Option<Entity<InputState>>,
+    /// Typed VCD export path in the Signals panel, created on first render.
+    vcd_export_path_input: Option<Entity<InputState>>,
+    /// Typed VCD export path in the centre waveform panel, created on first render.
+    waveform_vcd_export_path_input: Option<Entity<InputState>>,
+    /// Typed export threshold in the Signals panel (blank: per-signal midpoint).
+    vcd_export_threshold_input: Option<Entity<InputState>>,
+    /// Typed export threshold in the centre waveform panel.
+    waveform_vcd_export_threshold_input: Option<Entity<InputState>>,
+    /// Confirmation of the last successful VCD export (path + signal count).
+    waveform_export_confirmation: Option<String>,
+    /// Last VCD export error, rendered as `error: <message>` in the controls.
+    waveform_export_error: Option<String>,
     /// Unified ERC/DRC/LVS marker database.
     markers: MarkerDb,
     /// Selected marker, shared by the list, canvas, and info pane.
@@ -1561,6 +1573,12 @@ impl Workbench {
             waveform_error: None,
             vcd_path_input: None,
             waveform_vcd_path_input: None,
+            vcd_export_path_input: None,
+            waveform_vcd_export_path_input: None,
+            vcd_export_threshold_input: None,
+            waveform_vcd_export_threshold_input: None,
+            waveform_export_confirmation: None,
+            waveform_export_error: None,
             markers: MarkerDb::new(),
             marker_selected: None,
             marker_filter: MarkerFilter::default(),
@@ -1959,6 +1977,66 @@ impl Workbench {
         }
         self.open_results(results);
         Ok(())
+    }
+
+    /// Exports the current waveform result set as a one-bit VCD file.
+    ///
+    /// Samples digitize through
+    /// [`float_signals_to_vcd_trace`](icstudio_results::float_signals_to_vcd_trace):
+    /// `1` at or above `threshold` (or each signal's finite min/max midpoint
+    /// when `None`), `0` below, `x` for NaN, with axis values as VCD
+    /// timescale units. Parent directories are created as needed.
+    ///
+    /// On success the confirmation text (`exported VCD '<path>' (N signals)`)
+    /// is recorded in `waveform_export_confirmation`, shown in both export
+    /// controls, and returned. On any failure (empty path, non-finite
+    /// threshold, no waveform results, or an unwritable path) the message is
+    /// recorded in `waveform_export_error` — rendered as `error: <message>`
+    /// — returned as `Err`, and the waveform view is left unchanged.
+    pub fn export_vcd(&mut self, path: &Path, threshold: Option<f64>) -> Result<String, String> {
+        match self.write_vcd_export(path, threshold) {
+            Ok(confirmation) => {
+                self.waveform_export_error = None;
+                self.waveform_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.waveform_export_confirmation = None;
+                self.waveform_export_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Digitizes the current result set and writes it to `path`.
+    fn write_vcd_export(&self, path: &Path, threshold: Option<f64>) -> Result<String, String> {
+        if path.as_os_str().is_empty() {
+            return Err("VCD export path is empty".to_string());
+        }
+        if let Some(threshold) = threshold
+            && !threshold.is_finite()
+        {
+            return Err(format!(
+                "VCD export threshold must be a finite number, found {threshold}"
+            ));
+        }
+        let Some(view) = self.waveform.as_ref() else {
+            return Err("no waveform results to export".to_string());
+        };
+        let signals = view.signals().len();
+        let text = write_vcd(&float_signals_to_vcd_trace(view.results(), threshold));
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot export VCD '{}': {error}", path.display()))?;
+        }
+        std::fs::write(path, &text)
+            .map_err(|error| format!("cannot export VCD '{}': {error}", path.display()))?;
+        Ok(format!(
+            "exported VCD '{}' ({signals} signals)",
+            path.display()
+        ))
     }
 
     // --- Symbol editor ---
@@ -4790,6 +4868,19 @@ impl Workbench {
         if self.waveform_vcd_path_input.is_none() {
             self.waveform_vcd_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
         }
+        if self.vcd_export_path_input.is_none() {
+            self.vcd_export_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.waveform_vcd_export_path_input.is_none() {
+            self.waveform_vcd_export_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.vcd_export_threshold_input.is_none() {
+            self.vcd_export_threshold_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.waveform_vcd_export_threshold_input.is_none() {
+            self.waveform_vcd_export_threshold_input =
+                Some(cx.new(|cx| InputState::new(window, cx)));
+        }
     }
 
     /// Text currently in the Signals panel VCD path field.
@@ -4806,6 +4897,76 @@ impl Workbench {
             .as_ref()
             .map(|state| state.read(cx).value().to_string())
             .unwrap_or_default()
+    }
+
+    /// Text currently in the Signals panel VCD export path field.
+    fn vcd_export_path_value(&self, cx: &Context<Self>) -> String {
+        self.vcd_export_path_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the centre waveform panel VCD export path field.
+    fn waveform_vcd_export_path_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_vcd_export_path_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the Signals panel export threshold field.
+    fn vcd_export_threshold_value(&self, cx: &Context<Self>) -> String {
+        self.vcd_export_threshold_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the centre waveform panel export threshold field.
+    fn waveform_vcd_export_threshold_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_vcd_export_threshold_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Exports to the VCD path typed into the Signals panel.
+    fn apply_vcd_export(&mut self, cx: &mut Context<Self>) {
+        let path = self.vcd_export_path_value(cx);
+        let threshold = self.vcd_export_threshold_value(cx);
+        self.export_typed_vcd(&path, &threshold, cx);
+    }
+
+    /// Exports to the VCD path typed into the centre waveform panel.
+    fn apply_waveform_vcd_export(&mut self, cx: &mut Context<Self>) {
+        let path = self.waveform_vcd_export_path_value(cx);
+        let threshold = self.waveform_vcd_export_threshold_value(cx);
+        self.export_typed_vcd(&path, &threshold, cx);
+    }
+
+    /// Exports one typed path/threshold pair; failures land in
+    /// `waveform_export_error` (shown as `error: <message>`) and success in
+    /// `waveform_export_confirmation`, both leaving the view unchanged. An
+    /// empty threshold field means the per-signal midpoint default.
+    fn export_typed_vcd(&mut self, path_text: &str, threshold_text: &str, cx: &mut Context<Self>) {
+        let path = path_text.trim();
+        if path.is_empty() {
+            self.waveform_export_confirmation = None;
+            self.waveform_export_error = Some("enter a VCD export path".to_string());
+            cx.notify();
+            return;
+        }
+        match parse_export_threshold(threshold_text) {
+            Ok(threshold) => {
+                let _ = self.export_vcd(Path::new(path), threshold);
+            }
+            Err(message) => {
+                self.waveform_export_confirmation = None;
+                self.waveform_export_error = Some(message);
+            }
+        }
+        cx.notify();
     }
 
     /// Imports the VCD path typed into the Signals panel.
@@ -5269,6 +5430,21 @@ fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
     netlist
 }
 
+/// Parses an export threshold field: blank is the per-signal midpoint
+/// default (`None`); anything else must be a finite number.
+fn parse_export_threshold(text: &str) -> Result<Option<f64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.parse::<f64>() {
+        Ok(value) if value.is_finite() => Ok(Some(value)),
+        _ => Err(format!(
+            "export threshold must be a finite number, found {text:?}"
+        )),
+    }
+}
+
 /// One safe path component: the same rule as the MCP run-id resources.
 fn valid_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
@@ -5487,7 +5663,13 @@ impl Render for Workbench {
                     highlights: &self.highlights,
                     symbols: &self.stored.symbols,
                     waveform_vcd_path_input: self.waveform_vcd_path_input.as_ref(),
+                    waveform_vcd_export_path_input: self.waveform_vcd_export_path_input.as_ref(),
+                    waveform_vcd_export_threshold_input: self
+                        .waveform_vcd_export_threshold_input
+                        .as_ref(),
                     waveform_error: self.waveform_error.as_deref(),
+                    waveform_export_error: self.waveform_export_error.as_deref(),
+                    waveform_export_confirmation: self.waveform_export_confirmation.as_deref(),
                     project_open: self.project_root.is_some(),
                 },
                 cx,
@@ -7024,21 +7206,205 @@ fn vcd_import_controls(
     controls
 }
 
-/// Signals panel content: the VCD import controls, then the waveform signal
-/// list or its empty state.
-fn signals_panel(
-    waveform: Option<&WaveformView>,
-    vcd_path: Option<&Entity<InputState>>,
-    vcd_error: Option<&str>,
-    project_open: bool,
+/// Which waveform surface a VCD export control belongs to; only the element
+/// ids and the fields it reads differ between the two surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VcdExportSource {
+    /// The Signals sidebar panel.
+    Signals,
+    /// The centre waveform panel below the plot.
+    WaveformPanel,
+}
+
+impl VcdExportSource {
+    /// Stable id of the typed VCD export path field.
+    fn input_id(self) -> &'static str {
+        match self {
+            VcdExportSource::Signals => "vcd-export-path-input",
+            VcdExportSource::WaveformPanel => "waveform-vcd-export-path-input",
+        }
+    }
+
+    /// Stable id of the typed export threshold field.
+    fn threshold_id(self) -> &'static str {
+        match self {
+            VcdExportSource::Signals => "vcd-export-threshold-input",
+            VcdExportSource::WaveformPanel => "waveform-vcd-export-threshold-input",
+        }
+    }
+
+    /// Stable id of the Export button.
+    fn button_id(self) -> &'static str {
+        match self {
+            VcdExportSource::Signals => "vcd-export-button",
+            VcdExportSource::WaveformPanel => "waveform-vcd-export-button",
+        }
+    }
+
+    /// Stable id of the `error: <message>` label.
+    fn error_id(self) -> &'static str {
+        match self {
+            VcdExportSource::Signals => "vcd-export-error",
+            VcdExportSource::WaveformPanel => "waveform-vcd-export-error",
+        }
+    }
+
+    /// Stable id of the confirmation label (path + signal count).
+    fn confirmation_id(self) -> &'static str {
+        match self {
+            VcdExportSource::Signals => "vcd-export-confirmation",
+            VcdExportSource::WaveformPanel => "waveform-vcd-export-confirmation",
+        }
+    }
+
+    /// Stable id of the typed-path hint.
+    fn hint_id(self) -> &'static str {
+        match self {
+            VcdExportSource::Signals => "vcd-export-hint",
+            VcdExportSource::WaveformPanel => "waveform-vcd-export-hint",
+        }
+    }
+}
+
+/// Typed VCD export path (plus optional threshold) and Export button for one
+/// waveform surface.
+///
+/// Digitization follows [`float_signals_to_vcd_trace`](icstudio_results::float_signals_to_vcd_trace):
+/// a blank threshold field uses each signal's midpoint, a typed value
+/// applies to every signal. A successful export shows its path and signal
+/// count as a confirmation; a failure renders `error: <message>` here and
+/// leaves the waveform view unchanged.
+fn vcd_export_controls(
+    path: Option<&Entity<InputState>>,
+    threshold: Option<&Entity<InputState>>,
+    error: Option<&str>,
+    confirmation: Option<&str>,
+    has_results: bool,
+    source: VcdExportSource,
     cx: &mut Context<Workbench>,
-) -> gpui_kit::Div {
+) -> impl IntoElement {
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Export VCD"));
+    if let Some(state) = path {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id(source.input_id())
+                    .aria_label("VCD export path"),
+            ),
+        );
+    }
+    if let Some(state) = threshold {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id(source.threshold_id())
+                    .aria_label("VCD export threshold (blank for per-signal midpoint)"),
+            ),
+        );
+    }
+    controls = controls.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs))
+            .child(
+                Button::new(source.button_id())
+                    .label("Export VCD")
+                    .compact()
+                    .tooltip("Export the current results to the typed VCD path")
+                    .accessibility_label("Export VCD")
+                    .disabled(!has_results)
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            match source {
+                                VcdExportSource::Signals => this.apply_vcd_export(cx),
+                                VcdExportSource::WaveformPanel => {
+                                    this.apply_waveform_vcd_export(cx)
+                                }
+                            }
+                        },
+                    )),
+            )
+            .child(
+                Label::new("typed path \u{00b7} threshold optional")
+                    .id(source.hint_id())
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.faint)),
+            ),
+    );
+    controls = controls.child(
+        Label::new("blank threshold: per-signal min/max midpoint; NaN becomes x")
+            .id(format!("{}-threshold-hint", source.hint_id()))
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.faint)),
+    );
+    if let Some(confirmation) = confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id(source.confirmation_id())
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id(source.error_id())
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// Borrowed panels the Signals sidebar renders.
+struct SignalsPanels<'a> {
+    waveform: Option<&'a WaveformView>,
+    vcd_path: Option<&'a Entity<InputState>>,
+    vcd_error: Option<&'a str>,
+    vcd_export_path: Option<&'a Entity<InputState>>,
+    vcd_export_threshold: Option<&'a Entity<InputState>>,
+    vcd_export_error: Option<&'a str>,
+    vcd_export_confirmation: Option<&'a str>,
+    project_open: bool,
+}
+
+/// Signals panel content: the VCD import and export controls, then the
+/// waveform signal list or its empty state.
+fn signals_panel(panels: SignalsPanels<'_>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+    let SignalsPanels {
+        waveform,
+        vcd_path,
+        vcd_error,
+        vcd_export_path,
+        vcd_export_threshold,
+        vcd_export_error,
+        vcd_export_confirmation,
+        project_open,
+    } = panels;
     let mut content = div().flex().flex_col().gap(gpui_kit::px(space.xs));
     content = content.child(vcd_import_controls(
         vcd_path,
         vcd_error,
         project_open,
         VcdImportSource::Signals,
+        cx,
+    ));
+    content = content.child(vcd_export_controls(
+        vcd_export_path,
+        vcd_export_threshold,
+        vcd_export_error,
+        vcd_export_confirmation,
+        waveform.is_some(),
+        VcdExportSource::Signals,
         cx,
     ));
     match waveform {
@@ -8279,10 +8645,16 @@ fn dock_content(
         }
         Some(PanelKind::Signals) => {
             content = content.child(div().p(gpui_kit::px(space.md)).child(signals_panel(
-                workbench.waveform.as_ref(),
-                workbench.vcd_path_input.as_ref(),
-                workbench.waveform_error.as_deref(),
-                workbench.project_root.is_some(),
+                SignalsPanels {
+                    waveform: workbench.waveform.as_ref(),
+                    vcd_path: workbench.vcd_path_input.as_ref(),
+                    vcd_error: workbench.waveform_error.as_deref(),
+                    vcd_export_path: workbench.vcd_export_path_input.as_ref(),
+                    vcd_export_threshold: workbench.vcd_export_threshold_input.as_ref(),
+                    vcd_export_error: workbench.waveform_export_error.as_deref(),
+                    vcd_export_confirmation: workbench.waveform_export_confirmation.as_deref(),
+                    project_open: workbench.project_root.is_some(),
+                },
                 cx,
             )));
         }
@@ -8930,8 +9302,16 @@ struct CanvasPanels<'a> {
     symbols: &'a [String],
     /// Typed VCD path field of the centre waveform panel.
     waveform_vcd_path_input: Option<&'a Entity<InputState>>,
+    /// Typed VCD export path field of the centre waveform panel.
+    waveform_vcd_export_path_input: Option<&'a Entity<InputState>>,
+    /// Typed export threshold field of the centre waveform panel.
+    waveform_vcd_export_threshold_input: Option<&'a Entity<InputState>>,
     /// Last VCD import error, rendered under the centre panel controls.
     waveform_error: Option<&'a str>,
+    /// Last VCD export error, rendered under the centre panel controls.
+    waveform_export_error: Option<&'a str>,
+    /// Confirmation of the last successful VCD export.
+    waveform_export_confirmation: Option<&'a str>,
     /// Whether a project root is open (automatic VCD persist applies).
     project_open: bool,
 }
@@ -8959,7 +9339,11 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         highlights,
         symbols,
         waveform_vcd_path_input,
+        waveform_vcd_export_path_input,
+        waveform_vcd_export_threshold_input,
         waveform_error,
+        waveform_export_error,
+        waveform_export_confirmation,
         project_open,
     } = panels;
 
@@ -9082,10 +9466,16 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         )
     } else if let Some(waveform) = waveform {
         area.child(waveform_panel(
-            waveform,
-            waveform_vcd_path_input,
-            waveform_error,
-            project_open,
+            WaveformPanels {
+                view: waveform,
+                vcd_path: waveform_vcd_path_input,
+                vcd_error: waveform_error,
+                vcd_export_path: waveform_vcd_export_path_input,
+                vcd_export_threshold: waveform_vcd_export_threshold_input,
+                vcd_export_error: waveform_export_error,
+                vcd_export_confirmation: waveform_export_confirmation,
+                project_open,
+            },
             cx,
         ))
     } else {
@@ -9843,15 +10233,31 @@ fn symbol_shape_element(
 /// The signal list lives in the sidebar's Signals tab, so the plot keeps the
 /// full canvas width. The plot is the first child so its window origin stays
 /// `canvas origin + panel padding`, which is what the pointer handler assumes;
-/// the VCD import controls therefore sit below the plot, after the cursor
+/// the VCD import/export controls therefore sit below the plot, after the cursor
 /// controls, never above it.
-fn waveform_panel(
-    view: &WaveformView,
-    vcd_path: Option<&Entity<InputState>>,
-    vcd_error: Option<&str>,
+/// Borrowed panels the centre waveform panel renders.
+struct WaveformPanels<'a> {
+    view: &'a WaveformView,
+    vcd_path: Option<&'a Entity<InputState>>,
+    vcd_error: Option<&'a str>,
+    vcd_export_path: Option<&'a Entity<InputState>>,
+    vcd_export_threshold: Option<&'a Entity<InputState>>,
+    vcd_export_error: Option<&'a str>,
+    vcd_export_confirmation: Option<&'a str>,
     project_open: bool,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
+}
+
+fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let WaveformPanels {
+        view,
+        vcd_path,
+        vcd_error,
+        vcd_export_path,
+        vcd_export_threshold,
+        vcd_export_error,
+        vcd_export_confirmation,
+        project_open,
+    } = panels;
     div()
         .flex()
         .flex_col()
@@ -9865,6 +10271,15 @@ fn waveform_panel(
             vcd_error,
             project_open,
             VcdImportSource::WaveformPanel,
+            cx,
+        ))
+        .child(vcd_export_controls(
+            vcd_export_path,
+            vcd_export_threshold,
+            vcd_export_error,
+            vcd_export_confirmation,
+            true,
+            VcdExportSource::WaveformPanel,
             cx,
         ))
 }
@@ -13080,6 +13495,194 @@ mod tests {
         let error = workbench.open_vcd(Path::new("")).unwrap_err();
         assert!(error.contains("empty"), "{error}");
         assert_eq!(signal_names(&workbench), before);
+    }
+
+    /// Sine-like sweep (midpoint 0) plus a square wave (midpoint 0.5).
+    fn sine_square_results() -> icstudio_results::ResultSet {
+        let manifest = icstudio_results::RunManifest {
+            run_id: "run-export".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 2,
+            analysis: "transient".to_string(),
+            input_hash: "wave".to_string(),
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        icstudio_results::ResultSet::new(
+            manifest,
+            [
+                icstudio_results::Signal {
+                    name: "sin".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0],
+                    values: vec![-1.0, -0.25, 0.25, 1.0],
+                },
+                icstudio_results::Signal {
+                    name: "clk".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0],
+                    values: vec![0.0, 0.0, 1.0, 1.0],
+                },
+            ],
+        )
+        .expect("sine/square fixture")
+    }
+
+    fn exported_at(set: &icstudio_results::ResultSet, name: &str, time: f64) -> f64 {
+        let signal = &set.signals()[name];
+        let index = signal
+            .axis
+            .iter()
+            .position(|candidate| *candidate == time)
+            .unwrap_or_else(|| panic!("no sample at {time} for {name}"));
+        signal.values[index]
+    }
+
+    #[test]
+    fn export_vcd_writes_logic_values_and_confirms_path_and_count() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(sine_square_results());
+        let path = root.path().join("waves").join("out.vcd");
+
+        let confirmation = workbench.export_vcd(&path, None).expect("export VCD");
+        assert!(
+            confirmation.contains(&path.display().to_string()),
+            "{confirmation}"
+        );
+        assert!(confirmation.contains("2 signals"), "{confirmation}");
+        assert_eq!(
+            workbench.waveform_export_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert_eq!(workbench.waveform_export_error, None);
+
+        // Re-import: nets sit under the writer's `top` scope and hold the
+        // digitized values at the original axis times.
+        let text = std::fs::read_to_string(&path).expect("written VCD");
+        let imported = icstudio_results::read_vcd(&text).expect("exported VCD parses");
+        assert_eq!(exported_at(&imported, "top.sin", 0.0), 0.0);
+        assert_eq!(exported_at(&imported, "top.sin", 10.0), 0.0);
+        assert_eq!(exported_at(&imported, "top.sin", 20.0), 1.0);
+        assert_eq!(exported_at(&imported, "top.sin", 30.0), 1.0);
+        assert_eq!(exported_at(&imported, "top.clk", 0.0), 0.0);
+        assert_eq!(exported_at(&imported, "top.clk", 10.0), 0.0);
+        assert_eq!(exported_at(&imported, "top.clk", 20.0), 1.0);
+        assert_eq!(exported_at(&imported, "top.clk", 30.0), 1.0);
+
+        // A threshold override digitizes the 0.25 sine sample low instead.
+        let threshold_path = root.path().join("threshold.vcd");
+        workbench
+            .export_vcd(&threshold_path, Some(0.75))
+            .expect("export with threshold");
+        let text = std::fs::read_to_string(&threshold_path).expect("written VCD");
+        let imported = icstudio_results::read_vcd(&text).expect("exported VCD parses");
+        assert_eq!(exported_at(&imported, "top.sin", 20.0), 0.0);
+        assert_eq!(exported_at(&imported, "top.sin", 30.0), 1.0);
+    }
+
+    #[test]
+    fn export_vcd_errors_keep_the_previous_view() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(sine_square_results());
+        let names = |workbench: &Workbench| -> Vec<String> {
+            workbench
+                .waveform
+                .as_ref()
+                .expect("waveform view")
+                .signals()
+                .iter()
+                .map(|name| name.to_string())
+                .collect()
+        };
+        let before = names(&workbench);
+        assert_eq!(before, ["clk", "sin"]);
+
+        // A path under a regular file cannot be created or written.
+        let blocker = root.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("write blocker file");
+        let bad = blocker.join("out.vcd");
+        let error = workbench.export_vcd(&bad, None).unwrap_err();
+        assert!(error.contains("cannot export VCD"), "{error}");
+        assert!(error.contains("out.vcd"), "{error}");
+        assert_eq!(
+            workbench.waveform_export_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert_eq!(workbench.waveform_export_confirmation, None);
+        assert_eq!(names(&workbench), before);
+
+        let error = workbench.export_vcd(Path::new(""), None).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        assert_eq!(names(&workbench), before);
+
+        let error = workbench
+            .export_vcd(&root.path().join("x.vcd"), Some(f64::NAN))
+            .unwrap_err();
+        assert!(error.contains("finite"), "{error}");
+        assert_eq!(names(&workbench), before);
+
+        // No results loaded at all.
+        let mut empty = Workbench::new(None, None);
+        let error = empty
+            .export_vcd(&root.path().join("x.vcd"), None)
+            .unwrap_err();
+        assert!(error.contains("no waveform results"), "{error}");
+        assert!(empty.waveform.is_none());
+    }
+
+    #[gpui_kit::test]
+    fn signals_panel_exports_a_typed_vcd_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let out_path = root.path().join("ui-export.vcd");
+        let out_text = out_path.to_str().expect("UTF-8 temp path").to_string();
+        let workbench = Workbench::new(None, None).with_results(fixture_results());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Both export surfaces are present: centre waveform panel and
+            // the Signals sidebar (activated by loading results).
+            assert!(window.try_find("waveform-vcd-export-button").is_some());
+
+            type_into(window, cx, "vcd-export-path-input", &out_text);
+            window.click("vcd-export-button", cx);
+            window.render_frame(cx);
+
+            let confirmation = window
+                .find("vcd-export-confirmation")
+                .value()
+                .expect("export confirmation")
+                .to_string();
+            assert!(confirmation.contains(&out_text), "{confirmation}");
+            assert!(confirmation.contains("2 signals"), "{confirmation}");
+            assert!(window.try_find("vcd-export-error").is_none());
+            let text = std::fs::read_to_string(&out_path).expect("written VCD");
+            let imported = icstudio_results::read_vcd(&text).expect("exported VCD parses");
+            assert_eq!(exported_at(&imported, "top.v(in)", 1.0), 1.0);
+            assert_eq!(exported_at(&imported, "top.v(out)", 3.0), 0.0);
+
+            // A non-numeric threshold is rejected before anything is
+            // written: it reports `error: ...` and keeps the signals on
+            // screen. (Unwritable paths are covered headlessly above.)
+            type_into(window, cx, "vcd-export-threshold-input", "abc");
+            window.click("vcd-export-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("vcd-export-error")
+                .value()
+                .expect("export error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: export threshold must be a finite number"),
+                "{error}"
+            );
+            assert!(window.try_find("vcd-export-confirmation").is_none());
+            assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

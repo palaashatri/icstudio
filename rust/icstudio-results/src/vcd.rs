@@ -32,6 +32,14 @@
 //! an initial unknown value for every net, and one change per recorded
 //! transition. Only nets present in the trace are written.
 //!
+//! [`float_signals_to_vcd_trace`] adapts an analog [`ResultSet`] to that
+//! writer: each sample becomes `1` at or above its threshold, `0` below it,
+//! and `x` when NaN. The threshold is the caller's when given, otherwise the
+//! midpoint of each signal's finite min/max (0.0 when a signal has no finite
+//! samples). Sample times are the signal axis values verbatim, so they are
+//! VCD timescale units of the written file (declared `1ns`), not converted
+//! to seconds.
+//!
 //! FST is a separate compressed binary format: [`read_fst`] always returns an
 //! explicit error asking for a VCD conversion.
 
@@ -203,6 +211,64 @@ pub fn write_vcd(trace: &VcdTrace) -> String {
         }
     }
     text
+}
+
+/// The threshold one signal is digitized at by
+/// [`float_signals_to_vcd_trace`]: the caller's `threshold` when given,
+/// otherwise the midpoint of the signal's finite samples (`0.0` when it has
+/// none). Non-finite samples never move the midpoint; a `+inf` sample still
+/// digitizes high and a `-inf` sample low against any finite threshold.
+pub fn float_signal_threshold(signal: &Signal, threshold: Option<f64>) -> f64 {
+    if let Some(threshold) = threshold {
+        return threshold;
+    }
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for value in &signal.values {
+        if value.is_finite() {
+            min = min.min(*value);
+            max = max.max(*value);
+        }
+    }
+    if min.is_finite() && max.is_finite() {
+        // Halving each endpoint first avoids overflow at extreme spans.
+        min / 2.0 + max / 2.0
+    } else {
+        0.0
+    }
+}
+
+/// Converts every signal of a float result set to a one-bit VCD trace.
+///
+/// One change is recorded per stored sample, in signal-axis order: `1` when
+/// the sample is at or above its threshold (see [`float_signal_threshold`]),
+/// `0` below it, and `x` when the sample is NaN. Times are the axis values
+/// verbatim — VCD timescale units of the written file (declared `1ns` by
+/// [`write_vcd`]), not converted to seconds — so a re-import with
+/// [`read_vcd`] samples each net at exactly the original axis times. Signals
+/// appear in sorted-name order (the result map order).
+pub fn float_signals_to_vcd_trace(results: &ResultSet, threshold: Option<f64>) -> VcdTrace {
+    let mut trace = VcdTrace::new();
+    for signal in results.signals().values() {
+        let level = float_signal_threshold(signal, threshold);
+        let changes = signal
+            .axis
+            .iter()
+            .zip(signal.values.iter())
+            .map(|(time, value)| {
+                let scalar = if value.is_nan() {
+                    VcdScalar::X
+                } else if *value >= level {
+                    VcdScalar::One
+                } else {
+                    VcdScalar::Zero
+                };
+                (*time, scalar)
+            })
+            .collect();
+        trace.signal(&signal.name, changes);
+    }
+    trace
 }
 
 /// One parsed `$var` declaration.
@@ -848,6 +914,143 @@ b1x10 !
         assert!(error.0.contains("FST"), "{error}");
         assert!(error.0.contains("compressed"), "{error}");
         assert!(error.0.contains("VCD"), "{error}");
+    }
+
+    fn float_results() -> ResultSet {
+        use crate::RunManifest;
+        let manifest = RunManifest {
+            run_id: "export-1".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 1,
+            analysis: "transient".to_string(),
+            input_hash: "export".to_string(),
+            solver: "test".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        // A sine-like sweep (midpoint 0) and a square wave (midpoint 0.5).
+        ResultSet::new(
+            manifest,
+            [
+                Signal {
+                    name: "v(in)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0, 40.0],
+                    values: vec![-1.0, -0.25, 0.25, 1.0, f64::NAN],
+                },
+                Signal {
+                    name: "clk".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0],
+                    values: vec![0.0, 0.0, 1.0, 1.0],
+                },
+            ],
+        )
+        .expect("float fixture")
+    }
+
+    #[test]
+    fn float_conversion_uses_per_signal_midpoints_and_nan_is_x() {
+        let results = float_results();
+        let trace = float_signals_to_vcd_trace(&results, None);
+        // Sorted-name order: clk before v(in).
+        assert_eq!(trace.signals.len(), 2);
+        assert_eq!(trace.signals[0].name, "clk");
+        assert_eq!(
+            trace.signals[0].changes,
+            [
+                (0.0, VcdScalar::Zero),
+                (10.0, VcdScalar::Zero),
+                (20.0, VcdScalar::One),
+                (30.0, VcdScalar::One),
+            ]
+        );
+        assert_eq!(
+            trace.signals[1].changes,
+            [
+                (0.0, VcdScalar::Zero),
+                (10.0, VcdScalar::Zero),
+                (20.0, VcdScalar::One),
+                (30.0, VcdScalar::One),
+                (40.0, VcdScalar::X),
+            ]
+        );
+        assert_eq!(float_signal_threshold(&results.signals()["clk"], None), 0.5);
+        assert_eq!(
+            float_signal_threshold(&results.signals()["v(in)"], None),
+            0.0
+        );
+        assert_eq!(
+            float_signal_threshold(&results.signals()["clk"], Some(0.75)),
+            0.75
+        );
+
+        // Round trip: re-imported nets sit under the writer's `top` scope and
+        // hold the digitized values at the original axis times.
+        let imported = read_vcd(&write_vcd(&trace)).unwrap();
+        assert_eq!(value_at(&imported, "top.clk", 0.0), 0.0);
+        assert_eq!(value_at(&imported, "top.clk", 10.0), 0.0);
+        assert_eq!(value_at(&imported, "top.clk", 20.0), 1.0);
+        assert_eq!(value_at(&imported, "top.v(in)", 10.0), 0.0);
+        assert_eq!(value_at(&imported, "top.v(in)", 20.0), 1.0);
+        assert!(value_at(&imported, "top.v(in)", 40.0).is_nan());
+    }
+
+    #[test]
+    fn float_conversion_threshold_override_changes_the_output() {
+        let results = float_results();
+        let trace = float_signals_to_vcd_trace(&results, Some(0.75));
+        assert_eq!(
+            trace.signals[1].changes[2],
+            (20.0, VcdScalar::Zero),
+            "0.25 is below the 0.75 override"
+        );
+        let imported = read_vcd(&write_vcd(&trace)).unwrap();
+        assert_eq!(value_at(&imported, "top.v(in)", 20.0), 0.0);
+        assert_eq!(value_at(&imported, "top.v(in)", 30.0), 1.0);
+        assert_eq!(value_at(&imported, "top.clk", 20.0), 1.0);
+
+        // A zero threshold digitizes the square wave's low level high.
+        let trace = float_signals_to_vcd_trace(&results, Some(0.0));
+        assert_eq!(trace.signals[0].changes[0], (0.0, VcdScalar::One));
+    }
+
+    #[test]
+    fn float_conversion_handles_empty_and_nonfinite_signals() {
+        use crate::RunManifest;
+        let manifest = RunManifest {
+            run_id: "export-2".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 1,
+            analysis: "transient".to_string(),
+            input_hash: "export".to_string(),
+            solver: "test".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        let empty = ResultSet::new(manifest.clone(), []).unwrap();
+        assert!(float_signals_to_vcd_trace(&empty, None).signals.is_empty());
+
+        let weird = ResultSet::new(
+            manifest,
+            [Signal {
+                name: "w".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0, 2.0, 3.0],
+                values: vec![f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 2.0],
+            }],
+        )
+        .unwrap();
+        // Only 2.0 is finite, so the midpoint is 2.0 itself.
+        assert_eq!(float_signal_threshold(&weird.signals()["w"], None), 2.0);
+        let trace = float_signals_to_vcd_trace(&weird, None);
+        assert_eq!(
+            trace.signals[0].changes,
+            [
+                (0.0, VcdScalar::X),
+                (1.0, VcdScalar::One),
+                (2.0, VcdScalar::Zero),
+                (3.0, VcdScalar::One),
+            ]
+        );
     }
 
     #[test]

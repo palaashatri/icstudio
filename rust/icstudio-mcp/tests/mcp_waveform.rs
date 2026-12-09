@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
-use icstudio_results::ResultStore;
+use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal, read_vcd};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -373,6 +373,201 @@ fn import_vcd_persist_round_trips_through_the_result_resource() {
             .and_then(JsonValue::as_f64),
         Some(1.0)
     );
+}
+
+/// Stored fixture for export: a sine-like sweep (midpoint 0), a square wave
+/// (midpoint 0.5), and a signal with a NaN sample (x) over t = 0/10/20/30.
+fn export_fixture(root: &Path, run_id: &str) {
+    let manifest = RunManifest {
+        run_id: run_id.to_string(),
+        project_id: "0123456789abcdef0123456789abcdef".to_string(),
+        project_revision: 1,
+        analysis: "transient".to_string(),
+        input_hash: "export".to_string(),
+        solver: "test".to_string(),
+        solver_version: "0.1.0".to_string(),
+    };
+    let axis = vec![0.0, 10.0, 20.0, 30.0];
+    let results = ResultSet::new(
+        manifest,
+        [
+            Signal {
+                name: "v(in)".to_string(),
+                unit: "V".to_string(),
+                axis: axis.clone(),
+                values: vec![-1.0, -0.25, 0.25, 1.0],
+            },
+            Signal {
+                name: "clk".to_string(),
+                unit: "V".to_string(),
+                axis: axis.clone(),
+                values: vec![0.0, 0.0, 1.0, 1.0],
+            },
+            Signal {
+                name: "q".to_string(),
+                unit: "V".to_string(),
+                axis,
+                values: vec![0.0, f64::NAN, 1.0, 0.0],
+            },
+        ],
+    )
+    .expect("export fixture");
+    ResultStore::save(&root.join(".icstudio/results").join(run_id), &results)
+        .expect("store export fixture");
+}
+
+fn exported_value_at(set: &ResultSet, name: &str, time: f64) -> f64 {
+    let signal = &set.signals()[name];
+    let index = signal
+        .axis
+        .iter()
+        .position(|candidate| *candidate == time)
+        .unwrap_or_else(|| panic!("no sample at {time} for {name}"));
+    signal.values[index]
+}
+
+#[test]
+fn export_vcd_writes_a_readable_file_and_reports_counts() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            50,
+            "waveform.export_vcd",
+            "{\"runId\":\"export-run-1\",\"output\":\"waves/export.vcd\"}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(
+        summary.get("output").and_then(JsonValue::as_str),
+        Some("waves/export.vcd")
+    );
+    assert_eq!(summary.get("signals").and_then(JsonValue::as_i64), Some(3));
+    assert_eq!(summary.get("samples").and_then(JsonValue::as_i64), Some(12));
+    assert_eq!(summary.get("thresholdUsed"), Some(&JsonValue::Null));
+
+    // Persist-free readback: the written file parses on its own, with the
+    // writer's `top` scope prefix, and the export stored no new run.
+    let path = root.join("waves/export.vcd");
+    let text = std::fs::read_to_string(&path).expect("written VCD");
+    assert_eq!(
+        summary.get("bytes").and_then(JsonValue::as_i64),
+        Some(text.len() as i64)
+    );
+    let imported = read_vcd(&text).expect("exported VCD parses");
+    assert_eq!(exported_value_at(&imported, "top.v(in)", 0.0), 0.0);
+    assert_eq!(exported_value_at(&imported, "top.v(in)", 10.0), 0.0);
+    assert_eq!(exported_value_at(&imported, "top.v(in)", 20.0), 1.0);
+    assert_eq!(exported_value_at(&imported, "top.v(in)", 30.0), 1.0);
+    assert_eq!(exported_value_at(&imported, "top.clk", 10.0), 0.0);
+    assert_eq!(exported_value_at(&imported, "top.clk", 20.0), 1.0);
+    assert!(exported_value_at(&imported, "top.q", 10.0).is_nan());
+    assert_eq!(exported_value_at(&imported, "top.q", 20.0), 1.0);
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results")).unwrap(),
+        ["export-run-1".to_string()]
+    );
+}
+
+#[test]
+fn export_vcd_threshold_override_changes_the_output() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            60,
+            "waveform.export_vcd",
+            "{\"runId\":\"export-run-1\",\"output\":\"waves/threshold.vcd\",\"threshold\":0.75}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(
+        summary.get("thresholdUsed").and_then(JsonValue::as_f64),
+        Some(0.75)
+    );
+    let text = std::fs::read_to_string(root.join("waves/threshold.vcd")).expect("written VCD");
+    let imported = read_vcd(&text).expect("exported VCD parses");
+    // 0.25 digitized high against the default midpoint 0, but low at 0.75.
+    assert_eq!(exported_value_at(&imported, "top.v(in)", 20.0), 0.0);
+    assert_eq!(exported_value_at(&imported, "top.v(in)", 30.0), 1.0);
+    assert_eq!(exported_value_at(&imported, "top.clk", 20.0), 1.0);
+}
+
+#[test]
+fn export_vcd_rejects_traversal_and_absolute_paths() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root));
+    let arguments = [
+        "{\"runId\":\"export-run-1\",\"output\":\"/tmp/abs.vcd\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"../escape.vcd\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/../../escape.vcd\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"\"}",
+        // runId and output are both required; threshold must be a number.
+        "{\"output\":\"waves/x.vcd\"}",
+        "{\"runId\":\"export-run-1\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.vcd\",\"threshold\":\"high\"}",
+    ];
+    let requests: Vec<String> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| tool_call(index as u64 + 70, "waveform.export_vcd", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(error_message(&responses[1]).contains(".."));
+}
+
+#[test]
+fn export_vcd_maps_missing_and_malformed_runs_to_32001() {
+    let root = vcd_project();
+    let bad = root.join(".icstudio/results/bad-run");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join(ResultStore::MANIFEST), "garbage\n").unwrap();
+    let server = McpServer::new(root.clone(), Some(root));
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                80,
+                "waveform.export_vcd",
+                "{\"runId\":\"missing-run\",\"output\":\"waves/x.vcd\"}",
+            ),
+            tool_call(
+                81,
+                "waveform.export_vcd",
+                "{\"runId\":\"bad-run\",\"output\":\"waves/x.vcd\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(error_message(&responses[0]).contains("missing-run"));
+    assert_eq!(error_code(&responses[1]), -32001);
+}
+
+#[test]
+fn export_vcd_requires_an_active_project() {
+    let root = unique_temp();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &[tool_call(
+            82,
+            "waveform.export_vcd",
+            "{\"runId\":\"export-run-1\",\"output\":\"waves/x.vcd\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
 }
 
 #[test]

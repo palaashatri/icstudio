@@ -230,7 +230,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "em3d.solve",
             "tapeout.package",
             "tapeout.verify",
-            "waveform.import_vcd"
+            "waveform.import_vcd",
+            "waveform.export_vcd"
         ]
     );
 

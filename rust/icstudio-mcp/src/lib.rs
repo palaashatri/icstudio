@@ -160,6 +160,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"waveform.import_vcd\",\"title\":\"Import VCD waveform\",\
 \"description\":\"Read a bounded VCD file relative to the active project (absolute paths and '..' are rejected), parse it with the bounded VCD reader (x/z become NaN), and return the same bounded summary as a result read: at most 16 signals with at most 256 preview points each; persist stores the exact result set under <activeProject>/.icstudio/results/<runId> and returns persistedRun.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"VCD path relative to the active project, e.g. waves/top.vcd ('..' and absolute paths are rejected)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results/<runId> and return persistedRun\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"waveform.export_vcd\",\"title\":\"Export result run as VCD\",\
+\"description\":\"Export a persisted result run as a one-bit VCD file at a project-relative .vcd path (absolute paths and '..' are rejected): each sample digitizes to 1 at or above threshold (default: the per-signal midpoint of finite min/max; NaN becomes x) and times are the signal axis values in VCD timescale units, not converted to seconds. Returns {output, signals, samples, bytes, thresholdUsed} with thresholdUsed null when the per-signal default applies.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"runId\":{\"type\":\"string\",\"description\":\"Persisted result run id under <activeProject>/.icstudio/results\"},\"output\":{\"type\":\"string\",\"description\":\"Output .vcd path relative to the active project, e.g. waves/export.vcd ('..' and absolute paths are rejected)\"},\"threshold\":{\"type\":\"number\",\"description\":\"Optional digitization threshold applied to every signal (default: per-signal midpoint of finite min/max)\"}},\"required\":[\"runId\",\"output\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -538,7 +542,8 @@ impl McpServer {
             | "em3d.solve"
             | "tapeout.package"
             | "tapeout.verify"
-            | "waveform.import_vcd" => {
+            | "waveform.import_vcd"
+            | "waveform.export_vcd" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -564,6 +569,7 @@ impl McpServer {
                     "tapeout.package" => self.tapeout_package_tool(id, &arguments),
                     "tapeout.verify" => self.tapeout_verify_tool(id, &arguments),
                     "waveform.import_vcd" => self.waveform_import_vcd_tool(id, &arguments),
+                    "waveform.export_vcd" => self.waveform_export_vcd_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }
