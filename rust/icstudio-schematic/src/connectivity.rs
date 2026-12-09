@@ -84,31 +84,88 @@ impl UnionFind {
     }
 }
 
+/// The connectivity grouping key of one pin: its resolved scalar net
+/// for scalar and empty (wire-connected) terminals, or the stored
+/// whole-bus string for a bus terminal (the historical grouping for
+/// bus pins, which carry several scalar bits).
+fn pin_net_key(
+    resolved: &BTreeMap<(String, usize), Vec<String>>,
+    instance: &str,
+    pin: usize,
+    terminal: &str,
+) -> String {
+    let bits = &resolved[&(instance.to_string(), pin)];
+    if terminal.is_empty() || bits.len() == 1 {
+        bits[0].clone()
+    } else {
+        terminal.to_string()
+    }
+}
+
 impl Schematic {
-    /// Every net referenced by the schematic: all ports plus every instance terminal.
+    /// Every net referenced by the schematic: all ports plus the
+    /// resolved scalar name of every scalar or empty instance
+    /// terminal, and the stored string of every bus terminal. Empty
+    /// terminals contribute their wire/label-resolved name, never
+    /// `""`. When the graphical connectivity cannot be resolved
+    /// (validation would fail), the named terminals are reported as
+    /// stored instead.
     pub fn nets(&self) -> BTreeSet<String> {
         let mut nets: BTreeSet<String> = self.ports().iter().cloned().collect();
-        for instance in self.instances().values() {
-            nets.extend(instance.terminals().iter().cloned());
+        match self.resolved_pin_bits() {
+            Ok(resolved) => {
+                for instance in self.instances().values() {
+                    for (pin, terminal) in instance.terminals().iter().enumerate() {
+                        let bits = &resolved[&(instance.name().to_string(), pin)];
+                        if terminal.is_empty() {
+                            nets.extend(bits.iter().cloned());
+                        } else if bits.len() == 1 {
+                            nets.insert(bits[0].clone());
+                        } else {
+                            nets.insert(terminal.clone());
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for instance in self.instances().values() {
+                    nets.extend(
+                        instance
+                            .terminals()
+                            .iter()
+                            .filter(|terminal| !terminal.is_empty())
+                            .cloned(),
+                    );
+                }
+            }
         }
         nets
     }
 
     /// Groups terminals into electrical nets after applying `merges`.
     ///
-    /// Every returned [`Net`] is named after the representative (smallest) net
+    /// Wire-connected and labelled pins group under their resolved
+    /// net name (see [`Schematic::resolved_pin_bits`]); scalar
+    /// named-only designs group exactly as before. Every returned
+    /// [`Net`] is named after the representative (smallest) net
     /// name in its merged group and lists its terminals in instance-name order,
     /// then terminal order. Ports appear as nets even when nothing connects to
     /// them. A merge endpoint that is not a net of this schematic is an error.
     pub fn connectivity(&self, merges: &[NetMerge]) -> Result<Vec<Net>, SchematicError> {
         let mut union_find = self.resolved_nets(merges)?;
+        let resolved = self.resolved_pin_bits()?;
+        let nets = self.nets();
         let mut grouped: BTreeMap<String, Vec<Terminal>> = BTreeMap::new();
-        for net in self.nets() {
-            grouped.entry(union_find.find(&net)).or_default();
+        for net in &nets {
+            grouped.entry(union_find.find(net)).or_default();
         }
         for instance in self.instances().values() {
             for (index, net) in instance.terminals().iter().enumerate() {
-                let root = union_find.find(net);
+                let key = pin_net_key(&resolved, instance.name(), index, net);
+                if !nets.contains(&key) {
+                    union_find.insert(&key);
+                }
+                let root = union_find.find(&key);
                 grouped.entry(root).or_default().push(Terminal {
                     instance: instance.name().to_string(),
                     pin: index.to_string(),
@@ -149,12 +206,16 @@ impl Schematic {
                 terminal.pin, terminal.instance
             ))
         })?;
-        instance.terminals().get(index).cloned().ok_or_else(|| {
+        let stored = instance.terminals().get(index).ok_or_else(|| {
             SchematicError(format!(
                 "instance '{}' has no terminal at index {index}",
                 terminal.instance
             ))
-        })
+        })?;
+        // Scalar and empty (wire-connected) terminals compare by
+        // their resolved net; bus terminals by their stored string.
+        let resolved = self.resolved_pin_bits()?;
+        Ok(pin_net_key(&resolved, &terminal.instance, index, stored))
     }
 
     fn resolved_nets(&self, merges: &[NetMerge]) -> Result<UnionFind, SchematicError> {

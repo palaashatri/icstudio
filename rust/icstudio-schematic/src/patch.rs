@@ -8,7 +8,10 @@
 use std::collections::BTreeMap;
 
 use crate::SchematicError;
-use crate::ir::{Instance, Master, Schematic, validate_name, validate_net_ref, validate_value};
+use crate::ir::{
+    Instance, Master, NetLabel, Schematic, Wire, validate_instance_position, validate_label,
+    validate_name, validate_net_ref, validate_value, validate_wire,
+};
 
 /// One semantic schematic edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +30,14 @@ pub enum PatchOp {
         name: String,
         value: String,
     },
+    SetPosition {
+        instance: String,
+        position: (i64, i64),
+    },
+    AddWire(Wire),
+    RemoveWire(Wire),
+    AddLabel(NetLabel),
+    RemoveLabel(NetLabel),
 }
 
 impl PatchOp {
@@ -101,6 +112,55 @@ impl PatchOp {
         })
     }
 
+    /// Sets an instance's graphical position (replacing any existing
+    /// one). The name and the on-grid, bounded coordinate are checked
+    /// here; existence is checked when the patch applies.
+    pub fn set_position(
+        instance: impl Into<String>,
+        position: (i64, i64),
+    ) -> Result<Self, SchematicError> {
+        let instance = instance.into();
+        validate_instance_position(&instance, position)?;
+        Ok(PatchOp::SetPosition { instance, position })
+    }
+
+    /// Adds a graphical wire joining two pins. Endpoint-name syntax is
+    /// checked here; endpoint existence, pin range, and duplication
+    /// are checked when the patch applies (the whole patch is
+    /// re-validated, so a dangling endpoint discards the patch).
+    pub fn add_wire(wire: impl Into<Wire>) -> Result<Self, SchematicError> {
+        let wire = wire.into();
+        validate_wire(&wire)?;
+        Ok(PatchOp::AddWire(wire))
+    }
+
+    /// Removes the wire joining two pins (endpoint order ignored),
+    /// erroring at apply time when no such wire exists.
+    pub fn remove_wire(wire: impl Into<Wire>) -> Result<Self, SchematicError> {
+        let wire = wire.into();
+        validate_wire(&wire)?;
+        Ok(PatchOp::RemoveWire(wire))
+    }
+
+    /// Adds a net label. The net reference and bounded position are
+    /// checked here; whether the net is used by a terminal or port is
+    /// checked when the whole patch re-validates.
+    pub fn add_label(label: impl Into<NetLabel>) -> Result<Self, SchematicError> {
+        let label = label.into();
+        validate_label(&label)?;
+        Ok(PatchOp::AddLabel(label))
+    }
+
+    /// Removes a net label. An exact `(net, position)` label is
+    /// removed first; a bare net name (converted to a label at the
+    /// origin) removes the first label carrying that net. Erroring at
+    /// apply time when no such label exists.
+    pub fn remove_label(label: impl Into<NetLabel>) -> Result<Self, SchematicError> {
+        let label = label.into();
+        validate_label(&label)?;
+        Ok(PatchOp::RemoveLabel(label))
+    }
+
     /// Stable operation name used by [`SchematicPatch::describe`].
     pub fn kind(&self) -> &'static str {
         match self {
@@ -111,6 +171,11 @@ impl PatchOp {
             PatchOp::SetParameter { .. } => "set_parameter",
             PatchOp::RemoveParameter(_) => "remove_parameter",
             PatchOp::SetInstanceParameter { .. } => "set_instance_parameter",
+            PatchOp::SetPosition { .. } => "set_position",
+            PatchOp::AddWire(_) => "add_wire",
+            PatchOp::RemoveWire(_) => "remove_wire",
+            PatchOp::AddLabel(_) => "add_label",
+            PatchOp::RemoveLabel(_) => "remove_label",
         }
     }
 
@@ -140,6 +205,26 @@ impl PatchOp {
                 value,
             } => {
                 schematic.set_instance_parameter(instance, name, value)?;
+                Ok(schematic)
+            }
+            PatchOp::SetPosition { instance, position } => {
+                schematic.set_position(instance, *position)?;
+                Ok(schematic)
+            }
+            PatchOp::AddWire(wire) => {
+                schematic.add_wire(wire.clone())?;
+                Ok(schematic)
+            }
+            PatchOp::RemoveWire(wire) => {
+                schematic.remove_wire(wire)?;
+                Ok(schematic)
+            }
+            PatchOp::AddLabel(label) => {
+                schematic.add_label(label.clone())?;
+                Ok(schematic)
+            }
+            PatchOp::RemoveLabel(label) => {
+                schematic.remove_label(label)?;
                 Ok(schematic)
             }
         }

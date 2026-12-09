@@ -10,6 +10,13 @@
 //! `name[i]`, or a bus range `name[msb:lsb]`. The stored string is never
 //! rewritten; the parsed, normalized view is used for validation and
 //! netlisting.
+//!
+//! A schematic may also carry optional graphical data: instance
+//! `positions` on the [`SCHEMATIC_GRID`], pin-to-pin `wires`, and
+//! `labels` naming nets. An instance terminal stored as `""` is
+//! connected only through wires (and, through them, a label or another
+//! named terminal); every field defaults to empty, so a schematic
+//! without graphical data is exactly a pre-graphical (v1) schematic.
 
 use std::collections::BTreeMap;
 
@@ -95,6 +102,199 @@ pub(crate) fn validate_value(kind: &str, value: &str) -> Result<(), SchematicErr
 
 /// Largest bus or bit index accepted in a net reference (`0..=255`).
 pub const MAX_BUS_INDEX: u16 = 255;
+
+/// Grid step for graphical instance positions, in database units.
+///
+/// Every instance position coordinate is a multiple of this step (label
+/// anchor positions are bounded, see [`MAX_GRAPHICAL_COORDINATE`], but are
+/// not grid-snapped). The value matches the symbol editor grid
+/// (`SYMBOL_GRID`) so schematic and symbol coordinates share one snap.
+pub const SCHEMATIC_GRID: i64 = 50;
+
+/// Largest accepted graphical coordinate magnitude on either axis.
+///
+/// Applies to instance positions and label positions; it matches the
+/// symbol editor bound so geometry arithmetic cannot overflow.
+pub const MAX_GRAPHICAL_COORDINATE: i64 = 1_000_000_000;
+
+/// A reference to one instance terminal (pin), by instance name and
+/// zero-based pin index into that instance's terminals.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PinRef {
+    /// Name of the referenced instance.
+    pub instance: String,
+    /// Zero-based terminal index on the instance.
+    pub pin: usize,
+}
+
+impl PinRef {
+    /// A validated pin reference (the instance name must be a valid name;
+    /// existence and pin range are schematic-wide checks made later).
+    pub fn new(instance: impl Into<String>, pin: usize) -> Result<Self, SchematicError> {
+        let instance = instance.into();
+        validate_name("instance", &instance)?;
+        Ok(PinRef { instance, pin })
+    }
+}
+
+/// One graphical wire joining two instance pins.
+///
+/// Wires are electrically undirected: endpoint order carries no meaning,
+/// so a wire and its reversal are the same wire for duplicate detection
+/// and removal (see [`Schematic::validate`]). The stored endpoint order
+/// is preserved as written.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Wire {
+    /// First joined pin.
+    pub from: PinRef,
+    /// Second joined pin.
+    pub to: PinRef,
+}
+
+impl Wire {
+    /// A validated wire (both endpoint instance names must be valid;
+    /// existence and pin range are schematic-wide checks made later).
+    pub fn new(from: PinRef, to: PinRef) -> Result<Self, SchematicError> {
+        validate_pin_ref(&from)?;
+        validate_pin_ref(&to)?;
+        Ok(Wire { from, to })
+    }
+
+    /// The endpoint-order-independent identity of this wire.
+    pub(crate) fn canonical_key(&self) -> (PinRef, PinRef) {
+        if self.from <= self.to {
+            (self.from.clone(), self.to.clone())
+        } else {
+            (self.to.clone(), self.from.clone())
+        }
+    }
+
+    /// Whether `other` joins the same two pins, in either order.
+    pub(crate) fn same_wire(&self, other: &Wire) -> bool {
+        self.canonical_key() == other.canonical_key()
+    }
+}
+
+impl From<(PinRef, PinRef)> for Wire {
+    fn from((from, to): (PinRef, PinRef)) -> Self {
+        Wire { from, to }
+    }
+}
+
+/// A net label: a net reference spelled at a graphical anchor position.
+///
+/// The label names the electrical component that contains a terminal
+/// (or port) using that net; see the netlister for the naming priority.
+/// The anchor position is bounded ([`MAX_GRAPHICAL_COORDINATE`]) but is
+/// not required to sit on the instance-position grid.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NetLabel {
+    /// The net reference this label names (scalar, bit-select, or bus).
+    pub net: String,
+    /// Graphical anchor position in database units.
+    pub position: (i64, i64),
+}
+
+impl NetLabel {
+    /// A validated label: `net` must be a valid net reference and the
+    /// position must be bounded.
+    pub fn new(net: impl Into<String>, position: (i64, i64)) -> Result<Self, SchematicError> {
+        let label = NetLabel {
+            net: net.into(),
+            position,
+        };
+        validate_label(&label)?;
+        Ok(label)
+    }
+
+    /// The `(canonical net, position)` identity used for duplicate
+    /// detection: bus ranges compare in normalized (`high:low`) form.
+    pub(crate) fn canonical_key(&self) -> Result<(String, (i64, i64)), SchematicError> {
+        Ok((
+            parse_net_ref("label", &self.net)?.to_string(),
+            self.position,
+        ))
+    }
+}
+
+/// Convenience conversion used by label-by-net patch operations: a bare
+/// net name becomes a label anchored at the origin. Label removal first
+/// tries an exact `(net, position)` match and otherwise falls back to
+/// the first label carrying that net (see `PatchOp::remove_label`).
+impl From<&str> for NetLabel {
+    fn from(net: &str) -> Self {
+        NetLabel {
+            net: net.to_string(),
+            position: (0, 0),
+        }
+    }
+}
+
+impl From<String> for NetLabel {
+    fn from(net: String) -> Self {
+        NetLabel {
+            net,
+            position: (0, 0),
+        }
+    }
+}
+
+/// Validates a pin reference's instance-name syntax.
+pub(crate) fn validate_pin_ref(pin_ref: &PinRef) -> Result<(), SchematicError> {
+    validate_name("instance", &pin_ref.instance)
+}
+
+/// Validates a wire's endpoint-name syntax (existence is checked against
+/// a schematic, not here).
+pub(crate) fn validate_wire(wire: &Wire) -> Result<(), SchematicError> {
+    validate_pin_ref(&wire.from)?;
+    validate_pin_ref(&wire.to)
+}
+
+/// Validates a label's intrinsic invariants: a valid net reference and a
+/// bounded anchor position. Whether the net is used is a schematic-wide
+/// check made by [`Schematic::validate`].
+pub(crate) fn validate_label(label: &NetLabel) -> Result<(), SchematicError> {
+    parse_net_ref("label", &label.net)?;
+    validate_bounded_coordinate("label", &label.net, label.position)
+}
+
+/// Validates one graphical coordinate pair for boundedness.
+fn validate_bounded_coordinate(
+    kind: &str,
+    name: &str,
+    position: (i64, i64),
+) -> Result<(), SchematicError> {
+    for coordinate in [position.0, position.1] {
+        if !(-MAX_GRAPHICAL_COORDINATE..=MAX_GRAPHICAL_COORDINATE).contains(&coordinate) {
+            return Err(SchematicError(format!(
+                "{kind} '{name}' coordinate {coordinate} is outside \
+                 ±{MAX_GRAPHICAL_COORDINATE}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an instance position: a valid instance name, bounded, and
+/// on the [`SCHEMATIC_GRID`]. Whether the instance exists is a
+/// schematic-wide check made by [`Schematic::validate`] (or immediately
+/// by the patch operation that sets a position).
+pub(crate) fn validate_instance_position(
+    instance: &str,
+    position: (i64, i64),
+) -> Result<(), SchematicError> {
+    validate_name("instance", instance)?;
+    validate_bounded_coordinate("position for instance", instance, position)?;
+    if position.0 % SCHEMATIC_GRID != 0 || position.1 % SCHEMATIC_GRID != 0 {
+        return Err(SchematicError(format!(
+            "position for instance '{instance}' ({}, {}) is off the \
+             {SCHEMATIC_GRID}-unit grid",
+            position.0, position.1
+        )));
+    }
+    Ok(())
+}
 
 /// A parsed port or terminal net reference.
 ///
@@ -283,7 +483,9 @@ fn primitive_terminal_count(kind: DeviceKind) -> Option<usize> {
 ///
 /// Terminals are positional net names: for a subcircuit, terminal `i` binds to
 /// port `i` of the master. For primitives the count must match the SPICE
-/// device (two for R/C/V, four for M).
+/// device (two for R/C/V, four for M). A terminal stored as `""` carries
+/// no net name of its own: it is connected only through wires (and,
+/// through them, a label or another named terminal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
     name: String,
@@ -308,7 +510,13 @@ impl Instance {
         }
         let mut references = Vec::with_capacity(terminals.len());
         for terminal in &terminals {
-            references.push(parse_net_ref("net", terminal)?);
+            // An empty terminal is wire-connected only; it has no net
+            // reference of its own.
+            references.push(if terminal.is_empty() {
+                None
+            } else {
+                Some(parse_net_ref("net", terminal)?)
+            });
         }
         match &master {
             Master::Primitive(kind) => {
@@ -328,7 +536,7 @@ impl Instance {
                 // reference (which expands to many nets) cannot bind here;
                 // a bit-select binds that one bit only.
                 for (terminal, reference) in terminals.iter().zip(&references) {
-                    if matches!(reference, NetRef::Bus { .. }) {
+                    if matches!(reference, Some(NetRef::Bus { .. })) {
                         return Err(SchematicError(format!(
                             "instance '{name}' terminal '{terminal}' is a bus reference but primitive '{}' takes one scalar or bit net per terminal",
                             kind.canonical_name()
@@ -467,7 +675,11 @@ impl Instance {
         }
         let mut references = Vec::with_capacity(self.terminals.len());
         for terminal in &self.terminals {
-            references.push(parse_net_ref("net", terminal)?);
+            references.push(if terminal.is_empty() {
+                None
+            } else {
+                Some(parse_net_ref("net", terminal)?)
+            });
         }
         match &self.master {
             Master::Primitive(kind) => {
@@ -486,7 +698,7 @@ impl Instance {
                     )));
                 }
                 for (terminal, reference) in self.terminals.iter().zip(&references) {
-                    if matches!(reference, NetRef::Bus { .. }) {
+                    if matches!(reference, Some(NetRef::Bus { .. })) {
                         return Err(SchematicError(format!(
                             "instance '{}' terminal '{terminal}' is a bus reference but primitive '{}' takes one scalar or bit net per terminal",
                             self.name,
@@ -514,7 +726,8 @@ impl Instance {
     }
 }
 
-/// An ordered-port schematic cell with parameters and named instances.
+/// An ordered-port schematic cell with parameters, named instances, and
+/// optional graphical data (instance positions, wires, and net labels).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schematic {
     name: String,
@@ -522,6 +735,9 @@ pub struct Schematic {
     ports: Vec<String>,
     parameters: BTreeMap<String, String>,
     instances: BTreeMap<String, Instance>,
+    positions: BTreeMap<String, (i64, i64)>,
+    wires: Vec<Wire>,
+    labels: Vec<NetLabel>,
 }
 
 impl Schematic {
@@ -535,6 +751,9 @@ impl Schematic {
             ports: Vec::new(),
             parameters: BTreeMap::new(),
             instances: BTreeMap::new(),
+            positions: BTreeMap::new(),
+            wires: Vec::new(),
+            labels: Vec::new(),
         })
     }
 
@@ -598,6 +817,45 @@ impl Schematic {
         Ok(self)
     }
 
+    /// Sets the graphical position of an instance (set semantics: an
+    /// existing position is replaced).
+    ///
+    /// The name and the on-grid, bounded coordinate are checked here;
+    /// whether the instance exists is a schematic-wide check made by
+    /// [`validate`](Schematic::validate), so a position may be recorded
+    /// before its instance is added.
+    pub fn with_position(
+        mut self,
+        instance: impl Into<String>,
+        position: (i64, i64),
+    ) -> Result<Self, SchematicError> {
+        self.insert_position(&instance.into(), position)?;
+        Ok(self)
+    }
+
+    /// Appends a graphical wire; a duplicate wire (endpoints in either
+    /// order) is rejected here. Whether the endpoints reference
+    /// existing instances and pins is checked by
+    /// [`validate`](Schematic::validate).
+    pub fn with_wire(mut self, wire: impl Into<Wire>) -> Result<Self, SchematicError> {
+        self.insert_wire(wire.into())?;
+        Ok(self)
+    }
+
+    /// Appends a wire joining two pin references given directly.
+    pub fn with_wire_between(self, from: PinRef, to: PinRef) -> Result<Self, SchematicError> {
+        self.with_wire(Wire { from, to })
+    }
+
+    /// Appends a net label; an identical label (same canonical net and
+    /// position) is rejected here. Whether the labelled net is used by
+    /// a terminal or port is checked by
+    /// [`validate`](Schematic::validate).
+    pub fn with_label(mut self, label: impl Into<NetLabel>) -> Result<Self, SchematicError> {
+        self.insert_label(label.into())?;
+        Ok(self)
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -616,6 +874,187 @@ impl Schematic {
 
     pub fn instances(&self) -> &BTreeMap<String, Instance> {
         &self.instances
+    }
+
+    /// Graphical instance positions by instance name (grid step
+    /// [`SCHEMATIC_GRID`]); empty when no instance was placed.
+    pub fn positions(&self) -> &BTreeMap<String, (i64, i64)> {
+        &self.positions
+    }
+
+    /// The recorded position of one instance, if it was placed.
+    pub fn position(&self, instance: &str) -> Option<(i64, i64)> {
+        self.positions.get(instance).copied()
+    }
+
+    /// Graphical pin-to-pin wires, in insertion order.
+    pub fn wires(&self) -> &[Wire] {
+        &self.wires
+    }
+
+    /// Net labels, in insertion order.
+    pub fn labels(&self) -> &[NetLabel] {
+        &self.labels
+    }
+
+    /// Inserts or replaces a position (builder semantics: the intrinsic
+    /// name/grid/bounds checks run, existence is deferred to
+    /// [`validate`](Schematic::validate)).
+    pub(crate) fn insert_position(
+        &mut self,
+        instance: &str,
+        position: (i64, i64),
+    ) -> Result<(), SchematicError> {
+        validate_instance_position(instance, position)?;
+        self.positions.insert(instance.to_string(), position);
+        Ok(())
+    }
+
+    /// Inserts or replaces a position, requiring the instance to exist
+    /// (patch semantics).
+    pub(crate) fn set_position(
+        &mut self,
+        instance: &str,
+        position: (i64, i64),
+    ) -> Result<(), SchematicError> {
+        validate_instance_position(instance, position)?;
+        if !self.instances.contains_key(instance) {
+            return Err(SchematicError(format!(
+                "position references unknown instance '{instance}' \
+                 in schematic '{}'",
+                self.name
+            )));
+        }
+        self.positions.insert(instance.to_string(), position);
+        Ok(())
+    }
+
+    /// Appends a wire (builder semantics: endpoint-name syntax and the
+    /// duplicate check run, existence/range deferred to validation).
+    pub(crate) fn insert_wire(&mut self, wire: Wire) -> Result<(), SchematicError> {
+        validate_wire(&wire)?;
+        if self.wires.iter().any(|existing| existing.same_wire(&wire)) {
+            return Err(SchematicError(format!(
+                "duplicate wire between '{}' pin {} and '{}' pin {} \
+                 in schematic '{}'",
+                wire.from.instance, wire.from.pin, wire.to.instance, wire.to.pin, self.name
+            )));
+        }
+        self.wires.push(wire);
+        Ok(())
+    }
+
+    /// Appends a wire, requiring both endpoints to reference existing
+    /// instances and pins (patch semantics; a later operation in the
+    /// same patch may still be validated as a whole).
+    pub(crate) fn add_wire(&mut self, wire: Wire) -> Result<(), SchematicError> {
+        validate_wire(&wire)?;
+        self.check_pin_ref(&wire.from, "wire endpoint")?;
+        self.check_pin_ref(&wire.to, "wire endpoint")?;
+        self.insert_wire(wire)
+    }
+
+    /// Removes the wire joining the same two pins (in either order),
+    /// erroring when no such wire exists (patch semantics).
+    pub(crate) fn remove_wire(&mut self, wire: &Wire) -> Result<(), SchematicError> {
+        validate_wire(wire)?;
+        match self
+            .wires
+            .iter()
+            .position(|existing| existing.same_wire(wire))
+        {
+            Some(index) => {
+                self.wires.remove(index);
+                Ok(())
+            }
+            None => Err(SchematicError(format!(
+                "wire between '{}' pin {} and '{}' pin {} does not exist \
+                 in schematic '{}'",
+                wire.from.instance, wire.from.pin, wire.to.instance, wire.to.pin, self.name
+            ))),
+        }
+    }
+
+    /// Appends a label (builder semantics: intrinsic net/position checks
+    /// and the identical-label duplicate check run; whether the net is
+    /// used is deferred to validation).
+    pub(crate) fn insert_label(&mut self, label: NetLabel) -> Result<(), SchematicError> {
+        validate_label(&label)?;
+        let key = label.canonical_key()?;
+        for existing in &self.labels {
+            if existing.canonical_key()? == key {
+                return Err(SchematicError(format!(
+                    "duplicate label for net '{}' at ({}, {}) in schematic '{}'",
+                    label.net, label.position.0, label.position.1, self.name
+                )));
+            }
+        }
+        self.labels.push(label);
+        Ok(())
+    }
+
+    /// Appends a label (patch semantics; the used-net check runs when
+    /// the whole patch is re-validated).
+    pub(crate) fn add_label(&mut self, label: NetLabel) -> Result<(), SchematicError> {
+        self.insert_label(label)
+    }
+
+    /// Removes a label (patch semantics). An exact `(net, position)`
+    /// match is removed first; otherwise the first label carrying the
+    /// same (canonical) net is removed, which is what a label-by-net
+    /// removal (`PatchOp::remove_label("out")`, anchored at the origin
+    /// by the `From` conversion) selects. Erroring when the schematic
+    /// carries no such label.
+    pub(crate) fn remove_label(&mut self, label: &NetLabel) -> Result<(), SchematicError> {
+        validate_label(label)?;
+        let key = label.canonical_key()?;
+        let exact = self
+            .labels
+            .iter()
+            .position(|existing| existing.canonical_key().ok() == Some(key.clone()));
+        let target = exact.or_else(|| {
+            let net = parse_net_ref("label", &label.net).ok()?;
+            self.labels.iter().position(|existing| {
+                parse_net_ref("label", &existing.net).ok().as_ref() == Some(&net)
+            })
+        });
+        match target {
+            Some(index) => {
+                self.labels.remove(index);
+                Ok(())
+            }
+            None => Err(SchematicError(format!(
+                "label for net '{}' at ({}, {}) does not exist in schematic '{}'",
+                label.net, label.position.0, label.position.1, self.name
+            ))),
+        }
+    }
+
+    /// Checks that a pin reference names an existing instance and a pin
+    /// index inside that instance's terminals.
+    pub(crate) fn check_pin_ref(
+        &self,
+        pin_ref: &PinRef,
+        context: &str,
+    ) -> Result<(), SchematicError> {
+        validate_pin_ref(pin_ref)?;
+        let Some(instance) = self.instances.get(&pin_ref.instance) else {
+            return Err(SchematicError(format!(
+                "{context} references unknown instance '{}' in schematic '{}'",
+                pin_ref.instance, self.name
+            )));
+        };
+        if pin_ref.pin >= instance.terminals().len() {
+            return Err(SchematicError(format!(
+                "{context} references pin {} of instance '{}' but it has \
+                 {} terminals in schematic '{}'",
+                pin_ref.pin,
+                pin_ref.instance,
+                instance.terminals().len(),
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     /// Removes a port, erroring when it does not exist.
@@ -652,6 +1091,12 @@ impl Schematic {
     }
 
     /// Removes an instance, erroring when it does not exist.
+    ///
+    /// The instance's graphical position and any wires touching it are
+    /// removed with it (there is no patch operation to delete a
+    /// position, so cascading keeps removal usable); labels are left
+    /// in place and may be removed by a companion operation before the
+    /// whole patch re-validates.
     pub(crate) fn remove_instance(&mut self, name: &str) -> Result<(), SchematicError> {
         if self.instances.remove(name).is_none() {
             return Err(SchematicError(format!(
@@ -659,6 +1104,9 @@ impl Schematic {
                 self.name
             )));
         }
+        self.positions.remove(name);
+        self.wires
+            .retain(|wire| wire.from.instance != name && wire.to.instance != name);
         Ok(())
     }
 
@@ -686,6 +1134,14 @@ impl Schematic {
     /// and a bus (bit-selects count as bus uses); a bit-select must lie
     /// inside a declared bus range for its base when one is declared; and
     /// ports must not expand to the same scalar net twice.
+    ///
+    /// It also checks the graphical data: positions name existing
+    /// instances and sit on the grid; wire endpoints name existing
+    /// instances and pins and no wire is duplicated (endpoint order is
+    /// ignored); label nets are valid references used by some terminal
+    /// or port; and resolving the wire/label connectivity succeeds (no
+    /// wire joins pins of different widths and no electrical component
+    /// carries two different labels).
     pub fn validate(&self) -> Result<(), SchematicError> {
         validate_name("schematic", &self.name)?;
         let mut ports = std::collections::BTreeSet::new();
@@ -707,7 +1163,295 @@ impl Schematic {
             }
             instance.validate()?;
         }
-        self.validate_bus_references()
+        self.validate_bus_references()?;
+        self.validate_graphical()
+    }
+
+    /// The schematic-wide graphical rules (see [`validate`](Schematic::validate)).
+    fn validate_graphical(&self) -> Result<(), SchematicError> {
+        use std::collections::BTreeSet;
+
+        for (instance, position) in &self.positions {
+            validate_instance_position(instance, *position)?;
+            if !self.instances.contains_key(instance) {
+                return Err(SchematicError(format!(
+                    "position references unknown instance '{instance}' \
+                     in schematic '{}'",
+                    self.name
+                )));
+            }
+        }
+
+        let mut seen_wires = BTreeSet::new();
+        for wire in &self.wires {
+            validate_wire(wire)?;
+            self.check_pin_ref(&wire.from, "wire endpoint")?;
+            self.check_pin_ref(&wire.to, "wire endpoint")?;
+            if !seen_wires.insert(wire.canonical_key()) {
+                return Err(SchematicError(format!(
+                    "duplicate wire between '{}' pin {} and '{}' pin {} \
+                     in schematic '{}'",
+                    wire.from.instance, wire.from.pin, wire.to.instance, wire.to.pin, self.name
+                )));
+            }
+        }
+
+        // Every scalar bit a label claims must be used by some port or
+        // non-empty terminal (a bus label therefore needs every one of
+        // its bits used).
+        let mut used_bits = BTreeSet::new();
+        for port in &self.ports {
+            used_bits.extend(parse_net_ref("port", port)?.bits());
+        }
+        for instance in self.instances.values() {
+            for terminal in instance.terminals() {
+                if !terminal.is_empty() {
+                    used_bits.extend(parse_net_ref("net", terminal)?.bits());
+                }
+            }
+        }
+        let mut seen_labels = BTreeSet::new();
+        for label in &self.labels {
+            validate_label(label)?;
+            if !seen_labels.insert(label.canonical_key()?) {
+                return Err(SchematicError(format!(
+                    "duplicate label for net '{}' at ({}, {}) in schematic '{}'",
+                    label.net, label.position.0, label.position.1, self.name
+                )));
+            }
+            for bit in parse_net_ref("label", &label.net)?.bits() {
+                if !used_bits.contains(&bit) {
+                    return Err(SchematicError(format!(
+                        "label net '{}' is not used by any terminal or port \
+                         in schematic '{}'",
+                        label.net, self.name
+                    )));
+                }
+            }
+        }
+
+        // Surface connectivity errors (wire width mismatches and
+        // conflicting labels on one component) as validation errors;
+        // the netlister runs the same resolution.
+        self.resolved_pin_bits()?;
+        Ok(())
+    }
+
+    /// Resolves every instance pin to the scalar net names it connects
+    /// to, applying wires and labels over the named terminals.
+    ///
+    /// Connectivity is a union-find over `(instance, pin)` endpoints
+    /// (expanded per scalar bit for bus terminals): endpoints sharing
+    /// a named bit are joined, and each wire joins the corresponding
+    /// bits of its two pins (an empty terminal adopts the width of the
+    /// pins it is wired to; wiring pins of two different named widths
+    /// is an error).
+    ///
+    /// Each component's scalar name is, in priority order: an explicit
+    /// label applying to the component (two different applicable
+    /// labels are an error), else a port bit present in the component
+    /// (ports in declaration order, so a wire onto a port-connected
+    /// pin stays on that port), else the first non-empty terminal bit
+    /// in `(instance, pin)` order, else a synthetic `wire_<n>` numbered
+    /// from 0 in order of the components' first members.
+    ///
+    /// Returns, per `(instance, pin)`, the resolved scalar bits in
+    /// normalized (descending-index) order. A schematic with no wires
+    /// or labels resolves every pin to its own terminal bits, so
+    /// named-only designs netlist exactly as before.
+    pub(crate) fn resolved_pin_bits(
+        &self,
+    ) -> Result<BTreeMap<(String, usize), Vec<String>>, SchematicError> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // Pins in deterministic order, with their named bits (empty
+        // terminals have none) and named widths.
+        let mut pin_keys: Vec<(String, usize)> = Vec::new();
+        let mut named_bits: BTreeMap<(String, usize), Vec<String>> = BTreeMap::new();
+        for instance in self.instances.values() {
+            for (pin, terminal) in instance.terminals().iter().enumerate() {
+                let key = (instance.name().to_string(), pin);
+                let bits = if terminal.is_empty() {
+                    Vec::new()
+                } else {
+                    parse_net_ref("net", terminal)?.bits()
+                };
+                named_bits.insert(key.clone(), bits);
+                pin_keys.push(key);
+            }
+        }
+        for wire in &self.wires {
+            self.check_pin_ref(&wire.from, "wire endpoint")?;
+            self.check_pin_ref(&wire.to, "wire endpoint")?;
+        }
+
+        // Effective width per pin: a wire component's named pins must
+        // all share one width; empty pins adopt it (or 1 when unnamed).
+        let mut pin_union = UnionFind::new();
+        for key in &pin_keys {
+            pin_union.insert(key.clone());
+        }
+        for wire in &self.wires {
+            pin_union.union(
+                &(wire.from.instance.clone(), wire.from.pin),
+                &(wire.to.instance.clone(), wire.to.pin),
+            );
+        }
+        let mut width_by_root: BTreeMap<(String, usize), BTreeSet<usize>> = BTreeMap::new();
+        for key in &pin_keys {
+            let root = pin_union.find(key);
+            let bits = &named_bits[key];
+            if !bits.is_empty() {
+                width_by_root.entry(root).or_default().insert(bits.len());
+            }
+        }
+        let mut effective_width: BTreeMap<(String, usize), usize> = BTreeMap::new();
+        for key in &pin_keys {
+            let root = pin_union.find(key);
+            let widths = width_by_root.get(&root);
+            let width = match widths {
+                Some(set) if set.len() > 1 => {
+                    let members: Vec<String> = pin_keys
+                        .iter()
+                        .filter(|candidate| pin_union.find(candidate) == root)
+                        .map(|(instance, pin)| format!("'{instance}' pin {pin}"))
+                        .collect();
+                    let list = set
+                        .iter()
+                        .map(usize::to_string)
+                        .collect::<Vec<_>>()
+                        .join(" and ");
+                    return Err(SchematicError(format!(
+                        "wire in schematic '{}' connects pins of different \
+                         widths ({list}): {}",
+                        self.name,
+                        members.join(", ")
+                    )));
+                }
+                Some(set) => *set.iter().next().unwrap_or(&1),
+                None => 1,
+            };
+            effective_width.insert(key.clone(), width);
+        }
+
+        // Bit-level nodes, unioned by shared named bit and by wires.
+        type BitNode = (String, usize, usize);
+        let mut nodes: Vec<BitNode> = Vec::new();
+        for (instance, pin) in &pin_keys {
+            for bit in 0..effective_width[&(instance.clone(), *pin)] {
+                nodes.push((instance.clone(), *pin, bit));
+            }
+        }
+        let node_named_bit =
+            |node: &BitNode, named_bits: &BTreeMap<(String, usize), Vec<String>>| {
+                named_bits
+                    .get(&(node.0.clone(), node.1))
+                    .and_then(|bits| bits.get(node.2).cloned())
+            };
+        let mut node_union = UnionFind::new();
+        for node in &nodes {
+            node_union.insert(node.clone());
+        }
+        let mut first_by_bit: BTreeMap<String, BitNode> = BTreeMap::new();
+        for node in &nodes {
+            if let Some(bit) = node_named_bit(node, &named_bits) {
+                match first_by_bit.get(&bit) {
+                    Some(first) => node_union.union(&first.clone(), node),
+                    None => {
+                        first_by_bit.insert(bit, node.clone());
+                    }
+                }
+            }
+        }
+        for wire in &self.wires {
+            let from_key = (wire.from.instance.clone(), wire.from.pin);
+            let to_key = (wire.to.instance.clone(), wire.to.pin);
+            let width = effective_width[&from_key];
+            debug_assert_eq!(width, effective_width[&to_key]);
+            for bit in 0..width {
+                node_union.union(
+                    &(wire.from.instance.clone(), wire.from.pin, bit),
+                    &(wire.to.instance.clone(), wire.to.pin, bit),
+                );
+            }
+        }
+
+        // Components in order of their first member.
+        let mut components: BTreeMap<BitNode, Vec<BitNode>> = BTreeMap::new();
+        for node in &nodes {
+            components
+                .entry(node_union.find(node))
+                .or_default()
+                .push(node.clone());
+        }
+        let mut component_list: Vec<Vec<BitNode>> = components.into_values().collect();
+        component_list.sort_by_key(|members| members.first().cloned());
+
+        let label_refs: Vec<NetRef> = self
+            .labels
+            .iter()
+            .map(|label| parse_net_ref("label", &label.net))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut port_bits_in_order: Vec<String> = Vec::new();
+        for port in &self.ports {
+            port_bits_in_order.extend(parse_net_ref("port", port)?.bits());
+        }
+
+        let mut node_name: BTreeMap<BitNode, String> = BTreeMap::new();
+        let mut synthetic = 0usize;
+        for members in &component_list {
+            let named: Vec<String> = members
+                .iter()
+                .filter_map(|node| node_named_bit(node, &named_bits))
+                .collect();
+            let mut candidates = BTreeSet::new();
+            for label_ref in &label_refs {
+                for bit in label_ref.bits() {
+                    if named.contains(&bit) {
+                        candidates.insert(bit);
+                    }
+                }
+            }
+            if candidates.len() > 1 {
+                let mut iter = candidates.iter();
+                let first = iter.next().expect("two candidates");
+                let second = iter.next().expect("two candidates");
+                let (instance, pin, _) = &members[0];
+                return Err(SchematicError(format!(
+                    "conflicting net labels '{first}' and '{second}' on the \
+                     same electrical net in schematic '{}' at instance \
+                     '{instance}' pin {pin}",
+                    self.name
+                )));
+            }
+            let resolved = if let Some(label) = candidates.iter().next() {
+                label.clone()
+            } else if let Some(port_bit) = port_bits_in_order.iter().find(|bit| named.contains(bit))
+            {
+                port_bit.clone()
+            } else if let Some(first_named) = named.first() {
+                first_named.clone()
+            } else {
+                let name = format!("wire_{synthetic}");
+                synthetic += 1;
+                name
+            };
+            for member in members {
+                node_name.insert(member.clone(), resolved.clone());
+            }
+        }
+
+        let mut resolved: BTreeMap<(String, usize), Vec<String>> = BTreeMap::new();
+        for (instance, pin) in &pin_keys {
+            resolved.insert((instance.clone(), *pin), Vec::new());
+        }
+        for node in &nodes {
+            resolved
+                .get_mut(&(node.0.clone(), node.1))
+                .expect("pin initialised above")
+                .push(node_name[node].clone());
+        }
+        Ok(resolved)
     }
 
     /// The schematic-wide bus rules, over ports then instances in name order.
@@ -725,6 +1469,10 @@ impl Schematic {
         }
         for instance in self.instances.values() {
             for terminal in instance.terminals() {
+                if terminal.is_empty() {
+                    // Wire-connected only: no net reference to check.
+                    continue;
+                }
                 references.push((
                     parse_net_ref("net", terminal)?,
                     terminal.clone(),
@@ -852,5 +1600,62 @@ impl Schematic {
                 .parameters = parameters;
         }
         Ok(bound)
+    }
+}
+
+/// Union-find over ordered keys whose representative is always the
+/// smallest member, so grouping is independent of union order.
+struct UnionFind<T: Ord + Clone> {
+    parent: BTreeMap<T, T>,
+}
+
+impl<T: Ord + Clone> UnionFind<T> {
+    fn new() -> Self {
+        UnionFind {
+            parent: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, key: T) {
+        self.parent.entry(key.clone()).or_insert(key);
+    }
+
+    fn find(&mut self, key: &T) -> T {
+        let mut root = key.clone();
+        loop {
+            let parent = self
+                .parent
+                .get(&root)
+                .cloned()
+                .unwrap_or_else(|| root.clone());
+            if parent == root {
+                break;
+            }
+            root = parent;
+        }
+        let mut current = key.clone();
+        while current != root {
+            let next = self
+                .parent
+                .get(&current)
+                .cloned()
+                .unwrap_or_else(|| root.clone());
+            self.parent.insert(current.clone(), root.clone());
+            current = next;
+        }
+        root
+    }
+
+    fn union(&mut self, a: &T, b: &T) {
+        let root_a = self.find(a);
+        let root_b = self.find(b);
+        if root_a == root_b {
+            return;
+        }
+        if root_a < root_b {
+            self.parent.insert(root_b, root_a);
+        } else {
+            self.parent.insert(root_a, root_b);
+        }
     }
 }

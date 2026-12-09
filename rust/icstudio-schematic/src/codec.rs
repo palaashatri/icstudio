@@ -1,4 +1,4 @@
-//! Durable schematic text codec, format version 1.
+//! Durable schematic text codec, format versions 1 and 2.
 //!
 //! The format is deterministic UTF-8 with LF line endings and tab-separated
 //! fields. Backslash, tab, LF, and CR inside a field are escaped as `\\`,
@@ -15,7 +15,29 @@
 //! `MASTER` is `primitive:<device>` or `subckt:<name>`. An empty parameter map
 //! is the empty final field. Serialization orders ports as stored, then
 //! parameters and instances by name, so the same schematic always produces the
-//! same bytes.
+//! same bytes. An empty instance terminal (connected only by wires) is
+//! the empty segment between commas in the terminal field.
+//!
+//! # Version rule
+//!
+//! Version 2 adds graphical records after the instance records:
+//!
+//! ```text
+//! pos<TAB>INSTANCE<TAB>X<TAB>Y
+//! wire<TAB>FROM_INSTANCE<TAB>FROM_PIN<TAB>TO_INSTANCE<TAB>TO_PIN
+//! label<TAB>NET<TAB>X<TAB>Y
+//! ```
+//!
+//! Serialization emits version 1 whenever the schematic carries no
+//! positions, wires, or labels, and version 2 otherwise; a v1 file
+//! therefore serializes byte-for-byte unchanged, and any v1 file the
+//! reader accepts re-emits as the same v1 bytes. The reader accepts
+//! both versions (and a version-2 file with no graphical records),
+//! rejects any other version and any unknown record with a line
+//! error, and rejects graphical records inside a version-1 file.
+//! Graphical records may appear in any order after the schematic
+//! record; they are applied once every instance is known and the
+//! result is fully validated before it is returned.
 //!
 //! Bus nets need no format change: ports and terminals are stored verbatim,
 //! so a bus reference `data[3:0]` or a bit-select `data[2]` is simply the
@@ -27,19 +49,33 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::SchematicError;
-use crate::ir::{Instance, Master, Schematic};
+use crate::ir::{Instance, Master, NetLabel, PinRef, Schematic, Wire};
 
-/// Durable schematic text codec (format version 1).
+/// Durable schematic text codec (format versions 1 and 2; see the
+/// module documentation for the version rule).
 pub struct SchematicCodec;
 
-const FORMAT_VERSION: &str = "1";
+const FORMAT_VERSION_1: &str = "1";
+const FORMAT_VERSION_2: &str = "2";
 
 impl SchematicCodec {
     /// Serializes a schematic deterministically, always ending with a LF.
+    ///
+    /// Version 1 is emitted when the schematic carries no positions,
+    /// wires, or labels; otherwise version 2 with `pos`, `wire`, and
+    /// `label` records (in that order, after the instance records).
     pub fn serialize(schematic: &Schematic) -> Result<String, SchematicError> {
         schematic.validate()?;
+        let graphical = !schematic.positions().is_empty()
+            || !schematic.wires().is_empty()
+            || !schematic.labels().is_empty();
+        let version = if graphical {
+            FORMAT_VERSION_2
+        } else {
+            FORMAT_VERSION_1
+        };
         let mut output = String::new();
-        let _ = writeln!(output, "ICSTUDIO_SCHEMATIC\t{FORMAT_VERSION}");
+        let _ = writeln!(output, "ICSTUDIO_SCHEMATIC\t{version}");
         let _ = writeln!(
             output,
             "schematic\t{}\t{}",
@@ -94,14 +130,52 @@ impl SchematicCodec {
                 parameters
             );
         }
+        if graphical {
+            for (instance, position) in schematic.positions() {
+                let _ = writeln!(
+                    output,
+                    "pos\t{}\t{}\t{}",
+                    escape(instance),
+                    position.0,
+                    position.1
+                );
+            }
+            for wire in schematic.wires() {
+                let _ = writeln!(
+                    output,
+                    "wire\t{}\t{}\t{}\t{}",
+                    escape(&wire.from.instance),
+                    wire.from.pin,
+                    escape(&wire.to.instance),
+                    wire.to.pin
+                );
+            }
+            for label in schematic.labels() {
+                let _ = writeln!(
+                    output,
+                    "label\t{}\t{}\t{}",
+                    escape(&label.net),
+                    label.position.0,
+                    label.position.1
+                );
+            }
+        }
         Ok(output)
     }
 
-    /// Parses a format-version-1 schematic, rejecting anything ambiguous.
+    /// Parses a format-version-1 or version-2 schematic, rejecting
+    /// anything ambiguous (unknown versions and records are line
+    /// errors, as are graphical records in a version-1 file).
     pub fn deserialize(text: &str) -> Result<Schematic, SchematicError> {
         let mut lines = text.split('\n').enumerate().peekable();
         let mut header_seen = false;
+        let mut version: Option<&str> = None;
         let mut schematic: Option<Schematic> = None;
+        // Graphical records are collected with their line numbers and
+        // applied after every instance exists.
+        let mut positions: Vec<(usize, String, (i64, i64))> = Vec::new();
+        let mut wires: Vec<(usize, Wire)> = Vec::new();
+        let mut labels: Vec<(usize, NetLabel)> = Vec::new();
         while let Some((index, raw)) = lines.next() {
             let line_number = index + 1;
             let is_last = lines.peek().is_none();
@@ -123,12 +197,16 @@ impl SchematicCodec {
                     if header_seen || index != 0 {
                         return Err(invalid(line_number, "duplicate or misplaced header"));
                     }
-                    if fields.len() != 2 || fields[1] != FORMAT_VERSION {
+                    if fields.len() != 2
+                        || (fields[1] != FORMAT_VERSION_1 && fields[1] != FORMAT_VERSION_2)
+                    {
                         return Err(invalid(
                             line_number,
-                            "unsupported schematic format; expected 'ICSTUDIO_SCHEMATIC\t1'",
+                            "unsupported schematic format; expected \
+                             'ICSTUDIO_SCHEMATIC\t1' or 'ICSTUDIO_SCHEMATIC\t2'",
                         ));
                     }
+                    version = Some(fields[1]);
                     header_seen = true;
                 }
                 "schematic" => {
@@ -195,6 +273,65 @@ impl SchematicCodec {
                         current.with_instance(instance)
                     })?;
                 }
+                "pos" | "wire" | "label" => {
+                    if version == Some(FORMAT_VERSION_1) {
+                        return Err(invalid(
+                            line_number,
+                            &format!("record '{}' requires schematic format version 2", fields[0]),
+                        ));
+                    }
+                    if schematic.is_none() {
+                        return Err(invalid(line_number, "record before the schematic line"));
+                    }
+                    match fields[0] {
+                        "pos" => {
+                            expect_fields(line_number, &fields, 4)?;
+                            let instance = unescape(fields[1])?;
+                            let position = (
+                                parse_coordinate(line_number, fields[2])?,
+                                parse_coordinate(line_number, fields[3])?,
+                            );
+                            if positions.iter().any(|(_, seen, _)| *seen == instance) {
+                                return Err(invalid(
+                                    line_number,
+                                    &format!("duplicate position for instance '{instance}'"),
+                                ));
+                            }
+                            positions.push((line_number, instance, position));
+                        }
+                        "wire" => {
+                            expect_fields(line_number, &fields, 5)?;
+                            let wire = Wire {
+                                from: PinRef {
+                                    instance: unescape(fields[1])?,
+                                    pin: parse_pin(line_number, fields[2])?,
+                                },
+                                to: PinRef {
+                                    instance: unescape(fields[3])?,
+                                    pin: parse_pin(line_number, fields[4])?,
+                                },
+                            };
+                            if wires.iter().any(|(_, seen)| seen.same_wire(&wire)) {
+                                return Err(invalid(line_number, "duplicate wire record"));
+                            }
+                            wires.push((line_number, wire));
+                        }
+                        _ => {
+                            expect_fields(line_number, &fields, 4)?;
+                            let label = NetLabel {
+                                net: unescape(fields[1])?,
+                                position: (
+                                    parse_coordinate(line_number, fields[2])?,
+                                    parse_coordinate(line_number, fields[3])?,
+                                ),
+                            };
+                            if labels.iter().any(|(_, seen)| *seen == label) {
+                                return Err(invalid(line_number, "duplicate label record"));
+                            }
+                            labels.push((line_number, label));
+                        }
+                    }
+                }
                 other => {
                     return Err(invalid(line_number, &format!("unknown record '{other}'")));
                 }
@@ -205,8 +342,17 @@ impl SchematicCodec {
                 "schematic text is empty or missing the ICSTUDIO_SCHEMATIC header".to_string(),
             ));
         }
-        let schematic =
+        let mut schematic =
             schematic.ok_or_else(|| SchematicError("schematic record is missing".to_string()))?;
+        for (_line, instance, position) in positions {
+            schematic = schematic.with_position(instance, position)?;
+        }
+        for (_line, wire) in wires {
+            schematic = schematic.with_wire(wire)?;
+        }
+        for (_line, label) in labels {
+            schematic = schematic.with_label(label)?;
+        }
         schematic.validate()?;
         Ok(schematic)
     }
@@ -228,6 +374,18 @@ fn expect_fields(
         ));
     }
     Ok(())
+}
+
+fn parse_coordinate(line_number: usize, field: &str) -> Result<i64, SchematicError> {
+    field
+        .parse::<i64>()
+        .map_err(|_| invalid(line_number, &format!("invalid coordinate '{field}'")))
+}
+
+fn parse_pin(line_number: usize, field: &str) -> Result<usize, SchematicError> {
+    field
+        .parse::<usize>()
+        .map_err(|_| invalid(line_number, &format!("invalid pin index '{field}'")))
 }
 
 fn with_current(

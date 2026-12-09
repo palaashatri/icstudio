@@ -25,6 +25,22 @@
 //!   bit-select connects that bit only. A bus reference on a primitive
 //!   terminal is an error, since a primitive takes one net per terminal.
 //!
+//! # Graphical wires and labels
+//!
+//! Before a scope is flattened, its pins are resolved through a
+//! union-find over `(instance, pin)` endpoints (expanded per scalar bit
+//! for bus terminals) plus the named nets: pins sharing a named bit
+//! are joined, and each wire joins the corresponding bits of its two
+//! pins (an empty terminal adopts the width of the pins it is wired
+//! to; wiring pins of different named widths is an error). Each
+//! component's scalar name is, in priority order: an explicit label
+//! applying to the component (two different applicable labels are an
+//! error), else a port bit present in the component, else the first
+//! non-empty terminal bit in `(instance, pin)` order, else a synthetic
+//! `wire_<n>` numbered from 0 by component order. A schematic with no
+//! wires or labels resolves every pin to its own terminal bits, so
+//! named-only designs flatten byte-identically to before.
+//!
 //! # Net mangling
 //!
 //! A flattened net is named by its scope path plus the local net name:
@@ -125,6 +141,9 @@ fn flatten_scope(
     bound: &BTreeMap<String, String>,
     parameters: &BTreeMap<String, String>,
 ) -> Result<(), SchematicError> {
+    // Resolve wires, labels, and named nets for this scope once; a
+    // named-only scope resolves every pin to its own terminal bits.
+    let resolved_pins = schematic.resolved_pin_bits()?;
     for instance in schematic.instances().values() {
         let mut instance_path = path.to_vec();
         instance_path.push(instance.name().to_string());
@@ -140,19 +159,33 @@ fn flatten_scope(
                 let name = format!("{designator}_{}", encode_path(&instance_path));
                 validate_name("instance", &name)?;
                 // One scalar net per primitive terminal: a scalar binds
-                // itself, a bit-select binds that one bus bit. (A bus
-                // reference here was already rejected by validation; this
-                // is a defensive re-check with the instance path.)
+                // itself, a bit-select binds that one bus bit, and a
+                // wire-connected empty terminal binds its resolved
+                // component name. (A bus reference here was already
+                // rejected by validation; this is a defensive re-check
+                // with the instance path, applied to the resolved bits
+                // so an empty terminal wired to a bus is caught too.)
                 let mut terminals = Vec::with_capacity(instance.terminals().len());
-                for net in instance.terminals() {
-                    let reference = NetRef::parse(net)?;
-                    if matches!(reference, NetRef::Bus { .. }) {
+                for (pin, net) in instance.terminals().iter().enumerate() {
+                    if !net.is_empty() {
+                        let reference = NetRef::parse(net)?;
+                        if matches!(reference, NetRef::Bus { .. }) {
+                            return Err(SchematicError(format!(
+                                "instance path '{path_key}' terminal '{net}' is a bus reference but primitive '{}' takes one scalar or bit net per terminal",
+                                kind.canonical_name()
+                            )));
+                        }
+                    }
+                    let resolved = &resolved_pins[&(instance.name().to_string(), pin)];
+                    if resolved.len() != 1 {
                         return Err(SchematicError(format!(
-                            "instance path '{path_key}' terminal '{net}' is a bus reference but primitive '{}' takes one scalar or bit net per terminal",
+                            "instance path '{path_key}' terminal '{net}' resolves to {} nets ({}) but primitive '{}' takes one scalar or bit net per terminal",
+                            resolved.len(),
+                            resolved.join(", "),
                             kind.canonical_name()
                         )));
                     }
-                    terminals.push(net_name(path, bound, &reference.bits()[0])?);
+                    terminals.push(net_name(path, bound, &resolved[0])?);
                 }
                 let model_or_value = resolve_parameter(instance.model_or_value(), parameters)?;
                 let mut resolved = BTreeMap::new();
@@ -191,19 +224,25 @@ fn flatten_scope(
                 // Bind positionally per expanded scalar bit, in normalized
                 // (descending-index) order on both sides. A scalar port
                 // bound to a bit-select connects that bit only; a bus port
-                // needs a connected reference of the same width.
+                // needs a connected reference of the same width. The
+                // connected reference is the pin's resolved bits, so an
+                // empty terminal wired to a named (or bus) net binds
+                // that net's bits.
                 let mut child_bound = BTreeMap::new();
-                for (port, terminal) in child.ports().iter().zip(instance.terminals()) {
+                for (pin, (port, terminal)) in
+                    child.ports().iter().zip(instance.terminals()).enumerate()
+                {
                     let port_bits = NetRef::parse(port)?.bits();
-                    let terminal_bits = NetRef::parse(terminal)?.bits();
+                    let terminal_bits = &resolved_pins[&(instance.name().to_string(), pin)];
                     if port_bits.len() != terminal_bits.len() {
                         return Err(SchematicError(format!(
-                            "width mismatch at subcircuit instance '{path_key}' of '{master_name}': port '{port}' has width {} but connected terminal '{terminal}' has width {}",
+                            "width mismatch at subcircuit instance '{path_key}' of '{master_name}': port '{port}' has width {} but connected terminal '{terminal}' has width {} (resolved nets: {})",
                             port_bits.len(),
-                            terminal_bits.len()
+                            terminal_bits.len(),
+                            terminal_bits.join(", ")
                         )));
                     }
-                    for (port_bit, terminal_bit) in port_bits.iter().zip(&terminal_bits) {
+                    for (port_bit, terminal_bit) in port_bits.iter().zip(terminal_bits.iter()) {
                         child_bound.insert(port_bit.clone(), net_name(path, bound, terminal_bit)?);
                     }
                 }
