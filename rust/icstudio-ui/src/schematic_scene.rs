@@ -23,8 +23,21 @@
 //! like instance positions. There is no wire/label selection model: wires
 //! and labels only take the cross-probe/highlight colouring the workbench
 //! derives from their net name.
+//!
+//! Routing is obstacle-avoiding: when the stub/midpoint route (or a routed
+//! net's bus-lane route) would cross an instance box inflated by
+//! [`ROUTE_CLEARANCE`], the wire is rerouted with a deterministic grid A*
+//! search (see `route_between`) on the [`SCHEMATIC_GRID`]-unit grid anchored
+//! at the start pin, treating every non-endpoint instance's inflated box
+//! as an obstacle. The two endpoint instances' own boxes are excepted, so
+//! a pin anchor on a box edge is never an obstacle for its own wire. When
+//! the current route crosses no inflated obstacle it is emitted unchanged,
+//! byte for byte. When no route is found (an enclosed endpoint) or the
+//! search exceeds its expansion cap, the stub route is kept and a warning
+//! is recorded in [`SchematicScene::warnings`] instead of panicking.
 
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use icstudio_schematic::{PinRef, SCHEMATIC_GRID, Schematic, Wire};
 
@@ -44,6 +57,26 @@ pub const PIN_RADIUS: f32 = 4.0;
 pub const ANNOTATION_DECIMALS: usize = 3;
 /// Clearance kept between a bus lane and an instance box edge.
 const LANE_CLEARANCE: f32 = 8.0;
+/// Clearance by which instance boxes are inflated to form routing
+/// obstacles: a route must not pass through the interior of any inflated
+/// box except at its own endpoint instances' anchor edges.
+pub const ROUTE_CLEARANCE: f32 = 25.0;
+/// Routing grid step in canvas units: the [`SCHEMATIC_GRID`] database step,
+/// mapped 1:1 to canvas units. A* grid lines are spaced by this step from
+/// the start pin anchor, with the target anchor's lines inserted so the
+/// endpoints stay exact.
+const ROUTE_GRID_STEP: f32 = SCHEMATIC_GRID as f32;
+/// Maximum number of A* state expansions per wire before giving up and
+/// falling back to the stub route (with a recorded warning).
+const ROUTE_EXPANSION_CAP: usize = 8192;
+/// Cost added per direction change in the A* search, so equal-length paths
+/// prefer fewer bends. Half a grid step keeps the Manhattan heuristic
+/// admissible (every step costs at least its length).
+const ROUTE_TURN_PENALTY: f32 = ROUTE_GRID_STEP / 2.0;
+/// Largest number of regular grid lines generated along one axis. Wider
+/// spans keep only the lines near the two anchors, which bounds the lattice
+/// for far-flung placements; the expansion cap bounds the search itself.
+const ROUTE_MAX_REGULAR_LINES: i64 = 256;
 
 /// Formats a node voltage for a canvas annotation, bounded to three decimals.
 ///
@@ -609,8 +642,10 @@ impl SchematicScene {
         preview: Option<(&str, Point)>,
     ) -> Self {
         let instances = layout_instances(schematic, positions, preview);
-        let mut wires = route_nets(&instances);
-        let (graphical_wires, warnings) = resolve_graphical_wires(&instances, schematic.wires());
+        let (mut wires, mut warnings) = route_nets(&instances);
+        let (graphical_wires, graphical_warnings) =
+            resolve_graphical_wires(&instances, schematic.wires());
+        warnings.extend(graphical_warnings);
         for wire in &graphical_wires {
             for pair in wire.points.windows(2) {
                 wires.push(WireSegment {
@@ -678,8 +713,10 @@ impl SchematicScene {
         &self.labels
     }
 
-    /// Non-fatal scene problems (for example dangling wire endpoints),
-    /// in wire order. Empty for a well-formed graphical schematic.
+    /// Non-fatal scene problems (for example dangling wire endpoints and
+    /// routes that fell back to their stub), in net-name order for routed
+    /// nets and then wire order for graphical wires. Empty for a
+    /// well-formed graphical schematic.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -820,38 +857,52 @@ fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
 }
 
 /// Routes every net shared by two or more pins; single-pin nets stay unrouted.
-fn route_nets(instances: &[SceneInstance]) -> Vec<WireSegment> {
-    let mut pins_by_net: BTreeMap<&str, Vec<&ScenePin>> = BTreeMap::new();
-    for instance in instances {
+///
+/// The bus-lane route is emitted unchanged when none of its segments
+/// crosses an inflated instance box other than the net's own pin instances.
+/// When it does cross one, the net is rerouted as a chain of pin-to-pin
+/// A* routes between consecutive pins (in instance/pin order); if any link
+/// cannot be routed, the original bus-lane segments are kept and the
+/// failures are returned as warnings. Returns the segments in net-name
+/// order plus any routing warnings, also in net-name order.
+fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
+    let mut pins_by_net: BTreeMap<&str, Vec<(usize, &ScenePin)>> = BTreeMap::new();
+    for (instance_index, instance) in instances.iter().enumerate() {
         for pin in &instance.pins {
             // An empty terminal is connected only through graphical
             // wires; grouping empties would invent a shared "" net.
             if !pin.terminal.is_empty() {
-                pins_by_net.entry(&pin.terminal).or_default().push(pin);
+                pins_by_net
+                    .entry(&pin.terminal)
+                    .or_default()
+                    .push((instance_index, pin));
             }
         }
     }
 
-    let shared: Vec<(&str, Vec<&ScenePin>)> = pins_by_net
+    let shared: Vec<(&str, Vec<(usize, &ScenePin)>)> = pins_by_net
         .into_iter()
         .filter(|(_, pins)| pins.len() >= 2)
         .collect();
 
     let mut wires = Vec::new();
+    let mut warnings = Vec::new();
     for (lane, (net, pins)) in shared.iter().enumerate() {
-        let trunk_x = lane_x(instances, pins, lane);
+        let borrowed: Vec<&ScenePin> = pins.iter().map(|(_, pin)| *pin).collect();
+        let trunk_x = lane_x(instances, &borrowed, lane);
         let min_y = pins
             .iter()
-            .map(|pin| pin.position.y)
+            .map(|(_, pin)| pin.position.y)
             .fold(f32::INFINITY, f32::min);
         let max_y = pins
             .iter()
-            .map(|pin| pin.position.y)
+            .map(|(_, pin)| pin.position.y)
             .fold(f32::NEG_INFINITY, f32::max);
 
-        for pin in pins {
+        let mut net_segments = Vec::new();
+        for (_, pin) in pins {
             if pin.position.x != trunk_x {
-                wires.push(WireSegment {
+                net_segments.push(WireSegment {
                     net: (*net).to_string(),
                     from: pin.position,
                     to: Point::new(trunk_x, pin.position.y),
@@ -859,14 +910,445 @@ fn route_nets(instances: &[SceneInstance]) -> Vec<WireSegment> {
             }
         }
         if min_y != max_y {
-            wires.push(WireSegment {
+            net_segments.push(WireSegment {
                 net: (*net).to_string(),
                 from: Point::new(trunk_x, min_y),
                 to: Point::new(trunk_x, max_y),
             });
         }
+
+        // The net's own pin instances are its endpoints: their inflated
+        // boxes (which contain the anchors and the nearby lane) are not
+        // obstacles for this net.
+        let endpoint_instances: BTreeSet<usize> = pins.iter().map(|(index, _)| *index).collect();
+        let obstacles = inflated_obstacles(instances, &endpoint_instances);
+        let obstructed = net_segments
+            .iter()
+            .any(|segment| polyline_crosses_obstacles(&[segment.from, segment.to], &obstacles));
+        if !obstructed {
+            wires.extend(net_segments);
+            continue;
+        }
+
+        // Reroute as a pin-to-pin chain; keep the bus-lane route (and its
+        // warnings) when any link falls back.
+        let mut chain = Vec::new();
+        let mut chain_warnings = Vec::new();
+        for pair in pins.windows(2) {
+            let (from_index, from_pin) = pair[0];
+            let (to_index, to_pin) = pair[1];
+            let pair_endpoints: BTreeSet<usize> = [from_index, to_index].into_iter().collect();
+            let context = format!(
+                "net '{net}' pin '{}' {} to '{}' {}",
+                instances[from_index].name, from_pin.index, instances[to_index].name, to_pin.index
+            );
+            let (points, warning) = route_between(
+                instances,
+                from_pin.position,
+                to_pin.position,
+                &pair_endpoints,
+                orthogonal_wire_points(from_pin.position, to_pin.position),
+                &context,
+            );
+            if let Some(warning) = warning {
+                chain_warnings.push(warning);
+            }
+            for window in points.windows(2) {
+                chain.push(WireSegment {
+                    net: (*net).to_string(),
+                    from: window[0],
+                    to: window[1],
+                });
+            }
+        }
+        if chain_warnings.is_empty() {
+            wires.extend(chain);
+        } else {
+            warnings.extend(chain_warnings);
+            wires.extend(net_segments);
+        }
     }
-    wires
+    (wires, warnings)
+}
+
+/// One instance box inflated by [`ROUTE_CLEARANCE`] on every side.
+fn inflated_rect(rect: Rect) -> Rect {
+    Rect::new(
+        rect.x - ROUTE_CLEARANCE,
+        rect.y - ROUTE_CLEARANCE,
+        rect.width + 2.0 * ROUTE_CLEARANCE,
+        rect.height + 2.0 * ROUTE_CLEARANCE,
+    )
+}
+
+/// Inflated boxes of every instance outside `excluded` (indices into
+/// `instances`), in instance order.
+fn inflated_obstacles(instances: &[SceneInstance], excluded: &BTreeSet<usize>) -> Vec<Rect> {
+    instances
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !excluded.contains(index))
+        .map(|(_, instance)| inflated_rect(instance.rect))
+        .collect()
+}
+
+/// Whether `point` lies strictly inside `rect` (its boundary does not count).
+fn point_strictly_inside(point: Point, rect: Rect) -> bool {
+    point.x > rect.x && point.x < rect.right() && point.y > rect.y && point.y < rect.bottom()
+}
+
+/// Whether the open segment from `a` to `b` meets the interior of `rect`.
+///
+/// Slab test: the parameter values putting the segment strictly inside the
+/// rect on each axis form one open interval per axis; the segment crosses
+/// the interior exactly when the intersected interval meets `[0, 1]`. A
+/// segment along or merely touching the boundary therefore does not cross,
+/// while an endpoint strictly inside always counts.
+fn segment_crosses_rect_interior(a: Point, b: Point, rect: Rect) -> bool {
+    if point_strictly_inside(a, rect) || point_strictly_inside(b, rect) {
+        return true;
+    }
+    let mut low = f32::NEG_INFINITY;
+    let mut high = f32::INFINITY;
+    for (start, delta, edge_low, edge_high) in [
+        (a.x, b.x - a.x, rect.x, rect.right()),
+        (a.y, b.y - a.y, rect.y, rect.bottom()),
+    ] {
+        if delta == 0.0 {
+            if start <= edge_low || start >= edge_high {
+                return false;
+            }
+        } else {
+            let t1 = (edge_low - start) / delta;
+            let t2 = (edge_high - start) / delta;
+            low = low.max(t1.min(t2));
+            high = high.min(t1.max(t2));
+        }
+    }
+    low < high && low < 1.0 && high > 0.0
+}
+
+/// Whether any point of the polyline lies strictly inside, or any segment
+/// crosses the interior of, an obstacle rectangle.
+fn polyline_crosses_obstacles(points: &[Point], obstacles: &[Rect]) -> bool {
+    points.iter().any(|point| {
+        obstacles
+            .iter()
+            .any(|rect| point_strictly_inside(*point, *rect))
+    }) || points.windows(2).any(|pair| {
+        obstacles
+            .iter()
+            .any(|rect| segment_crosses_rect_interior(pair[0], pair[1], *rect))
+    })
+}
+
+/// Why the A* router could not produce a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteFailure {
+    /// An endpoint lies strictly inside a non-endpoint obstacle.
+    BlockedEndpoint,
+    /// The open set emptied: the endpoint is enclosed by obstacles.
+    NoPath,
+    /// The expansion cap was exceeded.
+    ExpansionCap,
+}
+
+impl RouteFailure {
+    /// Short reason text for a fallback warning.
+    fn phrase(self) -> String {
+        match self {
+            RouteFailure::BlockedEndpoint => "endpoint inside an inflated instance box".to_string(),
+            RouteFailure::NoPath => "no path found".to_string(),
+            RouteFailure::ExpansionCap => {
+                format!("expansion cap {ROUTE_EXPANSION_CAP} exceeded")
+            }
+        }
+    }
+}
+
+/// Routes between two pin anchors, keeping `fallback` when it is already
+/// clear of every obstacle.
+///
+/// `excluded` holds the indices of the endpoint instances whose inflated
+/// boxes are excepted (their anchors sit on their box edges). When the
+/// fallback crosses a non-endpoint obstacle, A* searches for a detour; on
+/// failure the fallback is returned unchanged together with a warning
+/// naming `context`.
+fn route_between(
+    instances: &[SceneInstance],
+    from: Point,
+    to: Point,
+    excluded: &BTreeSet<usize>,
+    fallback: Vec<Point>,
+    context: &str,
+) -> (Vec<Point>, Option<String>) {
+    if from == to {
+        return (fallback, None);
+    }
+    let obstacles = inflated_obstacles(instances, excluded);
+    if !polyline_crosses_obstacles(&fallback, &obstacles) {
+        return (fallback, None);
+    }
+    match astar_route(from, to, &obstacles, ROUTE_EXPANSION_CAP) {
+        Ok(points) => (points, None),
+        Err(failure) => (
+            fallback,
+            Some(format!(
+                "{context} could not be routed around instances; \
+                 falling back to the stub route ({})",
+                failure.phrase()
+            )),
+        ),
+    }
+}
+
+/// Grid-line coordinates for one axis of the routing lattice.
+///
+/// Lines are spaced [`ROUTE_GRID_STEP`] from the start anchor `from`,
+/// covering the domain from `domain_min` to `domain_max` (the endpoints and
+/// obstacle extents, widened by one step in [`astar_route`]); the target
+/// anchor and one step either side of it are always present so the goal is
+/// exact even when it is off-step from the start. Very wide domains keep
+/// only the lines near the two anchors instead of every step.
+fn axis_lines(from: f32, to: f32, domain_min: f32, domain_max: f32) -> Vec<f32> {
+    let low = domain_min - ROUTE_GRID_STEP;
+    let high = domain_max + ROUTE_GRID_STEP;
+    let mut lines = vec![from, to, to - ROUTE_GRID_STEP, to + ROUTE_GRID_STEP];
+    let span_steps = ((high - low) / ROUTE_GRID_STEP).ceil();
+    if span_steps <= ROUTE_MAX_REGULAR_LINES as f32 {
+        let k_min = ((low - from) / ROUTE_GRID_STEP).floor() as i64;
+        let k_max = ((high - from) / ROUTE_GRID_STEP).ceil() as i64;
+        for k in k_min..=k_max {
+            let value = from + k as f32 * ROUTE_GRID_STEP;
+            if (low..=high).contains(&value) {
+                lines.push(value);
+            }
+        }
+    } else {
+        for k in -8i64..=8 {
+            lines.push(from + k as f32 * ROUTE_GRID_STEP);
+            lines.push(to + k as f32 * ROUTE_GRID_STEP);
+        }
+    }
+    lines.sort_by(|a, b| a.total_cmp(b));
+    lines.dedup_by(|a, b| a == b);
+    lines
+}
+
+/// One entry of the A* open set. Ordering is by estimated total cost, then
+/// heuristic, then lattice position and direction, so ties always resolve
+/// the same way regardless of push order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OpenEntry {
+    f_score: f32,
+    h_score: f32,
+    x: usize,
+    y: usize,
+    direction: u8,
+    g_score: f32,
+}
+
+impl Eq for OpenEntry {}
+
+impl PartialOrd for OpenEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OpenEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.f_score
+            .total_cmp(&other.f_score)
+            .then_with(|| self.h_score.total_cmp(&other.h_score))
+            .then_with(|| self.x.cmp(&other.x))
+            .then_with(|| self.y.cmp(&other.y))
+            .then_with(|| self.direction.cmp(&other.direction))
+            .then_with(|| self.g_score.total_cmp(&other.g_score))
+    }
+}
+
+/// Direction codes of an A* state: the side the state was entered from, or
+/// none at the start. The bend penalty needs the incoming direction, so it
+/// is part of the state key.
+const DIR_NONE: u8 = 0;
+const DIR_EAST: u8 = 1;
+const DIR_NORTH: u8 = 2;
+const DIR_WEST: u8 = 3;
+const DIR_SOUTH: u8 = 4;
+
+/// Deterministic Manhattan A* between two anchors over the lattice from
+/// [`axis_lines`].
+///
+/// Neighbours are generated in the fixed order east, north, west, south;
+/// a step is rejected when its endpoint lies strictly inside an obstacle
+/// or its segment crosses an obstacle interior. Edge cost is the step
+/// length plus [`ROUTE_TURN_PENALTY`] per bend, and the heuristic is the
+/// Manhattan distance, so the first goal state popped is optimal and the
+/// result is identical on every run. At most `expansion_cap` states are
+/// expanded. The returned polyline is collinear-compressed with the exact
+/// endpoint anchors first and last.
+fn astar_route(
+    from: Point,
+    to: Point,
+    obstacles: &[Rect],
+    expansion_cap: usize,
+) -> Result<Vec<Point>, RouteFailure> {
+    if obstacles
+        .iter()
+        .any(|rect| point_strictly_inside(from, *rect) || point_strictly_inside(to, *rect))
+    {
+        return Err(RouteFailure::BlockedEndpoint);
+    }
+    let mut min_x = from.x.min(to.x);
+    let mut max_x = from.x.max(to.x);
+    let mut min_y = from.y.min(to.y);
+    let mut max_y = from.y.max(to.y);
+    for rect in obstacles {
+        min_x = min_x.min(rect.x);
+        max_x = max_x.max(rect.right());
+        min_y = min_y.min(rect.y);
+        max_y = max_y.max(rect.bottom());
+    }
+    let xs = axis_lines(from.x, to.x, min_x, max_x);
+    let ys = axis_lines(from.y, to.y, min_y, max_y);
+    let axis_index = |lines: &[f32], value: f32| lines.iter().position(|line| *line == value);
+    let (Some(start_x), Some(start_y), Some(goal_x), Some(goal_y)) = (
+        axis_index(&xs, from.x),
+        axis_index(&ys, from.y),
+        axis_index(&xs, to.x),
+        axis_index(&ys, to.y),
+    ) else {
+        return Err(RouteFailure::NoPath);
+    };
+    let heuristic = |x: usize, y: usize| -> f32 { (xs[x] - to.x).abs() + (ys[y] - to.y).abs() };
+    let start = (start_x, start_y, DIR_NONE);
+    let mut g_score: BTreeMap<(usize, usize, u8), f32> = BTreeMap::new();
+    let mut parent: BTreeMap<(usize, usize, u8), (usize, usize, u8)> = BTreeMap::new();
+    let mut open = BinaryHeap::new();
+    g_score.insert(start, 0.0);
+    let start_h = heuristic(start_x, start_y);
+    open.push(Reverse(OpenEntry {
+        f_score: start_h,
+        h_score: start_h,
+        x: start_x,
+        y: start_y,
+        direction: DIR_NONE,
+        g_score: 0.0,
+    }));
+    // Fixed neighbour order: east, north, west, south.
+    const NEIGHBOURS: [(isize, isize, u8); 4] = [
+        (1, 0, DIR_EAST),
+        (0, -1, DIR_NORTH),
+        (-1, 0, DIR_WEST),
+        (0, 1, DIR_SOUTH),
+    ];
+    let mut expansions = 0usize;
+    while let Some(Reverse(entry)) = open.pop() {
+        let state = (entry.x, entry.y, entry.direction);
+        if g_score
+            .get(&state)
+            .is_some_and(|best| entry.g_score > *best)
+        {
+            continue;
+        }
+        if expansions >= expansion_cap {
+            return Err(RouteFailure::ExpansionCap);
+        }
+        expansions += 1;
+        if entry.x == goal_x && entry.y == goal_y {
+            let mut states = vec![state];
+            let mut current = state;
+            while current != start {
+                current = parent[&current];
+                states.push(current);
+            }
+            states.reverse();
+            let points: Vec<Point> = states
+                .into_iter()
+                .map(|(x, y, _)| Point::new(xs[x], ys[y]))
+                .collect();
+            let mut points = compress_collinear(points);
+            if !points.is_empty() {
+                points[0] = from;
+                let last = points.len() - 1;
+                points[last] = to;
+            }
+            return Ok(points);
+        }
+        let current_point = Point::new(xs[entry.x], ys[entry.y]);
+        for (dx, dy, direction) in NEIGHBOURS {
+            let next_x = entry.x as isize + dx;
+            let next_y = entry.y as isize + dy;
+            if next_x < 0 || next_y < 0 {
+                continue;
+            }
+            let (next_x, next_y) = (next_x as usize, next_y as usize);
+            if next_x >= xs.len() || next_y >= ys.len() {
+                continue;
+            }
+            let next_point = Point::new(xs[next_x], ys[next_y]);
+            if obstacles
+                .iter()
+                .any(|rect| point_strictly_inside(next_point, *rect))
+            {
+                continue;
+            }
+            if obstacles
+                .iter()
+                .any(|rect| segment_crosses_rect_interior(current_point, next_point, *rect))
+            {
+                continue;
+            }
+            let step =
+                (next_point.x - current_point.x).abs() + (next_point.y - current_point.y).abs();
+            let bend = if entry.direction != DIR_NONE && entry.direction != direction {
+                ROUTE_TURN_PENALTY
+            } else {
+                0.0
+            };
+            let next_g = entry.g_score + step + bend;
+            let next_state = (next_x, next_y, direction);
+            if g_score.get(&next_state).is_some_and(|best| next_g >= *best) {
+                continue;
+            }
+            g_score.insert(next_state, next_g);
+            parent.insert(next_state, state);
+            let h = heuristic(next_x, next_y);
+            open.push(Reverse(OpenEntry {
+                f_score: next_g + h,
+                h_score: h,
+                x: next_x,
+                y: next_y,
+                direction,
+                g_score: next_g,
+            }));
+        }
+    }
+    Err(RouteFailure::NoPath)
+}
+
+/// Removes duplicate and collinear-intermediate points from a lattice path,
+/// keeping the first and last points exact.
+fn compress_collinear(points: Vec<Point>) -> Vec<Point> {
+    let mut out: Vec<Point> = Vec::with_capacity(points.len());
+    for point in points {
+        if out.last() == Some(&point) {
+            continue;
+        }
+        if out.len() >= 2 {
+            let previous = out[out.len() - 2];
+            let last = out[out.len() - 1];
+            let collinear = (previous.x == last.x && last.x == point.x)
+                || (previous.y == last.y && last.y == point.y);
+            if collinear {
+                *out.last_mut().expect("two points present") = point;
+                continue;
+            }
+        }
+        out.push(point);
+    }
+    out
 }
 
 /// Vertical bus lane for one net: the midpoint of its pins, snapped out of any
@@ -935,15 +1417,19 @@ fn snap_to_channel(instances: &[SceneInstance], x: f32) -> f32 {
 /// are sorted by canonical endpoint order so the scene does not depend on
 /// insertion order. The display net name is a non-empty endpoint terminal
 /// (first endpoint preferred), or the synthetic `wire_<index>` name for a
-/// wire joining two empty terminals, in resolved order.
+/// wire joining two empty terminals, in resolved order. Points come from
+/// [`route_between`]: the midpoint stub route when it crosses no inflated
+/// obstacle, otherwise an obstacle-avoiding A* detour, otherwise the stub
+/// route again with a fallback warning.
 fn resolve_graphical_wires(
     instances: &[SceneInstance],
     wires: &[Wire],
 ) -> (Vec<SceneWire>, Vec<String>) {
-    let anchor = |pin_ref: &PinRef| -> Result<(Point, String), String> {
-        let instance = instances
+    let anchor = |pin_ref: &PinRef| -> Result<(usize, Point, String), String> {
+        let (index, instance) = instances
             .iter()
-            .find(|instance| instance.name == pin_ref.instance)
+            .enumerate()
+            .find(|(_, instance)| instance.name == pin_ref.instance)
             .ok_or_else(|| format!("unknown instance '{}'", pin_ref.instance))?;
         let pin = instance.pins.get(pin_ref.pin).ok_or_else(|| {
             format!(
@@ -951,7 +1437,7 @@ fn resolve_graphical_wires(
                 pin_ref.pin, pin_ref.instance
             )
         })?;
-        Ok((pin.position, pin.terminal.clone()))
+        Ok((index, pin.position, pin.terminal.clone()))
     };
 
     let mut resolved: Vec<SceneWire> = Vec::new();
@@ -960,7 +1446,10 @@ fn resolve_graphical_wires(
         let from = anchor(&wire.from);
         let to = anchor(&wire.to);
         match (from, to) {
-            (Ok((from_point, from_terminal)), Ok((to_point, to_terminal))) => {
+            (
+                Ok((from_index, from_point, from_terminal)),
+                Ok((to_index, to_point, to_terminal)),
+            ) => {
                 let net = if !from_terminal.is_empty() {
                     from_terminal
                 } else if !to_terminal.is_empty() {
@@ -969,10 +1458,26 @@ fn resolve_graphical_wires(
                     // Filled in after sorting: the index in resolved order.
                     String::new()
                 };
+                let endpoints: BTreeSet<usize> = [from_index, to_index].into_iter().collect();
+                let context = format!(
+                    "wire '{}' pin {} to '{}' pin {}",
+                    wire.from.instance, wire.from.pin, wire.to.instance, wire.to.pin
+                );
+                let (points, warning) = route_between(
+                    instances,
+                    from_point,
+                    to_point,
+                    &endpoints,
+                    orthogonal_wire_points(from_point, to_point),
+                    &context,
+                );
+                if let Some(warning) = warning {
+                    warnings.push(warning);
+                }
                 resolved.push(SceneWire {
                     from: wire.from.clone(),
                     to: wire.to.clone(),
-                    points: orthogonal_wire_points(from_point, to_point),
+                    points,
                     net,
                 });
             }
@@ -1529,6 +2034,213 @@ mod tests {
         assert!(plain.labels().is_empty());
         assert!(plain.graphical_wires().is_empty());
         assert!(plain.warnings().is_empty());
+    }
+
+    /// Box inflated by the routing clearance, as the router sees it.
+    fn inflated(rect: Rect) -> Rect {
+        inflated_rect(rect)
+    }
+
+    /// Asserts every point is outside every obstacle interior and no
+    /// segment crosses one; segments must also be orthogonal.
+    fn assert_route_avoids(points: &[Point], obstacles: &[Rect]) {
+        for point in points {
+            for obstacle in obstacles {
+                assert!(
+                    !point_strictly_inside(*point, *obstacle),
+                    "point {point:?} strictly inside obstacle {obstacle:?}"
+                );
+            }
+        }
+        for pair in points.windows(2) {
+            assert!(
+                pair[0].x == pair[1].x || pair[0].y == pair[1].y,
+                "segment {pair:?} is not orthogonal"
+            );
+            for obstacle in obstacles {
+                assert!(
+                    !segment_crosses_rect_interior(pair[0], pair[1], *obstacle),
+                    "segment {:?} crosses obstacle {:?}",
+                    pair,
+                    obstacle
+                );
+            }
+        }
+    }
+
+    /// R1 and R2 share a row with R3 directly between their joined pins,
+    /// so the direct stub route crosses R3.
+    fn obstructed_graphical_fixture() -> Schematic {
+        Schematic::new("obstructed")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["in", ""]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["", "out"]))
+            .expect("add R2")
+            .with_instance(resistor("R3", &["aa", "bb"]))
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (600, 0))
+            .expect("position R2")
+            .with_position("R3", (300, 0))
+            .expect("position R3")
+            .with_wire(Wire {
+                from: pin_ref("R1", 1),
+                to: pin_ref("R2", 0),
+            })
+            .expect("wire")
+    }
+
+    #[test]
+    fn graphical_wire_routes_around_third_instance_deterministically() {
+        let scene = SchematicScene::layout(&obstructed_graphical_fixture());
+        assert!(scene.warnings().is_empty(), "{:?}", scene.warnings());
+
+        let wire = scene.graphical_wires().first().expect("one graphical wire");
+        let from = scene.pin_anchor("R1", 1).expect("R1 pin 1 anchor");
+        let to = scene.pin_anchor("R2", 0).expect("R2 pin 0 anchor");
+        // Endpoints stay exact and the detour is genuinely multi-segment.
+        assert_eq!(wire.points().first(), Some(&from));
+        assert_eq!(wire.points().last(), Some(&to));
+        assert!(wire.points().len() > 2, "{:?}", wire.points());
+
+        // The fixture really is obstructed: the midpoint stub crosses R3.
+        let third = inflated(scene.instance("R3").expect("R3").rect());
+        assert!(polyline_crosses_obstacles(
+            &orthogonal_wire_points(from, to),
+            &[third]
+        ));
+        assert_route_avoids(wire.points(), &[third]);
+
+        // The same flat segments appear in the scene wire list.
+        let flat: Vec<(Point, Point)> = scene
+            .wires()
+            .iter()
+            .filter(|segment| segment.net() == wire.net())
+            .map(|segment| (segment.from(), segment.to()))
+            .collect();
+        let expected: Vec<(Point, Point)> = wire
+            .points()
+            .windows(2)
+            .map(|pair| (pair[0], pair[1]))
+            .collect();
+        assert_eq!(flat, expected);
+
+        // Deterministic: rebuilding the scene yields the identical wire.
+        let again = SchematicScene::layout(&obstructed_graphical_fixture());
+        assert_eq!(scene, again);
+        assert_eq!(again.graphical_wires()[0].points(), wire.points());
+    }
+
+    #[test]
+    fn routed_net_routes_around_third_instance() {
+        // `n` joins R1 pin 0 to R2 pin 0; its bus-lane trunk lands inside
+        // R3's inflated box, so the net must reroute pin-to-pin.
+        let schematic = Schematic::new("net-obstructed")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["n", "a"]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["n", "b"]))
+            .expect("add R2")
+            .with_instance(resistor("R3", &["aa", "bb"]))
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (600, 200))
+            .expect("position R2")
+            .with_position("R3", (300, 100))
+            .expect("position R3");
+        let scene = SchematicScene::layout(&schematic);
+        assert!(scene.warnings().is_empty(), "{:?}", scene.warnings());
+
+        let segments: Vec<&WireSegment> = scene
+            .wires()
+            .iter()
+            .filter(|segment| segment.net() == "n")
+            .collect();
+        assert!(!segments.is_empty());
+        let from = scene.pin_anchor("R1", 0).expect("R1 pin 0 anchor");
+        let to = scene.pin_anchor("R2", 0).expect("R2 pin 0 anchor");
+        assert_eq!(segments.first().expect("first").from(), from);
+        assert_eq!(segments.last().expect("last").to(), to);
+        // The chain is connected end to end.
+        for pair in segments.windows(2) {
+            assert_eq!(pair[0].to(), pair[1].from());
+        }
+        let third = inflated(scene.instance("R3").expect("R3").rect());
+        for segment in &segments {
+            assert_route_avoids(&[segment.from(), segment.to()], &[third]);
+        }
+    }
+
+    #[test]
+    fn enclosed_endpoint_falls_back_to_stub_with_warning() {
+        // Four third-party boxes inflated by the routing clearance form a
+        // closed frame around R1's right pin (184, 60) in every direction:
+        // east/west walls cover its row, the north wall covers the upward
+        // exit and the south wall the downward one.
+        let schematic = Schematic::new("enclosed")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["in", ""]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["", "out"]))
+            .expect("add R2")
+            .with_instance(resistor("EAST", &["east_a", "east_b"]))
+            .expect("add EAST")
+            .with_instance(resistor("WEST", &["west_a", "west_b"]))
+            .expect("add WEST")
+            .with_instance(resistor("NORTH", &["north_a", "north_b"]))
+            .expect("add NORTH")
+            .with_instance(resistor("SOUTH", &["south_a", "south_b"]))
+            .expect("add SOUTH")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (1000, 0))
+            .expect("position R2")
+            .with_wire(Wire {
+                from: pin_ref("R1", 1),
+                to: pin_ref("R2", 0),
+            })
+            .expect("wire");
+        let mut sidecar = BTreeMap::new();
+        sidecar.insert("EAST".to_string(), Point::new(220.0, 24.0));
+        sidecar.insert("WEST".to_string(), Point::new(-1.0, 24.0));
+        sidecar.insert("NORTH".to_string(), Point::new(119.0, -87.0));
+        sidecar.insert("SOUTH".to_string(), Point::new(119.0, 85.0));
+        let scene = SchematicScene::layout_with_positions(&schematic, &sidecar);
+
+        let from = scene.pin_anchor("R1", 1).expect("R1 pin 1 anchor");
+        let to = scene.pin_anchor("R2", 0).expect("R2 pin 0 anchor");
+        assert_eq!(from, Point::new(MARGIN + 160.0, MARGIN + 36.0));
+        let wire = scene.graphical_wires().first().expect("one graphical wire");
+        // No panic and no detour: the stub route is kept verbatim ...
+        assert_eq!(wire.points(), orthogonal_wire_points(from, to).as_slice());
+        assert_eq!(wire.points().first(), Some(&from));
+        assert_eq!(wire.points().last(), Some(&to));
+        // ... and the fallback is reported, not hidden.
+        assert_eq!(scene.warnings().len(), 1, "{:?}", scene.warnings());
+        assert!(
+            scene.warnings()[0].contains("falling back to the stub route"),
+            "{:?}",
+            scene.warnings()
+        );
+        assert!(scene.warnings()[0].contains("R1"), "{:?}", scene.warnings());
+    }
+
+    #[test]
+    fn astar_respects_its_expansion_cap_and_avoids_obstacles() {
+        let from = Point::new(0.0, 60.0);
+        let to = Point::new(500.0, 60.0);
+        let obstacles = vec![Rect::new(200.0, -25.0, 210.0, 122.0)];
+        assert_eq!(
+            astar_route(from, to, &obstacles, 1),
+            Err(RouteFailure::ExpansionCap)
+        );
+        let points = astar_route(from, to, &obstacles, ROUTE_EXPANSION_CAP).expect("route");
+        assert_eq!(points.first(), Some(&from));
+        assert_eq!(points.last(), Some(&to));
+        assert_route_avoids(&points, &obstacles);
     }
 
     #[test]
