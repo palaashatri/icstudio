@@ -199,8 +199,8 @@ impl Polygon {
     ///
     /// Limits: O(n*m) edge pairs; self-intersecting polygons follow the
     /// even-odd rule of [`Polygon::contains_point`]; coordinates whose products
-    /// overflow 128 bits return [`GeometryError::PolygonCoordinateOverflow`];
-    /// overlap area is not computed.
+    /// overflow 128 bits return [`GeometryError::PolygonCoordinateOverflow`].
+    /// Use [`crate::intersection_area`] for the exact overlap area.
     pub fn intersects(&self, other: &Polygon) -> Result<bool, GeometryError> {
         for (a, b) in self.edges() {
             for (c, d) in other.edges() {
@@ -533,7 +533,7 @@ fn cmp_products(a: i128, b: i128, c: i128, d: i128) -> Ordering {
     )
 }
 
-fn cmp_limbs(a: [u64; 4], b: [u64; 4]) -> Ordering {
+pub(crate) fn cmp_limbs(a: [u64; 4], b: [u64; 4]) -> Ordering {
     for index in (0..4).rev() {
         match a[index].cmp(&b[index]) {
             Ordering::Equal => {}
@@ -545,7 +545,7 @@ fn cmp_limbs(a: [u64; 4], b: [u64; 4]) -> Ordering {
 
 /// Exact 256-bit product of two 128-bit values as base-2^64 limbs, least
 /// significant limb first.
-fn wide_mul(a: u128, b: u128) -> [u64; 4] {
+pub(crate) fn wide_mul(a: u128, b: u128) -> [u64; 4] {
     let a_limbs = [a as u64, (a >> 64) as u64];
     let b_limbs = [b as u64, (b >> 64) as u64];
     let mut out = [0u64; 4];

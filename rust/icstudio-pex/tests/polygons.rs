@@ -1,5 +1,5 @@
 //! Exact polygon behaviour in PEX: shoelace areas, exact rectangle-polygon
-//! coupling overlap, the documented polygon-polygon approximation, and exact
+//! coupling overlap, exact polygon-polygon coupling overlap, and exact
 //! connectivity.
 //!
 //! Every fixture uses a database unit of one micrometre (`1e-6` m), so the
@@ -100,10 +100,25 @@ fn polygon_rectangle_coupling_overlap_is_exact() {
 }
 
 #[test]
-fn polygon_polygon_coupling_is_the_documented_bbox_approximation() {
-    // Two right triangles whose bounding boxes overlap in a 5x5 square. The
-    // true shape overlap is a triangle of area 12.5; the documented
-    // approximation uses the bounding-box overlap, 25.
+fn polygon_polygon_coupling_uses_the_exact_overlap_not_the_bbox() {
+    // Two right triangles whose bounding boxes overlap in a 5x10 = 50
+    // rectangle, but whose true overlap is {x >= 5, x + y <= 10}: a right
+    // triangle with legs 5, area 12.5. C = 1.0 * 12.5.
+    let result = extract(
+        &simple(vec![
+            polygon_shape(METAL1, &[(0, 0), (10, 0), (0, 10)]),
+            polygon_shape(METAL2, &[(5, 0), (15, 0), (5, 10)]),
+        ]),
+        &deck("coupling\tM1\tM2\t1.0\n"),
+    )
+    .unwrap();
+    assert_eq!(result.total_coupling(), 12.5);
+}
+
+#[test]
+fn polygon_polygon_coupling_ignores_bbox_only_overlap() {
+    // The bounding boxes overlap in a 5x5 square, but the shapes meet only at
+    // the single point (5,5): the exact overlap is zero, so no coupling.
     let result = extract(
         &simple(vec![
             polygon_shape(METAL1, &[(0, 0), (10, 0), (0, 10)]),
@@ -112,7 +127,22 @@ fn polygon_polygon_coupling_is_the_documented_bbox_approximation() {
         &deck("coupling\tM1\tM2\t1.0\n"),
     )
     .unwrap();
-    assert_eq!(result.total_coupling(), 25.0);
+    assert_eq!(result.total_coupling(), 0.0);
+}
+
+#[test]
+fn polygon_polygon_coupling_is_exact_for_a_rotated_pair() {
+    // Diamond |x-2| + |y-2| <= 2 against [1,5] x [1,2]: the overlap is 5/2,
+    // so C = 0.5 * 5/2 = 1.25 (both values exactly representable in f64).
+    let result = extract(
+        &simple(vec![
+            polygon_shape(METAL1, &[(0, 2), (2, 4), (4, 2), (2, 0)]),
+            polygon_shape(METAL2, &[(1, 1), (5, 1), (5, 2), (1, 2)]),
+        ]),
+        &deck("coupling\tM1\tM2\t0.5\n"),
+    )
+    .unwrap();
+    assert_eq!(result.total_coupling(), 1.25);
 }
 
 #[test]

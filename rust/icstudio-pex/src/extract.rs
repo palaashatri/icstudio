@@ -28,13 +28,13 @@
 //! - Rectangle-polygon coupling overlap is exact: the polygon is clipped to
 //!   the rectangle by Sutherland-Hodgman with exact rational vertices, then
 //!   measured by the shoelace formula.
-//! - Polygon-polygon coupling overlap is an approximation: the positive-area
-//!   overlap of the two bounding boxes, until a general polygon clipper
-//!   exists.
+//! - Polygon-polygon coupling overlap is exact: the filled intersection area
+//!   under the even-odd fill rule is computed with an exact rational y-sweep
+//!   trapezoidal decomposition ([`icstudio_geometry::intersection_area`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use icstudio_geometry::{Polygon, Rect as ExactRect};
+use icstudio_geometry::{Polygon, Rect as ExactRect, intersection_area};
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
 use crate::deck::{PexRuleDeck, Role};
@@ -427,7 +427,8 @@ fn rect_text(rect: Rect) -> String {
 ///
 /// Rectangle-rectangle is the exact box intersection. Rectangle-polygon is
 /// exact (Sutherland-Hodgman clipping with rational vertices, then shoelace).
-/// Polygon-polygon is the documented approximation: the bounding-box overlap.
+/// Polygon-polygon is the exact filled intersection area under the even-odd
+/// fill rule ([`intersection_area`]).
 fn overlap_area_um2(
     a: &ShapeGeometry,
     b: &ShapeGeometry,
@@ -447,8 +448,11 @@ fn overlap_area_um2(
             Ok(Some(area * um_per_dbu * um_per_dbu))
         }
         (ShapeGeometry::Polygon(a), ShapeGeometry::Polygon(b)) => {
-            let region = overlap(project_rect(a.bounds()), project_rect(b.bounds()));
-            Ok(region.map(|region| area_um2(region, um_per_dbu)))
+            let area = intersection_area(a, b)?;
+            if area.is_zero() {
+                return Ok(None);
+            }
+            Ok(Some(area.to_f64() * um_per_dbu * um_per_dbu))
         }
     }
 }

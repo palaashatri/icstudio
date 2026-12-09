@@ -7,8 +7,10 @@
 
 use icstudio_project::ObjectId;
 
+pub mod intersection;
 pub mod polygon;
 
+pub use intersection::{ExactArea, intersection_area};
 pub use polygon::{MAX_POLYGON_VERTICES, Polygon, SquaredDistance, edge_rect_min_squared_distance};
 
 /// Exact axis-aligned rectangle in signed 64-bit database units.

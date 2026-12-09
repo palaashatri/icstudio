@@ -54,10 +54,10 @@
 //!   for polygons.
 //! - coupling capacitance to another net `C = coupling * overlap_area` for
 //!   every pair of shapes on the declared conductor layer pair. The overlap is
-//!   the exact positive-area intersection for rectangle pairs, exact
-//!   Sutherland-Hodgman clipping for rectangle-polygon pairs, and the
-//!   bounding-box overlap (a documented approximation) for polygon pairs
-//!   until a general polygon clipper exists.
+//!   the exact positive-area intersection: the box overlap for rectangle
+//!   pairs, exact Sutherland-Hodgman clipping for rectangle-polygon pairs, and
+//!   the exact filled intersection area (even-odd fill rule) for polygon
+//!   pairs, computed with exact rational arithmetic.
 //!
 //! Coupling is mutual: a capacitance between nets A and B is listed under both
 //! A and B. [`PexResult::total_coupling`] counts every unordered pair once.
