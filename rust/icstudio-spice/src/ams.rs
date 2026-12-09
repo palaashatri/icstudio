@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 
 use crate::digital::{DigitalCircuit, DigitalSimulator, DigitalTrace, Logic};
-use crate::{Circuit, Element, SimError, TransientSolution, VerilogATransient};
+use crate::{Circuit, Element, SimError, TransientSolution, TransientState};
 
 /// Event cap used by [`ams_cosim`].
 pub const AMS_MAX_EVENTS: usize = 1_000_000;
@@ -233,9 +233,10 @@ pub fn ams_cosim_with_cap(
     let mut sync_points = 0usize;
     for step in 1..=steps {
         let time = step as f64 * time_step;
-        let transient = VerilogATransient {
+        let transient = TransientState {
             time_step,
             committed: &committed,
+            previous: &x_prev,
         };
         let solution = circuit.newton(
             x_prev.clone(),

@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Circuit, SimError, VerilogATransient, invalid};
+use crate::{Circuit, SimError, TransientState, invalid};
 
 /// Tolerances and bounds for [`Circuit::transient_adaptive`].
 ///
@@ -228,9 +228,10 @@ impl Circuit {
                 t_prev + step
             };
             let h = target - t_prev;
-            let transient = VerilogATransient {
+            let transient = TransientState {
                 time_step: h,
                 committed: &committed,
+                previous: &x_prev,
             };
             let attempt = self.newton(
                 x_prev.clone(),

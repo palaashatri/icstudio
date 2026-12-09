@@ -3,9 +3,12 @@
 //! [`Bsim4Subset`] is a small, documented *subset* of the concepts found in the
 //! BSIM4 family of compact models. It is **not** BSIM4-conformant: it has no
 //! short-channel threshold roll-off, no quantisation or poly-depletion terms,
-//! no gate tunnelling, no overlap capacitances, no charge-based transient
-//! model, and no PMOS polarity handling (it describes an n-channel device; the
-//! caller mirrors the bias for a p-channel device). It exists so the reference
+//! no gate tunnelling, and no PMOS polarity handling (it describes an
+//! n-channel device; the caller mirrors the bias for a p-channel device). Its
+//! transient behaviour uses the same documented charge-conservative terminal
+//! charges as the Level-1 card (subset `Cox` and threshold, Ward-Dutton
+//! partition, optional overlaps/junctions; see [`MosfetModel`]), not BSIM4's
+//! charge model: in particular there is no weak-inversion charge. It exists so the reference
 //! experiment engine has a modern-style MOS card with DIBL, body effect,
 //! subthreshold conduction, velocity saturation, channel-length modulation,
 //! temperature dependence, mobility degradation, and series resistance,
@@ -123,7 +126,10 @@ pub use device_pcell::{
     CapacitorPcell, LayerPair, MAX_FINGERS, MAX_SEGMENTS, MosPcell, MosPolarity, PcellLayers,
     PcellRegistry, ResistorPcell, layout_digest,
 };
-pub use level1::{MosfetKind, MosfetModel};
+pub use level1::{
+    DEMO_CGDO, DEMO_CGSO, DEMO_CJ, DEMO_JUNCTION_LENGTH, DEMO_OXIDE_THICKNESS, DEMO_PB,
+    JUNCTION_GRADE_MJ, MosfetCharges, MosfetKind, MosfetModel,
+};
 pub use package::{DeviceModel, DeviceModelPackage};
 pub use pcell::{
     PackageFile, PackageManager, PackageManifest, PcellAbi, PcellCache, PcellError, PcellKey,
@@ -223,6 +229,20 @@ pub struct Bsim4Subset {
     /// concept): the terminal current solves
     /// `Id = I_int(Vgs - Id RDS/2, Vds - Id RDS, Vbs - Id RDS/2)`.
     pub rds: f64,
+    /// Gate-source overlap capacitance per unit width (F/m); zero leaves
+    /// only the intrinsic `Cox·W·L` gate charge in
+    /// [`Bsim4Subset::terminal_charges`].
+    pub cgso: f64,
+    /// Gate-drain overlap capacitance per unit width (F/m).
+    pub cgdo: f64,
+    /// Zero-bias junction capacitance per unit junction area (F/m²);
+    /// each junction area is `width · junction_length`.
+    pub cj: f64,
+    /// Junction built-in potential (V); grading coefficient is the
+    /// documented constant [`JUNCTION_GRADE_MJ`].
+    pub pb: f64,
+    /// Junction length per terminal (m) defining each junction area.
+    pub junction_length: f64,
 }
 
 impl Default for Bsim4Subset {
@@ -244,6 +264,11 @@ impl Default for Bsim4Subset {
             ute: -1.5,
             ua: 0.0,
             rds: 0.0,
+            cgso: 0.0,
+            cgdo: 0.0,
+            cj: 0.0,
+            pb: DEMO_PB,
+            junction_length: DEMO_JUNCTION_LENGTH,
         }
     }
 }
@@ -286,6 +311,11 @@ impl Bsim4Subset {
             ("UTE", self.ute),
             ("UA", self.ua),
             ("RDS", self.rds),
+            ("CGSO", self.cgso),
+            ("CGDO", self.cgdo),
+            ("CJ", self.cj),
+            ("PB", self.pb),
+            ("JUNCTION_LENGTH", self.junction_length),
         ];
         for (name, value) in finite {
             if !value.is_finite() {
@@ -318,6 +348,14 @@ impl Bsim4Subset {
             return Err(invalid_error(
                 "BSIM4 subset UA and RDS must not be negative",
             ));
+        }
+        if self.cgso < 0.0 || self.cgdo < 0.0 || self.cj < 0.0 || self.junction_length < 0.0 {
+            return Err(invalid_error(
+                "BSIM4 subset CGSO, CGDO, CJ, and junction length must not be negative",
+            ));
+        }
+        if self.pb <= 0.0 {
+            return Err(invalid_error("BSIM4 subset PB must be positive"));
         }
         Ok(())
     }
@@ -375,6 +413,37 @@ impl Bsim4Subset {
         let gmb = (self.drain_current(vgs, vds, vbs + hb) - self.drain_current(vgs, vds, vbs - hb))
             / (2.0 * hb);
         MosCurrents { id, gm, gds, gmb }
+    }
+
+    /// Terminal charges (C) and capacitance matrix (F) at `(Vgs, Vds, Vbs)`.
+    ///
+    /// This is the documented Level-1-style charge model (see
+    /// [`MosfetModel::terminal_charges`]) evaluated with this subset's
+    /// `Cox = eps_ox / TOXE`, its threshold (including DIBL and body
+    /// effect, after any drain/source swap for `Vds < 0`), and its
+    /// optional `CGSO`/`CGDO`/`CJ` parameters — not BSIM4's charge
+    /// partitioning. The intrinsic charge is strong-inversion only, so it
+    /// is zero below the subset threshold even though the subset conducts
+    /// a smooth subthreshold current there. Width/length are the card's.
+    pub fn terminal_charges(&self, vgs: f64, vds: f64, vbs: f64) -> MosfetCharges {
+        let parameters = level1::ChargeParameters {
+            cox: self.oxide_capacitance(),
+            cgso: self.cgso,
+            cgdo: self.cgdo,
+            cj: self.cj,
+            pb: self.pb,
+            junction_length: self.junction_length,
+        };
+        let vth_of = |vds: f64, vbs: f64| self.threshold_voltage(vds, vbs);
+        level1::terminal_charges_forward(
+            vgs,
+            vds,
+            vbs,
+            self.width,
+            self.length,
+            &parameters,
+            &vth_of,
+        )
     }
 
     /// The forward-frame (Vds >= 0) drain current.
@@ -624,6 +693,51 @@ mod tests {
         close(currents.gds, gds, 1e-4, "gds");
         close(currents.gmb, gmb, 1e-4, "gmb");
         close(currents.id, model.drain_current(vgs, vds, vbs), 1e-12, "id");
+    }
+
+    #[test]
+    fn terminal_charges_conserve_and_follow_the_subset_threshold() {
+        // Defaults: overlaps/junction off, so below threshold every charge
+        // is zero; above it the intrinsic Cox·W·L charge appears and the
+        // four terminal charges still sum to zero.
+        let model = Bsim4Subset::default();
+        let vth = model.threshold_voltage(0.0, 0.0);
+        let cutoff = model.terminal_charges(vth - 0.3, 0.0, 0.0);
+        assert_eq!(
+            (cutoff.qd, cutoff.qg, cutoff.qs, cutoff.qb),
+            (0.0, 0.0, 0.0, 0.0),
+            "strong-inversion charge only: {cutoff:?}"
+        );
+        let mut previous_qg = f64::NEG_INFINITY;
+        for step in 0..=20 {
+            let vgs = vth + step as f64 * 0.05;
+            let charges = model.terminal_charges(vgs, 0.4, -0.1);
+            let total = charges.qd + charges.qg + charges.qs + charges.qb;
+            assert!(
+                total.abs() <= 1e-12 * charges.qg.abs().max(1e-18),
+                "charge not conserved at Vgs={vgs}: sum {total} ({charges:?})"
+            );
+            assert!(
+                charges.qg >= previous_qg - 1e-30,
+                "Qg monotone in Vgs at {vgs}: {} -> {}",
+                previous_qg,
+                charges.qg
+            );
+            previous_qg = charges.qg;
+        }
+        assert!(previous_qg > 0.0, "on device must carry gate charge");
+        // Optional overlap/junction parameters add their charges.
+        let dressed = Bsim4Subset {
+            cgso: DEMO_CGSO,
+            cgdo: DEMO_CGDO,
+            cj: DEMO_CJ,
+            ..model
+        };
+        dressed.validate().unwrap();
+        let charges = dressed.terminal_charges(vth - 0.3, 0.5, -0.5);
+        assert!(charges.qb != 0.0, "junction charge under reverse bias");
+        let total = charges.qd + charges.qg + charges.qs + charges.qb;
+        assert!(total.abs() <= 1e-12 * charges.qg.abs().max(1e-18));
     }
 
     #[test]

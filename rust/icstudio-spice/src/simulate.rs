@@ -775,9 +775,15 @@ pub fn mosfet_model(package: &DevicePackage, name: &str) -> Option<MosfetModel> 
     match package.device(name)?.kind {
         // Electron mobility is higher than hole mobility, so the n-channel
         // demo card is the stronger one (issue #21); PMOS devices are drawn
-        // wider to compensate.
-        icstudio_pdk::PrimitiveDeviceKind::Nmos => Some(MosfetModel::nmos(0.4, 2e-3)),
-        icstudio_pdk::PrimitiveDeviceKind::Pmos => Some(MosfetModel::pmos(0.4, 1e-3)),
+        // wider to compensate. Both demo cards carry the documented demo
+        // gate/junction capacitances, so transient timing through this
+        // package is not a series of DC solves.
+        icstudio_pdk::PrimitiveDeviceKind::Nmos => {
+            Some(MosfetModel::nmos(0.4, 2e-3).with_demo_capacitances())
+        }
+        icstudio_pdk::PrimitiveDeviceKind::Pmos => {
+            Some(MosfetModel::pmos(0.4, 1e-3).with_demo_capacitances())
+        }
         icstudio_pdk::PrimitiveDeviceKind::Resistor
         | icstudio_pdk::PrimitiveDeviceKind::Capacitor
         | icstudio_pdk::PrimitiveDeviceKind::Diode => None,

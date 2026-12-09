@@ -6,8 +6,10 @@
 //! circuit itself with exact IEEE-754 arithmetic, a dense LU factorisation by
 //! default (with a selectable sparse BiCGStab/ILU(0) path, [`SolverKind`]), and
 //! companion models for reactive elements. Device models are intentionally
-//! bounded: a Shockley diode, a Level-1 (Shichman-Hodges) MOSFET, and the
-//! clean-room BSIM4-class subset from `icstudio-models`.
+//! bounded: a Shockley diode, a Level-1 (Shichman-Hodges) MOSFET with
+//! documented charge-conservative gate/junction capacitances, and the
+//! clean-room BSIM4-class subset from `icstudio-models` (Level-1-style
+//! terminal charges from the subset Cox/threshold).
 //!
 //! The engine is a reference implementation. A bounded Verilog-A behavioural
 //! subset is provided by [`veriloga`] ([`Circuit::verilog_a`]); full compact
@@ -113,7 +115,7 @@ fn invalid(message: impl Into<String>) -> SimError {
 /// MOSFET polarity.
 ///
 /// Re-exported from `icstudio-models`, where the card data lives.
-pub use icstudio_models::{Bsim4Subset, MosfetKind, MosfetModel};
+pub use icstudio_models::{Bsim4Subset, MosfetCharges, MosfetKind, MosfetModel};
 
 /// Shockley diode model card.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1053,6 +1055,12 @@ impl Circuit {
                         point.gds,
                         point.gmb,
                     );
+                    // Gate/junction charges are transient-only companions
+                    // (see `stamp_charge_currents`): the AC matrix stays
+                    // conductive-only, like the Verilog-A dynamic branches
+                    // below, because the Level-1 saturation charge is
+                    // independent of Vds (no DIBL in the charge), which
+                    // would give a nonphysical high-frequency asymptote.
                 }
                 Element::Bsim4Mosfet {
                     drain,
@@ -1083,6 +1091,7 @@ impl Circuit {
                         point.gds,
                         point.gmb,
                     );
+                    // Terminal charges: transient-only, as for Level-1.
                 }
                 Element::VerilogA {
                     module,
@@ -1356,9 +1365,10 @@ impl Circuit {
         time: f64,
         time_step: f64,
     ) -> Result<(Solution, usize), SimError> {
-        let transient = VerilogATransient {
+        let transient = TransientState {
             time_step,
             committed,
+            previous,
         };
         let direct = self.newton_with_accuracy(
             previous.to_vec(),
@@ -1479,7 +1489,7 @@ impl Circuit {
         initial: Vec<f64>,
         source_time: Option<f64>,
         source_scale: f64,
-        transient: Option<&VerilogATransient<'_>>,
+        transient: Option<&TransientState<'_>>,
         extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
     ) -> Result<Solution, SimError> {
         self.newton_with_accuracy(
@@ -1512,7 +1522,7 @@ impl Circuit {
         source_scale: f64,
         gmin: f64,
         accuracy: AccuracyMode,
-        transient: Option<&VerilogATransient<'_>>,
+        transient: Option<&TransientState<'_>>,
         extra: impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
     ) -> NewtonAttempt {
         let settings = accuracy.settings();
@@ -1687,7 +1697,7 @@ impl Circuit {
         source_scale: f64,
         gmin: f64,
         settings: &AccuracySettings,
-        transient: Option<&VerilogATransient<'_>>,
+        transient: Option<&TransientState<'_>>,
         extra: &impl Fn(&mut RealSystem, usize) -> Result<(), SimError>,
         iteration: usize,
     ) -> bool {
@@ -1740,7 +1750,7 @@ impl Circuit {
         x: &[f64],
         previous: Option<&[f64]>,
         verilog_a_history: Option<&mut [Option<Vec<f64>>]>,
-        transient: Option<&VerilogATransient<'_>>,
+        transient: Option<&TransientState<'_>>,
     ) -> Result<(), SimError> {
         let nodes = self.node_names.len();
         let terminal_voltages =
@@ -1788,6 +1798,26 @@ impl Circuit {
                     stamp_mosfet(
                         system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
                     );
+                    // Gate/junction displacement currents, backward Euler
+                    // from the previous accepted point. Absent outside
+                    // transient analysis, so the charges are open at DC.
+                    if let Some(state) = transient
+                        && model.has_capacitances()
+                    {
+                        let previous =
+                            terminal_voltages(state.previous, *drain, *gate, *source, *bulk);
+                        stamp_level1_charges(
+                            system,
+                            nodes,
+                            [*drain, *gate, *source, *bulk],
+                            voltages,
+                            previous,
+                            *width,
+                            *length,
+                            model,
+                            state.time_step,
+                        );
+                    }
                 }
                 Element::Bsim4Mosfet {
                     drain,
@@ -1811,6 +1841,22 @@ impl Circuit {
                     stamp_mosfet(
                         system, nodes, *drain, *gate, *source, *bulk, &point, voltages,
                     );
+                    // Same Level-1-style terminal charges from the
+                    // subset's Cox/threshold (see
+                    // `Bsim4Subset::terminal_charges`); open at DC.
+                    if let Some(state) = transient {
+                        let previous =
+                            terminal_voltages(state.previous, *drain, *gate, *source, *bulk);
+                        stamp_bsim4_charges(
+                            system,
+                            nodes,
+                            [*drain, *gate, *source, *bulk],
+                            voltages,
+                            previous,
+                            card,
+                            state.time_step,
+                        );
+                    }
                 }
                 Element::VerilogA {
                     module,
@@ -1944,19 +1990,24 @@ fn verilog_a_evaluation(
         .map_err(|error| SimError(format!("Verilog-A module '{}': {error}", module.name)))
 }
 
-/// Verilog-A dynamic state of one transient step: the backward-Euler step
-/// size and the operator values committed at the previous accepted point.
+/// Dynamic state of one transient step: the backward-Euler step size, the
+/// Verilog-A operator values committed at the previous accepted point, and
+/// that point's unknown vector (`previous`).
 ///
 /// Without this context an evaluation is an operating-point one: dynamic
-/// branches are open and `@(initial_step)` runs.
-struct VerilogATransient<'a> {
+/// branches are open and `@(initial_step)` runs. Charge-based device
+/// companions (MOSFET terminal charges) take their backward-Euler history
+/// charge from `previous`, since a terminal charge is a pure function of
+/// the terminal voltages at the previous accepted point.
+struct TransientState<'a> {
     time_step: f64,
     committed: &'a [Option<BTreeMap<veriloga::Position, f64>>],
+    previous: &'a [f64],
 }
 
 /// Evaluation options for one Verilog-A element of a circuit.
 fn verilog_a_options<'a>(
-    transient: Option<&'a VerilogATransient<'_>>,
+    transient: Option<&'a TransientState<'_>>,
     element_index: usize,
     empty: &'a BTreeMap<veriloga::Position, f64>,
 ) -> veriloga::EvalOptions<'a> {
@@ -2320,6 +2371,133 @@ fn stamp_mosfet(
     }
     system.add_i(drain, -equivalent);
     system.add_i(source, equivalent);
+}
+
+/// Forward-frame `(Vgs, Vds, Vbs)` for a Level-1 device at terminal
+/// voltages `(Vd, Vg, Vs, Vb)`: the same mirror `mosfet_operating_point`
+/// applies to the conduction primitive.
+fn forward_frame(kind: MosfetKind, (vd, vg, vs, vb): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    let sign = match kind {
+        MosfetKind::Nmos => 1.0,
+        MosfetKind::Pmos => -1.0,
+    };
+    (sign, sign * (vg - vs), sign * (vd - vs), sign * (vb - vs))
+}
+
+/// Stamps a Level-1 device's gate/junction displacement currents for one
+/// backward-Euler step: `I_k = (Q_k(V) - Q_k(V_prev)) / h` per terminal,
+/// linearised exactly like the conduction stamp in [`stamp_mosfet`] and
+/// like a discrete capacitor's companion in `stamp_transient_companions`
+/// (conductance `C/h` plus a history current). Charges are evaluated at
+/// the same fetlim-limited voltages as the conduction current; at a
+/// converged step the limit is inactive, so the stamp is exact there.
+/// The returned capacitance matrix is in the forward frame; the physical
+/// Jacobian `dQ_phys/dV_phys` equals it, because mirroring both the
+/// charges and the voltages by the polarity sign cancels (sign squared),
+/// and any drain/source swap is already accounted for inside the models
+/// evaluation.
+#[allow(clippy::too_many_arguments)]
+fn stamp_level1_charges(
+    system: &mut RealSystem,
+    nodes: usize,
+    terminals: [usize; 4],
+    voltages: (f64, f64, f64, f64),
+    previous: (f64, f64, f64, f64),
+    width: f64,
+    length: f64,
+    model: &MosfetModel,
+    time_step: f64,
+) {
+    let forward = |v: (f64, f64, f64, f64)| {
+        let (sign, vgs, vds, vbs) = forward_frame(model.kind, v);
+        (sign, model.terminal_charges(vgs, vds, vbs, width, length))
+    };
+    let (sign, now) = forward(voltages);
+    let (_, before) = forward(previous);
+    stamp_charge_currents(
+        system,
+        nodes,
+        terminals,
+        voltages,
+        physical_charges(&now, sign),
+        now.capacitance,
+        physical_charges(&before, sign),
+        time_step,
+    );
+}
+
+/// [`stamp_level1_charges`] for the BSIM4 subset, whose card is
+/// n-channel only (sign `+1`, no drain/source mirror beyond the card's
+/// own reverse mode inside `terminal_charges`).
+#[allow(clippy::too_many_arguments)]
+fn stamp_bsim4_charges(
+    system: &mut RealSystem,
+    nodes: usize,
+    terminals: [usize; 4],
+    voltages: (f64, f64, f64, f64),
+    previous: (f64, f64, f64, f64),
+    card: &Bsim4Subset,
+    time_step: f64,
+) {
+    let charges =
+        |(vd, vg, vs, vb): (f64, f64, f64, f64)| card.terminal_charges(vg - vs, vd - vs, vb - vs);
+    let now = charges(voltages);
+    let before = charges(previous);
+    stamp_charge_currents(
+        system,
+        nodes,
+        terminals,
+        voltages,
+        physical_charges(&now, 1.0),
+        now.capacitance,
+        physical_charges(&before, 1.0),
+        time_step,
+    );
+}
+
+/// Forward-frame terminal charges `[Qd, Qg, Qs, Qb]` mirrored into the
+/// physical frame by the polarity sign.
+fn physical_charges(charges: &MosfetCharges, sign: f64) -> [f64; 4] {
+    [
+        sign * charges.qd,
+        sign * charges.qg,
+        sign * charges.qs,
+        sign * charges.qb,
+    ]
+}
+
+/// Stamps the linearised backward-Euler charge currents of one device:
+/// matrix `J/h` (`J = dQ/dV`) on every terminal row, with the companion
+/// history term folded into the right-hand side exactly as
+/// [`stamp_mosfet`] folds its equivalent current.
+#[allow(clippy::too_many_arguments)]
+fn stamp_charge_currents(
+    system: &mut RealSystem,
+    nodes: usize,
+    terminals: [usize; 4],
+    voltages: (f64, f64, f64, f64),
+    charges_now: [f64; 4],
+    capacitance: [[f64; 4]; 4],
+    charges_previous: [f64; 4],
+    time_step: f64,
+) {
+    let values = [voltages.0, voltages.1, voltages.2, voltages.3];
+    for row in 0..4 {
+        let node = terminals[row];
+        if node == 0 || node >= nodes {
+            continue;
+        }
+        let mut equivalent = (charges_now[row] - charges_previous[row]) / time_step;
+        for column in 0..4 {
+            let conductance = capacitance[row][column] / time_step;
+            equivalent -= conductance * values[column];
+            let column_node = terminals[column];
+            if column_node > 0 && column_node < nodes {
+                system.matrix.add(node - 1, column_node - 1, conductance);
+            }
+        }
+        system.add_i(node, -equivalent);
+    }
 }
 
 /// A DC solution: node voltages (index 0 is ground) and branch currents.

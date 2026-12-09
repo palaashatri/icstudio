@@ -137,7 +137,10 @@ impl DeviceModelPackage {
     ///
     /// This is a structural demonstration set, not a foundry-qualified PDK
     /// model: the card values are round numbers chosen for the reference
-    /// engine, and `qualified` is false.
+    /// engine, and `qualified` is false. Both cards carry the documented
+    /// demo capacitances ([`MosfetModel::with_demo_capacitances`]), so a
+    /// transient simulation through this package has intrinsic gate/junction
+    /// delay even without an explicit load capacitor.
     pub fn open_demo_level1() -> Self {
         DeviceModelPackage {
             name: "open_demo_level1".to_string(),
@@ -145,11 +148,11 @@ impl DeviceModelPackage {
             models: BTreeMap::from([
                 (
                     "nmos".to_string(),
-                    DeviceModel::Level1(MosfetModel::nmos(0.4, 2.0e-3)),
+                    DeviceModel::Level1(MosfetModel::nmos(0.4, 2.0e-3).with_demo_capacitances()),
                 ),
                 (
                     "pmos".to_string(),
-                    DeviceModel::Level1(MosfetModel::pmos(0.4, 1.0e-3)),
+                    DeviceModel::Level1(MosfetModel::pmos(0.4, 1.0e-3).with_demo_capacitances()),
                 ),
             ]),
         }
@@ -186,6 +189,14 @@ impl DeviceModelPackage {
                     ute: -1.5,
                     ua: 0.0,
                     rds: 0.0,
+                    // Same documented demo overlap/junction constants as
+                    // the Level-1 demo package; the intrinsic charge uses
+                    // this card's Cox from TOXE.
+                    cgso: crate::DEMO_CGSO,
+                    cgdo: crate::DEMO_CGDO,
+                    cj: crate::DEMO_CJ,
+                    pb: crate::DEMO_PB,
+                    junction_length: crate::DEMO_JUNCTION_LENGTH,
                 }),
             )]),
         }
@@ -241,6 +252,31 @@ mod tests {
             kp("nmos"),
             kp("pmos")
         );
+    }
+
+    #[test]
+    fn demo_packages_carry_capacitances() {
+        // Issue #21: the demo Level-1 cards must not be capacitance-free,
+        // or transient timing through the demo package is meaningless.
+        let package = DeviceModelPackage::open_demo_level1();
+        for name in ["nmos", "pmos"] {
+            match package.device(name) {
+                Some(DeviceModel::Level1(card)) => assert!(
+                    card.has_capacitances(),
+                    "{name} demo card must carry gate/junction capacitances"
+                ),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        let bsim4 = DeviceModelPackage::open_demo_bsim4();
+        match bsim4.device("nmos") {
+            Some(DeviceModel::Bsim4(card)) => {
+                assert!(card.cgso > 0.0 && card.cgdo > 0.0 && card.cj > 0.0);
+                let charges = card.terminal_charges(1.2, 0.9, 0.0);
+                assert!(charges.qg > 0.0, "demo BSIM4 card carries charge");
+            }
+            other => panic!("open_demo_bsim4 nmos: {other:?}"),
+        }
     }
 
     #[test]
