@@ -29,7 +29,7 @@ use icstudio_lvs::LvsReport;
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
 };
-use icstudio_results::{ResultSet, ResultStore};
+use icstudio_results::{ResultSet, ResultStore, read_vcd};
 use icstudio_schematic::{
     DeviceKind, Instance, Master, PatchOp, PinBinding, PinDirection, PinShape, Schematic,
     SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch,
@@ -1221,6 +1221,10 @@ pub struct Workbench {
     waveform_level_input: Option<Entity<InputState>>,
     /// Last cursor or measurement input error.
     waveform_error: Option<String>,
+    /// Typed VCD path in the Signals panel, created on first render.
+    vcd_path_input: Option<Entity<InputState>>,
+    /// Typed VCD path in the centre waveform panel, created on first render.
+    waveform_vcd_path_input: Option<Entity<InputState>>,
     /// Unified ERC/DRC/LVS marker database.
     markers: MarkerDb,
     /// Selected marker, shared by the list, canvas, and info pane.
@@ -1555,6 +1559,8 @@ impl Workbench {
             waveform_x_input: None,
             waveform_level_input: None,
             waveform_error: None,
+            vcd_path_input: None,
+            waveform_vcd_path_input: None,
             markers: MarkerDb::new(),
             marker_selected: None,
             marker_filter: MarkerFilter::default(),
@@ -1890,6 +1896,69 @@ impl Workbench {
     fn open_results(&mut self, results: ResultSet) {
         self.waveform = Some(WaveformView::new(results));
         self.workspace.activate(PanelKind::Signals);
+    }
+
+    /// Imports a VCD file into the waveform view.
+    ///
+    /// The file is read as text and parsed with the bounded reader in
+    /// `icstudio-results` ([`read_vcd`]: at most 256 declared nets and
+    /// 1,000,000 samples, `x`/`z` become NaN, timestamps stay in the file's
+    /// `$timescale` units). On success the resulting result set replaces the
+    /// waveform view, so the signals browser, cursors, and measurements all
+    /// work over the imported nets.
+    ///
+    /// Persistence is automatic when a project root is open: the exact
+    /// result set is stored through [`ResultStore`] under
+    /// `.icstudio/results/<runId>/` (the reader's manifest run id, currently
+    /// `vcd-import`) before the view changes, and the stored-design listing
+    /// is refreshed. With no project root nothing is written.
+    ///
+    /// On any error (unreadable file, malformed or over-bounds VCD, or a
+    /// failed persist) the message is recorded in `waveform_error` — rendered
+    /// as `error: <message>` in the waveform panels — returned as `Err`, and
+    /// the previous waveform view is left unchanged.
+    pub fn open_vcd(&mut self, path: &Path) -> Result<(), String> {
+        match self.import_vcd(path) {
+            Ok(()) => {
+                self.waveform_error = None;
+                Ok(())
+            }
+            Err(message) => {
+                self.waveform_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Reads, parses, optionally persists, then opens one VCD file.
+    fn import_vcd(&mut self, path: &Path) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("VCD path is empty".to_string());
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read VCD '{}': {error}", path.display()))?;
+        let results = read_vcd(&text)
+            .map_err(|error| format!("invalid VCD '{}': {error}", path.display()))?;
+        if let Some(root) = self.project_root.clone() {
+            let run_id = results.manifest().run_id.clone();
+            if !valid_run_id(&run_id) {
+                return Err(format!(
+                    "cannot persist VCD '{}': invalid run id '{run_id}'",
+                    path.display()
+                ));
+            }
+            let directory = results_directory(&root).join(&run_id);
+            ResultStore::save(&directory, &results).map_err(|error| {
+                format!(
+                    "cannot persist VCD '{}' under '{}': {error}",
+                    path.display(),
+                    directory.display()
+                )
+            })?;
+            self.refresh_stored();
+        }
+        self.open_results(results);
+        Ok(())
     }
 
     // --- Symbol editor ---
@@ -4703,7 +4772,11 @@ impl Workbench {
         view.place_cursor_with(id, x, snap);
     }
 
-    /// Creates the exact-X and level inputs on first render.
+    /// Creates the exact-X, level, and typed VCD path inputs on first render.
+    ///
+    /// There is no native file-dialog API in this gpui-kit version, so both
+    /// VCD import controls are typed paths with an explicit Import button,
+    /// like the Hierarchy project picker.
     fn ensure_waveform_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.waveform_x_input.is_none() {
             self.waveform_x_input = Some(cx.new(|cx| InputState::new(window, cx)));
@@ -4711,6 +4784,54 @@ impl Workbench {
         if self.waveform_level_input.is_none() {
             self.waveform_level_input = Some(cx.new(|cx| InputState::new(window, cx)));
         }
+        if self.vcd_path_input.is_none() {
+            self.vcd_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.waveform_vcd_path_input.is_none() {
+            self.waveform_vcd_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Text currently in the Signals panel VCD path field.
+    fn vcd_path_value(&self, cx: &Context<Self>) -> String {
+        self.vcd_path_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the centre waveform panel VCD path field.
+    fn waveform_vcd_path_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_vcd_path_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Imports the VCD path typed into the Signals panel.
+    fn apply_vcd_import(&mut self, cx: &mut Context<Self>) {
+        let text = self.vcd_path_value(cx);
+        self.import_typed_vcd(&text, cx);
+    }
+
+    /// Imports the VCD path typed into the centre waveform panel.
+    fn apply_waveform_vcd_import(&mut self, cx: &mut Context<Self>) {
+        let text = self.waveform_vcd_path_value(cx);
+        self.import_typed_vcd(&text, cx);
+    }
+
+    /// Imports one typed VCD path; failures land in `waveform_error` (shown
+    /// as `error: <message>`) and leave the previous waveform view unchanged.
+    fn import_typed_vcd(&mut self, text: &str, cx: &mut Context<Self>) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.waveform_error = Some("enter a VCD file path".to_string());
+        } else {
+            // `open_vcd` records the error itself; the result is ignored here
+            // because the panels render `waveform_error`.
+            let _ = self.open_vcd(Path::new(trimmed));
+        }
+        cx.notify();
     }
 
     /// Text currently in the exact-X field.
@@ -5365,6 +5486,9 @@ impl Render for Workbench {
                     measure: self.measure_start.zip(self.measure_end),
                     highlights: &self.highlights,
                     symbols: &self.stored.symbols,
+                    waveform_vcd_path_input: self.waveform_vcd_path_input.as_ref(),
+                    waveform_error: self.waveform_error.as_deref(),
+                    project_open: self.project_root.is_some(),
                 },
                 cx,
             ))
@@ -6765,9 +6889,158 @@ fn stored_row(cx: &mut Context<Workbench>, kind: StoredKind, name: &str) -> impl
         )
 }
 
-/// Signals panel content: the waveform signal list or its empty state.
-fn signals_panel(waveform: Option<&WaveformView>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+/// Which waveform surface a VCD import control belongs to; only the element
+/// ids and the field it reads differ between the two surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VcdImportSource {
+    /// The Signals sidebar panel (available before any results load).
+    Signals,
+    /// The centre waveform panel below the plot.
+    WaveformPanel,
+}
+
+impl VcdImportSource {
+    /// Stable id of the typed VCD path field.
+    fn input_id(self) -> &'static str {
+        match self {
+            VcdImportSource::Signals => "vcd-path-input",
+            VcdImportSource::WaveformPanel => "waveform-vcd-path-input",
+        }
+    }
+
+    /// Stable id of the Import button.
+    fn button_id(self) -> &'static str {
+        match self {
+            VcdImportSource::Signals => "vcd-import-button",
+            VcdImportSource::WaveformPanel => "waveform-vcd-import-button",
+        }
+    }
+
+    /// Stable id of the `error: <message>` label.
+    fn error_id(self) -> &'static str {
+        match self {
+            VcdImportSource::Signals => "vcd-error",
+            VcdImportSource::WaveformPanel => "waveform-vcd-error",
+        }
+    }
+
+    /// Stable id of the typed-path/no-dialog hint.
+    fn hint_id(self) -> &'static str {
+        match self {
+            VcdImportSource::Signals => "vcd-import-hint",
+            VcdImportSource::WaveformPanel => "waveform-vcd-hint",
+        }
+    }
+
+    /// Stable id of the automatic-persist hint.
+    fn persist_hint_id(self) -> &'static str {
+        match self {
+            VcdImportSource::Signals => "vcd-persist-hint",
+            VcdImportSource::WaveformPanel => "waveform-vcd-persist-hint",
+        }
+    }
+}
+
+/// Typed VCD path plus Import button for one waveform surface.
+///
+/// This gpui-kit version has no native file-dialog API, so the user types a
+/// path and the button applies it (like the Hierarchy project picker). The
+/// hint documents the automatic persist choice: with a project open the
+/// import is stored under `.icstudio/results/<runId>/`; without one nothing
+/// is written. A failed import renders `error: <message>` here and leaves
+/// the previous waveform view unchanged.
+fn vcd_import_controls(
+    input: Option<&Entity<InputState>>,
+    error: Option<&str>,
+    project_open: bool,
+    source: VcdImportSource,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Import VCD"));
+    if let Some(state) = input {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id(source.input_id())
+                    .aria_label("VCD file path"),
+            ),
+        );
+    }
+    controls = controls.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs))
+            .child(
+                Button::new(source.button_id())
+                    .label("Import VCD")
+                    .compact()
+                    .tooltip("Import the typed VCD path")
+                    .accessibility_label("Import VCD")
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            match source {
+                                VcdImportSource::Signals => this.apply_vcd_import(cx),
+                                VcdImportSource::WaveformPanel => {
+                                    this.apply_waveform_vcd_import(cx)
+                                }
+                            }
+                        },
+                    )),
+            )
+            .child(
+                Label::new("typed path \u{00b7} no native dialog")
+                    .id(source.hint_id())
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.faint)),
+            ),
+    );
+    controls = controls.child(
+        Label::new(if project_open {
+            "auto-saves under .icstudio/results/<runId>/ when a project is open"
+        } else {
+            "open a project to auto-save under .icstudio/results/<runId>/"
+        })
+        .id(source.persist_hint_id())
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(palette.faint)),
+    );
+    if let Some(error) = error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id(source.error_id())
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// Signals panel content: the VCD import controls, then the waveform signal
+/// list or its empty state.
+fn signals_panel(
+    waveform: Option<&WaveformView>,
+    vcd_path: Option<&Entity<InputState>>,
+    vcd_error: Option<&str>,
+    project_open: bool,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
     let mut content = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    content = content.child(vcd_import_controls(
+        vcd_path,
+        vcd_error,
+        project_open,
+        VcdImportSource::Signals,
+        cx,
+    ));
     match waveform {
         Some(view) => {
             content = content.child(waveform_signal_list(view, cx));
@@ -8005,11 +8278,13 @@ fn dock_content(
             )));
         }
         Some(PanelKind::Signals) => {
-            content = content.child(
-                div()
-                    .p(gpui_kit::px(space.md))
-                    .child(signals_panel(workbench.waveform.as_ref(), cx)),
-            );
+            content = content.child(div().p(gpui_kit::px(space.md)).child(signals_panel(
+                workbench.waveform.as_ref(),
+                workbench.vcd_path_input.as_ref(),
+                workbench.waveform_error.as_deref(),
+                workbench.project_root.is_some(),
+                cx,
+            )));
         }
         Some(PanelKind::Markers) => {
             content = content.child(div().p(gpui_kit::px(space.md)).child(markers_panel(
@@ -8653,6 +8928,12 @@ struct CanvasPanels<'a> {
     highlights: &'a HighlightGroups,
     /// Stored symbols offered by the in-canvas symbol palette.
     symbols: &'a [String],
+    /// Typed VCD path field of the centre waveform panel.
+    waveform_vcd_path_input: Option<&'a Entity<InputState>>,
+    /// Last VCD import error, rendered under the centre panel controls.
+    waveform_error: Option<&'a str>,
+    /// Whether a project root is open (automatic VCD persist applies).
+    project_open: bool,
 }
 
 /// Centre canvas: the open layout and/or schematic, else the DRC
@@ -8677,6 +8958,9 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         measure,
         highlights,
         symbols,
+        waveform_vcd_path_input,
+        waveform_error,
+        project_open,
     } = panels;
 
     let area = div()
@@ -8797,7 +9081,13 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             .text_color(ink(palette.muted)),
         )
     } else if let Some(waveform) = waveform {
-        area.child(waveform_panel(waveform, cx))
+        area.child(waveform_panel(
+            waveform,
+            waveform_vcd_path_input,
+            waveform_error,
+            project_open,
+            cx,
+        ))
     } else {
         area.child(empty_state(
             "canvas-empty",
@@ -9552,8 +9842,16 @@ fn symbol_shape_element(
 ///
 /// The signal list lives in the sidebar's Signals tab, so the plot keeps the
 /// full canvas width. The plot is the first child so its window origin stays
-/// `canvas origin + panel padding`, which is what the pointer handler assumes.
-fn waveform_panel(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+/// `canvas origin + panel padding`, which is what the pointer handler assumes;
+/// the VCD import controls therefore sit below the plot, after the cursor
+/// controls, never above it.
+fn waveform_panel(
+    view: &WaveformView,
+    vcd_path: Option<&Entity<InputState>>,
+    vcd_error: Option<&str>,
+    project_open: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -9562,6 +9860,13 @@ fn waveform_panel(view: &WaveformView, cx: &mut Context<Workbench>) -> impl Into
         .child(waveform_plot(view, cx))
         .child(waveform_cursor_strip(view))
         .child(waveform_controls(view, cx))
+        .child(vcd_import_controls(
+            vcd_path,
+            vcd_error,
+            project_open,
+            VcdImportSource::WaveformPanel,
+            cx,
+        ))
 }
 
 /// Cursor X values, their distance, and the placement mode under the plot.
@@ -12675,6 +12980,158 @@ mod tests {
             assert!(
                 provenance.starts_with("rise_time \u{00b7} v(out)"),
                 "{provenance}"
+            );
+        })
+        .unwrap();
+    }
+
+    // --- VCD import into the waveform view ---
+
+    /// `top.clk` toggles 0/1/0; `top.q` is 0/0/x (NaN) over t = 0/10/20.
+    fn vcd_fixture_text() -> &'static str {
+        "$timescale 1ns $end\n\
+         $scope module top $end\n\
+         $var wire 1 ! clk $end\n\
+         $var wire 1 \" q $end\n\
+         $upscope $end\n\
+         $enddefinitions $end\n\
+         #0\n0!\n0\"\n#10\n1!\n#20\n0!\nx\"\n"
+    }
+
+    fn write_vcd_file(root: &Path, name: &str, text: &str) -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, text).expect("write VCD fixture");
+        path
+    }
+
+    #[test]
+    fn open_vcd_imports_signals_measurement_and_persists_when_project_open() {
+        let root = TempRoot::new();
+        let path = write_vcd_file(root.path(), "top.vcd", vcd_fixture_text());
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        workbench.open_vcd(&path).expect("import VCD");
+
+        assert_eq!(workbench.waveform_error, None);
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        assert_eq!(view.signals(), ["top.clk", "top.q"]);
+        assert_eq!(view.signal("top.clk").expect("clk").values, [0.0, 1.0, 0.0]);
+        let q = &view.signal("top.q").expect("q").values;
+        assert_eq!(q[0], 0.0);
+        assert_eq!(q[1], 0.0);
+        assert!(q[2].is_nan(), "x maps to NaN: {q:?}");
+        // Cursors span the imported axis and start shared at its middle.
+        assert_eq!(view.x_range(), Some((0.0, 20.0)));
+        assert_eq!(view.cursor_x(CursorId::A), 10.0);
+        assert!(!view.cursor_readout().is_empty());
+        // Measurements evaluate over the imported signals.
+        let preview = crate::waveform_measure::preview(
+            view,
+            crate::waveform_measure::MeasurementTemplate::Max,
+        );
+        assert_eq!(preview.signal, "top.clk");
+        assert_eq!(preview.value, Some(1.0));
+        assert_eq!(preview.unit, "logic");
+        assert_eq!(preview.error, None);
+
+        // A project root is open, so the import auto-persisted under
+        // .icstudio/results/<runId>/ through the result store.
+        let stored =
+            icstudio_results::ResultStore::open(&root.path().join(".icstudio/results/vcd-import"))
+                .expect("persisted VCD import");
+        assert_eq!(stored.manifest().run_id, "vcd-import");
+        assert_eq!(stored.signals()["top.clk"].values, [0.0, 1.0, 0.0]);
+        assert!(stored.signals()["top.q"].values[2].is_nan());
+    }
+
+    #[test]
+    fn open_vcd_errors_keep_the_previous_view() {
+        let mut workbench = Workbench::new(None, None).with_results(fixture_results());
+        let signal_names = |workbench: &Workbench| -> Vec<String> {
+            workbench
+                .waveform
+                .as_ref()
+                .expect("waveform view")
+                .signals()
+                .iter()
+                .map(|name| name.to_string())
+                .collect()
+        };
+        let before = signal_names(&workbench);
+        assert_eq!(before.join(","), "v(in),v(out)");
+
+        let root = TempRoot::new();
+        let bad = write_vcd_file(
+            root.path(),
+            "bad.vcd",
+            "$frobnicate x $end\n$enddefinitions $end\n",
+        );
+        let error = workbench.open_vcd(&bad).unwrap_err();
+        assert!(error.contains("unknown VCD section"), "{error}");
+        assert_eq!(workbench.waveform_error.as_deref(), Some(error.as_str()));
+        assert_eq!(signal_names(&workbench), before);
+
+        let missing = root.path().join("missing.vcd");
+        let error = workbench.open_vcd(&missing).unwrap_err();
+        assert!(error.contains("cannot read VCD"), "{error}");
+        assert!(error.contains("missing.vcd"), "{error}");
+        assert_eq!(signal_names(&workbench), before);
+
+        let error = workbench.open_vcd(Path::new("")).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        assert_eq!(signal_names(&workbench), before);
+    }
+
+    #[gpui_kit::test]
+    fn signals_panel_imports_a_typed_vcd_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let path = write_vcd_file(root.path(), "top.vcd", vcd_fixture_text());
+        let path_text = path.to_str().expect("UTF-8 temp path");
+        let (window, _content) = open_workbench(cx, Workbench::new(None, None));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The first frame created the input states; the second paints them.
+            window.render_frame(cx);
+
+            window.click("sidebar-tab-signals", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("vcd-path-input").is_some());
+            assert!(window.find("vcd-import-hint").visible());
+
+            type_into(window, cx, "vcd-path-input", path_text);
+            window.click("vcd-import-button", cx);
+
+            assert_eq!(
+                window.find("waveform-signal-top.clk").value(),
+                Some("top.clk")
+            );
+            assert_eq!(window.find("waveform-signal-top.q").value(), Some("top.q"));
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 1 logic")
+            );
+            assert!(window.try_find("vcd-error").is_none());
+
+            // A path that does not exist reports `error: ...` and keeps the
+            // imported signals on screen.
+            let bad_path = format!("{path_text}x");
+            type_into(window, cx, "vcd-path-input", &bad_path);
+            window.click("vcd-import-button", cx);
+            let error = window
+                .find("vcd-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(error.starts_with("error: cannot read VCD"), "{error}");
+            assert_eq!(
+                window.find("waveform-signal-top.clk").value(),
+                Some("top.clk")
+            );
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 1 logic")
             );
         })
         .unwrap();

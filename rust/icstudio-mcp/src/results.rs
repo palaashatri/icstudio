@@ -51,6 +51,16 @@ pub(crate) fn index_json(runs: &[String]) -> String {
 /// `samples`, `min`, `max`, `first`, `last` and `preview`. Non-finite values
 /// are rendered as JSON `null`.
 pub(crate) fn bounded_result_json(results: &ResultSet) -> Result<String, ResultError> {
+    bounded_result_json_with_persisted(results, None)
+}
+
+/// [`bounded_result_json`] with an optional `persistedRun` member appended,
+/// for tools (such as `waveform.import_vcd`) that store the exact result set
+/// before returning the same bounded summary shape.
+pub(crate) fn bounded_result_json_with_persisted(
+    results: &ResultSet,
+    persisted_run: Option<&str>,
+) -> Result<String, ResultError> {
     let manifest = results.manifest();
     let signal_count = results.signals().len();
     let mut signals = Vec::new();
@@ -77,8 +87,12 @@ pub(crate) fn bounded_result_json(results: &ResultSet) -> Result<String, ResultE
             preview.join(",")
         ));
     }
+    let persisted = match persisted_run {
+        Some(run) => format!(",\"persistedRun\":\"{}\"", escape(run)),
+        None => String::new(),
+    };
     Ok(format!(
-        "{{\"manifest\":{},\"summary\":\"{}\",\"signalCount\":{},\"truncated\":{},\"signals\":[{}]}}",
+        "{{\"manifest\":{},\"summary\":\"{}\",\"signalCount\":{},\"truncated\":{},\"signals\":[{}]{persisted}}}",
         manifest_json(manifest),
         escape(&ResultStore::summary(results)),
         signal_count,

@@ -156,6 +156,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"tapeout.verify\",\"title\":\"Verify tapeout package\",\
 \"description\":\"Re-hash every packaged file, reject unlisted files and missing required kinds, require a zero-violation DRC report and a matched LVS report, and require the GDSII to round-trip through the layout reader; returns the bounded gate summary {design, files, allHashesMatch, drcClean, lvsMatched, gdsRoundTrip, ready, reasons}.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"design\":{\"type\":\"string\",\"description\":\"Packaged design name\"}},\"required\":[\"design\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"waveform.import_vcd\",\"title\":\"Import VCD waveform\",\
+\"description\":\"Read a bounded VCD file relative to the active project (absolute paths and '..' are rejected), parse it with the bounded VCD reader (x/z become NaN), and return the same bounded summary as a result read: at most 16 signals with at most 256 preview points each; persist stores the exact result set under <activeProject>/.icstudio/results/<runId> and returns persistedRun.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"VCD path relative to the active project, e.g. waves/top.vcd ('..' and absolute paths are rejected)\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the result set under <activeProject>/.icstudio/results/<runId> and return persistedRun\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -514,11 +518,27 @@ impl McpServer {
                 };
                 recipe::agent_recipe_tool(self, id, &arguments)
             }
-            "schematic.inspect" | "schematic.patch" | "simulate" | "drc.run" | "lvs.run"
-            | "pex.run" | "layout.inspect" | "layout.patch" | "rf.sparams" | "fastspice.report"
-            | "digital.simulate" | "em.extract" | "thermal.solve" | "emir.solve"
-            | "reliability.solve" | "photonics.solve" | "pex.field" | "em3d.solve"
-            | "tapeout.package" | "tapeout.verify" => {
+            "schematic.inspect"
+            | "schematic.patch"
+            | "simulate"
+            | "drc.run"
+            | "lvs.run"
+            | "pex.run"
+            | "layout.inspect"
+            | "layout.patch"
+            | "rf.sparams"
+            | "fastspice.report"
+            | "digital.simulate"
+            | "em.extract"
+            | "thermal.solve"
+            | "emir.solve"
+            | "reliability.solve"
+            | "photonics.solve"
+            | "pex.field"
+            | "em3d.solve"
+            | "tapeout.package"
+            | "tapeout.verify"
+            | "waveform.import_vcd" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -543,6 +563,7 @@ impl McpServer {
                     "em3d.solve" => self.em3d_solve_tool(id, &arguments),
                     "tapeout.package" => self.tapeout_package_tool(id, &arguments),
                     "tapeout.verify" => self.tapeout_verify_tool(id, &arguments),
+                    "waveform.import_vcd" => self.waveform_import_vcd_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

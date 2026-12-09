@@ -151,7 +151,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "pex.field",
             "em3d.solve",
             "tapeout.package",
-            "tapeout.verify"
+            "tapeout.verify",
+            "waveform.import_vcd"
         ]
     );
     for tool in &tools[2..] {

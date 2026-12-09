@@ -229,7 +229,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "pex.field",
             "em3d.solve",
             "tapeout.package",
-            "tapeout.verify"
+            "tapeout.verify",
+            "waveform.import_vcd"
         ]
     );
 

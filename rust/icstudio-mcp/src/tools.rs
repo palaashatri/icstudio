@@ -9,6 +9,7 @@ use std::path::{Component, Path};
 
 use icstudio_netlist::{Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape};
+use icstudio_results::{ResultStore, read_vcd};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
@@ -547,6 +548,74 @@ impl McpServer {
             Err(error) => error_response(id, -32001, &error.0),
         }
     }
+
+    /// `waveform.import_vcd`: read and parse a bounded VCD file relative to
+    /// the active project and return the same bounded summary shape as a
+    /// result read (at most 16 signals, at most 256 preview points each).
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`); a missing or malformed file is an execution failure
+    /// (`-32001`). With `persist` the exact result set is stored through
+    /// [`ResultStore`] under `<activeProject>/.icstudio/results/<runId>/`
+    /// (the bounded reader's manifest run id, currently `vcd-import`) and
+    /// the summary gains a `persistedRun` member.
+    pub(crate) fn waveform_import_vcd_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_vcd_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let file = active.join(Path::new(&path));
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) => {
+                return error_response(id, -32001, &format!("cannot read VCD '{path}': {error}"));
+            }
+        };
+        let results = match read_vcd(&text) {
+            Ok(results) => results,
+            Err(error) => {
+                return error_response(id, -32001, &format!("invalid VCD '{path}': {error}"));
+            }
+        };
+        let persisted_run = if persist {
+            let run_id = results.manifest().run_id.clone();
+            if !crate::results::valid_run_id(&run_id) {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("cannot persist VCD '{path}': invalid run id '{run_id}'"),
+                );
+            }
+            let directory = crate::results::results_root(active).join(&run_id);
+            match ResultStore::save(&directory, &results) {
+                Ok(_) => Some(run_id),
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("cannot persist VCD '{path}': {error}"),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        match crate::results::bounded_result_json_with_persisted(&results, persisted_run.as_deref())
+        {
+            Ok(body) => tool_result(id, &body),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
 }
 
 fn schematic_summary(schematic: &Schematic) -> String {
@@ -715,6 +784,43 @@ fn validate_netlist_path(value: &str) -> Result<(), String> {
     if !has_normal {
         return Err(format!(
             "netlist path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `waveform.import_vcd` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+fn validate_vcd_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("VCD path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "VCD path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "VCD path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "VCD path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "VCD path '{value}' must name a file under the active project"
         ));
     }
     Ok(())
