@@ -362,7 +362,16 @@ fn window_for(view: &WaveformView, signal: &Signal) -> (Signal, String) {
 /// A segment ending exactly on the level reports its end sample, matching
 /// [`icstudio_waveform::crossings`]; a signal that starts on the level and
 /// departs in the wanted direction reports its first sample.
-fn directional_crossing(signal: &Signal, level: f64, rising: bool, after: f64) -> Option<f64> {
+///
+/// Visible within the crate so the eye-diagram fold in
+/// [`crate::waveform_view`] estimates its period from exactly the same
+/// rising-crossing logic as the frequency template.
+pub(crate) fn directional_crossing(
+    signal: &Signal,
+    level: f64,
+    rising: bool,
+    after: f64,
+) -> Option<f64> {
     let (axis, values) = (&signal.axis, &signal.values);
     if axis.len() < 2 {
         return None;

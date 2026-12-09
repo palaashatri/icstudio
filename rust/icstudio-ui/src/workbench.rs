@@ -5730,7 +5730,18 @@ impl Workbench {
         }
         // The waveform canvas owns the arrows and its letter shortcuts while
         // it is the visible canvas (see the waveform section of the help).
+        // Cursors are hidden and inert in eye mode: their keys are consumed
+        // here so they cannot fall through to the schematic shortcuts below.
         if self.waveform_active() && !command {
+            if matches!(key, "left" | "right" | "a" | "b" | "x" | "s")
+                && self
+                    .waveform
+                    .as_ref()
+                    .is_some_and(|view| view.in_eye_mode())
+            {
+                cx.notify();
+                return;
+            }
             match key {
                 "left" | "right" => {
                     let direction = if key == "left" { -1 } else { 1 };
@@ -6099,12 +6110,20 @@ impl Workbench {
     }
 
     /// Starts a cursor drag at `position`: the nearest cursor becomes active
-    /// and moves there. Alt temporarily frees snapping.
+    /// and moves there. Alt temporarily frees snapping. Cursors are hidden
+    /// and inert in eye mode, so drags never start there.
     fn begin_waveform_drag(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
         modifiers: gpui_kit::Modifiers,
     ) {
+        if self
+            .waveform
+            .as_ref()
+            .is_some_and(|view| view.in_eye_mode())
+        {
+            return;
+        }
         let Some(x) = self.waveform_x_at(position) else {
             return;
         };
@@ -6123,11 +6142,19 @@ impl Workbench {
     }
 
     /// Continues a drag: moves the dragged cursor (both while shared).
+    /// Inert in eye mode (see [`Self::begin_waveform_drag`]).
     fn drag_waveform_cursor(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
         modifiers: gpui_kit::Modifiers,
     ) {
+        if self
+            .waveform
+            .as_ref()
+            .is_some_and(|view| view.in_eye_mode())
+        {
+            return;
+        }
         let Some(id) = self.waveform_drag else {
             return;
         };
@@ -6307,7 +6334,17 @@ impl Workbench {
     }
 
     /// Applies the exact-X field to the active cursor (never snapped).
+    /// Cursors are hidden and inert in eye mode, so this is rejected there.
     fn apply_waveform_x(&mut self, cx: &mut Context<Self>) {
+        if self
+            .waveform
+            .as_ref()
+            .is_some_and(|view| view.in_eye_mode())
+        {
+            self.waveform_error = Some("cursors are hidden in eye mode".to_string());
+            cx.notify();
+            return;
+        }
         let text = self.waveform_x_value(cx);
         match text.trim().parse::<f64>() {
             Ok(x) if x.is_finite() => {
@@ -6344,12 +6381,35 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Makes `id` the active waveform cursor.
+    /// Makes `id` the active waveform cursor. Inert in eye mode, where the
+    /// cursors are hidden (their positions are preserved for the restore).
     fn set_waveform_cursor(&mut self, id: CursorId, cx: &mut Context<Self>) {
-        if let Some(view) = self.waveform.as_mut() {
+        if let Some(view) = self.waveform.as_mut()
+            && !view.in_eye_mode()
+        {
             view.set_active_cursor(id);
         }
         cx.notify();
+    }
+
+    /// Toggles eye mode on the waveform view.
+    ///
+    /// Entering validates the selected (or first visible) signal in the pure
+    /// model: a non-periodic signal records its named error in
+    /// `waveform_error` (rendered as `error: <message>`) and the previous
+    /// plot mode stays on screen. A successful toggle clears any stale
+    /// waveform error.
+    fn toggle_waveform_eye(&mut self) {
+        let result = {
+            let Some(view) = self.waveform.as_mut() else {
+                return;
+            };
+            view.toggle_eye_mode()
+        };
+        match result {
+            Ok(_) => self.waveform_error = None,
+            Err(error) => self.waveform_error = Some(error.0),
+        }
     }
 
     /// Load a project read-only from a root directory, restoring the
@@ -12224,7 +12284,24 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
 }
 
 /// Cursor X values, their distance, and the placement mode under the plot.
+/// In eye mode the cursors are hidden, so the strip says so instead of
+/// showing X values that cannot be moved until eye mode is left.
 fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
+    if view.in_eye_mode() {
+        return div()
+            .id("waveform-cursor-strip")
+            .test_support()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.md))
+            .child(
+                Label::new("Eye: cursors hidden")
+                    .id("waveform-cursor-eye-label")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+    }
     let pair = view.cursors();
     let label = |id: &'static str, text: String, color: u32| {
         Label::new(text)
@@ -12316,7 +12393,12 @@ fn waveform_chip(
 }
 
 /// Cursor mode toggles: active cursor, shared/independent X, snap/free, plus
-/// the plot layout (overlay/strips) and vertical scale (linear/dB) modes.
+/// the plot layout (overlay/strips) and vertical scale (linear/dB) modes and
+/// the eye-diagram toggle.
+///
+/// In eye mode the cursor chips are inert (the cursors are hidden until eye
+/// mode is left, with their positions preserved); the layout/scale chips
+/// still select the mode the plot returns to when eye mode is toggled off.
 fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let pair = view.cursors();
     let active = pair.active();
@@ -12324,6 +12406,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
     let snap = pair.snap();
     let layout = view.layout_mode();
     let scale = view.scale_mode();
+    let eye = view.in_eye_mode();
     div()
         .id("waveform-cursor-controls")
         .test_support()
@@ -12338,7 +12421,9 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             active == CursorId::A,
             cx,
             |workbench| {
-                if let Some(view) = workbench.waveform.as_mut() {
+                if let Some(view) = workbench.waveform.as_mut()
+                    && !view.in_eye_mode()
+                {
                     view.set_active_cursor(CursorId::A);
                 }
             },
@@ -12349,7 +12434,9 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             active == CursorId::B,
             cx,
             |workbench| {
-                if let Some(view) = workbench.waveform.as_mut() {
+                if let Some(view) = workbench.waveform.as_mut()
+                    && !view.in_eye_mode()
+                {
                     view.set_active_cursor(CursorId::B);
                 }
             },
@@ -12364,7 +12451,9 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             shared,
             cx,
             |workbench| {
-                if let Some(view) = workbench.waveform.as_mut() {
+                if let Some(view) = workbench.waveform.as_mut()
+                    && !view.in_eye_mode()
+                {
                     view.toggle_cursor_shared();
                 }
             },
@@ -12375,7 +12464,9 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             snap == CursorSnap::Sample,
             cx,
             |workbench| {
-                if let Some(view) = workbench.waveform.as_mut() {
+                if let Some(view) = workbench.waveform.as_mut()
+                    && !view.in_eye_mode()
+                {
                     view.toggle_cursor_snap();
                 }
             },
@@ -12424,6 +12515,15 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
                 }
             },
         ))
+        .child(waveform_chip(
+            "waveform-eye".to_string(),
+            "Eye".to_string(),
+            eye,
+            cx,
+            |workbench| {
+                workbench.toggle_waveform_eye();
+            },
+        ))
 }
 
 /// Axes, legend, one staircase polyline per visible signal, and the A/B
@@ -12433,10 +12533,31 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
 /// horizontal join, so a diagonal polyline is drawn as connected div segments
 /// (this gpui-kit version has no rotated div transform). Clicking or dragging
 /// moves the nearest cursor; Alt temporarily frees snapping.
+///
+/// In eye mode the overlay/strips traces, strip decorations, and cursors are
+/// replaced by the folded per-period eye series of the eye target signal
+/// (see [`WaveformView::eye_series`]): one staircase polyline per period in
+/// the target's signal colour at 40% alpha ([`ds::alpha::WASH`]), so
+/// overlapping periods accumulate into the eye density. The eye is
+/// linear-only and full-height regardless of the scale/layout modes, which
+/// apply again unchanged when eye mode is left.
 fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let width = metrics.waveform_width;
     let height = metrics.waveform_height;
-    let plotted = view.plot_rect(width, height);
+    let eye = view.in_eye_mode();
+    let eye_name = view.eye_signal().map(str::to_string);
+    let eye_cycles = if eye {
+        eye_name
+            .as_deref()
+            .and_then(|name| view.eye_series(name).ok())
+    } else {
+        None
+    };
+    let plotted = if eye {
+        BTreeMap::new()
+    } else {
+        view.plot_rect(width, height)
+    };
     let mut plot = div()
         .id("waveform-plot")
         .test_support()
@@ -12525,7 +12646,23 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         );
 
     // Legend: one entry per visible signal; hidden signals leave no entry.
-    for (index, name) in view.visible().iter().enumerate() {
+    // In eye mode only the eye target is legended (it is the only trace).
+    let legend_names: Vec<&str> = if eye {
+        eye_name.as_deref().into_iter().collect()
+    } else {
+        view.visible()
+    };
+    for (index, name) in legend_names.iter().enumerate() {
+        let color_index = view
+            .visible()
+            .iter()
+            .position(|candidate| candidate == name)
+            .or_else(|| {
+                view.signals()
+                    .iter()
+                    .position(|candidate| candidate == name)
+            })
+            .unwrap_or(0);
         plot = plot.child(
             div()
                 .absolute()
@@ -12541,7 +12678,7 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                     div()
                         .w(gpui_kit::px(space.md))
                         .h(gpui_kit::px(space.hairline * metrics.stroke_strong))
-                        .bg(ink(waveform_color(index))),
+                        .bg(ink(waveform_color(color_index))),
                 )
                 .child(
                     Label::new(*name)
@@ -12585,13 +12722,81 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         }
     }
 
+    // Eye mode: one staircase polyline per folded period of the eye target,
+    // in its signal colour at 40% alpha so overlapping periods accumulate
+    // into the eye density. Segments never join across periods because each
+    // period is its own series (see `WaveformView::eye_series`).
+    if let (Some(name), Some(cycles)) = (eye_name.as_ref(), eye_cycles.as_ref()) {
+        let color_index = view
+            .visible()
+            .iter()
+            .position(|candidate| candidate == &name.as_str())
+            .or_else(|| {
+                view.signals()
+                    .iter()
+                    .position(|candidate| *candidate == name.as_str())
+            })
+            .unwrap_or(0);
+        let color = waveform_color(color_index);
+        let inner_width = (width - 2.0 * PLOT_PADDING).max(0.0);
+        let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
+        let screen = |phase: f64, normalized: f64| WaveformPoint {
+            x: PLOT_PADDING + phase as f32 * inner_width,
+            y: PLOT_PADDING + (1.0 - normalized as f32) * inner_height,
+        };
+        for (cycle, points) in cycles.iter().enumerate() {
+            if let [point] = points.as_slice() {
+                let point = screen(point.0, point.1);
+                plot = plot.child(
+                    div()
+                        .id(format!("waveform-eye-dot-{name}-{cycle}"))
+                        .test_support()
+                        .absolute()
+                        .left(gpui_kit::px(point.x - space.hairline))
+                        .top(gpui_kit::px(point.y - space.hairline))
+                        .w(gpui_kit::px(space.half))
+                        .h(gpui_kit::px(space.half))
+                        .rounded(gpui_kit::px(radii.full))
+                        .bg(wash(color, ds::alpha::WASH)),
+                );
+            }
+            for (index, pair) in points.windows(2).enumerate() {
+                let a = screen(pair[0].0, pair[0].1);
+                let b = screen(pair[1].0, pair[1].1);
+                plot = plot
+                    .child(
+                        div()
+                            .id(format!("waveform-eye-segment-{name}-{cycle}-{index}"))
+                            .test_support()
+                            .absolute()
+                            .left(gpui_kit::px(a.x))
+                            .top(gpui_kit::px(a.y.min(b.y)))
+                            .w(gpui_kit::px(space.half + space.hairline / 2.0))
+                            .h(gpui_kit::px((b.y - a.y).abs().max(space.hairline)))
+                            .bg(wash(color, ds::alpha::WASH)),
+                    )
+                    .child(
+                        div()
+                            .id(format!("waveform-eye-join-{name}-{cycle}-{index}"))
+                            .test_support()
+                            .absolute()
+                            .left(gpui_kit::px(a.x.min(b.x)))
+                            .top(gpui_kit::px(b.y))
+                            .w(gpui_kit::px((b.x - a.x).abs().max(space.hairline)))
+                            .h(gpui_kit::px(space.hairline))
+                            .bg(wash(color, ds::alpha::WASH)),
+                    );
+            }
+        }
+    }
+
     // Strips mode: a separator in each padding gap between bands and the
     // band's min/max axis labels at its right edge, above the traces.
     // `strip_ranges` is empty in overlay mode, so this paints nothing there.
     // The band coordinates are normalized mathematical ones (0 bottom), the
     // same space `plot_rect` inverts, so labels sit exactly at band edges.
     let strips = view.strip_ranges();
-    if !strips.is_empty() {
+    if !eye && !strips.is_empty() {
         let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
         let y_pixel = |normalized_y: f64| PLOT_PADDING + (1.0 - normalized_y as f32) * inner_height;
         for (index, pair) in strips.windows(2).enumerate() {
@@ -12640,8 +12845,9 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
 
     // Cursors above the traces: a full-height vertical line plus its letter
     // and X value. Shared mode draws one line (A's) but keeps both labels,
-    // stacked, so the link is visible.
-    for id in [CursorId::A, CursorId::B] {
+    // stacked, so the link is visible. Hidden in eye mode (inert there too;
+    // see the drag/key handlers), with positions preserved for the restore.
+    for id in [CursorId::A, CursorId::B].into_iter().filter(|_| !eye) {
         let x = view.cursor_x(id);
         let Some(px) = view.plot_x(x, width) else {
             continue;
@@ -15682,6 +15888,100 @@ mod tests {
             let restored_in = window.find("waveform-segment-v(in)-0").bounds();
             assert_eq!(restored_in.origin, overlay_in.origin);
             assert_eq!(restored_in.size, overlay_in.size);
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
+        })
+        .unwrap();
+    }
+
+    /// Three sine periods with pinned zero endpoints, so the eye fold has
+    /// three complete cycles to paint.
+    fn eye_waveform_results() -> icstudio_results::ResultSet {
+        let samples = 241;
+        let axis: Vec<f64> = (0..samples)
+            .map(|index| 6.0 * std::f64::consts::PI * index as f64 / (samples - 1) as f64)
+            .collect();
+        let mut values: Vec<f64> = axis.iter().map(|x| x.sin()).collect();
+        values[0] = 0.0;
+        let last = values.len() - 1;
+        values[last] = 0.0;
+        waveform_results([icstudio_results::Signal {
+            name: "v(in)".to_string(),
+            unit: "V".to_string(),
+            axis,
+            values,
+        }])
+    }
+
+    #[gpui_kit::test]
+    fn waveform_eye_toggle_paints_folded_periods_and_restores_overlay(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, eye_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("waveform-eye").selected(), Some(false));
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+            let overlay = window.find("waveform-segment-v(in)-0").bounds();
+
+            // Eye on: folded per-period segments replace the overlay trace,
+            // later periods are separate series, and the cursors are hidden.
+            window.click("waveform-eye", cx);
+            assert_eq!(window.find("waveform-eye").selected(), Some(true));
+            assert!(window.try_find("waveform-segment-v(in)-0").is_none());
+            assert!(window.try_find("waveform-eye-segment-v(in)-0-0").is_some());
+            assert!(window.try_find("waveform-eye-join-v(in)-0-0").is_some());
+            assert!(window.try_find("waveform-eye-segment-v(in)-1-0").is_some());
+            assert!(window.try_find("waveform-cursor-a").is_none());
+            assert!(window.try_find("waveform-cursor-a-x").is_none());
+            assert_eq!(
+                window.find("waveform-cursor-eye-label").value(),
+                Some("Eye: cursors hidden")
+            );
+
+            // Eye off: the previous overlay (and cursors) return exactly.
+            window.click("waveform-eye", cx);
+            assert_eq!(window.find("waveform-eye").selected(), Some(false));
+            assert!(window.try_find("waveform-eye-segment-v(in)-0-0").is_none());
+            let restored = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(restored.origin, overlay.origin);
+            assert_eq!(restored.size, overlay.size);
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_eye_error_keeps_the_previous_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // fixture_results: v(in) crosses its mid level rising only twice,
+        // so it cannot form an eye diagram.
+        let (window, _content) = open_waveform_window(cx, fixture_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let overlay = window.find("waveform-segment-v(in)-0").bounds();
+
+            window.click("waveform-eye", cx);
+            assert_eq!(window.find("waveform-eye").selected(), Some(false));
+            let error = window
+                .find("waveform-error")
+                .value()
+                .expect("eye error label")
+                .to_string();
+            assert!(error.starts_with("error: signal 'v(in)'"), "{error}");
+            assert!(error.contains("at least 2 periods"), "{error}");
+            assert!(window.try_find("waveform-eye-segment-v(in)-0-0").is_none());
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+            // Same overlay segment (size), still in overlay+linear; the
+            // origin may shift a few px because the error banner grows the
+            // panel, which is exactly the visible error reporting required.
+            let kept = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(kept.size, overlay.size);
+            assert_eq!(
+                window.find("waveform-layout-overlay").selected(),
+                Some(true)
+            );
             assert_eq!(
                 window.find("waveform-measure-value").value(),
                 Some("max = 2 V")

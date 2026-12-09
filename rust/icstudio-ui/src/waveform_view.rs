@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use icstudio_results::{ResultSet, Signal};
-use icstudio_waveform::value_at;
+use icstudio_waveform::{WaveformError, value_at};
 
-use crate::waveform_measure::MeasurementTemplate;
+use crate::waveform_measure::{MeasurementTemplate, directional_crossing};
 
 /// Inset kept between the plotted data and the edge of the plot rectangle.
 pub const PLOT_PADDING: f32 = 8.0;
@@ -28,6 +28,20 @@ pub const LOG_DB_FLOOR: f64 = -80.0;
 /// is the slot shrunk by this fraction at both edges, so neighbouring bands
 /// are separated by twice the padding.
 pub const STRIP_PADDING_FRACTION: f64 = 0.05;
+
+/// Maximum number of periods folded into one eye diagram.
+///
+/// [`WaveformView::eye_series`] returns at most this many per-period series,
+/// counting from the first rising mid-level crossing; later periods of a
+/// longer capture are omitted, not folded in.
+pub const MAX_EYE_PERIODS: usize = 64;
+
+/// Maximum number of points folded into one eye diagram, across all periods.
+///
+/// [`WaveformView::eye_series`] stops adding points once this cap is reached
+/// (the cycle in progress is returned truncated and later cycles are
+/// omitted), so a dense capture cannot produce an unbounded eye.
+pub const MAX_EYE_POINTS: usize = 100_000;
 
 /// Vertical scale applied before normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -165,6 +179,11 @@ pub struct WaveformView {
     measurement: MeasurementSelection,
     scale: ScaleMode,
     layout: LayoutMode,
+    /// Eye-diagram overlay on/off. Kept separate from `scale`/`layout` so
+    /// toggling eye mode off restores the previous plot mode exactly.
+    eye: bool,
+    /// Signal fixed as the eye target when eye mode was entered.
+    eye_signal: Option<String>,
 }
 
 impl WaveformView {
@@ -179,6 +198,8 @@ impl WaveformView {
             measurement: MeasurementSelection::default(),
             scale: ScaleMode::default(),
             layout: LayoutMode::default(),
+            eye: false,
+            eye_signal: None,
         };
         if let Some((min, max)) = view.x_range() {
             view.cursors.set_x(CursorId::A, min + 0.5 * (max - min));
@@ -573,6 +594,173 @@ impl WaveformView {
                 (name, mapped)
             })
             .collect()
+    }
+
+    // -- Eye diagram --------------------------------------------------------
+
+    /// Whether eye mode is on. Eye mode is a display overlay separate from
+    /// the scale and layout modes: turning it off restores whichever
+    /// overlay/strips and linear/log combination was active before.
+    pub fn in_eye_mode(&self) -> bool {
+        self.eye
+    }
+
+    /// Signal fixed as the eye target when eye mode was entered, if any.
+    ///
+    /// The target is the primary signal at entry (the selected signal when
+    /// visible, else the first visible one) and stays fixed while eye mode
+    /// is on, even if the selection or visibility changes afterwards.
+    pub fn eye_signal(&self) -> Option<&str> {
+        self.eye_signal.as_deref()
+    }
+
+    /// Enters or leaves eye mode, returning the new state.
+    ///
+    /// Entering validates the primary signal first: when it is not periodic
+    /// enough for [`Self::eye_series`] the error is returned and eye mode
+    /// stays off, so the previous plot mode is untouched. Leaving eye mode
+    /// always succeeds and restores the previous scale/layout rendering.
+    pub fn set_eye_mode(&mut self, on: bool) -> Result<bool, WaveformError> {
+        if on == self.eye {
+            return Ok(self.eye);
+        }
+        if !on {
+            self.eye = false;
+            self.eye_signal = None;
+            return Ok(false);
+        }
+        let Some(name) = self.primary_signal_name() else {
+            return Err(WaveformError(
+                "no visible signal for an eye diagram".to_string(),
+            ));
+        };
+        // Validate (and discard) the fold: entering eye mode must not paint
+        // an eye for a signal that turns out not to be periodic.
+        self.eye_series(&name)?;
+        self.eye_signal = Some(name);
+        self.eye = true;
+        Ok(true)
+    }
+
+    /// Flips eye mode; see [`Self::set_eye_mode`].
+    pub fn toggle_eye_mode(&mut self) -> Result<bool, WaveformError> {
+        self.set_eye_mode(!self.eye)
+    }
+
+    /// Primary signal for measurements and the eye: the selected signal when
+    /// it is visible, else the first visible signal.
+    fn primary_signal_name(&self) -> Option<String> {
+        if let Some(selected) = self.selected().filter(|name| self.is_visible(name)) {
+            return Some(selected.to_string());
+        }
+        self.visible().into_iter().next().map(str::to_string)
+    }
+
+    /// Period estimated for `signal`'s eye diagram: the mean spacing of its
+    /// rising crossings of the mid level `(min + max) / 2`.
+    ///
+    /// Requires at least 2 periods, i.e. 3 rising crossings; otherwise the
+    /// error names the signal. See [`Self::eye_series`] for scale handling.
+    pub fn eye_period(&self, signal: &str) -> Result<f64, WaveformError> {
+        Ok(self.eye_timing(signal)?.period)
+    }
+
+    /// Per-period eye traces of `signal`: one series per period, each a list
+    /// of `(phase, normalized_value)` points in plot space.
+    ///
+    /// The period is estimated from rising crossings of the signal's mid
+    /// level `(min + max) / 2` with the same linearly interpolated crossing
+    /// logic as the frequency measurement
+    /// ([`crate::waveform_measure`]); at least 2 periods (3 rising
+    /// crossings) are required, else an error naming the signal is returned.
+    /// Samples are folded by `((t - t_first_rising) mod period) / period`
+    /// starting at the first rising crossing (earlier samples belong to the
+    /// partial cycle before it and are omitted), with a linearly
+    /// interpolated boundary point at the start (phase 0) and end (phase 1)
+    /// of every period, so cycles are separate series and never join across
+    /// a boundary.
+    ///
+    /// Eye mode is linear-only: values are normalized over the signal's own
+    /// finite `min..max` to `[0, 1]` regardless of the current scale mode —
+    /// with [`ScaleMode::LogDb`] active the eye falls back to this linear
+    /// normalization (the scale state itself is unchanged and applies again
+    /// when eye mode is left), and the layout mode is likewise ignored (the
+    /// eye always spans the full plot height, never a strip band).
+    ///
+    /// At most [`MAX_EYE_PERIODS`] periods and [`MAX_EYE_POINTS`] points are
+    /// returned; see those constants for the truncation policy.
+    pub fn eye_series(&self, signal: &str) -> Result<Vec<Vec<(f64, f64)>>, WaveformError> {
+        self.eye_series_capped(signal, MAX_EYE_PERIODS, MAX_EYE_POINTS)
+    }
+
+    /// [`Self::eye_series`] with explicit caps, so tests can exercise the
+    /// truncation policy without building huge fixtures.
+    fn eye_series_capped(
+        &self,
+        signal: &str,
+        max_periods: usize,
+        max_points: usize,
+    ) -> Result<Vec<Vec<(f64, f64)>>, WaveformError> {
+        let timing = self.eye_timing(signal)?;
+        let stored = self.signal(signal).expect("eye_timing found the signal");
+        Ok(fold_eye_cycles(
+            stored,
+            timing.first_rising,
+            timing.period,
+            timing.min,
+            timing.max,
+            max_periods,
+            max_points,
+        ))
+    }
+
+    /// First rising mid-level crossing, mean period, and value range of one
+    /// signal, or a named error when no eye can be formed.
+    fn eye_timing(&self, signal: &str) -> Result<EyeTiming, WaveformError> {
+        let Some(stored) = self.signal(signal) else {
+            return Err(WaveformError(format!(
+                "signal '{signal}' not found for an eye diagram"
+            )));
+        };
+        icstudio_waveform::validate(stored)?;
+        let Some((min, max)) = finite_range(stored) else {
+            return Err(WaveformError(format!(
+                "signal '{signal}' has no finite samples for an eye diagram"
+            )));
+        };
+        if max <= min {
+            return Err(WaveformError(format!(
+                "signal '{signal}' has no value span for an eye diagram"
+            )));
+        }
+        let mid = min + 0.5 * (max - min);
+        let mut crossings = Vec::new();
+        let mut after = f64::NEG_INFINITY;
+        while let Some(position) = directional_crossing(stored, mid, true, after) {
+            crossings.push(position);
+            after = position;
+        }
+        if crossings.len() < 3 {
+            return Err(WaveformError(format!(
+                "signal '{signal}' is not periodic enough for an eye diagram: \
+                 need at least 2 periods (3 rising crossings of mid level {mid}), \
+                 found {} rising crossing(s)",
+                crossings.len()
+            )));
+        }
+        let period = (crossings[crossings.len() - 1] - crossings[0]) / (crossings.len() - 1) as f64;
+        if !period.is_finite() || period <= 0.0 {
+            return Err(WaveformError(format!(
+                "signal '{signal}' rising crossings do not define a positive period \
+                 for an eye diagram"
+            )));
+        }
+        Ok(EyeTiming {
+            first_rising: crossings[0],
+            period,
+            min,
+            max,
+        })
     }
 
     // -- Cursors ------------------------------------------------------------
@@ -1052,6 +1240,142 @@ fn strip_bands(count: usize) -> Vec<(f64, f64)> {
             (top - slot + padding, top - padding)
         })
         .collect()
+}
+
+/// Eye-diagram timing/range inputs derived from one signal by
+/// [`WaveformView::eye_timing`].
+struct EyeTiming {
+    /// First rising crossing of the mid level.
+    first_rising: f64,
+    /// Mean spacing of the rising mid-level crossings.
+    period: f64,
+    /// Smallest finite sample.
+    min: f64,
+    /// Largest finite sample.
+    max: f64,
+}
+
+/// Folds `signal` into per-period `(phase, normalized)` series on the fixed
+/// grid `first + k * period`, starting at the first rising crossing.
+///
+/// Each cycle gets a linearly interpolated boundary point at its start
+/// (phase 0) and, when the data reaches it, at its end (phase 1); interior
+/// samples keep their phase within the cycle. The final cycle may be
+/// partial when the capture ends mid-period. Cycles are collected until
+/// `max_periods` cycles or `max_points` total points are reached, whichever
+/// comes first; a cycle cut short by the point cap is returned truncated.
+fn fold_eye_cycles(
+    signal: &Signal,
+    first: f64,
+    period: f64,
+    min: f64,
+    max: f64,
+    max_periods: usize,
+    max_points: usize,
+) -> Vec<Vec<(f64, f64)>> {
+    let axis = &signal.axis;
+    let values = &signal.values;
+    let Some(last_end) = axis.last().copied() else {
+        return Vec::new();
+    };
+    let mut cycles = Vec::new();
+    let mut total = 0usize;
+    for cycle in 0..max_periods {
+        let start = first + cycle as f64 * period;
+        // A capture ending exactly on a boundary (up to float noise in the
+        // estimated period) does not start a new, empty cycle.
+        if last_end - start <= period * 1e-9 {
+            break;
+        }
+        let end = start + period;
+        let mut points = Vec::new();
+        let mut capped = !push_eye_point(
+            &mut points,
+            &mut total,
+            max_points,
+            0.0,
+            interpolated_value(signal, start),
+            min,
+            max,
+        );
+        if !capped {
+            // Interior samples: strictly inside (start, end).
+            let lo = axis.partition_point(|point| *point <= start);
+            let hi = axis.partition_point(|point| *point < end);
+            for index in lo..hi {
+                let phase = (axis[index] - start) / period;
+                if !push_eye_point(
+                    &mut points,
+                    &mut total,
+                    max_points,
+                    phase,
+                    values[index],
+                    min,
+                    max,
+                ) {
+                    capped = true;
+                    break;
+                }
+            }
+        }
+        if !capped && end <= last_end {
+            capped = !push_eye_point(
+                &mut points,
+                &mut total,
+                max_points,
+                1.0,
+                interpolated_value(signal, end),
+                min,
+                max,
+            );
+        }
+        if !points.is_empty() {
+            cycles.push(points);
+        }
+        if capped {
+            break;
+        }
+    }
+    cycles
+}
+
+/// Pushes one normalized eye point unless the total cap is already reached;
+/// returns whether the point was added.
+fn push_eye_point(
+    points: &mut Vec<(f64, f64)>,
+    total: &mut usize,
+    max_points: usize,
+    phase: f64,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> bool {
+    if *total >= max_points {
+        return false;
+    }
+    points.push((phase.clamp(0.0, 1.0), normalize(value, min, max)));
+    *total += 1;
+    true
+}
+
+/// Linearly interpolated sample at `x`, clamped to the endpoints, mirroring
+/// [`icstudio_waveform::value_at`] (at a repeated axis point the last sample
+/// of the run wins) without re-validating the signal per call.
+fn interpolated_value(signal: &Signal, x: f64) -> f64 {
+    let (axis, values) = (&signal.axis, &signal.values);
+    if axis.is_empty() {
+        return f64::NAN;
+    }
+    if x <= axis[0] {
+        return values[0];
+    }
+    if x >= axis[axis.len() - 1] {
+        return values[values.len() - 1];
+    }
+    let upper = axis.partition_point(|point| *point <= x);
+    let lower = upper - 1;
+    let fraction = (x - axis[lower]) / (axis[upper] - axis[lower]);
+    values[lower] + fraction * (values[upper] - values[lower])
 }
 
 /// Maps `value` into `[0,1]` over `[min, max]`: `min` becomes 0, `max` becomes
@@ -1614,5 +1938,194 @@ mod tests {
         assert!(empty.normalized().is_empty());
         assert!(empty.plot_rect(320.0, 200.0).is_empty());
         assert_eq!(empty.db_range("v(zero)"), None);
+    }
+
+    /// Sine over `periods` whole periods on `samples` points, endpoints
+    /// pinned to the analytic zeros so every boundary crossing exists.
+    fn eye_sine(name: &str, periods: f64, samples: usize) -> Signal {
+        let axis: Vec<f64> = (0..samples)
+            .map(|index| 2.0 * std::f64::consts::PI * periods * index as f64 / (samples - 1) as f64)
+            .collect();
+        let mut values: Vec<f64> = axis.iter().map(|x| x.sin()).collect();
+        values[0] = 0.0;
+        let last = values.len() - 1;
+        values[last] = 0.0;
+        Signal {
+            name: name.to_string(),
+            unit: "V".to_string(),
+            axis,
+            values,
+        }
+    }
+
+    /// A periodic sine (3 periods) and a ramp sharing its axis.
+    fn eye_fixture() -> WaveformView {
+        let sine = eye_sine("v(clk)", 3.0, 601);
+        let ramp = Signal {
+            name: "v(ramp)".to_string(),
+            unit: "V".to_string(),
+            values: sine.axis.clone(),
+            axis: sine.axis.clone(),
+        };
+        WaveformView::new(results([sine, ramp]))
+    }
+
+    #[test]
+    fn eye_series_folds_a_sine_peak_to_phase_quarter() {
+        let view = eye_fixture();
+        // Period estimate: mean rising mid-level spacing is 2*pi.
+        let period = view.eye_period("v(clk)").expect("periodic");
+        assert!(
+            (period - 2.0 * std::f64::consts::PI).abs() < 1e-6,
+            "period {period}"
+        );
+
+        let series = view.eye_series("v(clk)").expect("eye series");
+        assert!(!series.is_empty());
+        // The sine peak (normalized 1) sits a quarter period after each
+        // rising crossing, at phase 0.25.
+        let (phase, value) = series
+            .iter()
+            .flatten()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).expect("finite"))
+            .expect("peak point");
+        close(*value, 1.0);
+        assert!((phase - 0.25).abs() < 0.01, "peak phase {phase}");
+        // The trough sits at phase 0.75 at normalized 0.
+        let (phase, value) = series
+            .iter()
+            .flatten()
+            .min_by(|a, b| a.1.partial_cmp(&b.1).expect("finite"))
+            .expect("trough point");
+        close(*value, 0.0);
+        assert!((phase - 0.75).abs() < 0.01, "trough phase {phase}");
+    }
+
+    #[test]
+    fn eye_series_periods_are_separate_series_with_boundary_points() {
+        let view = eye_fixture();
+        let series = view.eye_series("v(clk)").expect("eye series");
+        // Three periods of data from the first rising crossing: three
+        // separate cycles (the paint layer draws segments only within a
+        // series, so traces never join across a period boundary).
+        assert_eq!(series.len(), 3, "series lengths: {:?}", series.len());
+        for cycle in &series {
+            assert!(cycle.len() >= 2, "cycle has points: {cycle:?}");
+            close(cycle[0].0, 0.0);
+            // Phases increase monotonically within a cycle, bounded [0, 1].
+            for pair in cycle.windows(2) {
+                assert!(
+                    pair[0].0 <= pair[1].0 && pair[1].0 <= 1.0,
+                    "phases ordered: {cycle:?}"
+                );
+            }
+        }
+        // Complete cycles close at phase 1 on the mid level (normalized
+        // 0.5), linearly interpolated at the boundary; the next cycle
+        // restarts at phase 0 on the same level.
+        for cycle in &series[..2] {
+            let (phase, value) = cycle.last().expect("closing point");
+            close(*phase, 1.0);
+            assert!((value - 0.5).abs() < 0.01, "boundary value {value}");
+            close(cycle[0].0, 0.0);
+            assert!(
+                (cycle[0].1 - 0.5).abs() < 0.01,
+                "start value {}",
+                cycle[0].1
+            );
+        }
+    }
+
+    #[test]
+    fn eye_series_errors_name_the_signal_when_not_periodic() {
+        let view = eye_fixture();
+        // The ramp crosses its mid level rising exactly once.
+        let error = view.eye_series("v(ramp)").unwrap_err();
+        assert!(error.0.contains("v(ramp)"), "{error}");
+        assert!(error.0.contains("at least 2 periods"), "{error}");
+        let error = view.eye_period("v(ramp)").unwrap_err();
+        assert!(error.0.contains("v(ramp)"), "{error}");
+
+        // Unknown and constant signals are named too.
+        let error = view.eye_series("missing").unwrap_err();
+        assert!(error.0.contains("missing"), "{error}");
+        let constant = WaveformView::new(results([Signal {
+            name: "v(const)".to_string(),
+            unit: "V".to_string(),
+            axis: vec![0.0, 1.0, 2.0],
+            values: vec![2.0, 2.0, 2.0],
+        }]));
+        let error = constant.eye_series("v(const)").unwrap_err();
+        assert!(error.0.contains("v(const)"), "{error}");
+        assert!(error.0.contains("no value span"), "{error}");
+    }
+
+    #[test]
+    fn eye_mode_is_linear_only_and_toggling_off_restores_scale_and_layout() {
+        let mut view = eye_fixture();
+        let linear = view.eye_series("v(clk)").expect("linear eye");
+        assert!(!view.in_eye_mode());
+
+        // Log + strips underneath: the eye still folds with the linear
+        // normalization (documented LogDb fallback) at full height.
+        view.set_scale_mode(ScaleMode::LogDb);
+        view.set_layout_mode(LayoutMode::Strips);
+        let underlying = view.normalized();
+        assert_eq!(view.toggle_eye_mode(), Ok(true));
+        assert!(view.in_eye_mode());
+        assert_eq!(view.eye_signal(), Some("v(clk)"));
+        assert_eq!(
+            view.eye_series("v(clk)").expect("eye under log/strips"),
+            linear
+        );
+
+        // Leaving eye mode restores the previous modes exactly.
+        assert_eq!(view.toggle_eye_mode(), Ok(false));
+        assert!(!view.in_eye_mode());
+        assert_eq!(view.eye_signal(), None);
+        assert_eq!(view.scale_mode(), ScaleMode::LogDb);
+        assert_eq!(view.layout_mode(), LayoutMode::Strips);
+        assert_eq!(view.normalized(), underlying);
+    }
+
+    #[test]
+    fn eye_toggle_uses_the_selected_signal_and_errors_keep_eye_off() {
+        let mut view = eye_fixture();
+        // Selected but non-periodic: error names it and eye stays off.
+        view.select("v(ramp)");
+        let error = view.toggle_eye_mode().unwrap_err();
+        assert!(error.0.contains("v(ramp)"), "{error}");
+        assert!(!view.in_eye_mode());
+        assert_eq!(view.eye_signal(), None);
+
+        // Selecting the periodic signal lets eye mode enter with it fixed
+        // as the target.
+        view.select("v(clk)");
+        assert_eq!(view.toggle_eye_mode(), Ok(true));
+        assert_eq!(view.eye_signal(), Some("v(clk)"));
+        assert_eq!(view.toggle_eye_mode(), Ok(false));
+
+        // No visible signal at all is an error, not a silent no-op entry.
+        view.hide_all();
+        let error = view.toggle_eye_mode().unwrap_err();
+        assert!(error.0.contains("no visible signal"), "{error}");
+        assert!(!view.in_eye_mode());
+    }
+
+    #[test]
+    fn eye_series_caps_periods_and_points() {
+        // 80 periods at 8 samples per period fold to the first 64 cycles.
+        let view = WaveformView::new(results([eye_sine("v(clk)", 80.0, 641)]));
+        let series = view.eye_series("v(clk)").expect("capped eye");
+        assert_eq!(series.len(), MAX_EYE_PERIODS);
+
+        // The point cap truncates the cycle in progress.
+        let view = eye_fixture();
+        let capped = view
+            .eye_series_capped("v(clk)", MAX_EYE_PERIODS, 10)
+            .expect("point-capped eye");
+        let total: usize = capped.iter().map(Vec::len).sum();
+        assert_eq!(total, 10);
+        assert_eq!(capped.len(), 1);
     }
 }
