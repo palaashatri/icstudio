@@ -9,8 +9,12 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+pub mod export;
 pub mod vcd;
 
+pub use export::{
+    DEFAULT_TRACE_COLORS, RASTER_BACKGROUND, RasterImage, rasterize_waveform, write_csv, write_png,
+};
 pub use vcd::{
     VCD_MAX_SAMPLES, VCD_MAX_SIGNALS, VcdScalar, VcdSignal, VcdTrace, float_signal_threshold,
     float_signals_to_vcd_trace, read_fst, read_vcd, write_vcd,

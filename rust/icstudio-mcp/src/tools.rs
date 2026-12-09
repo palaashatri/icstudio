@@ -9,7 +9,10 @@ use std::path::{Component, Path};
 
 use icstudio_netlist::{Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape};
-use icstudio_results::{ResultStore, float_signals_to_vcd_trace, read_vcd, write_vcd};
+use icstudio_results::{
+    DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd,
+    write_csv, write_png, write_vcd,
+};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
 };
@@ -43,6 +46,12 @@ const DEFAULT_RF_POINTS: usize = 11;
 const MAX_DIGITAL_NETS: usize = 16;
 /// Maximum number of transitions described per net by `digital.simulate`.
 const MAX_DIGITAL_TRANSITIONS: usize = 32;
+/// Default width in pixels of a `waveform.export` PNG.
+const DEFAULT_EXPORT_PNG_WIDTH: usize = 800;
+/// Default height in pixels of a `waveform.export` PNG.
+const DEFAULT_EXPORT_PNG_HEIGHT: usize = 600;
+/// Maximum width/height in pixels of a `waveform.export` PNG.
+const MAX_EXPORT_PNG_DIMENSION: usize = 4096;
 
 impl McpServer {
     pub(crate) fn schematic_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -664,7 +673,7 @@ impl McpServer {
             Ok(output) => output,
             Err(message) => return error_response(id, -32602, &message),
         };
-        if let Err(message) = validate_vcd_output_path(&output) {
+        if let Err(message) = validate_output_path(&output) {
             return error_response(id, -32602, &message);
         }
         let threshold = match optional_threshold(arguments) {
@@ -714,6 +723,130 @@ impl McpServer {
                 samples,
                 text.len(),
                 threshold_used
+            ),
+        )
+    }
+
+    /// `waveform.export`: render one persisted result run to a CSV or PNG
+    /// file at a project-relative output path.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `runId`/`output`/`format`/
+    /// `width`/`height` fields and an unknown format (only `"csv"` and
+    /// `"png"` are accepted; `width`/`height` are PNG dimensions, default
+    /// 800x600 and capped at [`MAX_EXPORT_PNG_DIMENSION`] pixels each).
+    /// A run id that names no stored run, or a stored result that fails to
+    /// decode, is an execution failure (`-32001`), as is a failed write.
+    /// With no active project the tool reports `-32003`.
+    ///
+    /// CSV follows [`write_csv`](icstudio_results::write_csv): the first
+    /// signal's axis drives the rows and other signals resample onto it by
+    /// linear interpolation when their axes differ; NaN is an empty field.
+    /// PNG follows [`rasterize_waveform`](icstudio_results::rasterize_waveform)
+    /// in the shared [`DEFAULT_TRACE_COLORS`] palette, encoded by
+    /// [`write_png`](icstudio_results::write_png). The structured result is
+    /// `{output, format, signals, samples, bytes}`, with `samples` the
+    /// total stored sample count across signals (the same definition
+    /// `waveform.export_vcd` reports) and `bytes` the written file size.
+    /// Nothing is persisted to the result store.
+    pub(crate) fn waveform_export_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let output = match required_string(arguments, "output") {
+            Ok(output) => output,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_output_path(&output) {
+            return error_response(id, -32602, &message);
+        }
+        let format = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if format != "csv" && format != "png" {
+            return error_response(
+                id,
+                -32602,
+                &format!("unknown waveform export format '{format}'; expected 'csv' or 'png'"),
+            );
+        }
+        let width = match optional_usize(arguments, "width", DEFAULT_EXPORT_PNG_WIDTH) {
+            Ok(width) => width,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let height = match optional_usize(arguments, "height", DEFAULT_EXPORT_PNG_HEIGHT) {
+            Ok(height) => height,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if width == 0 || width > MAX_EXPORT_PNG_DIMENSION {
+            return error_response(
+                id,
+                -32602,
+                &format!("width must be between 1 and {MAX_EXPORT_PNG_DIMENSION}"),
+            );
+        }
+        if height == 0 || height > MAX_EXPORT_PNG_DIMENSION {
+            return error_response(
+                id,
+                -32602,
+                &format!("height must be between 1 and {MAX_EXPORT_PNG_DIMENSION}"),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let bytes: Vec<u8> = if format == "csv" {
+            write_csv(&results).into_bytes()
+        } else {
+            let image =
+                rasterize_waveform(&results, width as u32, height as u32, &DEFAULT_TRACE_COLORS);
+            write_png(&image)
+        };
+        let destination = active.join(Path::new(&output));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(
+                id,
+                -32001,
+                &format!("cannot write waveform export '{output}': {error}"),
+            );
+        }
+        if let Err(error) = std::fs::write(&destination, &bytes) {
+            return error_response(
+                id,
+                -32001,
+                &format!("cannot write waveform export '{output}': {error}"),
+            );
+        }
+        let samples: usize = results
+            .signals()
+            .values()
+            .map(|signal| signal.values.len())
+            .sum();
+        tool_result(
+            id,
+            &format!(
+                "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
+                json_string(&output),
+                json_string(&format),
+                results.signals().len(),
+                samples,
+                bytes.len()
             ),
         )
     }
@@ -927,9 +1060,9 @@ fn validate_vcd_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validates a `waveform.export_vcd` `output` argument: a non-empty path
+/// Validates a waveform export `output` argument: a non-empty path
 /// relative to the active project, with no `..` component escaping it.
-fn validate_vcd_output_path(value: &str) -> Result<(), String> {
+fn validate_output_path(value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err("output path must not be empty".to_string());
     }

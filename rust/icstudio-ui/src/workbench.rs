@@ -29,7 +29,10 @@ use icstudio_lvs::LvsReport;
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
 };
-use icstudio_results::{ResultSet, ResultStore, float_signals_to_vcd_trace, read_vcd, write_vcd};
+use icstudio_results::{
+    ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
+    write_png, write_vcd,
+};
 use icstudio_schematic::{
     DeviceKind, Instance, Master, NetLabel, PatchOp, PinBinding, PinDirection, PinRef, PinShape,
     SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError,
@@ -1450,6 +1453,18 @@ pub struct Workbench {
     vcd_export_threshold_input: Option<Entity<InputState>>,
     /// Typed export threshold in the centre waveform panel.
     waveform_vcd_export_threshold_input: Option<Entity<InputState>>,
+    /// Typed CSV export path in the centre waveform panel, created on first render.
+    waveform_csv_export_path_input: Option<Entity<InputState>>,
+    /// Typed PNG export path in the centre waveform panel, created on first render.
+    waveform_png_export_path_input: Option<Entity<InputState>>,
+    /// Confirmation of the last successful CSV export (path + signal count).
+    waveform_csv_export_confirmation: Option<String>,
+    /// Last CSV export error, rendered as `error: <message>` in the controls.
+    waveform_csv_export_error: Option<String>,
+    /// Confirmation of the last successful PNG export (path + signal count).
+    waveform_png_export_confirmation: Option<String>,
+    /// Last PNG export error, rendered as `error: <message>` in the controls.
+    waveform_png_export_error: Option<String>,
     /// Confirmation of the last successful VCD export (path + signal count).
     waveform_export_confirmation: Option<String>,
     /// Last VCD export error, rendered as `error: <message>` in the controls.
@@ -1821,6 +1836,12 @@ impl Workbench {
             waveform_vcd_export_path_input: None,
             vcd_export_threshold_input: None,
             waveform_vcd_export_threshold_input: None,
+            waveform_csv_export_path_input: None,
+            waveform_png_export_path_input: None,
+            waveform_csv_export_confirmation: None,
+            waveform_csv_export_error: None,
+            waveform_png_export_confirmation: None,
+            waveform_png_export_error: None,
             waveform_export_confirmation: None,
             waveform_export_error: None,
             markers: MarkerDb::new(),
@@ -1916,6 +1937,35 @@ impl Workbench {
         if let Some(focus) = self.focus.as_ref() {
             focus.focus(window, cx);
         }
+    }
+
+    /// Whether one of the text fields inside the canvas area currently
+    /// holds keyboard focus: the centre waveform panel path/export fields
+    /// and the inline schematic label editor.
+    ///
+    /// The canvas mouse-down handler runs after a press on such a field
+    /// has focused it; focusing the shell there would blur the field, so
+    /// typed text would never reach it. Presses on canvas elements that
+    /// are not text fields (instances, pins, plot) still focus the shell.
+    fn canvas_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        [
+            &self.waveform_csv_export_path_input,
+            &self.waveform_png_export_path_input,
+            &self.waveform_vcd_path_input,
+            &self.waveform_vcd_export_path_input,
+            &self.waveform_vcd_export_threshold_input,
+            &self.label_input,
+        ]
+        .iter()
+        .any(|state| {
+            state.as_ref().is_some_and(|state| {
+                state
+                    .read(cx)
+                    .presentation()
+                    .focus_handle()
+                    .is_focused(window)
+            })
+        })
     }
 
     /// Attaches a schematic to the centre canvas, laid out deterministically.
@@ -2312,6 +2362,143 @@ impl Workbench {
             .map_err(|error| format!("cannot export VCD '{}': {error}", path.display()))?;
         Ok(format!(
             "exported VCD '{}' ({signals} signals)",
+            path.display()
+        ))
+    }
+
+    /// Exports the current waveform result set as a CSV file.
+    ///
+    /// Rendering follows [`write_csv`](icstudio_results::write_csv): the
+    /// first signal's axis drives the rows (other signals resample onto it
+    /// by linear interpolation when their axes differ) and NaN samples are
+    /// empty fields. Parent directories are created as needed.
+    ///
+    /// On success the confirmation text (`exported CSV '<path>' (N signals)`)
+    /// is recorded in `waveform_csv_export_confirmation`, shown in the CSV
+    /// export control, and returned. On any failure (empty path, no
+    /// waveform results, or an unwritable path) the message is recorded in
+    /// `waveform_csv_export_error` — rendered as `error: <message>` — returned
+    /// as `Err`, and the waveform view is left unchanged.
+    pub fn export_csv(&mut self, path: &Path) -> Result<String, String> {
+        match self.write_csv_export(path) {
+            Ok(confirmation) => {
+                self.waveform_csv_export_error = None;
+                self.waveform_csv_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.waveform_csv_export_confirmation = None;
+                self.waveform_csv_export_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Renders the current result set to CSV text and writes it to `path`.
+    fn write_csv_export(&self, path: &Path) -> Result<String, String> {
+        if path.as_os_str().is_empty() {
+            return Err("CSV export path is empty".to_string());
+        }
+        let Some(view) = self.waveform.as_ref() else {
+            return Err("no waveform results to export".to_string());
+        };
+        let signals = view.signals().len();
+        let text = write_csv(view.results());
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot export CSV '{}': {error}", path.display()))?;
+        }
+        std::fs::write(path, &text)
+            .map_err(|error| format!("cannot export CSV '{}': {error}", path.display()))?;
+        Ok(format!(
+            "exported CSV '{}' ({signals} signals)",
+            path.display()
+        ))
+    }
+
+    /// Exports the current waveform result set as a PNG image at the plot
+    /// size ([`METRICS`](crate::design_system::METRICS) waveform width and
+    /// height). See [`Self::export_png_sized`].
+    pub fn export_png(&mut self, path: &Path) -> Result<String, String> {
+        self.export_png_sized(
+            path,
+            metrics.waveform_width as u32,
+            metrics.waveform_height as u32,
+        )
+    }
+
+    /// Exports the current waveform result set as a PNG image of
+    /// `width` x `height` pixels.
+    ///
+    /// Rendering follows [`rasterize_waveform`](icstudio_results::rasterize_waveform)
+    /// over every signal of the result set (like the VCD export), in the
+    /// workbench waveform colours, then
+    /// [`write_png`](icstudio_results::write_png). Parent directories are
+    /// created as needed.
+    ///
+    /// On success the confirmation text (`exported PNG '<path>' (N signals)`)
+    /// is recorded in `waveform_png_export_confirmation`, shown in the PNG
+    /// export control, and returned. On any failure (empty path, zero
+    /// dimensions, no waveform results, or an unwritable path) the message
+    /// is recorded in `waveform_png_export_error` — rendered as
+    /// `error: <message>` — returned as `Err`, and the waveform view is left
+    /// unchanged.
+    pub fn export_png_sized(
+        &mut self,
+        path: &Path,
+        width: u32,
+        height: u32,
+    ) -> Result<String, String> {
+        match self.write_png_export(path, width, height) {
+            Ok(confirmation) => {
+                self.waveform_png_export_error = None;
+                self.waveform_png_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.waveform_png_export_confirmation = None;
+                self.waveform_png_export_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Rasterizes the current result set and writes the PNG to `path`.
+    fn write_png_export(&self, path: &Path, width: u32, height: u32) -> Result<String, String> {
+        if path.as_os_str().is_empty() {
+            return Err("PNG export path is empty".to_string());
+        }
+        if width == 0 || height == 0 {
+            return Err("PNG export dimensions must be positive".to_string());
+        }
+        let Some(view) = self.waveform.as_ref() else {
+            return Err("no waveform results to export".to_string());
+        };
+        let signals = view.signals().len();
+        let colors: Vec<[u8; 3]> = ds::WAVEFORM_COLORS
+            .iter()
+            .map(|color| {
+                [
+                    ((color >> 16) & 0xFF) as u8,
+                    ((color >> 8) & 0xFF) as u8,
+                    (color & 0xFF) as u8,
+                ]
+            })
+            .collect();
+        let image = rasterize_waveform(view.results(), width, height, &colors);
+        let bytes = write_png(&image);
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot export PNG '{}': {error}", path.display()))?;
+        }
+        std::fs::write(path, &bytes)
+            .map_err(|error| format!("cannot export PNG '{}': {error}", path.display()))?;
+        Ok(format!(
+            "exported PNG '{}' ({signals} signals)",
             path.display()
         ))
     }
@@ -6209,6 +6396,12 @@ impl Workbench {
             self.waveform_vcd_export_threshold_input =
                 Some(cx.new(|cx| InputState::new(window, cx)));
         }
+        if self.waveform_csv_export_path_input.is_none() {
+            self.waveform_csv_export_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.waveform_png_export_path_input.is_none() {
+            self.waveform_png_export_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
     }
 
     /// Text currently in the Signals panel VCD path field.
@@ -6259,6 +6452,22 @@ impl Workbench {
             .unwrap_or_default()
     }
 
+    /// Text currently in the centre waveform panel CSV export path field.
+    fn waveform_csv_export_path_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_csv_export_path_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the centre waveform panel PNG export path field.
+    fn waveform_png_export_path_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_png_export_path_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
     /// Exports to the VCD path typed into the Signals panel.
     fn apply_vcd_export(&mut self, cx: &mut Context<Self>) {
         let path = self.vcd_export_path_value(cx);
@@ -6294,6 +6503,48 @@ impl Workbench {
                 self.waveform_export_error = Some(message);
             }
         }
+        cx.notify();
+    }
+
+    /// Exports to the CSV path typed into the centre waveform panel.
+    fn apply_waveform_csv_export(&mut self, cx: &mut Context<Self>) {
+        let path = self.waveform_csv_export_path_value(cx);
+        self.export_typed_csv(&path, cx);
+    }
+
+    /// Exports one typed CSV path; failures land in
+    /// `waveform_csv_export_error` (shown as `error: <message>`) and success
+    /// in `waveform_csv_export_confirmation`, leaving the view unchanged.
+    fn export_typed_csv(&mut self, path_text: &str, cx: &mut Context<Self>) {
+        let path = path_text.trim();
+        if path.is_empty() {
+            self.waveform_csv_export_confirmation = None;
+            self.waveform_csv_export_error = Some("enter a CSV export path".to_string());
+            cx.notify();
+            return;
+        }
+        let _ = self.export_csv(Path::new(path));
+        cx.notify();
+    }
+
+    /// Exports to the PNG path typed into the centre waveform panel.
+    fn apply_waveform_png_export(&mut self, cx: &mut Context<Self>) {
+        let path = self.waveform_png_export_path_value(cx);
+        self.export_typed_png(&path, cx);
+    }
+
+    /// Exports one typed PNG path; failures land in
+    /// `waveform_png_export_error` (shown as `error: <message>`) and success
+    /// in `waveform_png_export_confirmation`, leaving the view unchanged.
+    fn export_typed_png(&mut self, path_text: &str, cx: &mut Context<Self>) {
+        let path = path_text.trim();
+        if path.is_empty() {
+            self.waveform_png_export_confirmation = None;
+            self.waveform_png_export_error = Some("enter a PNG export path".to_string());
+            cx.notify();
+            return;
+        }
+        let _ = self.export_png(Path::new(path));
         cx.notify();
     }
 
@@ -7098,6 +7349,16 @@ impl Render for Workbench {
                     waveform_error: self.waveform_error.as_deref(),
                     waveform_export_error: self.waveform_export_error.as_deref(),
                     waveform_export_confirmation: self.waveform_export_confirmation.as_deref(),
+                    waveform_csv_export_path_input: self.waveform_csv_export_path_input.as_ref(),
+                    waveform_png_export_path_input: self.waveform_png_export_path_input.as_ref(),
+                    waveform_csv_export_error: self.waveform_csv_export_error.as_deref(),
+                    waveform_csv_export_confirmation: self
+                        .waveform_csv_export_confirmation
+                        .as_deref(),
+                    waveform_png_export_error: self.waveform_png_export_error.as_deref(),
+                    waveform_png_export_confirmation: self
+                        .waveform_png_export_confirmation
+                        .as_deref(),
                     project_open: self.project_root.is_some(),
                     wire_drag: self.wire_drag.clone(),
                     label_edit: self.label_edit.clone(),
@@ -8847,6 +9108,135 @@ fn vcd_export_controls(
     controls
 }
 
+/// Typed CSV and PNG export paths and buttons for the centre waveform
+/// panel, in one compact row above the VCD import/export controls.
+///
+/// Keeping both paths and buttons on a single row (rather than two stacked
+/// sections) preserves the plot-first panel height: the plot, cursor
+/// controls, and these export controls stay inside the canvas, with the
+/// taller VCD sections below them. CSV rendering follows
+/// [`write_csv`](icstudio_results::write_csv) and PNG rendering follows
+/// [`rasterize_waveform`](icstudio_results::rasterize_waveform) plus
+/// [`write_png`](icstudio_results::write_png) at the plot size. A
+/// successful export shows its path and signal count as a confirmation; a
+/// failure renders `error: <message>` here and leaves the waveform view
+/// unchanged.
+fn waveform_csv_png_export_controls(
+    csv_path: Option<&Entity<InputState>>,
+    png_path: Option<&Entity<InputState>>,
+    csv_error: Option<&str>,
+    csv_confirmation: Option<&str>,
+    png_error: Option<&str>,
+    png_confirmation: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = csv_path {
+        row = row.child(
+            div()
+                .w(gpui_kit::px(metrics.signal_column))
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("waveform-csv-export-path-input")
+                        .aria_label("CSV export path"),
+                ),
+        );
+    }
+    row = row.child(
+        Button::new("waveform-csv-export-button")
+            .label("Export CSV")
+            .compact()
+            .tooltip("Export the current results to the typed CSV path")
+            .accessibility_label("Export CSV")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_waveform_csv_export(cx);
+                },
+            )),
+    );
+    if let Some(state) = png_path {
+        row = row.child(
+            div()
+                .w(gpui_kit::px(metrics.signal_column))
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("waveform-png-export-path-input")
+                        .aria_label("PNG export path"),
+                ),
+        );
+    }
+    row = row.child(
+        Button::new("waveform-png-export-button")
+            .label("Export PNG")
+            .compact()
+            .tooltip("Export the current results to the typed PNG path")
+            .accessibility_label("Export PNG")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_waveform_png_export(cx);
+                },
+            )),
+    );
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Export CSV/PNG"))
+        .child(row)
+        .child(
+            Label::new("typed paths \u{00b7} no native dialog")
+                .id("waveform-csv-png-export-hint")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.faint)),
+        );
+    if let Some(confirmation) = csv_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("waveform-csv-export-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = csv_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("waveform-csv-export-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    if let Some(confirmation) = png_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("waveform-png-export-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = png_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("waveform-png-export-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
 /// Borrowed panels the Signals sidebar renders.
 struct SignalsPanels<'a> {
     waveform: Option<&'a WaveformView>,
@@ -10135,6 +10525,7 @@ fn dock_content(
                     vcd_export_threshold: workbench.vcd_export_threshold_input.as_ref(),
                     vcd_export_error: workbench.waveform_export_error.as_deref(),
                     vcd_export_confirmation: workbench.waveform_export_confirmation.as_deref(),
+
                     project_open: workbench.project_root.is_some(),
                 },
                 cx,
@@ -10810,6 +11201,18 @@ struct CanvasPanels<'a> {
     waveform_export_error: Option<&'a str>,
     /// Confirmation of the last successful VCD export.
     waveform_export_confirmation: Option<&'a str>,
+    /// Typed CSV export path field of the centre waveform panel.
+    waveform_csv_export_path_input: Option<&'a Entity<InputState>>,
+    /// Typed PNG export path field of the centre waveform panel.
+    waveform_png_export_path_input: Option<&'a Entity<InputState>>,
+    /// Last CSV export error, rendered under the centre panel controls.
+    waveform_csv_export_error: Option<&'a str>,
+    /// Confirmation of the last successful CSV export.
+    waveform_csv_export_confirmation: Option<&'a str>,
+    /// Last PNG export error, rendered under the centre panel controls.
+    waveform_png_export_error: Option<&'a str>,
+    /// Confirmation of the last successful PNG export.
+    waveform_png_export_confirmation: Option<&'a str>,
     /// Whether a project root is open (automatic VCD persist applies).
     project_open: bool,
     /// Press-drag-release wire gesture in progress, for its preview.
@@ -10849,6 +11252,12 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_error,
         waveform_export_error,
         waveform_export_confirmation,
+        waveform_csv_export_path_input,
+        waveform_png_export_path_input,
+        waveform_csv_export_error,
+        waveform_csv_export_confirmation,
+        waveform_png_export_error,
+        waveform_png_export_confirmation,
         project_open,
         wire_drag,
         label_edit,
@@ -10871,7 +11280,16 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                  event: &MouseDownEvent,
                  window: &mut Window,
                  cx: &mut Context<Workbench>| {
-                    this.focus_shell(window, cx);
+                    // A text field inside the canvas (waveform panel path
+                    // fields, the inline label editor) has just taken
+                    // focus on this press; the shell must not steal it
+                    // back, or typed text would never reach the field.
+                    // Any other press still focuses the shell, so canvas
+                    // shortcuts (Escape to cancel a drag, arrows to nudge)
+                    // keep working.
+                    if !this.canvas_input_focused(window, cx) {
+                        this.focus_shell(window, cx);
+                    }
                     let local = this.canvas_local(event.position);
                     this.last_canvas_position = Some(local);
                     let active = this.canvas_at(event.position);
@@ -11097,6 +11515,12 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 vcd_export_threshold: waveform_vcd_export_threshold_input,
                 vcd_export_error: waveform_export_error,
                 vcd_export_confirmation: waveform_export_confirmation,
+                csv_export_path: waveform_csv_export_path_input,
+                png_export_path: waveform_png_export_path_input,
+                csv_export_error: waveform_csv_export_error,
+                csv_export_confirmation: waveform_csv_export_confirmation,
+                png_export_error: waveform_png_export_error,
+                png_export_confirmation: waveform_png_export_confirmation,
                 project_open,
             },
             cx,
@@ -12351,8 +12775,8 @@ fn symbol_shape_element(
 /// The signal list lives in the sidebar's Signals tab, so the plot keeps the
 /// full canvas width. The plot is the first child so its window origin stays
 /// `canvas origin + panel padding`, which is what the pointer handler assumes;
-/// the VCD import/export controls therefore sit below the plot, after the cursor
-/// controls, never above it.
+/// the CSV/PNG export row and the VCD import/export controls therefore sit
+/// below the plot, after the cursor controls, never above it.
 /// Borrowed panels the centre waveform panel renders.
 struct WaveformPanels<'a> {
     view: &'a WaveformView,
@@ -12362,6 +12786,12 @@ struct WaveformPanels<'a> {
     vcd_export_threshold: Option<&'a Entity<InputState>>,
     vcd_export_error: Option<&'a str>,
     vcd_export_confirmation: Option<&'a str>,
+    csv_export_path: Option<&'a Entity<InputState>>,
+    png_export_path: Option<&'a Entity<InputState>>,
+    csv_export_error: Option<&'a str>,
+    csv_export_confirmation: Option<&'a str>,
+    png_export_error: Option<&'a str>,
+    png_export_confirmation: Option<&'a str>,
     project_open: bool,
 }
 
@@ -12374,6 +12804,12 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         vcd_export_threshold,
         vcd_export_error,
         vcd_export_confirmation,
+        csv_export_path,
+        png_export_path,
+        csv_export_error,
+        csv_export_confirmation,
+        png_export_error,
+        png_export_confirmation,
         project_open,
     } = panels;
     div()
@@ -12384,6 +12820,15 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         .child(waveform_plot(view, cx))
         .child(waveform_cursor_strip(view))
         .child(waveform_controls(view, cx))
+        .child(waveform_csv_png_export_controls(
+            csv_export_path,
+            png_export_path,
+            csv_export_error,
+            csv_export_confirmation,
+            png_export_error,
+            png_export_confirmation,
+            cx,
+        ))
         .child(vcd_import_controls(
             vcd_path,
             vcd_error,
@@ -16927,6 +17372,114 @@ mod tests {
         assert!(empty.waveform.is_none());
     }
 
+    #[test]
+    fn export_csv_and_png_write_files_and_confirm_paths() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(sine_square_results());
+
+        let csv_path = root.path().join("waves").join("out.csv");
+        let confirmation = workbench.export_csv(&csv_path).expect("export CSV");
+        assert!(
+            confirmation.contains(&csv_path.display().to_string()),
+            "{confirmation}"
+        );
+        assert!(confirmation.contains("2 signals"), "{confirmation}");
+        assert_eq!(
+            workbench.waveform_csv_export_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert_eq!(workbench.waveform_csv_export_error, None);
+        let text = std::fs::read_to_string(&csv_path).expect("written CSV");
+        assert_eq!(
+            text,
+            "axis,clk,sin\n0,0,-1\n10,0,-0.25\n20,1,0.25\n30,1,1\n"
+        );
+
+        let png_path = root.path().join("waves").join("out.png");
+        let confirmation = workbench.export_png(&png_path).expect("export PNG");
+        assert!(
+            confirmation.contains(&png_path.display().to_string()),
+            "{confirmation}"
+        );
+        assert!(confirmation.contains("2 signals"), "{confirmation}");
+        assert_eq!(
+            workbench.waveform_png_export_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert_eq!(workbench.waveform_png_export_error, None);
+        let bytes = std::fs::read(&png_path).expect("written PNG");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "PNG signature");
+        // The default PNG size is the waveform plot size (520x320).
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 520);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 320);
+
+        // An explicit size lands in the IHDR chunk too.
+        let small_path = root.path().join("small.png");
+        workbench
+            .export_png_sized(&small_path, 32, 24)
+            .expect("export sized PNG");
+        let bytes = std::fs::read(&small_path).expect("written PNG");
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 32);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 24);
+    }
+
+    #[test]
+    fn export_csv_and_png_errors_keep_the_previous_view() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(sine_square_results());
+        let names = |workbench: &Workbench| -> Vec<String> {
+            workbench
+                .waveform
+                .as_ref()
+                .expect("waveform view")
+                .signals()
+                .iter()
+                .map(|name| name.to_string())
+                .collect()
+        };
+        let before = names(&workbench);
+        assert_eq!(before, ["clk", "sin"]);
+
+        // A path under a regular file cannot be created or written.
+        let blocker = root.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("write blocker file");
+        let error = workbench.export_csv(&blocker.join("out.csv")).unwrap_err();
+        assert!(error.contains("cannot export CSV"), "{error}");
+        assert_eq!(
+            workbench.waveform_csv_export_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert_eq!(workbench.waveform_csv_export_confirmation, None);
+        assert_eq!(names(&workbench), before);
+
+        let error = workbench.export_png(&blocker.join("out.png")).unwrap_err();
+        assert!(error.contains("cannot export PNG"), "{error}");
+        assert_eq!(
+            workbench.waveform_png_export_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert_eq!(workbench.waveform_png_export_confirmation, None);
+        assert_eq!(names(&workbench), before);
+
+        let error = workbench.export_csv(Path::new("")).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        let error = workbench.export_png(Path::new("")).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        let error = workbench
+            .export_png_sized(&root.path().join("x.png"), 0, 24)
+            .unwrap_err();
+        assert!(error.contains("positive"), "{error}");
+        assert_eq!(names(&workbench), before);
+
+        // No results loaded at all.
+        let mut empty = Workbench::new(None, None);
+        let error = empty.export_csv(&root.path().join("x.csv")).unwrap_err();
+        assert!(error.contains("no waveform results"), "{error}");
+        let error = empty.export_png(&root.path().join("x.png")).unwrap_err();
+        assert!(error.contains("no waveform results"), "{error}");
+        assert!(empty.waveform.is_none());
+    }
+
     #[gpui_kit::test]
     fn signals_panel_exports_a_typed_vcd_path(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -16978,6 +17531,90 @@ mod tests {
             );
             assert!(window.try_find("vcd-export-confirmation").is_none());
             assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_panel_exports_typed_csv_and_png_paths(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let csv_path = root.path().join("ui-export.csv");
+        let csv_text = csv_path.to_str().expect("UTF-8 temp path").to_string();
+        let png_path = root.path().join("ui-export.png");
+        let png_text = png_path.to_str().expect("UTF-8 temp path").to_string();
+        let workbench = Workbench::new(None, None).with_results(fixture_results());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Both centre-panel export controls sit next to the VCD export.
+            assert!(window.try_find("waveform-vcd-export-button").is_some());
+            assert!(window.try_find("waveform-csv-export-button").is_some());
+            assert!(window.try_find("waveform-png-export-button").is_some());
+
+            // Clicking PNG export with its path field still empty reports
+            // `error: ...` and keeps the signals on screen. (Unwritable
+            // paths are covered headlessly in the direct export tests.)
+            window.click("waveform-png-export-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("waveform-png-export-error")
+                .value()
+                .expect("PNG export error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: enter a PNG export path"),
+                "{error}"
+            );
+            assert!(
+                window
+                    .try_find("waveform-png-export-confirmation")
+                    .is_none()
+            );
+            assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
+
+            type_into(window, cx, "waveform-png-export-path-input", &png_text);
+            window.click("waveform-png-export-button", cx);
+            window.render_frame(cx);
+            let png_error = window
+                .try_find("waveform-png-export-error")
+                .and_then(|snapshot| snapshot.value().map(|value| value.to_string()));
+            assert!(
+                png_error.is_none(),
+                "unexpected PNG export error: {png_error:?}"
+            );
+            let confirmation = window
+                .find("waveform-png-export-confirmation")
+                .value()
+                .expect("PNG export confirmation")
+                .to_string();
+            assert!(confirmation.contains(&png_text), "{confirmation}");
+            assert!(confirmation.contains("2 signals"), "{confirmation}");
+            assert!(window.try_find("waveform-png-export-error").is_none());
+            let bytes = std::fs::read(&png_path).expect("written PNG");
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "PNG signature");
+            assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 520);
+            assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 320);
+
+            type_into(window, cx, "waveform-csv-export-path-input", &csv_text);
+            window.click("waveform-csv-export-button", cx);
+            window.render_frame(cx);
+            let confirmation = window
+                .find("waveform-csv-export-confirmation")
+                .value()
+                .expect("CSV export confirmation")
+                .to_string();
+            assert!(confirmation.contains(&csv_text), "{confirmation}");
+            assert!(confirmation.contains("2 signals"), "{confirmation}");
+            assert!(window.try_find("waveform-csv-export-error").is_none());
+            let text = std::fs::read_to_string(&csv_path).expect("written CSV");
+            assert_eq!(
+                text,
+                "axis,v(in),v(out)\n0,0,1\n1,1,0.5\n2,0.5,0.25\n3,2,0\n"
+            );
         })
         .unwrap();
     }

@@ -571,6 +571,149 @@ fn export_vcd_requires_an_active_project() {
 }
 
 #[test]
+fn export_writes_csv_and_png_and_reports_counts() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                90,
+                "waveform.export",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/export.csv\",\"format\":\"csv\"}",
+            ),
+            tool_call(
+                91,
+                "waveform.export",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/export.png\",\"format\":\"png\",\"width\":32,\"height\":24}",
+            ),
+            // PNG dimensions default to 800x600 when omitted.
+            tool_call(
+                92,
+                "waveform.export",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/default.png\",\"format\":\"png\"}",
+            ),
+        ],
+    );
+
+    // CSV: sorted signal order over the shared axis; the NaN sample of `q`
+    // at t=10 is the empty field in its row.
+    let summary = structured(&responses[0]);
+    assert_eq!(
+        summary.get("output").and_then(JsonValue::as_str),
+        Some("waves/export.csv")
+    );
+    assert_eq!(
+        summary.get("format").and_then(JsonValue::as_str),
+        Some("csv")
+    );
+    assert_eq!(summary.get("signals").and_then(JsonValue::as_i64), Some(3));
+    assert_eq!(summary.get("samples").and_then(JsonValue::as_i64), Some(12));
+    let csv = std::fs::read_to_string(root.join("waves/export.csv")).expect("written CSV");
+    assert_eq!(
+        csv,
+        "axis,clk,q,v(in)\n0,0,0,-1\n10,0,,-0.25\n20,1,1,0.25\n30,1,0,1\n"
+    );
+    assert_eq!(
+        summary.get("bytes").and_then(JsonValue::as_i64),
+        Some(csv.len() as i64)
+    );
+
+    // PNG: the requested dimensions land in the IHDR chunk.
+    let summary = structured(&responses[1]);
+    assert_eq!(
+        summary.get("format").and_then(JsonValue::as_str),
+        Some("png")
+    );
+    assert_eq!(summary.get("signals").and_then(JsonValue::as_i64), Some(3));
+    assert_eq!(summary.get("samples").and_then(JsonValue::as_i64), Some(12));
+    let png = std::fs::read(root.join("waves/export.png")).expect("written PNG");
+    assert_eq!(
+        summary.get("bytes").and_then(JsonValue::as_i64),
+        Some(png.len() as i64)
+    );
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "PNG signature");
+    assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 32);
+    assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 24);
+
+    let default_png = std::fs::read(root.join("waves/default.png")).expect("written PNG");
+    assert_eq!(
+        u32::from_be_bytes(default_png[16..20].try_into().unwrap()),
+        800
+    );
+    assert_eq!(
+        u32::from_be_bytes(default_png[20..24].try_into().unwrap()),
+        600
+    );
+
+    // Export stored no new run.
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results")).unwrap(),
+        ["export-run-1".to_string()]
+    );
+}
+
+#[test]
+fn export_rejects_traversal_bad_format_and_bad_dimensions() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root));
+    let arguments = [
+        "{\"runId\":\"export-run-1\",\"output\":\"/tmp/abs.csv\",\"format\":\"csv\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"../escape.csv\",\"format\":\"csv\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/../../escape.png\",\"format\":\"png\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"\",\"format\":\"csv\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.csv\",\"format\":\"svg\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.csv\"}",
+        "{\"output\":\"waves/x.csv\",\"format\":\"csv\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.png\",\"format\":\"png\",\"width\":0}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.png\",\"format\":\"png\",\"height\":\"tall\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.png\",\"format\":\"png\",\"width\":99999}",
+    ];
+    let requests: Vec<String> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| tool_call(index as u64 + 100, "waveform.export", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(error_message(&responses[1]).contains(".."));
+    assert!(error_message(&responses[4]).contains("svg"));
+}
+
+#[test]
+fn export_maps_missing_runs_to_32001_and_requires_a_project() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            120,
+            "waveform.export",
+            "{\"runId\":\"missing-run\",\"output\":\"waves/x.csv\",\"format\":\"csv\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(error_message(&responses[0]).contains("missing-run"));
+
+    let orphan = McpServer::new(root, None);
+    let responses = serve(
+        &orphan,
+        &[tool_call(
+            121,
+            "waveform.export",
+            "{\"runId\":\"export-run-1\",\"output\":\"waves/x.png\",\"format\":\"png\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
+}
+
+#[test]
 fn import_vcd_requires_an_active_project() {
     let root = unique_temp();
     let server = McpServer::new(root, None);

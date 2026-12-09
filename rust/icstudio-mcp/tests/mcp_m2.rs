@@ -153,7 +153,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "tapeout.package",
             "tapeout.verify",
             "waveform.import_vcd",
-            "waveform.export_vcd"
+            "waveform.export_vcd",
+            "waveform.export"
         ]
     );
     for tool in &tools[2..] {
