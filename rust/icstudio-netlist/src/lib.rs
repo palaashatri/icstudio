@@ -4,8 +4,21 @@
 //! Values remain strings; there are no units, device equations, or model
 //! semantics. Rust port of `dev.icstudio.netlist` per ADR-0002, conformance-first
 //! against the recorded `oracle/netlist` corpus. No `unsafe`.
+//!
+//! Two further bounded interop subsets lower to the same IR: CDL
+//! ([`cdl::CdlParser`] / [`cdl::CdlWriter`]) and Spectre
+//! ([`spectre::SpectreParser`] / [`spectre::SpectreWriter`]). See those modules
+//! for the exact grammar accepted and rejected.
 
 use std::collections::{BTreeMap, BTreeSet};
+
+pub mod cdl;
+pub mod spectre;
+
+pub use cdl::parse as parse_cdl;
+pub use cdl::{CdlParser, CdlWriter};
+pub use spectre::parse as parse_spectre;
+pub use spectre::{SpectreParser, SpectreWriter};
 
 /// Netlist error. Messages match the Java implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +169,8 @@ pub struct Netlist {
     title: String,
     top: String,
     circuits: BTreeMap<String, Circuit>,
+    /// Nets declared global (CDL `*.GLOBAL`, Spectre `global`). Empty for SPICE input.
+    globals: BTreeSet<String>,
 }
 
 impl Netlist {
@@ -164,6 +179,7 @@ impl Netlist {
             title,
             top,
             circuits: BTreeMap::new(),
+            globals: BTreeSet::new(),
         }
     }
 
@@ -179,6 +195,11 @@ impl Netlist {
         &self.circuits
     }
 
+    /// Global net names declared by the source format, in sorted order.
+    pub fn globals(&self) -> &BTreeSet<String> {
+        &self.globals
+    }
+
     fn put_circuit(&mut self, circuit: Circuit) {
         self.circuits.insert(circuit.name.clone(), circuit);
     }
@@ -192,6 +213,9 @@ impl Netlist {
                 "top circuit '{}' does not exist",
                 self.top
             )));
+        }
+        for global in &self.globals {
+            validate_name("global net", global)?;
         }
         for (key, circuit) in &self.circuits {
             if *key != circuit.name {
@@ -405,6 +429,228 @@ impl PendingNetlist {
             return Err(invalid("SPICE input contains no .subckt"));
         }
         Ok(())
+    }
+}
+
+fn at_line(error: NetlistError, line_number: usize) -> NetlistError {
+    invalid(format!("{} at line {line_number}", error.0))
+}
+
+/// Structural device kind for the CDL/Spectre subsets, from the instance-name
+/// designator. `None` terminal count marks a subcircuit (`X`) instance, whose
+/// terminal count is taken from the source line.
+pub(crate) fn device_kind(
+    name: &str,
+    format: &str,
+    line_number: usize,
+) -> Result<(DeviceKind, Option<usize>), NetlistError> {
+    let designator = name.chars().next().map_or('?', |c| c.to_ascii_uppercase());
+    Ok(match designator {
+        'R' => (DeviceKind::Resistor, Some(2)),
+        'C' => (DeviceKind::Capacitor, Some(2)),
+        'V' => (DeviceKind::VoltageSource, Some(2)),
+        'M' => (DeviceKind::Mosfet, Some(4)),
+        'X' => (DeviceKind::Subcircuit, None),
+        other => {
+            return Err(invalid(format!(
+                "unsupported {format} device designator '{other}' at line {line_number}"
+            )));
+        }
+    })
+}
+
+/// Strict `key=value` assignment for the CDL/Spectre subsets: the name and the
+/// value must both be non-empty and the value must not contain a second `=`.
+pub(crate) fn parse_assignment(
+    token: &str,
+    format: &str,
+    line_number: usize,
+) -> Result<(String, String), NetlistError> {
+    let Some(equals) = token.find('=') else {
+        return Err(invalid(format!(
+            "invalid {format} parameter '{token}' at line {line_number}"
+        )));
+    };
+    let (key, value) = (&token[..equals], &token[equals + 1..]);
+    if key.is_empty() || value.is_empty() || value.contains('=') {
+        let reason = if key.is_empty() {
+            "empty name"
+        } else if value.is_empty() {
+            "empty value"
+        } else {
+            "value contains '='"
+        };
+        return Err(invalid(format!(
+            "bad {format} literal in parameter '{token}' at line {line_number}: {reason}"
+        )));
+    }
+    validate_name("parameter", key).map_err(|e| at_line(e, line_number))?;
+    Ok((key.to_string(), value.to_string()))
+}
+
+/// Parse state shared by the CDL and Spectre subsets. SPICE keeps its own
+/// [`PendingNetlist`] so the recorded oracle diagnostics stay byte-identical;
+/// this builder reports the same constructs with format-specific labels.
+pub(crate) struct NetlistBuilder {
+    title: String,
+    format: &'static str,
+    subckt_label: &'static str,
+    ends_label: &'static str,
+    circuits: Vec<Circuit>,
+    names: BTreeSet<String>,
+    active: Option<Circuit>,
+    active_start_line: usize,
+    top: Option<String>,
+    globals: BTreeSet<String>,
+}
+
+impl NetlistBuilder {
+    pub(crate) fn new(
+        title: String,
+        format: &'static str,
+        subckt_label: &'static str,
+        ends_label: &'static str,
+    ) -> Self {
+        NetlistBuilder {
+            title,
+            format,
+            subckt_label,
+            ends_label,
+            circuits: Vec::new(),
+            names: BTreeSet::new(),
+            active: None,
+            active_start_line: 0,
+            top: None,
+            globals: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(crate) fn open_circuit(
+        &mut self,
+        name: &str,
+        ports: Vec<String>,
+        line_number: usize,
+    ) -> Result<(), NetlistError> {
+        if self.active.is_some() {
+            return Err(invalid(format!(
+                "nested {} subckt at line {line_number}",
+                self.format
+            )));
+        }
+        validate_name("circuit", name).map_err(|e| at_line(e, line_number))?;
+        for port in &ports {
+            validate_name("port", port).map_err(|e| at_line(e, line_number))?;
+        }
+        if self.top.is_none() {
+            self.top = Some(name.to_string());
+        }
+        self.active_start_line = line_number;
+        self.active = Some(Circuit::new(name.to_string(), ports));
+        Ok(())
+    }
+
+    pub(crate) fn close_circuit(
+        &mut self,
+        ends_name: Option<&str>,
+        line_number: usize,
+    ) -> Result<(), NetlistError> {
+        let Some(active) = self.active.as_ref() else {
+            return Err(invalid(format!(
+                "{} {} without subckt at line {line_number}",
+                self.format, self.ends_label
+            )));
+        };
+        if let Some(given) = ends_name
+            && given != active.name
+        {
+            return Err(invalid(format!(
+                "{} {} '{given}' does not match {} '{}' at line {line_number}",
+                self.format, self.ends_label, self.subckt_label, active.name
+            )));
+        }
+        let active = self.active.take().expect("checked active above");
+        if !self.names.insert(active.name.clone()) {
+            return Err(invalid(format!(
+                "duplicate {} circuit '{}' at line {line_number}",
+                self.format, active.name
+            )));
+        }
+        self.circuits.push(active);
+        Ok(())
+    }
+
+    pub(crate) fn add_instance(
+        &mut self,
+        instance: Instance,
+        line_number: usize,
+    ) -> Result<(), NetlistError> {
+        let Some(active) = self.active.as_mut() else {
+            return Err(invalid(format!(
+                "instance outside {} subckt at line {line_number}",
+                self.format
+            )));
+        };
+        if !active.add_instance(instance) {
+            return Err(invalid(format!("duplicate instance at line {line_number}")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn add_parameter(
+        &mut self,
+        key: &str,
+        value: &str,
+        line_number: usize,
+    ) -> Result<(), NetlistError> {
+        let Some(active) = self.active.as_mut() else {
+            return Err(invalid(format!(
+                "{} parameter outside subckt at line {line_number}",
+                self.format
+            )));
+        };
+        validate_name("parameter", key).map_err(|e| at_line(e, line_number))?;
+        active.put_parameter(key.to_string(), value.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn add_global(&mut self, net: &str, line_number: usize) -> Result<(), NetlistError> {
+        validate_name("global net", net).map_err(|e| at_line(e, line_number))?;
+        self.globals.insert(net.to_string());
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<Netlist, NetlistError> {
+        let NetlistBuilder {
+            title,
+            format,
+            ends_label,
+            circuits,
+            active,
+            active_start_line,
+            top,
+            globals,
+            ..
+        } = self;
+        if let Some(active) = &active {
+            return Err(invalid(format!(
+                "unterminated {format} subckt '{}' (started at line {active_start_line}): missing {ends_label}",
+                active.name
+            )));
+        }
+        let Some(top) = top else {
+            return Err(invalid(format!("{format} input contains no subckt")));
+        };
+        let mut netlist = Netlist::new(title, top);
+        for circuit in circuits {
+            netlist.put_circuit(circuit);
+        }
+        netlist.globals = globals;
+        netlist.validate()?;
+        Ok(netlist)
     }
 }
 

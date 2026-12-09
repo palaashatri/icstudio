@@ -1,5 +1,7 @@
 //! Deterministic technology metadata: units, layer-purpose mappings, and model
-//! references, plus structural primitive-device packages ([`DevicePackage`]).
+//! references, plus structural primitive-device packages ([`DevicePackage`]),
+//! display resources ([`DisplayResources`]), and the ICStudio technology-file
+//! subset ([`TechnologyInfo`]; not a foundry techfile parser).
 //!
 //! This crate does not execute PCells, rule decks, or compact models. Rust port
 //! of `dev.icstudio.pdk` per ADR-0002, conformance-first against the recorded
@@ -8,11 +10,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 mod device;
+pub mod display;
 mod pack;
 pub mod qualification;
+pub mod technology_file;
 
 pub use device::{DevicePackage, PrimitiveDevice, PrimitiveDeviceKind};
+pub use display::{
+    DISPLAY_PRIORITY_MAX, DISPLAY_PRIORITY_MIN, DISPLAY_STIPPLES, DisplayCodec, DisplayLayer,
+    DisplayResources, DisplayResourcesCodec,
+};
 pub use pack::{PdkPack, PdkPackRegistry};
+pub use technology_file::{TechLayer, TechnologyConversion, TechnologyInfo, parse_technology_info};
 
 /// Schema version of the PDK metadata format.
 pub const SCHEMA_VERSION: u32 = 1;
