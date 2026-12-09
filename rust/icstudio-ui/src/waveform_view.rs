@@ -49,6 +49,20 @@ pub const MAX_HISTOGRAM_BINS: usize = 4096;
 /// Upper clamp of the default histogram bin count (see [`histogram`]).
 pub const MAX_DEFAULT_HISTOGRAM_BINS: usize = 128;
 
+/// Normalized constant-resistance values `r` whose circles the Smith grid
+/// draws (load/normalized impedance `z = r`, a real number; see
+/// [`smith_grid`]).
+pub const SMITH_RESISTANCES: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
+
+/// Normalized constant-reactance values `x` whose arcs the Smith grid draws
+/// (load/normalized impedance `z = 1 + jx`; see [`smith_grid`]).
+pub const SMITH_REACTANCES: [f64; 6] = [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0];
+
+/// Angular steps per full Smith-grid circle (the unit circle and each
+/// constant-resistance circle); constant-reactance arcs use half as many
+/// steps over their shorter sweep. See [`smith_grid`].
+pub const SMITH_GRID_STEPS: usize = 48;
+
 /// Vertical scale applied before normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScaleMode {
@@ -185,6 +199,84 @@ pub struct Histogram {
     pub skipped_non_finite: u64,
 }
 
+/// Reflection-coefficient points of one Smith pair, in sample (frequency)
+/// order, with the samples that could not be plotted counted.
+///
+/// Produced by [`WaveformView::smith_points_detailed`]; [`WaveformView::
+/// smith_points`] returns just `points`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmithPoints {
+    /// Pair base name (the shared prefix of `<base>.re` and `<base>.im`).
+    pub base: String,
+    /// `(Re Γ, Im Γ)` per usable sample, in sample order: the reflection
+    /// coefficient plotted directly in the unit-disk plane, with every
+    /// point of magnitude greater than 1 clipped radially onto the unit
+    /// circle (its direction is preserved, its magnitude becomes 1).
+    pub points: Vec<(f64, f64)>,
+    /// Samples skipped because either partner sample was not finite
+    /// (NaN or infinite); they produce no point.
+    pub skipped_non_finite: usize,
+    /// Samples whose magnitude exceeded 1 and were clipped radially to
+    /// the unit circle (see `points`).
+    pub clipped: usize,
+}
+
+/// One constant-resistance circle of the Smith grid, as a polyline.
+///
+/// For normalized resistance `r` (load impedance `z = r`, with the
+/// reflection coefficient `Γ = (z - 1) / (z + 1)`) the locus is the circle
+/// with center (`r / (r + 1)`, 0) and radius `1 / (r + 1)`: `r = 1` is the
+/// circle centered (0.5, 0) with radius 0.5. The whole circle lies inside
+/// the unit disk, touching it at Γ = 1 (the open circuit).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmithCircle {
+    /// Circle center in unit-disk coordinates.
+    pub center: (f64, f64),
+    /// Circle radius; `center.0 + radius` is 1 for every resistance.
+    pub radius: f64,
+    /// Label such as `r=1`.
+    pub label: String,
+    /// Closed polyline (first point repeated at the end) in unit-disk
+    /// coordinates, sweeping one full turn in [`SMITH_GRID_STEPS`] steps.
+    pub points: Vec<(f64, f64)>,
+}
+
+/// One constant-reactance arc of the Smith grid, as a polyline.
+///
+/// For normalized reactance `x` (load impedance `z = 1 + jx`) the full
+/// locus is the circle with center (1, `1 / x`) and radius `1 / |x|`; only
+/// the arc inside the unit disk is drawn: from Γ at `r = 0`,
+/// `((x^2 - 1) / (x^2 + 1), 2x / (x^2 + 1))`, which lies on the unit
+/// circle, to Γ = 1 (the open circuit) at `r -> infinity`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmithArc {
+    /// Center of the full locus circle in unit-disk coordinates.
+    pub center: (f64, f64),
+    /// Radius of the full locus circle.
+    pub radius: f64,
+    /// Normalized reactance `x` this arc belongs to.
+    pub reactance: f64,
+    /// Label such as `x=-0.5`.
+    pub label: String,
+    /// Polyline in unit-disk coordinates between the two endpoints above,
+    /// sweeping the minor arc between them in `SMITH_GRID_STEPS / 2` steps.
+    pub points: Vec<(f64, f64)>,
+}
+
+/// The Smith-chart grid in unit-disk coordinates: the unit circle, the
+/// constant-resistance circles of [`SMITH_RESISTANCES`], and the
+/// constant-reactance arcs of [`SMITH_REACTANCES`]. Produced by the free
+/// function [`smith_grid`] (and [`WaveformView::smith_grid`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SmithGrid {
+    /// Closed unit-circle polyline in [`SMITH_GRID_STEPS`] steps.
+    pub unit_circle: Vec<(f64, f64)>,
+    /// Constant-resistance circles, in [`SMITH_RESISTANCES`] order.
+    pub circles: Vec<SmithCircle>,
+    /// Constant-reactance arcs, in [`SMITH_REACTANCES`] order.
+    pub arcs: Vec<SmithArc>,
+}
+
 /// Active measurement template and the level fraction its thresholds use.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeasurementSelection {
@@ -225,6 +317,12 @@ pub struct WaveformView {
     histogram: bool,
     /// Signal fixed as the histogram target when histogram mode was entered.
     histogram_signal: Option<String>,
+    /// Smith-chart mode on/off. Kept separate from `scale`/`layout`/`eye`/
+    /// `histogram` so toggling Smith mode off restores the previous
+    /// rendering exactly.
+    smith: bool,
+    /// Pair base fixed as the Smith target when Smith mode was entered.
+    smith_base: Option<String>,
 }
 
 impl WaveformView {
@@ -243,6 +341,8 @@ impl WaveformView {
             eye_signal: None,
             histogram: false,
             histogram_signal: None,
+            smith: false,
+            smith_base: None,
         };
         if let Some((min, max)) = view.x_range() {
             view.cursors.set_x(CursorId::A, min + 0.5 * (max - min));
@@ -828,9 +928,9 @@ impl WaveformView {
         self.histogram_signal.as_deref()
     }
 
-    /// Whether the cursors are hidden: in eye mode or histogram mode.
+    /// Whether the cursors are hidden: in eye, histogram, or Smith mode.
     pub fn cursors_hidden(&self) -> bool {
-        self.eye || self.histogram
+        self.eye || self.histogram || self.smith
     }
 
     /// Enters or leaves histogram mode, returning the new state.
@@ -895,6 +995,229 @@ impl WaveformView {
         let name = self.histogram_signal.as_deref()?;
         let data = self.signal_histogram(name, None).ok()?;
         Some((name.to_string(), data))
+    }
+
+    // -- Smith chart --------------------------------------------------------
+
+    /// Whether Smith-chart mode is on. Smith mode is a display overlay
+    /// separate from the scale, layout, eye, and histogram modes: turning
+    /// it off restores whichever of those was active before exactly, and
+    /// cursors and measurements are unaffected (cursors are merely hidden
+    /// and inert while it is on, exactly as in eye and histogram modes).
+    pub fn in_smith_mode(&self) -> bool {
+        self.smith
+    }
+
+    /// Pair base fixed as the Smith target when Smith mode was entered.
+    ///
+    /// The target is chosen at entry (see [`Self::set_smith_mode`]) and
+    /// stays fixed while Smith mode is on, even if the selection or
+    /// visibility changes afterwards.
+    pub fn smith_base(&self) -> Option<&str> {
+        self.smith_base.as_deref()
+    }
+
+    /// [`Self::smith_base`] under the name the eye/histogram targets use.
+    pub fn smith_signal(&self) -> Option<&str> {
+        self.smith_base()
+    }
+
+    /// Bases of every complete complex pair in the result set, sorted.
+    ///
+    /// A complex quantity is stored as two signals named `<base>.re` and
+    /// `<base>.im`; a base is listed only when both partners are present
+    /// (visibility does not matter here). A lone `.re` or `.im` partner
+    /// is not a pair.
+    pub fn smith_pairs(&self) -> Vec<String> {
+        let mut pairs: Vec<String> = self
+            .results
+            .signals()
+            .keys()
+            .filter_map(|name| name.strip_suffix(".re"))
+            .filter(|base| self.results.signals().contains_key(&format!("{base}.im")))
+            .map(str::to_string)
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// Reflection-coefficient points of the pair named by `base`, as
+    /// `(Re Γ, Im Γ)` in sample (frequency) order.
+    ///
+    /// `base` is the shared prefix of the `<base>.re` / `<base>.im`
+    /// signals; a trailing `.re` or `.im` on `base` itself is stripped.
+    /// Points are plotted directly in the unit-disk plane, with samples
+    /// of magnitude greater than 1 clipped radially to the unit circle
+    /// and samples with a non-finite partner skipped; use
+    /// [`Self::smith_points_detailed`] for those counts. Missing
+    /// partners and mismatched lengths/axes are named errors.
+    pub fn smith_points(&self, base: &str) -> Result<Vec<(f64, f64)>, WaveformError> {
+        Ok(self.smith_points_detailed(base)?.points)
+    }
+
+    /// [`Self::smith_points`] with the skipped-non-finite and clipped
+    /// sample counts (see [`SmithPoints`]).
+    ///
+    /// The two partners must share the same axis: equal lengths and
+    /// elementwise-equal axis samples (exact `f64` equality, `-0.0 == 0.0`
+    /// included). A partner without its counterpart, a length mismatch,
+    /// or an axis mismatch is a named error mentioning both signals.
+    pub fn smith_points_detailed(&self, base: &str) -> Result<SmithPoints, WaveformError> {
+        let base = smith_base_name(base);
+        let re_name = format!("{base}.re");
+        let im_name = format!("{base}.im");
+        let re = self.signal(&re_name);
+        let im = self.signal(&im_name);
+        let (re, im) = match (re, im) {
+            (Some(re), Some(im)) => (re, im),
+            (None, None) => {
+                return Err(WaveformError(format!(
+                    "no Smith pair for base '{base}': neither '{re_name}' nor '{im_name}' is present"
+                )));
+            }
+            (Some(_), None) => {
+                return Err(WaveformError(format!(
+                    "Smith pair '{base}' is incomplete: missing partner '{im_name}'"
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(WaveformError(format!(
+                    "Smith pair '{base}' is incomplete: missing partner '{re_name}'"
+                )));
+            }
+        };
+        if re.values.len() != im.values.len() {
+            return Err(WaveformError(format!(
+                "Smith pair '{base}' signals '{re_name}' and '{im_name}' have mismatched lengths: {} versus {} samples",
+                re.values.len(),
+                im.values.len()
+            )));
+        }
+        if re.axis.len() != im.axis.len() {
+            return Err(WaveformError(format!(
+                "Smith pair '{base}' signals '{re_name}' and '{im_name}' have mismatched axes: {} versus {} samples",
+                re.axis.len(),
+                im.axis.len()
+            )));
+        }
+        if re.axis.iter().zip(im.axis.iter()).any(|(a, b)| a != b) {
+            return Err(WaveformError(format!(
+                "Smith pair '{base}' signals '{re_name}' and '{im_name}' have mismatched axes"
+            )));
+        }
+        let mut points = Vec::with_capacity(re.values.len());
+        let mut skipped_non_finite = 0usize;
+        let mut clipped = 0usize;
+        for (real, imag) in re.values.iter().zip(im.values.iter()) {
+            if !real.is_finite() || !imag.is_finite() {
+                skipped_non_finite += 1;
+                continue;
+            }
+            let magnitude = real.hypot(*imag);
+            if magnitude > 1.0 {
+                clipped += 1;
+                points.push((real / magnitude, imag / magnitude));
+            } else {
+                points.push((*real, *imag));
+            }
+        }
+        Ok(SmithPoints {
+            base: base.to_string(),
+            points,
+            skipped_non_finite,
+            clipped,
+        })
+    }
+
+    /// [`smith_grid`] as a method, for callers holding a view.
+    pub fn smith_grid(&self) -> SmithGrid {
+        crate::waveform_view::smith_grid()
+    }
+
+    /// Enters or leaves Smith mode, returning the new state.
+    ///
+    /// Entering picks the pair to plot, in order: the selected visible
+    /// signal's pair (a selected `<base>.re`/`<base>.im` or `<base>`
+    /// itself), else the first pair (sorted) whose partners are both
+    /// visible, else the first complete pair. It then validates that
+    /// pair with [`Self::smith_points_detailed`]: with no complete pair,
+    /// mismatched partners, or no finite sample at all, the error is
+    /// returned and Smith mode stays off, so the previous plot mode is
+    /// untouched. Leaving Smith mode always succeeds and restores the
+    /// previous rendering.
+    ///
+    /// While Smith mode is on it takes precedence in the plot over an
+    /// active eye diagram, and a histogram (which takes precedence over
+    /// both) hides it until the histogram is left; neither underlying
+    /// mode is disturbed.
+    pub fn set_smith_mode(&mut self, on: bool) -> Result<bool, WaveformError> {
+        if on == self.smith {
+            return Ok(self.smith);
+        }
+        if !on {
+            self.smith = false;
+            self.smith_base = None;
+            return Ok(false);
+        }
+        let Some(base) = self.primary_smith_base() else {
+            return Err(WaveformError(
+                "no complete Smith pair for a Smith chart: need signals named \
+                 '<base>.re' and '<base>.im'"
+                    .to_string(),
+            ));
+        };
+        let detailed = self.smith_points_detailed(&base)?;
+        if detailed.points.is_empty() {
+            return Err(WaveformError(format!(
+                "Smith pair '{base}' has no finite samples for a Smith chart"
+            )));
+        }
+        self.smith_base = Some(base);
+        self.smith = true;
+        Ok(true)
+    }
+
+    /// Flips Smith mode; see [`Self::set_smith_mode`].
+    pub fn toggle_smith_mode(&mut self) -> Result<bool, WaveformError> {
+        self.set_smith_mode(!self.smith)
+    }
+
+    /// Pair base chosen by [`Self::set_smith_mode`] when entering.
+    fn primary_smith_base(&self) -> Option<String> {
+        let pairs = self.smith_pairs();
+        if pairs.is_empty() {
+            return None;
+        }
+        if let Some(selected) = self
+            .selected()
+            .filter(|name| self.is_visible(name))
+            .map(smith_base_name)
+            .filter(|base| pairs.iter().any(|pair| pair == base))
+        {
+            return Some(selected.to_string());
+        }
+        if let Some(pair) = pairs.iter().find(|base| {
+            self.is_visible(&format!("{base}.re")) && self.is_visible(&format!("{base}.im"))
+        }) {
+            return Some(pair.clone());
+        }
+        pairs.into_iter().next()
+    }
+
+    /// The active Smith pair as `(base, points)`, or `None` when Smith
+    /// mode is off (or its fixed target no longer yields points).
+    pub fn active_smith_points(&self) -> Option<(String, SmithPoints)> {
+        if !self.smith {
+            return None;
+        }
+        let base = self.smith_base.as_deref()?;
+        let detailed = self.smith_points_detailed(base).ok()?;
+        Some((base.to_string(), detailed))
+    }
+
+    /// Alias of [`Self::active_smith_points`].
+    pub fn active_smith(&self) -> Option<(String, SmithPoints)> {
+        self.active_smith_points()
     }
 
     // -- Cursors ------------------------------------------------------------
@@ -1457,6 +1780,93 @@ pub fn histogram(signal: &Signal, bins: Option<usize>) -> Result<Histogram, Wave
         stddev,
         skipped_non_finite,
     })
+}
+
+/// Base name of a Smith partner (or base) signal name: strips one trailing
+/// `.re`/`.im`; any other name is its own base.
+fn smith_base_name(name: &str) -> &str {
+    name.strip_suffix(".re")
+        .or_else(|| name.strip_suffix(".im"))
+        .unwrap_or(name)
+}
+
+/// The Smith-chart grid as polylines in unit-disk coordinates; see
+/// [`SmithGrid`], [`SmithCircle`], and [`SmithArc`] for the formulas.
+///
+/// With the reflection coefficient `Γ = (z - 1) / (z + 1)` of a normalized
+/// load `z`: constant resistance `z = r` gives the circle centered
+/// (`r / (r + 1)`, 0) with radius `1 / (r + 1)` (so `r = 1` is center
+/// (0.5, 0), radius 0.5), and constant reactance `z = 1 + jx` gives the
+/// circle centered (1, `1 / x`) with radius `1 / |x|`, of which only the
+/// arc inside the unit disk — from `((x^2 - 1) / (x^2 + 1),
+/// 2x / (x^2 + 1))` at `r = 0` to (1, 0) at `r -> infinity` — is drawn,
+/// swept the short way between its endpoint angles about that center.
+pub fn smith_grid() -> SmithGrid {
+    use std::f64::consts::{PI, TAU};
+
+    let ring = |steps: usize, center: (f64, f64), radius: f64| -> Vec<(f64, f64)> {
+        (0..=steps)
+            .map(|step| {
+                let angle = TAU * step as f64 / steps as f64;
+                (
+                    center.0 + radius * angle.cos(),
+                    center.1 + radius * angle.sin(),
+                )
+            })
+            .collect()
+    };
+    let unit_circle = ring(SMITH_GRID_STEPS, (0.0, 0.0), 1.0);
+    let circles = SMITH_RESISTANCES
+        .into_iter()
+        .map(|r| {
+            let center = (r / (r + 1.0), 0.0);
+            let radius = 1.0 / (r + 1.0);
+            SmithCircle {
+                center,
+                radius,
+                label: format!("r={r}"),
+                points: ring(SMITH_GRID_STEPS, center, radius),
+            }
+        })
+        .collect();
+    let arc_steps = (SMITH_GRID_STEPS / 2).max(1);
+    let arcs = SMITH_REACTANCES
+        .into_iter()
+        .map(|x| {
+            let center = (1.0, 1.0 / x);
+            let radius = 1.0 / x.abs();
+            let start = ((x * x - 1.0) / (x * x + 1.0), 2.0 * x / (x * x + 1.0));
+            let angle_of = |point: (f64, f64)| (point.1 - center.1).atan2(point.0 - center.0);
+            let start_angle = angle_of(start);
+            // Signed sweep from the start endpoint to Γ = 1, normalized to
+            // (-π, π]: the minor arc, which is the part inside the disk.
+            let mut sweep = (angle_of((1.0, 0.0)) - start_angle).rem_euclid(TAU);
+            if sweep > PI {
+                sweep -= TAU;
+            }
+            let points = (0..=arc_steps)
+                .map(|step| {
+                    let angle = start_angle + sweep * step as f64 / arc_steps as f64;
+                    (
+                        center.0 + radius * angle.cos(),
+                        center.1 + radius * angle.sin(),
+                    )
+                })
+                .collect();
+            SmithArc {
+                center,
+                radius,
+                reactance: x,
+                label: format!("x={x}"),
+                points,
+            }
+        })
+        .collect();
+    SmithGrid {
+        unit_circle,
+        circles,
+        arcs,
+    }
 }
 
 /// Equal strip bands in normalized mathematical space (`0` bottom, `1` top):
@@ -2524,5 +2934,210 @@ mod tests {
         let error = view.toggle_histogram_mode().unwrap_err();
         assert!(error.0.contains("no visible signal"), "{error}");
         assert!(!view.in_histogram_mode());
+    }
+
+    /// One Smith partner signal on a shared frequency axis.
+    fn smith_signal(name: &str, axis: &[f64], values: Vec<f64>) -> Signal {
+        Signal {
+            name: name.to_string(),
+            unit: "1".to_string(),
+            axis: axis.to_vec(),
+            values,
+        }
+    }
+
+    /// A complete `s11` pair plus an unrelated signal. Sample order:
+    /// matched load (Γ = 0), open (Γ = 1), short (Γ = -1), an out-of-disk
+    /// sample (3 + 4j, |Γ| = 5), and a non-finite sample.
+    fn smith_fixture() -> WaveformView {
+        let axis = [1.0e9, 2.0e9, 3.0e9, 4.0e9, 5.0e9];
+        WaveformView::new(results([
+            smith_signal("s11.re", &axis, vec![0.0, 1.0, -1.0, 3.0, f64::NAN]),
+            smith_signal("s11.im", &axis, vec![0.0, 0.0, 0.0, 4.0, 0.0]),
+            smith_signal("v(in)", &axis, vec![0.0, 1.0, 2.0, 3.0, 4.0]),
+            smith_signal("s22.re", &axis, vec![0.5; 5]),
+        ]))
+    }
+
+    #[test]
+    fn smith_pairs_lists_only_bases_with_both_partners() {
+        let view = smith_fixture();
+        // s11 has both partners; the lone s22.re and v(in) are not pairs.
+        assert_eq!(view.smith_pairs(), ["s11"]);
+        assert!(WaveformView::new(results([])).smith_pairs().is_empty());
+    }
+
+    #[test]
+    fn smith_points_plot_the_unit_disk_with_radial_clipping() {
+        let view = smith_fixture();
+        let detailed = view.smith_points_detailed("s11").expect("smith points");
+        assert_eq!(detailed.base, "s11");
+        assert_eq!(detailed.skipped_non_finite, 1);
+        assert_eq!(detailed.clipped, 1);
+        assert_eq!(detailed.points.len(), 4);
+        // Matched load Γ = 0 at the center, open Γ = 1 at the right edge,
+        // short Γ = -1 at the left edge.
+        close(detailed.points[0].0, 0.0);
+        close(detailed.points[0].1, 0.0);
+        close(detailed.points[1].0, 1.0);
+        close(detailed.points[1].1, 0.0);
+        close(detailed.points[2].0, -1.0);
+        close(detailed.points[2].1, 0.0);
+        // |3 + 4j| = 5 clips radially to (0.6, 0.8) on the unit circle.
+        close(detailed.points[3].0, 0.6);
+        close(detailed.points[3].1, 0.8);
+        for (re, im) in &detailed.points {
+            assert!(re.hypot(*im) <= 1.0 + 1e-9, "inside the disk: {re}, {im}");
+        }
+        // smith_points is the same points without the counts, and a
+        // partner name works as the base too.
+        assert_eq!(view.smith_points("s11").expect("points"), detailed.points);
+        assert_eq!(
+            view.smith_points("s11.im").expect("points by partner"),
+            detailed.points
+        );
+    }
+
+    #[test]
+    fn smith_points_errors_name_missing_partners_and_mismatches() {
+        let view = smith_fixture();
+        // Missing .im partner (s22.re is present alone).
+        let error = view.smith_points("s22").unwrap_err();
+        assert!(error.0.contains("missing partner"), "{error}");
+        assert!(error.0.contains("'s22.im'"), "{error}");
+        // Neither partner present.
+        let error = view.smith_points("s99").unwrap_err();
+        assert!(error.0.contains("neither 's99.re' nor 's99.im'"), "{error}");
+
+        // Length mismatch between the partners.
+        let axis = [1.0e9, 2.0e9, 3.0e9];
+        let mismatched = WaveformView::new(results([
+            smith_signal("s11.re", &axis, vec![0.0, 0.1, 0.2]),
+            smith_signal("s11.im", &axis[..2], vec![0.0, 0.0]),
+        ]));
+        let error = mismatched.smith_points("s11").unwrap_err();
+        assert!(error.0.contains("mismatched lengths"), "{error}");
+        assert!(error.0.contains("'s11.re'"), "{error}");
+        assert!(error.0.contains("'s11.im'"), "{error}");
+
+        // Equal lengths but different axis samples.
+        let shifted = WaveformView::new(results([
+            smith_signal("s11.re", &axis, vec![0.0, 0.1, 0.2]),
+            smith_signal("s11.im", &[1.0e9, 2.0e9, 4.0e9], vec![0.0, 0.0, 0.0]),
+        ]));
+        let error = shifted.smith_points("s11").unwrap_err();
+        assert!(error.0.contains("mismatched axes"), "{error}");
+        assert!(error.0.contains("'s11.im'"), "{error}");
+    }
+
+    #[test]
+    fn smith_grid_r1_circle_has_center_half_and_radius_half() {
+        let grid = smith_grid();
+        let r1 = grid
+            .circles
+            .iter()
+            .find(|circle| circle.label == "r=1")
+            .expect("r=1 circle");
+        close(r1.center.0, 0.5);
+        close(r1.center.1, 0.0);
+        close(r1.radius, 0.5);
+        // Every required resistance is present with its analytic geometry.
+        assert_eq!(grid.circles.len(), SMITH_RESISTANCES.len());
+        for (circle, r) in grid.circles.iter().zip(SMITH_RESISTANCES) {
+            close(circle.center.0, r / (r + 1.0));
+            close(circle.center.1, 0.0);
+            close(circle.radius, 1.0 / (r + 1.0));
+            close(circle.center.0 + circle.radius, 1.0);
+            // Closed polyline on the circle, inside the unit disk.
+            assert_eq!(circle.points.len(), SMITH_GRID_STEPS + 1);
+            close(circle.points[0].0, circle.points[circle.points.len() - 1].0);
+            close(circle.points[0].1, circle.points[circle.points.len() - 1].1);
+            for (x, y) in &circle.points {
+                let distance = (x - circle.center.0).hypot(y - circle.center.1);
+                close(distance, circle.radius);
+                assert!(x.hypot(*y) <= 1.0 + 1e-9, "inside the disk: {x}, {y}");
+            }
+        }
+        // The unit circle itself.
+        assert_eq!(grid.unit_circle.len(), SMITH_GRID_STEPS + 1);
+        for (x, y) in &grid.unit_circle {
+            close(x.hypot(*y), 1.0);
+        }
+    }
+
+    #[test]
+    fn smith_grid_reactance_arcs_stay_inside_the_unit_disk() {
+        let grid = smith_grid();
+        assert_eq!(grid.arcs.len(), SMITH_REACTANCES.len());
+        for arc in &grid.arcs {
+            let x = arc.reactance;
+            close(arc.center.0, 1.0);
+            close(arc.center.1, 1.0 / x);
+            close(arc.radius, 1.0 / x.abs());
+            assert_eq!(arc.label, format!("x={x}"));
+            // Endpoints: Γ(r = 0) on the unit circle, then Γ = 1.
+            let (first, last) = (
+                *arc.points.first().expect("arc start"),
+                *arc.points.last().expect("arc end"),
+            );
+            close(first.0, (x * x - 1.0) / (x * x + 1.0));
+            close(first.1, 2.0 * x / (x * x + 1.0));
+            close(first.0.hypot(first.1), 1.0);
+            close(last.0, 1.0);
+            close(last.1, 0.0);
+            for (px, py) in &arc.points {
+                let distance = (px - arc.center.0).hypot(py - arc.center.1);
+                close(distance, arc.radius);
+                assert!(
+                    px.hypot(*py) <= 1.0 + 1e-9,
+                    "arc x={x} inside the disk: {px}, {py}"
+                );
+            }
+        }
+        // The method form agrees with the free function.
+        assert_eq!(smith_fixture().smith_grid(), grid);
+    }
+
+    #[test]
+    fn smith_mode_fixes_its_pair_hides_cursors_and_restores_the_view() {
+        let mut view = smith_fixture();
+        let underlying = view.normalized();
+        assert!(!view.in_smith_mode());
+        assert!(!view.cursors_hidden());
+
+        // Selecting the .im partner fixes s11 as the Smith target.
+        view.select("s11.im");
+        assert_eq!(view.toggle_smith_mode(), Ok(true));
+        assert!(view.in_smith_mode());
+        assert!(view.cursors_hidden());
+        assert_eq!(view.smith_base(), Some("s11"));
+        assert_eq!(view.smith_signal(), Some("s11"));
+        let (base, points) = view.active_smith_points().expect("active smith");
+        assert_eq!(base, "s11");
+        assert_eq!(points.points.len(), 4);
+
+        // Changing the selection afterwards does not retarget the chart.
+        view.select("v(in)");
+        assert_eq!(view.smith_base(), Some("s11"));
+
+        // Toggling off restores the previous rendering exactly.
+        assert_eq!(view.toggle_smith_mode(), Ok(false));
+        assert!(!view.in_smith_mode());
+        assert_eq!(view.smith_base(), None);
+        assert_eq!(view.active_smith_points(), None);
+        assert!(!view.cursors_hidden());
+        assert_eq!(view.normalized(), underlying);
+
+        // No complete pair: entering fails and Smith mode stays off.
+        view.hide_all();
+        let mut pairless = WaveformView::new(results([smith_signal(
+            "v(in)",
+            &[0.0, 1.0],
+            vec![0.0, 1.0],
+        )]));
+        let error = pairless.toggle_smith_mode().unwrap_err();
+        assert!(error.0.contains("no complete Smith pair"), "{error}");
+        assert!(!pairless.in_smith_mode());
+        assert_eq!(pairless.smith_base(), None);
     }
 }

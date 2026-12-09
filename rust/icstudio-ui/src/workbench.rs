@@ -68,7 +68,7 @@ use crate::symbol_scene::{
 use crate::waveform_measure::{MeasurementTemplate, preview as measurement_preview};
 use crate::waveform_view::{
     CursorId, CursorSnap, LayoutMode, PLOT_PADDING, ScaleMode, StripRange, WaveformPoint,
-    WaveformView,
+    WaveformView, smith_grid,
 };
 use crate::workspace::{Activity, Dock, PanelKind, Workspace, WorkspaceFile};
 
@@ -5735,7 +5735,7 @@ impl Workbench {
         }
         // The waveform canvas owns the arrows and its letter shortcuts while
         // it is the visible canvas (see the waveform section of the help).
-        // Cursors are hidden and inert in eye and histogram modes: their
+        // Cursors are hidden and inert in eye, histogram, and Smith modes: their
         // keys are consumed here so they cannot fall through to the
         // schematic shortcuts below.
         if self.waveform_active() && !command {
@@ -6117,7 +6117,7 @@ impl Workbench {
 
     /// Starts a cursor drag at `position`: the nearest cursor becomes active
     /// and moves there. Alt temporarily frees snapping. Cursors are hidden
-    /// and inert in eye and histogram modes, so drags never start there.
+    /// and inert in eye, histogram, and Smith modes, so drags never start there.
     fn begin_waveform_drag(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
@@ -6148,7 +6148,7 @@ impl Workbench {
     }
 
     /// Continues a drag: moves the dragged cursor (both while shared).
-    /// Inert in eye and histogram modes (see [`Self::begin_waveform_drag`]).
+    /// Inert in eye, histogram, and Smith modes (see [`Self::begin_waveform_drag`]).
     fn drag_waveform_cursor(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
@@ -6340,12 +6340,14 @@ impl Workbench {
     }
 
     /// Applies the exact-X field to the active cursor (never snapped).
-    /// Cursors are hidden and inert in eye and histogram modes, so this is
-    /// rejected there (naming the active mode).
+    /// Cursors are hidden and inert in eye, histogram, and Smith modes,
+    /// so this is rejected there (naming the active mode).
     fn apply_waveform_x(&mut self, cx: &mut Context<Self>) {
         let hidden = self.waveform.as_ref().and_then(|view| {
             if view.in_histogram_mode() {
                 Some("cursors are hidden in histogram mode")
+            } else if view.in_smith_mode() {
+                Some("cursors are hidden in smith mode")
             } else if view.in_eye_mode() {
                 Some("cursors are hidden in eye mode")
             } else {
@@ -6393,9 +6395,9 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Makes `id` the active waveform cursor. Inert in eye and histogram
-    /// modes, where the cursors are hidden (their positions are preserved
-    /// for the restore).
+    /// Makes `id` the active waveform cursor. Inert in eye, histogram, and
+    /// Smith modes, where the cursors are hidden (their positions are
+    /// preserved for the restore).
     fn set_waveform_cursor(&mut self, id: CursorId, cx: &mut Context<Self>) {
         if let Some(view) = self.waveform.as_mut()
             && !view.cursors_hidden()
@@ -6440,6 +6442,28 @@ impl Workbench {
                 return;
             };
             view.toggle_histogram_mode()
+        };
+        match result {
+            Ok(_) => self.waveform_error = None,
+            Err(error) => self.waveform_error = Some(error.0),
+        }
+    }
+
+    /// Toggles Smith-chart mode on the waveform view.
+    ///
+    /// Entering validates the chosen pair in the pure model: no complete
+    /// `<base>.re`/`<base>.im` pair (or mismatched partners) records its
+    /// named error in `waveform_error` (rendered as `error: <message>`)
+    /// and the previous plot mode stays on screen. Measurements are
+    /// unaffected either way: they always compute on the raw samples, as
+    /// in eye and histogram modes. A successful toggle clears any stale
+    /// waveform error.
+    fn toggle_waveform_smith(&mut self) {
+        let result = {
+            let Some(view) = self.waveform.as_mut() else {
+                return;
+            };
+            view.toggle_smith_mode()
         };
         match result {
             Ok(_) => self.waveform_error = None,
@@ -12379,10 +12403,10 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
 }
 
 /// Cursor X values, their distance, and the placement mode under the plot.
-/// In eye and histogram modes the cursors are hidden, so the strip says so
-/// instead of showing X values that cannot be moved until the mode is left
-/// (histogram mode, which takes plot precedence, is named first when both
-/// are on).
+/// In eye, histogram, and Smith modes the cursors are hidden, so the strip
+/// says so instead of showing X values that cannot be moved until the mode
+/// is left (histogram mode, which takes plot precedence over both, is named
+/// first when several are on; Smith over eye).
 fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
     if view.in_histogram_mode() {
         return div()
@@ -12395,6 +12419,21 @@ fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
             .child(
                 Label::new("Histogram: cursors hidden")
                     .id("waveform-cursor-histogram-label")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+    }
+    if view.in_smith_mode() {
+        return div()
+            .id("waveform-cursor-strip")
+            .test_support()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.md))
+            .child(
+                Label::new("Smith: cursors hidden")
+                    .id("waveform-cursor-smith-label")
                     .text_size(gpui_kit::px(type_.caption))
                     .text_color(ink(palette.muted)),
             );
@@ -12506,12 +12545,12 @@ fn waveform_chip(
 
 /// Cursor mode toggles: active cursor, shared/independent X, snap/free, plus
 /// the plot layout (overlay/strips) and vertical scale (linear/dB) modes and
-/// the eye-diagram and histogram toggles.
+/// the eye-diagram, histogram, and Smith-chart toggles.
 ///
-/// In eye and histogram modes the cursor chips are inert (the cursors are
-/// hidden until the mode is left, with their positions preserved); the
-/// layout/scale chips still select the mode the plot returns to when the
-/// overlay mode is toggled off.
+/// In eye, histogram, and Smith modes the cursor chips are inert (the
+/// cursors are hidden until the mode is left, with their positions
+/// preserved); the layout/scale chips still select the mode the plot
+/// returns to when the overlay mode is toggled off.
 fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let pair = view.cursors();
     let active = pair.active();
@@ -12521,6 +12560,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
     let scale = view.scale_mode();
     let eye = view.in_eye_mode();
     let histogram_mode = view.in_histogram_mode();
+    let smith_mode = view.in_smith_mode();
     div()
         .id("waveform-cursor-controls")
         .test_support()
@@ -12647,6 +12687,15 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
                 workbench.toggle_waveform_histogram();
             },
         ))
+        .child(waveform_chip(
+            "waveform-smith".to_string(),
+            "Smith".to_string(),
+            smith_mode,
+            cx,
+            |workbench| {
+                workbench.toggle_waveform_smith();
+            },
+        ))
 }
 
 /// Axes, legend, one staircase polyline per visible signal, and the A/B
@@ -12674,11 +12723,24 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
 /// rendering exactly. Cursors are hidden and inert in both overlay modes
 /// (documented on [`WaveformView::cursors_hidden`]); measurements still
 /// compute on the raw samples either way.
+///
+/// In Smith mode the traces, strip decorations, eye series, histogram bars,
+/// and cursors are instead replaced by the Smith chart of the fixed pair
+/// (see [`WaveformView::active_smith_points`]): the unit circle and grid
+/// polylines of [`smith_grid`] in muted/border tokens, centered in the
+/// plot rectangle with the diameter the smaller plot dimension allows
+/// (`x = Re Γ` right, `y = Im Γ` up), and the pair's points as markers
+/// joined by a connected polyline in sample (frequency) order in the
+/// pair's signal colour. Smith mode takes precedence over an active eye
+/// diagram but not over histogram mode; toggling it off restores the
+/// previous rendering exactly, with cursors hidden and inert while it is
+/// on, exactly as in the other overlay modes.
 fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let width = metrics.waveform_width;
     let height = metrics.waveform_height;
     let eye = view.in_eye_mode();
     let histogram_mode = view.in_histogram_mode();
+    let smith_mode = view.in_smith_mode();
     let active_histogram = if histogram_mode {
         view.active_histogram()
     } else {
@@ -12687,15 +12749,21 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
     let histogram_name = active_histogram
         .as_ref()
         .map(|(name, _histogram)| name.clone());
+    let active_smith = if smith_mode && !histogram_mode {
+        view.active_smith_points()
+    } else {
+        None
+    };
+    let smith_name = active_smith.as_ref().map(|(name, _points)| name.clone());
     let eye_name = view.eye_signal().map(str::to_string);
-    let eye_cycles = if eye && !histogram_mode {
+    let eye_cycles = if eye && !histogram_mode && active_smith.is_none() {
         eye_name
             .as_deref()
             .and_then(|name| view.eye_series(name).ok())
     } else {
         None
     };
-    let plotted = if eye || histogram_mode {
+    let plotted = if eye || histogram_mode || smith_mode {
         BTreeMap::new()
     } else {
         view.plot_rect(width, height)
@@ -12788,16 +12856,21 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         );
 
     // Legend: one entry per visible signal; hidden signals leave no entry.
-    // In eye mode only the eye target is legended, and in histogram mode
-    // only the histogram target (each is the only painted series).
+    // In eye mode only the eye target is legended, in histogram mode only
+    // the histogram target, and in Smith mode only the Smith pair base
+    // (each is the only painted series; a Smith base takes its `<base>.re`
+    // partner's colour below).
     let legend_names: Vec<&str> = if histogram_mode {
         histogram_name.as_deref().into_iter().collect()
+    } else if let Some(name) = smith_name.as_deref() {
+        vec![name]
     } else if eye {
         eye_name.as_deref().into_iter().collect()
     } else {
         view.visible()
     };
     for (index, name) in legend_names.iter().enumerate() {
+        let smith_re_name = format!("{name}.re");
         let color_index = view
             .visible()
             .iter()
@@ -12806,6 +12879,11 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                 view.signals()
                     .iter()
                     .position(|candidate| candidate == name)
+            })
+            .or_else(|| {
+                view.signals()
+                    .iter()
+                    .position(|candidate| *candidate == smith_re_name.as_str())
             })
             .unwrap_or(0);
         plot = plot.child(
@@ -13010,13 +13088,114 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
             );
     }
 
+    // Smith mode: the unit circle and grid polylines centered in the plot
+    // rectangle (diameter = the smaller inner dimension, `x = Re Γ` to
+    // the right, `y = Im Γ` up), then the fixed pair's points as markers
+    // joined in sample (frequency) order. Every polyline paints as the
+    // same staircase segment divs as the traces, so a diagonal joins
+    // without a rotated transform; grid lines take the border/muted
+    // tokens and the trace the `.re` partner's signal colour.
+    if let Some((name, smith_data)) = &active_smith {
+        let re_name = format!("{name}.re");
+        let color_index = view
+            .visible()
+            .iter()
+            .position(|candidate| *candidate == re_name.as_str())
+            .or_else(|| {
+                view.signals()
+                    .iter()
+                    .position(|candidate| *candidate == re_name.as_str())
+            })
+            .unwrap_or(0);
+        let color = waveform_color(color_index);
+        let inner_width = (width - 2.0 * PLOT_PADDING).max(0.0);
+        let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
+        let radius_px = inner_width.min(inner_height) / 2.0;
+        let center_x = PLOT_PADDING + inner_width / 2.0;
+        let center_y = PLOT_PADDING + inner_height / 2.0;
+        let map = |point: (f64, f64)| WaveformPoint {
+            x: center_x + point.0 as f32 * radius_px,
+            y: center_y - point.1 as f32 * radius_px,
+        };
+        let grid = smith_grid();
+        let trace: Vec<WaveformPoint> = smith_data.points.iter().map(|point| map(*point)).collect();
+        let mut polylines: Vec<(String, Vec<WaveformPoint>, u32)> = vec![
+            (
+                "waveform-smith-unit".to_string(),
+                grid.unit_circle.iter().map(|point| map(*point)).collect(),
+                palette.border_strong,
+            ),
+            (
+                format!("waveform-smith-segment-{name}"),
+                trace.clone(),
+                color,
+            ),
+        ];
+        for (circle_index, circle) in grid.circles.iter().enumerate() {
+            polylines.push((
+                format!("waveform-smith-circle-{circle_index}"),
+                circle.points.iter().map(|point| map(*point)).collect(),
+                palette.muted,
+            ));
+        }
+        for (arc_index, arc) in grid.arcs.iter().enumerate() {
+            polylines.push((
+                format!("waveform-smith-arc-{arc_index}"),
+                arc.points.iter().map(|point| map(*point)).collect(),
+                palette.muted,
+            ));
+        }
+        for (prefix, points, line_color) in &polylines {
+            for (index, pair) in points.windows(2).enumerate() {
+                let (a, b) = (pair[0], pair[1]);
+                plot = plot
+                    .child(
+                        div()
+                            .id(format!("{prefix}-{index}"))
+                            .test_support()
+                            .absolute()
+                            .left(gpui_kit::px(a.x))
+                            .top(gpui_kit::px(a.y.min(b.y)))
+                            .w(gpui_kit::px(space.half + space.hairline / 2.0))
+                            .h(gpui_kit::px((b.y - a.y).abs().max(space.hairline)))
+                            .bg(ink(*line_color)),
+                    )
+                    .child(
+                        div()
+                            .id(format!("{prefix}-join-{index}"))
+                            .test_support()
+                            .absolute()
+                            .left(gpui_kit::px(a.x.min(b.x)))
+                            .top(gpui_kit::px(b.y))
+                            .w(gpui_kit::px((b.x - a.x).abs().max(space.hairline)))
+                            .h(gpui_kit::px(space.hairline))
+                            .bg(ink(*line_color)),
+                    );
+            }
+        }
+        for (index, point) in trace.iter().enumerate() {
+            plot = plot.child(
+                div()
+                    .id(format!("waveform-smith-marker-{name}-{index}"))
+                    .test_support()
+                    .absolute()
+                    .left(gpui_kit::px(point.x - space.hairline))
+                    .top(gpui_kit::px(point.y - space.hairline))
+                    .w(gpui_kit::px(space.half))
+                    .h(gpui_kit::px(space.half))
+                    .rounded(gpui_kit::px(radii.full))
+                    .bg(ink(color)),
+            );
+        }
+    }
+
     // Strips mode: a separator in each padding gap between bands and the
     // band's min/max axis labels at its right edge, above the traces.
     // `strip_ranges` is empty in overlay mode, so this paints nothing there.
     // The band coordinates are normalized mathematical ones (0 bottom), the
     // same space `plot_rect` inverts, so labels sit exactly at band edges.
     let strips = view.strip_ranges();
-    if !eye && !histogram_mode && !strips.is_empty() {
+    if !eye && !histogram_mode && !smith_mode && !strips.is_empty() {
         let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
         let y_pixel = |normalized_y: f64| PLOT_PADDING + (1.0 - normalized_y as f32) * inner_height;
         for (index, pair) in strips.windows(2).enumerate() {
@@ -13065,12 +13244,12 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
 
     // Cursors above the traces: a full-height vertical line plus its letter
     // and X value. Shared mode draws one line (A's) but keeps both labels,
-    // stacked, so the link is visible. Hidden in eye and histogram modes
-    // (inert there too; see the drag/key handlers), with positions
+    // stacked, so the link is visible. Hidden in eye, histogram, and Smith
+    // modes (inert there too; see the drag/key handlers), with positions
     // preserved for the restore.
     for id in [CursorId::A, CursorId::B]
         .into_iter()
-        .filter(|_| !eye && !histogram_mode)
+        .filter(|_| !eye && !histogram_mode && !smith_mode)
     {
         let x = view.cursor_x(id);
         let Some(px) = view.plot_x(x, width) else {
@@ -16380,6 +16559,140 @@ mod tests {
             assert_eq!(window.find("waveform-histogram").selected(), Some(false));
             assert!(window.try_find("waveform-histogram-bar-v(in)-0").is_none());
             assert!(window.find("waveform-segment-v(in)-0").visible());
+        })
+        .unwrap();
+    }
+
+    /// A complete `s11` pair (matched, open, short, and purely reactive
+    /// samples) plus an unrelated trace sharing the frequency axis.
+    fn smith_waveform_results() -> icstudio_results::ResultSet {
+        let axis = vec![1.0e9, 2.0e9, 3.0e9, 4.0e9];
+        waveform_results([
+            icstudio_results::Signal {
+                name: "s11.re".to_string(),
+                unit: "1".to_string(),
+                axis: axis.clone(),
+                values: vec![0.0, 1.0, -1.0, 0.0],
+            },
+            icstudio_results::Signal {
+                name: "s11.im".to_string(),
+                unit: "1".to_string(),
+                axis: axis.clone(),
+                values: vec![0.0, 0.0, 0.0, 1.0],
+            },
+            icstudio_results::Signal {
+                name: "v(in)".to_string(),
+                unit: "V".to_string(),
+                axis,
+                values: vec![0.0, 1.0, 2.0, 3.0],
+            },
+        ])
+    }
+
+    #[gpui_kit::test]
+    fn waveform_smith_toggle_paints_grid_and_markers_and_restores_trace(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, smith_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("waveform-smith").selected(), Some(false));
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+            let overlay = window.find("waveform-segment-v(in)-0").bounds();
+
+            // Smith on: grid polylines and the pair's markers replace the
+            // traces, and the cursors are hidden.
+            window.click("waveform-smith", cx);
+            assert_eq!(window.find("waveform-smith").selected(), Some(true));
+            assert!(window.try_find("waveform-segment-v(in)-0").is_none());
+            assert!(window.try_find("waveform-smith-unit-0").is_some());
+            assert!(window.try_find("waveform-smith-unit-join-0").is_some());
+            // r = 1 is the second resistance circle (index 1).
+            assert!(window.try_find("waveform-smith-circle-1-0").is_some());
+            assert!(window.try_find("waveform-smith-arc-0-0").is_some());
+            assert!(window.try_find("waveform-smith-segment-s11-0").is_some());
+            assert!(
+                window
+                    .try_find("waveform-smith-segment-s11-join-0")
+                    .is_some()
+            );
+            assert!(window.try_find("waveform-cursor-a").is_none());
+            assert!(window.try_find("waveform-cursor-a-x").is_none());
+            assert_eq!(
+                window.find("waveform-cursor-smith-label").value(),
+                Some("Smith: cursors hidden")
+            );
+
+            // Marker geometry follows Γ in the disk: the matched load at
+            // the center, the open at the right edge, the short at the
+            // left edge, and Im Γ = 1 above the center.
+            let matched = window.find("waveform-smith-marker-s11-0").bounds();
+            let open = window.find("waveform-smith-marker-s11-1").bounds();
+            let short = window.find("waveform-smith-marker-s11-2").bounds();
+            let reactive = window.find("waveform-smith-marker-s11-3").bounds();
+            assert!(
+                f32::from(open.origin.x) > f32::from(matched.origin.x) + 100.0,
+                "open sits right of center: {open:?} vs {matched:?}"
+            );
+            assert!(
+                f32::from(short.origin.x) < f32::from(matched.origin.x) - 100.0,
+                "short sits left of center: {short:?} vs {matched:?}"
+            );
+            assert!(
+                f32::from(reactive.origin.y) < f32::from(matched.origin.y) - 100.0,
+                "reactive sample sits above center: {reactive:?} vs {matched:?}"
+            );
+            assert_eq!(open.origin.y, matched.origin.y);
+            assert_eq!(short.origin.y, matched.origin.y);
+
+            // Smith off: the previous overlay (and cursors) return exactly.
+            window.click("waveform-smith", cx);
+            assert_eq!(window.find("waveform-smith").selected(), Some(false));
+            assert!(window.try_find("waveform-smith-unit-0").is_none());
+            assert!(window.try_find("waveform-smith-marker-s11-0").is_none());
+            let restored = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(restored.origin, overlay.origin);
+            assert_eq!(restored.size, overlay.size);
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_smith_without_a_pair_shows_the_error_and_keeps_the_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // fixture_results has no `<base>.re`/`<base>.im` pair at all.
+        let (window, _content) = open_waveform_window(cx, fixture_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let overlay = window.find("waveform-segment-v(in)-0").bounds();
+
+            window.click("waveform-smith", cx);
+            assert_eq!(window.find("waveform-smith").selected(), Some(false));
+            let error = window
+                .find("waveform-error")
+                .value()
+                .expect("smith error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: no complete Smith pair"),
+                "{error}"
+            );
+            assert!(window.try_find("waveform-smith-unit-0").is_none());
+            assert!(window.try_find("waveform-smith-marker-s11-0").is_none());
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+            // Same overlay segment (size), still in overlay+linear; the
+            // origin may shift a few px because the error banner grows
+            // the panel, exactly as in the eye error case.
+            let kept = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(kept.size, overlay.size);
+            assert_eq!(
+                window.find("waveform-layout-overlay").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
         })
         .unwrap();
     }
