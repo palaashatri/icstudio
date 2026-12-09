@@ -66,7 +66,10 @@ use crate::symbol_scene::{
     SymbolScene,
 };
 use crate::waveform_measure::{MeasurementTemplate, preview as measurement_preview};
-use crate::waveform_view::{CursorId, CursorSnap, PLOT_PADDING, WaveformPoint, WaveformView};
+use crate::waveform_view::{
+    CursorId, CursorSnap, LayoutMode, PLOT_PADDING, ScaleMode, StripRange, WaveformPoint,
+    WaveformView,
+};
 use crate::workspace::{Activity, Dock, PanelKind, Workspace, WorkspaceFile};
 
 /// Placeholder text shown in the empty engineering canvas.
@@ -12312,12 +12315,15 @@ fn waveform_chip(
         .child(Label::new(text).id(format!("{id}-text")))
 }
 
-/// Cursor mode toggles: active cursor, shared/independent X, snap/free.
+/// Cursor mode toggles: active cursor, shared/independent X, snap/free, plus
+/// the plot layout (overlay/strips) and vertical scale (linear/dB) modes.
 fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let pair = view.cursors();
     let active = pair.active();
     let shared = pair.shared();
     let snap = pair.snap();
+    let layout = view.layout_mode();
+    let scale = view.scale_mode();
     div()
         .id("waveform-cursor-controls")
         .test_support()
@@ -12371,6 +12377,50 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             |workbench| {
                 if let Some(view) = workbench.waveform.as_mut() {
                     view.toggle_cursor_snap();
+                }
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-layout-overlay".to_string(),
+            LayoutMode::Overlay.label().to_string(),
+            layout == LayoutMode::Overlay,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.set_layout_mode(LayoutMode::Overlay);
+                }
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-layout-strips".to_string(),
+            LayoutMode::Strips.label().to_string(),
+            layout == LayoutMode::Strips,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.set_layout_mode(LayoutMode::Strips);
+                }
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-scale-linear".to_string(),
+            ScaleMode::Linear.label().to_string(),
+            scale == ScaleMode::Linear,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.set_scale_mode(ScaleMode::Linear);
+                }
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-scale-db".to_string(),
+            ScaleMode::LogDb.label().to_string(),
+            scale == ScaleMode::LogDb,
+            cx,
+            |workbench| {
+                if let Some(view) = workbench.waveform.as_mut() {
+                    view.set_scale_mode(ScaleMode::LogDb);
                 }
             },
         ))
@@ -12535,6 +12585,59 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         }
     }
 
+    // Strips mode: a separator in each padding gap between bands and the
+    // band's min/max axis labels at its right edge, above the traces.
+    // `strip_ranges` is empty in overlay mode, so this paints nothing there.
+    // The band coordinates are normalized mathematical ones (0 bottom), the
+    // same space `plot_rect` inverts, so labels sit exactly at band edges.
+    let strips = view.strip_ranges();
+    if !strips.is_empty() {
+        let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
+        let y_pixel = |normalized_y: f64| PLOT_PADDING + (1.0 - normalized_y as f32) * inner_height;
+        for (index, pair) in strips.windows(2).enumerate() {
+            let separator_y = 0.5 * (pair[0].y_min + pair[1].y_max);
+            plot = plot.child(
+                div()
+                    .id(format!("waveform-strip-separator-{index}"))
+                    .test_support()
+                    .absolute()
+                    .left(gpui_kit::px(PLOT_PADDING))
+                    .top(gpui_kit::px(y_pixel(separator_y) - space.hairline / 2.0))
+                    .w(gpui_kit::px(width - 2.0 * PLOT_PADDING))
+                    .h(gpui_kit::px(space.hairline))
+                    .bg(ink(palette.border_strong)),
+            );
+        }
+        let label_left = (width - PLOT_PADDING - space.xl * 9.0).max(PLOT_PADDING);
+        for strip in &strips {
+            let unit = view
+                .signal(&strip.signal)
+                .map(|signal| signal.unit.as_str())
+                .unwrap_or("");
+            plot = plot
+                .child(
+                    Label::new(waveform_strip_label(strip, view.scale_mode(), unit, true))
+                        .id(format!("waveform-strip-{}-max", strip.signal))
+                        .absolute()
+                        .left(gpui_kit::px(label_left))
+                        .top(gpui_kit::px(y_pixel(strip.y_max)))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                )
+                .child(
+                    Label::new(waveform_strip_label(strip, view.scale_mode(), unit, false))
+                        .id(format!("waveform-strip-{}-min", strip.signal))
+                        .absolute()
+                        .left(gpui_kit::px(label_left))
+                        .top(gpui_kit::px(
+                            (y_pixel(strip.y_min) - type_.caption).max(PLOT_PADDING),
+                        ))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted)),
+                );
+        }
+    }
+
     // Cursors above the traces: a full-height vertical line plus its letter
     // and X value. Shared mode draws one line (A's) but keeps both labels,
     // stacked, so the link is visible.
@@ -12583,6 +12686,24 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         );
     }
     plot
+}
+
+/// One per-strip axis label: `v(out) max 1 V` in linear mode, or
+/// `v(out) min -80 dB` in log mode.
+fn waveform_strip_label(strip: &StripRange, scale: ScaleMode, unit: &str, upper: bool) -> String {
+    let edge = if upper { "max" } else { "min" };
+    let value = if upper {
+        strip.value_max
+    } else {
+        strip.value_min
+    };
+    match scale {
+        ScaleMode::LogDb => format!("{} {edge} {} dB", strip.signal, metric(value)),
+        ScaleMode::Linear if unit.is_empty() => {
+            format!("{} {edge} {}", strip.signal, metric(value))
+        }
+        ScaleMode::Linear => format!("{} {edge} {} {unit}", strip.signal, metric(value)),
+    }
 }
 
 /// A single-sample marker (operating-point results have one point per node).
@@ -15431,6 +15552,139 @@ mod tests {
             assert!(
                 provenance.starts_with("rise_time \u{00b7} v(out)"),
                 "{provenance}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_strips_and_log_modes_update_plot_and_keep_measurements(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, fixture_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Defaults: overlay + linear, no strip decorations, raw max.
+            assert_eq!(
+                window.find("waveform-layout-overlay").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-layout-strips").selected(),
+                Some(false)
+            );
+            assert_eq!(window.find("waveform-scale-linear").selected(), Some(true));
+            assert_eq!(window.find("waveform-scale-db").selected(), Some(false));
+            assert!(window.try_find("waveform-strip-separator-0").is_none());
+            assert!(window.try_find("waveform-strip-v(in)-max").is_none());
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
+            let cursor_before = window
+                .find("waveform-cursor-a-x")
+                .value()
+                .expect("cursor label")
+                .to_string();
+            let overlay_in = window.find("waveform-segment-v(in)-0").bounds();
+            let overlay_out = window.find("waveform-segment-v(out)-0").bounds();
+
+            // Strips: separators and per-strip min/max labels appear, the
+            // first signal moves to the top band, the second drops to its
+            // own lower band, and measurements/cursors are unchanged.
+            window.click("waveform-layout-strips", cx);
+            assert_eq!(
+                window.find("waveform-layout-overlay").selected(),
+                Some(false)
+            );
+            assert_eq!(window.find("waveform-layout-strips").selected(), Some(true));
+            assert!(window.try_find("waveform-strip-separator-0").is_some());
+            assert_eq!(
+                window.find("waveform-strip-v(in)-max").value(),
+                Some("v(in) max 2 V")
+            );
+            assert_eq!(
+                window.find("waveform-strip-v(in)-min").value(),
+                Some("v(in) min 0 V")
+            );
+            assert_eq!(
+                window.find("waveform-strip-v(out)-max").value(),
+                Some("v(out) max 1 V")
+            );
+            assert_eq!(
+                window.find("waveform-strip-v(out)-min").value(),
+                Some("v(out) min 0 V")
+            );
+            let strips_in = window.find("waveform-segment-v(in)-0").bounds();
+            let strips_out = window.find("waveform-segment-v(out)-0").bounds();
+            assert!(
+                strips_in.origin.y < overlay_in.origin.y,
+                "top strip paints above the overlay trace"
+            );
+            assert!(
+                strips_out.origin.y > overlay_out.origin.y,
+                "second strip paints below its overlay trace"
+            );
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
+            assert_eq!(
+                window.find("waveform-cursor-a-x").value(),
+                Some(cursor_before.as_str())
+            );
+
+            // Log (dB): axis labels become the -80..0 dB span and the
+            // painted points move, still measuring raw data.
+            window.click("waveform-scale-db", cx);
+            assert_eq!(window.find("waveform-scale-linear").selected(), Some(false));
+            assert_eq!(window.find("waveform-scale-db").selected(), Some(true));
+            assert_eq!(
+                window.find("waveform-strip-v(in)-max").value(),
+                Some("v(in) max 0 dB")
+            );
+            assert_eq!(
+                window.find("waveform-strip-v(in)-min").value(),
+                Some("v(in) min -80 dB")
+            );
+            assert_eq!(
+                window.find("waveform-strip-v(out)-max").value(),
+                Some("v(out) max 0 dB")
+            );
+            assert_eq!(
+                window.find("waveform-strip-v(out)-min").value(),
+                Some("v(out) min -80 dB")
+            );
+            let log_in = window.find("waveform-segment-v(in)-0").bounds();
+            assert!(
+                log_in.origin.y < strips_in.origin.y,
+                "the 0 -> -6 dB segment rises in log scale"
+            );
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
+            assert_eq!(
+                window.find("waveform-cursor-a-x").value(),
+                Some(cursor_before.as_str())
+            );
+
+            // Back to overlay + linear: decorations gone, points restored.
+            window.click("waveform-layout-overlay", cx);
+            window.click("waveform-scale-linear", cx);
+            assert_eq!(
+                window.find("waveform-layout-overlay").selected(),
+                Some(true)
+            );
+            assert_eq!(window.find("waveform-scale-linear").selected(), Some(true));
+            assert!(window.try_find("waveform-strip-separator-0").is_none());
+            assert!(window.try_find("waveform-strip-v(in)-max").is_none());
+            let restored_in = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(restored_in.origin, overlay_in.origin);
+            assert_eq!(restored_in.size, overlay_in.size);
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
             );
         })
         .unwrap();

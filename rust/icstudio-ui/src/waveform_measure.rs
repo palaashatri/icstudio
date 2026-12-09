@@ -653,6 +653,23 @@ mod tests {
     }
 
     #[test]
+    fn measurements_are_unaffected_by_strip_and_log_modes() {
+        use crate::waveform_view::{LayoutMode, ScaleMode};
+
+        let mut view = view([sine("v(in)", 0.0, 2001)]);
+        let before = preview(&view, MeasurementTemplate::PeakToPeak);
+        assert!((before.value.expect("pp") - 2.0).abs() < 1e-5);
+
+        view.set_layout_mode(LayoutMode::Strips);
+        view.set_scale_mode(ScaleMode::LogDb);
+        // Measurements run on raw samples, so the preview is identical.
+        assert_eq!(preview(&view, MeasurementTemplate::PeakToPeak), before);
+        let max = preview(&view, MeasurementTemplate::Max);
+        assert!((max.value.expect("max") - 1.0).abs() < 1e-5);
+        assert_eq!(max.unit, "V");
+    }
+
+    #[test]
     fn no_visible_signal_reports_an_error() {
         let view = view([]);
         let preview = preview(&view, MeasurementTemplate::Max);
