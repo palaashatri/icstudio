@@ -21,9 +21,12 @@ pub mod workbench;
 pub mod workspace;
 
 pub use cross_probe::{instance_labels, matching_instances, matching_shapes, shape_labels};
-pub use draw_list::{DrawList, DrawPrimitive, check_golden, layout_draw_list, schematic_draw_list};
+pub use draw_list::{
+    DrawList, DrawPrimitive, check_golden, layout_draw_list, layout_draw_list_with_flight_lines,
+    schematic_draw_list,
+};
 pub use layout_edit::{LayoutOperation, apply_layout_operation};
-pub use layout_scene::{LayoutScene, ShapeKey, ShapeRef};
+pub use layout_scene::{FlightLine, LayoutScene, ShapeKey, ShapeRef};
 pub use project::{ProjectSnapshot, ProjectStore};
 pub use schematic_scene::SchematicScene;
 pub use symbol_scene::{ScenePin, SceneShape, SymbolElement, SymbolScene};

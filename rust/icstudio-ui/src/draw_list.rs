@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::layout_scene::{LayoutScene, SceneGeometry};
+use crate::layout_scene::{FlightLine, LayoutScene, SceneGeometry};
 use crate::schematic_scene::{PIN_RADIUS, SchematicScene, SymbolShape};
 
 /// Deterministic palette cycled by `(layer, datatype)`.
@@ -44,6 +44,14 @@ pub const SCHEMATIC_BUS_COLOR: u32 = crate::design_system::LIGHT_PALETTE.pin;
 pub const TEXT_COLOR: u32 = 0x1a1a1a;
 /// Stroke of a device symbol drawn inside an instance box.
 pub const SCHEMATIC_SYMBOL_COLOR: u32 = 0x3f3f46;
+/// Colour of an XL flight-line dash for a probed net that no highlight
+/// group colours: the design-system cross-probe token, so the golden
+/// snapshot, the canvas, and the theme share one colour source. A grouped
+/// net instead takes its [`crate::design_system::HIGHLIGHT_COLORS`] entry.
+pub const FLIGHT_LINE_COLOR: u32 = crate::design_system::LIGHT_PALETTE.probe;
+/// Stroke width of one flight-line dash in canvas pixels: the strong
+/// stroke, so dashes stay visible over filled shapes.
+pub const FLIGHT_LINE_WIDTH: f32 = 2.0;
 
 /// One primitive of a draw list, in canvas coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -412,6 +420,34 @@ pub fn layout_draw_list(scene: &LayoutScene) -> DrawList {
     list
 }
 
+/// Draw list of a flattened layout with XL flight lines painted on top.
+///
+/// Each [`FlightLine`] becomes one polyline primitive per dash (see
+/// [`FlightLine::dashes`]), labelled `flight <net>`, after every shape
+/// primitive so the dashes sit topmost. The caller supplies `color` — a
+/// design-system token: the net's highlight-group colour when grouped,
+/// otherwise [`FLIGHT_LINE_COLOR`]. With no lines the result is exactly
+/// [`layout_draw_list`], which keeps the golden snapshot unchanged for
+/// scenes with nothing probed.
+pub fn layout_draw_list_with_flight_lines(
+    scene: &LayoutScene,
+    lines: &[FlightLine],
+    color: u32,
+) -> DrawList {
+    let mut list = layout_draw_list(scene);
+    for line in lines {
+        for (from, to) in line.dashes() {
+            list.push(DrawPrimitive::Polyline {
+                points: vec![(from.x, from.y), (to.x, to.y)],
+                width: FLIGHT_LINE_WIDTH,
+                color,
+                label: format!("flight {}", line.net),
+            });
+        }
+    }
+    list
+}
+
 /// Directory holding the golden draw lists.
 pub fn golden_directory() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -757,6 +793,77 @@ mod tests {
         assert!(json.contains("\"kind\":\"rect\""), "{json}");
         assert!(json.contains("\"label\":\"data[3:0]\""), "{json}");
         assert!(json.contains("\"text\":\"data[3:0]\""), "{json}");
+    }
+
+    #[test]
+    fn flight_lines_paint_as_dashed_polylines_on_top_of_the_shapes() {
+        // Three rectangles under the instance named `out`: centres at
+        // (105, 5), (125, 5), (145, 5) in the identity viewport.
+        let rect = |min_x: i64| LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Rectangle(LayoutRect::new(min_x, 0, min_x + 10, 10).unwrap()),
+        };
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![rect(0), rect(20), rect(40)],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: Vec::new(),
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (100, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        let scene = LayoutScene::build(
+            &Layout {
+                name: "chip".to_string(),
+                dbu_in_meters: 1e-9,
+                top: "TOP".to_string(),
+                cells,
+            },
+            "TOP",
+            Viewport::identity(500.0, 100.0),
+        );
+
+        let lines = scene.flight_lines("out");
+        assert_eq!(lines.len(), 2);
+        let list = layout_draw_list_with_flight_lines(&scene, &lines, FLIGHT_LINE_COLOR);
+
+        // Base list first (title text + 3 shapes), then four dashes: two
+        // per 20px line (6px dash, 4px gap).
+        let base_len = layout_draw_list(&scene).primitives().len();
+        assert_eq!(base_len, 4);
+        let dashes: Vec<&DrawPrimitive> = list.primitives()[base_len..].iter().collect();
+        assert_eq!(dashes.len(), 4, "{dashes:?}");
+        assert_eq!(
+            FLIGHT_LINE_COLOR,
+            crate::design_system::LIGHT_PALETTE.probe,
+            "flight dashes take the design-system probe token"
+        );
+        assert!(matches!(
+            dashes[0],
+            DrawPrimitive::Polyline { points, width, color, label }
+                if points.as_slice() == [(105.0, 5.0), (111.0, 5.0)]
+                    && *width == FLIGHT_LINE_WIDTH
+                    && *color == FLIGHT_LINE_COLOR
+                    && label == "flight out"
+        ));
+        let json = list.to_json();
+        assert!(json.contains("\"label\":\"flight out\""), "{json}");
+
+        // Nothing probed: no lines, and the snapshot is the base list.
+        assert_eq!(
+            layout_draw_list_with_flight_lines(&scene, &[], FLIGHT_LINE_COLOR),
+            layout_draw_list(&scene)
+        );
     }
 
     #[test]

@@ -13,6 +13,14 @@
 //! deterministic order (shapes in source order, then instances in source
 //! order, depth first), so the same layout always produces the same scene and
 //! the last shape drawn is the topmost for [`LayoutScene::hit_test`].
+//!
+//! XL connectivity flight lines ([`LayoutScene::flight_lines`]) reuse the
+//! cross-probe association documented in `crate::cross_probe`: a GDSII shape
+//! carries no net name, so a shape belongs to net `N` exactly when `N` is one
+//! of its hierarchy labels — an instance name on its path or its leaf cell
+//! name. Flight lines connect the canvas centres of the associated shapes in
+//! [`ShapeKey`] order; they are pure scene data, so the workbench only paints
+//! the dashes of the currently probed net.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -364,6 +372,14 @@ impl ShapeRef {
         self.bbox
     }
 
+    /// Centre of the canvas bounding box: the flight-line anchor of a shape.
+    pub fn center(&self) -> Point {
+        Point::new(
+            self.bbox.x + self.bbox.width / 2.0,
+            self.bbox.y + self.bbox.height / 2.0,
+        )
+    }
+
     /// Canvas geometry.
     pub fn geometry(&self) -> &SceneGeometry {
         &self.geometry
@@ -407,13 +423,14 @@ impl ShapeRef {
 }
 
 /// One cell occurrence row of the flattened cell tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct InstanceRow {
     depth: usize,
     path: Vec<String>,
     cell: String,
     shape_count: usize,
     layer_counts: BTreeMap<(u16, u16), usize>,
+    origin: Point,
 }
 
 impl InstanceRow {
@@ -454,6 +471,78 @@ impl InstanceRow {
     /// Direct shape count per `(layer, datatype)`.
     pub fn layer_counts(&self) -> &BTreeMap<(u16, u16), usize> {
         &self.layer_counts
+    }
+
+    /// Canvas position of this occurrence's composed origin: the cell-space
+    /// point `(0, 0)` mapped through every enclosing instance transform and
+    /// the viewport. The top row's origin is the layout origin. This is the
+    /// flight-line anchor for an instance occurrence that carries the probed
+    /// net's name but holds no associated shape.
+    pub fn origin(&self) -> Point {
+        self.origin
+    }
+}
+
+/// Canvas length of one flight-line dash, in pixels.
+pub const FLIGHT_DASH_LENGTH: f32 = 6.0;
+/// Canvas length of the gap between two flight-line dashes, in pixels.
+pub const FLIGHT_GAP_LENGTH: f32 = 4.0;
+
+/// One XL connectivity flight line: a straight connection, in canvas
+/// coordinates, between two anchors of the same net.
+///
+/// Anchors are the centres of the net's associated shapes (see
+/// [`LayoutScene::flight_lines`] for the association and chain order), plus
+/// the composed origin of a bare instance occurrence associated with the net
+/// but holding no associated shape. The canvas and the draw list paint a
+/// flight line dashed ([`FlightLine::dashes`]); the endpoints are already
+/// viewport-mapped, so zoom and pan move them with the shapes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlightLine {
+    /// Canvas point where the line starts.
+    pub from: Point,
+    /// Canvas point where the line ends.
+    pub to: Point,
+    /// Net both endpoints belong to.
+    pub net: String,
+}
+
+impl FlightLine {
+    /// Splits the line into visible dash segments (`from`/`to` pairs of
+    /// [`FLIGHT_DASH_LENGTH`], separated by [`FLIGHT_GAP_LENGTH`], starting
+    /// with a dash at `from`).
+    ///
+    /// The final dash is truncated at `to` when the line length cuts it
+    /// short; a zero-length line yields no dashes.
+    pub fn dashes(&self) -> Vec<(Point, Point)> {
+        let dx = self.to.x - self.from.x;
+        let dy = self.to.y - self.from.y;
+        let total = (dx * dx + dy * dy).sqrt();
+        if !total.is_finite() || total == 0.0 {
+            return Vec::new();
+        }
+        let unit_x = dx / total;
+        let unit_y = dy / total;
+        let at = |distance: f32| {
+            if distance == total {
+                self.to
+            } else {
+                Point::new(
+                    self.from.x + unit_x * distance,
+                    self.from.y + unit_y * distance,
+                )
+            }
+        };
+        let mut dashes = Vec::new();
+        let mut start = 0.0f32;
+        while start < total {
+            let end = (start + FLIGHT_DASH_LENGTH).min(total);
+            if end > start {
+                dashes.push((at(start), at(end)));
+            }
+            start = end + FLIGHT_GAP_LENGTH;
+        }
+        dashes
     }
 }
 
@@ -561,6 +650,79 @@ impl LayoutScene {
             shape.instance_path == key.instance_path && shape.shape_index == key.shape_index
         })
     }
+
+    /// XL connectivity flight lines for `net`: a deterministic chain through
+    /// every anchor associated with the net.
+    ///
+    /// Association is the cross-probe association of `crate::cross_probe`
+    /// restricted to the single net label: a GDSII shape carries no net
+    /// name, so a shape is associated with `net` exactly when `net` is one
+    /// of its hierarchy labels (`cross_probe::shape_labels`) — a name on
+    /// the shape's instance path, or the leaf cell name. Probing a schematic
+    /// instance uses that instance's name plus *all* its terminal nets as
+    /// labels; a flight line is always for one named net, so only the net
+    /// label itself matches here.
+    ///
+    /// Anchors, in chain order, are:
+    ///
+    /// 1. the centre ([`ShapeRef::center`]) of each associated shape, sorted
+    ///    by [`ShapeKey`] — instance path lexicographically, then shape
+    ///    index — regardless of draw/source order;
+    /// 2. the composed canvas origin ([`InstanceRow::origin`]) of each
+    ///    instance occurrence named `net` that holds no associated shape
+    ///    (a bare instance marker, since the occurrence itself is where the
+    ///    association lives), sorted by instance path.
+    ///
+    /// Consecutive anchors form the chain, so `n` anchors yield `n - 1`
+    /// lines. An absent net (no anchors) and a single-anchor net both yield
+    /// no lines: a lone connection point has nothing to fly to, and no
+    /// self-loop is drawn. An empty net name never matches. Because anchors
+    /// are read from the already viewport-mapped scene, zoom and pan are
+    /// respected through the existing viewport mapping.
+    ///
+    /// This predicate must stay in sync with `cross_probe::shape_labels`;
+    /// a test in `cross_probe` pins the two together.
+    pub fn flight_lines(&self, net: &str) -> Vec<FlightLine> {
+        if net.is_empty() {
+            return Vec::new();
+        }
+        let mut associated: Vec<&ShapeRef> = self
+            .shapes
+            .iter()
+            .filter(|shape| {
+                shape.instance_path.iter().any(|name| name == net)
+                    || shape.cell_path.last().is_some_and(|cell| cell == net)
+            })
+            .collect();
+        associated.sort_by_key(|shape| shape.key());
+        let mut anchors: Vec<Point> = associated.iter().map(|shape| shape.center()).collect();
+
+        let mut bare: Vec<&InstanceRow> = self
+            .rows
+            .iter()
+            .filter(|row| row.instance() == Some(net))
+            .filter(|row| {
+                // `row.path` is `[top, inst…]`; shape instance paths are the
+                // `inst…` suffix. An occurrence holding an associated shape
+                // is already anchored by that shape's centre.
+                let prefix = &row.path[1..];
+                !associated
+                    .iter()
+                    .any(|shape| shape.instance_path.starts_with(prefix))
+            })
+            .collect();
+        bare.sort_by(|a, b| a.path.cmp(&b.path));
+        anchors.extend(bare.iter().map(|row| row.origin));
+
+        anchors
+            .windows(2)
+            .map(|pair| FlightLine {
+                from: pair[0],
+                to: pair[1],
+                net: net.to_string(),
+            })
+            .collect()
+    }
 }
 
 struct Builder<'a> {
@@ -592,12 +754,14 @@ impl Builder<'_> {
         }
         let mut path = vec![cell_path[0].clone()];
         path.extend(instance_path.iter().cloned());
+        let (origin_x, origin_y) = transform.apply(0, 0);
         self.rows.push(InstanceRow {
             depth,
             path,
             cell: cell_name.to_string(),
             shape_count: cell.shapes.len(),
             layer_counts,
+            origin: self.viewport.screen(origin_x, origin_y),
         });
 
         for (shape_index, shape) in cell.shapes.iter().enumerate() {
@@ -1343,6 +1507,180 @@ mod tests {
             }
         );
         assert!(layout_bounds(&layout("TOP", Vec::new()), "GHOST").is_none());
+    }
+
+    /// LEAF (three rectangles on the x axis) under an `out` instance inside
+    /// MID; TOP places MID as `b_mid` (source first, y=+100) and `a_mid`
+    /// (source second, at the origin), so draw order and sorted chain order
+    /// differ on purpose.
+    fn flight_fixture() -> Layout {
+        let leaf = cell(
+            "LEAF",
+            vec![
+                rectangle(1, 0, 0, 0, 10, 10),
+                rectangle(1, 0, 20, 0, 30, 10),
+                rectangle(1, 0, 40, 0, 50, 10),
+            ],
+            Vec::new(),
+        );
+        let mid = cell(
+            "MID",
+            Vec::new(),
+            vec![instance("out", "LEAF", (100, 0), Transform::R0)],
+        );
+        let top = cell(
+            "TOP",
+            Vec::new(),
+            vec![
+                instance("b_mid", "MID", (0, 100), Transform::R0),
+                instance("a_mid", "MID", (0, 0), Transform::R0),
+            ],
+        );
+        layout("TOP", vec![leaf, mid, top])
+    }
+
+    fn endpoints(lines: &[FlightLine]) -> Vec<(Point, Point)> {
+        lines.iter().map(|line| (line.from, line.to)).collect()
+    }
+
+    #[test]
+    fn flight_lines_chain_associated_shape_centres_in_sorted_order() {
+        let scene = LayoutScene::build(&flight_fixture(), "TOP", Viewport::identity(500.0, 500.0));
+        let lines = scene.flight_lines("out");
+        // Six associated shapes (instance path contains `out`), chained by
+        // ShapeKey order: a_mid/out shapes 0,1,2, then b_mid/out shapes
+        // 0,1,2 — the reverse of their draw order.
+        let expected = vec![
+            (Point::new(105.0, 5.0), Point::new(125.0, 5.0)),
+            (Point::new(125.0, 5.0), Point::new(145.0, 5.0)),
+            (Point::new(145.0, 5.0), Point::new(105.0, 105.0)),
+            (Point::new(105.0, 105.0), Point::new(125.0, 105.0)),
+            (Point::new(125.0, 105.0), Point::new(145.0, 105.0)),
+        ];
+        assert_eq!(endpoints(&lines), expected);
+        assert!(lines.iter().all(|line| line.net == "out"));
+    }
+
+    #[test]
+    fn flight_lines_are_empty_for_an_absent_net() {
+        let scene = LayoutScene::build(&flight_fixture(), "TOP", Viewport::identity(500.0, 500.0));
+        assert!(scene.flight_lines("missing").is_empty());
+        assert!(scene.flight_lines("").is_empty());
+    }
+
+    #[test]
+    fn flight_lines_are_empty_for_a_single_shape_net() {
+        // One shape associated by instance name and (as the only LEAF
+        // shape) by leaf cell name: a lone anchor yields no lines and no
+        // self-loop.
+        let leaf = cell("LEAF", vec![rectangle(1, 0, 0, 0, 10, 10)], Vec::new());
+        let top = cell(
+            "TOP",
+            vec![rectangle(2, 0, 20, 20, 30, 30)],
+            vec![instance("out", "LEAF", (100, 0), Transform::R0)],
+        );
+        let scene = LayoutScene::build(
+            &layout("TOP", vec![leaf, top]),
+            "TOP",
+            Viewport::identity(500.0, 500.0),
+        );
+        assert!(scene.flight_lines("out").is_empty());
+        assert!(scene.flight_lines("LEAF").is_empty());
+    }
+
+    #[test]
+    fn flight_lines_use_the_instance_origin_for_a_bare_associated_instance() {
+        // `out` under MID places an empty cell, so that occurrence has no
+        // shape centre to anchor; its composed origin (30, 40) anchors the
+        // chain after the one associated shape centre at (105, 5).
+        let empty = cell("EMPTY", Vec::new(), Vec::new());
+        let leaf = cell("LEAF", vec![rectangle(1, 0, 0, 0, 10, 10)], Vec::new());
+        let mid = cell(
+            "MID",
+            Vec::new(),
+            vec![instance("out", "EMPTY", (30, 40), Transform::R0)],
+        );
+        let top = cell(
+            "TOP",
+            Vec::new(),
+            vec![
+                instance("out", "LEAF", (100, 0), Transform::R0),
+                instance("mid", "MID", (0, 0), Transform::R0),
+            ],
+        );
+        let scene = LayoutScene::build(
+            &layout("TOP", vec![empty, leaf, mid, top]),
+            "TOP",
+            Viewport::identity(500.0, 500.0),
+        );
+        let lines = scene.flight_lines("out");
+        assert_eq!(
+            endpoints(&lines),
+            vec![(Point::new(105.0, 5.0), Point::new(30.0, 40.0))]
+        );
+    }
+
+    #[test]
+    fn flight_lines_follow_the_viewport_mapping() {
+        // Same fixture through a scaled/translated viewport (the zoom/pan
+        // path rebuilds the scene with a new viewport): layout centre
+        // (105, 5) maps to (105*2+10, 5*2+20) = (220, 30).
+        let scene = LayoutScene::build(
+            &flight_fixture(),
+            "TOP",
+            Viewport::new(1000.0, 1000.0, 2.0, 10.0, 20.0),
+        );
+        let lines = scene.flight_lines("out");
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0].from, Point::new(220.0, 30.0));
+        assert_eq!(lines[0].to, Point::new(260.0, 30.0));
+    }
+
+    #[test]
+    fn flight_line_dashes_split_with_gaps() {
+        // Horizontal: dashes of 6 separated by gaps of 4, the last dash
+        // truncated at the endpoint.
+        let line = FlightLine {
+            from: Point::new(0.0, 0.0),
+            to: Point::new(25.0, 0.0),
+            net: "out".to_string(),
+        };
+        assert_eq!(
+            line.dashes(),
+            vec![
+                (Point::new(0.0, 0.0), Point::new(6.0, 0.0)),
+                (Point::new(10.0, 0.0), Point::new(16.0, 0.0)),
+                (Point::new(20.0, 0.0), Point::new(25.0, 0.0)),
+            ]
+        );
+        // Diagonal 3-4-5 direction: unit (0.6, 0.8), total length 25.
+        let diagonal = FlightLine {
+            from: Point::new(0.0, 0.0),
+            to: Point::new(15.0, 20.0),
+            net: "out".to_string(),
+        };
+        let dashes = diagonal.dashes();
+        assert_eq!(dashes.len(), 3);
+        assert_eq!(dashes[0].0, Point::new(0.0, 0.0));
+        assert!((dashes[0].1.x - 3.6).abs() < 1e-4);
+        assert!((dashes[0].1.y - 4.8).abs() < 1e-4);
+        assert_eq!(dashes[2].1, Point::new(15.0, 20.0));
+        // Shorter than one dash: a single dash; zero length: none.
+        let short = FlightLine {
+            from: Point::new(1.0, 1.0),
+            to: Point::new(4.0, 1.0),
+            net: "out".to_string(),
+        };
+        assert_eq!(
+            short.dashes(),
+            vec![(Point::new(1.0, 1.0), Point::new(4.0, 1.0))]
+        );
+        let degenerate = FlightLine {
+            from: Point::new(2.0, 2.0),
+            to: Point::new(2.0, 2.0),
+            net: "out".to_string(),
+        };
+        assert!(degenerate.dashes().is_empty());
     }
 
     #[test]

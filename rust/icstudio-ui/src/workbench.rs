@@ -41,14 +41,14 @@ use crate::design_system::{
     self as ds, LIGHT_PALETTE as palette, METRICS as metrics, RADII as radii, SPACING as space,
     TYPOGRAPHY as type_, ink, wash,
 };
-use crate::draw_list::layer_color;
+use crate::draw_list::{FLIGHT_LINE_WIDTH, layer_color};
 use crate::layout_edit::{
     LayoutOperation, apply_layout_operation as edit_layout, path_shape, polygon_shape,
     rectangle_shape, snap_dbu, via_shape,
 };
 use crate::layout_scene::{
-    LayoutScene, MAX_DEPTH, Rect as CanvasRect, SceneGeometry, ShapeKey, ShapeRef, Viewport,
-    layout_bounds,
+    LayoutScene, MAX_DEPTH, Point as LayoutPoint, Rect as CanvasRect, SceneGeometry, ShapeKey,
+    ShapeRef, Viewport, layout_bounds,
 };
 use crate::project::{ObjectId, ProjectSnapshot, ProjectStore};
 use crate::review::{
@@ -1542,7 +1542,12 @@ pub struct Workbench {
     hierarchy_mode: HierarchyMode,
     /// Net-highlight groups and the active group.
     highlights: HighlightGroups,
-    /// Net most recently probed; the target of a group assignment.
+    /// Net most recently probed; the target of a group assignment and the
+    /// only net whose XL flight lines paint on the layout canvas. Flight
+    /// lines follow this probe (chosen over a separate toggle): they show
+    /// while the probed net is still held by a highlight group, and hide
+    /// when that holding is cleared (group "Clear", the number-key toggle,
+    /// or "Clear all", which also resets this to `None`).
     probed_net: Option<String>,
     /// Design files stored under the project root, refreshed when it changes.
     stored: StoredDesigns,
@@ -7024,6 +7029,12 @@ impl Render for Workbench {
                     mode,
                     measure: self.measure_start.zip(self.measure_end),
                     highlights: &self.highlights,
+                    // Flight lines paint only while the probed net is still
+                    // held by a highlight group (see the `probed_net` field).
+                    flight_net: self
+                        .probed_net
+                        .as_deref()
+                        .filter(|net| self.highlights.group_of(net).is_some()),
                     symbols: &self.stored.symbols,
                     waveform_vcd_path_input: self.waveform_vcd_path_input.as_ref(),
                     waveform_vcd_export_path_input: self.waveform_vcd_export_path_input.as_ref(),
@@ -10728,6 +10739,9 @@ struct CanvasPanels<'a> {
     mode: CanvasMode,
     measure: Option<(MeasurePoint, MeasurePoint)>,
     highlights: &'a HighlightGroups,
+    /// Probed net whose XL flight lines paint on the layout canvas, if it
+    /// is still held by a highlight group.
+    flight_net: Option<&'a str>,
     /// Stored symbols offered by the in-canvas symbol palette.
     symbols: &'a [String],
     /// Typed VCD path field of the centre waveform panel.
@@ -10773,6 +10787,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         mode,
         measure,
         highlights,
+        flight_net,
         symbols,
         waveform_vcd_path_input,
         waveform_vcd_export_path_input,
@@ -10996,6 +11011,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             marker_layout,
             probe,
             highlights,
+            flight_net,
             cx,
         ));
     }
@@ -11722,6 +11738,14 @@ fn symbol_palette(
 
 /// Layout canvas: absolutely positioned, clickable shape boxes in draw order,
 /// then the DRC marker overlays on top.
+///
+/// XL flight lines for `flight_net` (the currently probed net, and only
+/// that net) paint as dashed segments over the shapes and under the
+/// markers. They are derived from the scene itself
+/// ([`LayoutScene::flight_lines`]), whose anchors already went through the
+/// viewport mapping, so zoom and pan move them with the shapes; with no
+/// probed net — or fewer than two anchors — nothing is painted.
+#[allow(clippy::too_many_arguments)]
 fn layout_canvas(
     canvas: &LayoutCanvas,
     markers: &MarkerDb,
@@ -11729,6 +11753,7 @@ fn layout_canvas(
     marker_layout: Option<&str>,
     probe: Option<&CrossProbe>,
     highlights: &HighlightGroups,
+    flight_net: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut area = div()
@@ -11844,6 +11869,22 @@ fn layout_canvas(
         }
     }
 
+    // XL flight lines: dashed segments over the shapes for the probed net
+    // only. The colour is a design-system token — the net's highlight-group
+    // colour when grouped, else the cross-probe token. Anchors come from
+    // the viewport-mapped scene, so zoom/pan are respected.
+    if let Some(net) = flight_net {
+        let color = highlights
+            .group_of(net)
+            .map(|group| highlights.color(group))
+            .unwrap_or(palette.probe);
+        for (line_index, line) in canvas.scene.flight_lines(net).iter().enumerate() {
+            for (dash_index, (from, to)) in line.dashes().into_iter().enumerate() {
+                area = area.child(flight_dash(from, to, line_index, dash_index, net, color));
+            }
+        }
+    }
+
     // Markers are absolute database-unit rectangles, so they map through the
     // same viewport as the flattened shapes. Only DRC markers of the open
     // layout's report are overlaid; the list stays available otherwise.
@@ -11904,6 +11945,30 @@ fn draw_segment(from: (f32, f32), to: (f32, f32), id: String) -> impl IntoElemen
             (to.1 - from.1).abs().max(space.hairline * 2.0),
         ))
         .bg(ink(palette.accent))
+}
+
+/// One dash of an XL flight line, drawn as its bounding box like the other
+/// canvas segments ([`draw_segment`]): horizontal and vertical dashes are
+/// exact, a diagonal dash is its short bounding rectangle.
+fn flight_dash(
+    from: LayoutPoint,
+    to: LayoutPoint,
+    line_index: usize,
+    dash_index: usize,
+    net: &str,
+    color: u32,
+) -> impl IntoElement {
+    div()
+        .id(format!("flight-line-{line_index}-{dash_index}"))
+        .test_support()
+        .role(Role::Group)
+        .aria_label(format!("flight line {net}"))
+        .absolute()
+        .left(gpui_kit::px(from.x.min(to.x)))
+        .top(gpui_kit::px(from.y.min(to.y)))
+        .w(gpui_kit::px((to.x - from.x).abs().max(FLIGHT_LINE_WIDTH)))
+        .h(gpui_kit::px((to.y - from.y).abs().max(FLIGHT_LINE_WIDTH)))
+        .bg(ink(color))
 }
 
 /// Library name of the open layout, when an editable session holds it.
@@ -18276,6 +18341,78 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 .to_string();
             assert!(r1.contains("cross-probe"), "{r1}");
             assert!(r2.contains("cross-probe"), "{r2}");
+        })
+        .unwrap();
+    }
+
+    /// Layout whose LEAF holds three rectangles under the instance named
+    /// after the net `out`, so probing `out` has three flight-line anchors.
+    fn flight_layout() -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(10, 0, 0, 0, 40, 40),
+                rectangle(10, 0, 100, 0, 140, 40),
+                rectangle(10, 0, 200, 0, 240, 40),
+            ],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![rectangle(1, 0, 0, 200, 40, 240)],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (300, 100),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "flight".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn probed_net_shows_flight_lines_and_clearing_hides_them(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &flight_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "flight").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Nothing probed yet: no flight lines on the layout canvas.
+            assert!(window.try_find("flight-line-0-0").is_none());
+            assert!(window.try_find("flight-line-1-0").is_none());
+
+            // Probing R1's `out` pin (Probe mode) pins net `out`, so the
+            // layout canvas flies between the three LEAF shape centres:
+            // two chain segments, dashed from the first centre.
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+            let first = window.find("flight-line-0-0");
+            assert!(first.visible());
+            let label = first.label().expect("flight dash label").to_string();
+            assert!(label.contains("flight line out"), "{label}");
+            assert!(window.find("flight-line-0-1").visible());
+            assert!(window.find("flight-line-1-0").visible());
+
+            // Clearing the probe (legend "Clear all") hides every dash.
+            window.click("highlight-clear-all", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("flight-line-0-0").is_none());
+            assert!(window.try_find("flight-line-1-0").is_none());
         })
         .unwrap();
     }

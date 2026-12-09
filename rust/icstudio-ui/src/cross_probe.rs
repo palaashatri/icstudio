@@ -6,6 +6,19 @@
 //! labels against the names and terminal nets of a schematic instance (and
 //! the net name of a routed wire), in both directions.
 //!
+//! The net-to-layout association is therefore name-based, not electrical: a
+//! layout shape belongs to schematic net `N` exactly when `N` appears in
+//! [`shape_labels`] — the shape sits under an instance named `N`, or its
+//! leaf cell is named `N`. Probing one schematic instance widens the label
+//! set to the instance name plus every terminal net on its pins, so shapes
+//! under any of those names match; probing a net uses the singleton label
+//! set from [`net_labels`].
+//!
+//! XL flight lines (`LayoutScene::flight_lines` in `layout_scene`) build on
+//! the singleton-net association: they chain the centres of the shapes
+//! [`matching_shapes`] would return for [`net_labels`], so flight lines and
+//! cross-probe highlights always name the same shapes for a net.
+//!
 //! The functions are pure: the workbench stores the resulting probe and only
 //! paints what is returned here.
 
@@ -178,6 +191,65 @@ mod tests {
         // A routed wire probes only its own net.
         let instances = matching_instances(&schematic_scene, &net_labels("vdd"));
         assert_eq!(instances, ["M1".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn flight_lines_chain_the_shapes_a_net_probes() {
+        // Three shapes under the instance named `out`: the flight-line
+        // chain for net `out` must connect exactly the centres of the
+        // shapes `matching_shapes` returns for the singleton net label,
+        // in ShapeKey order. This pins the layout_scene association
+        // predicate to `shape_labels` above.
+        let rect = |min_x: i64| LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Rectangle(LayoutRect::new(min_x, 0, min_x + 10, 10).unwrap()),
+        };
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![rect(0), rect(20), rect(40)],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: Vec::new(),
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (100, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        let layout = Layout {
+            name: "chip".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        };
+        let scene = LayoutScene::build(&layout, "TOP", Viewport::new(500.0, 100.0, 1.0, 0.0, 0.0));
+
+        let mut keys: Vec<_> = matching_shapes(&scene, &net_labels("out"))
+            .into_iter()
+            .collect();
+        keys.sort();
+        assert_eq!(keys.len(), 3);
+
+        let lines = scene.flight_lines("out");
+        assert_eq!(lines.len(), keys.len() - 1);
+        for (index, line) in lines.iter().enumerate() {
+            assert_eq!(line.net, "out");
+            assert_eq!(
+                line.from,
+                scene.shape(&keys[index]).expect("from shape").center()
+            );
+            assert_eq!(
+                line.to,
+                scene.shape(&keys[index + 1]).expect("to shape").center()
+            );
+        }
     }
 
     #[test]
