@@ -16,6 +16,12 @@
 //! is the empty final field. Serialization orders ports as stored, then
 //! parameters and instances by name, so the same schematic always produces the
 //! same bytes.
+//!
+//! Bus nets need no format change: ports and terminals are stored verbatim,
+//! so a bus reference `data[3:0]` or a bit-select `data[2]` is simply the
+//! stored string in version 1 (no commas, so the terminal field stays
+//! unambiguous). Decoding builds the schematic through the validating
+//! constructors and re-checks the schematic-wide bus rules before returning.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -199,7 +205,10 @@ impl SchematicCodec {
                 "schematic text is empty or missing the ICSTUDIO_SCHEMATIC header".to_string(),
             ));
         }
-        schematic.ok_or_else(|| SchematicError("schematic record is missing".to_string()))
+        let schematic =
+            schematic.ok_or_else(|| SchematicError("schematic record is missing".to_string()))?;
+        schematic.validate()?;
+        Ok(schematic)
     }
 }
 

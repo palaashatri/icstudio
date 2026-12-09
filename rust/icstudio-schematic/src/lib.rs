@@ -2,7 +2,9 @@
 //!
 //! [`Schematic`] is an ordered-port cell with parameters and named
 //! [`Instance`]s. An instance's [`Master`] is either a primitive structural
-//! device ([`DeviceKind`]) or another schematic (a subcircuit).
+//! device ([`DeviceKind`]) or another schematic (a subcircuit). Ports and
+//! terminals may be scalar nets, bit-selects (`data[2]`), or bus ranges
+//! (`data[3:0]`); see [`NetRef`] for the parsed view and bit order.
 //!
 //! * [`netlist`] recursively flattens a hierarchy into a validated
 //!   [`icstudio_netlist::Netlist`] by emitting structural SPICE text and
@@ -30,7 +32,7 @@ pub use codec::SchematicCodec;
 pub use connectivity::NetMerge;
 pub use diff::{ParameterChange, SchematicDiff};
 pub use icstudio_netlist::DeviceKind;
-pub use ir::{Instance, MAX_NAME_BYTES, Master, Schematic};
+pub use ir::{Instance, MAX_BUS_INDEX, MAX_NAME_BYTES, Master, NetRef, Schematic};
 pub use netlister::netlist;
 pub use patch::{PatchOp, SchematicPatch};
 pub use store::{SchematicConflict, SchematicSaveError, SchematicStore};

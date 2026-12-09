@@ -7,6 +7,24 @@
 //! instance-name order, so no `X` instances remain. A cycle, a missing master,
 //! a terminal/port count mismatch, or a duplicate instance path is an error.
 //!
+//! # Bus nets
+//!
+//! Ports and terminals are stored as strings but parsed as
+//! [`crate::NetRef`]s: a scalar `name`, a bit-select `name[i]`, or a bus
+//! range `name[first:second]`. Ranges are normalized to descending index
+//! order regardless of the written direction (see [`crate::NetRef`]), so
+//! `data[3:0]` and `data[0:3]` both expand to the scalar nets
+//! `data[3]`, `data[2]`, `data[1]`, `data[0]`, in that order.
+//!
+//! * A bus port expands to one scalar port per bit, in normalized order.
+//! * A subcircuit terminal bound to a bus port expands per bit in the same
+//!   normalized order and pairs positionally with the port bits. The two
+//!   widths must match, or netlisting fails naming both widths.
+//! * A scalar (or bit) terminal bound to a scalar master port, or a
+//!   primitive terminal, connects exactly one scalar/bit net: assigning a
+//!   bit-select connects that bit only. A bus reference on a primitive
+//!   terminal is an error, since a primitive takes one net per terminal.
+//!
 //! # Net mangling
 //!
 //! A flattened net is named by its scope path plus the local net name:
@@ -15,9 +33,14 @@
 //! * net `n` inside instance path `X1/X2` is `X1/X2/n`.
 //!
 //! Each component (instance names and net names) is percent-encoded first:
-//! `%` becomes `%25` and `/` becomes `%2F`. The mapping is therefore injective:
-//! a top-level net literally named `X1/mid` becomes `X1%2Fmid` and cannot
-//! collide with the internal net `X1/mid` of instance `X1`.
+//! `%` becomes `%25`, `/` becomes `%2F`, `[` becomes `%5B`, and `]` becomes
+//! `%5D`. The mapping is therefore injective: a top-level net literally named
+//! `X1/mid` becomes `X1%2Fmid` and cannot collide with the internal net
+//! `X1/mid` of instance `X1`. Encoding bus brackets the same way means an
+//! expanded bus bit `data[3]` flattens to `data%5B3%5D`, while a scalar net
+//! containing brackets, say `data[foo]` or `data[3]x`, flattens to
+//! `data%5Bfoo%5D` / `data%5B3%5Dx`; a literal `%` is encoded as `%25`, so no
+//! scalar name can encode to a bus-bit name or to a path-prefixed name.
 //!
 //! # Device names
 //!
@@ -41,7 +64,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use icstudio_netlist::{DeviceKind, Netlist, SpiceParser};
 
 use crate::SchematicError;
-use crate::ir::{Master, Schematic, validate_name};
+use crate::ir::{Master, NetRef, Schematic, validate_name};
 
 /// Flattens `top` through `library` and returns a parsed structural netlist.
 ///
@@ -116,11 +139,21 @@ fn flatten_scope(
                 let designator = primitive_designator(*kind)?;
                 let name = format!("{designator}_{}", encode_path(&instance_path));
                 validate_name("instance", &name)?;
-                let terminals = instance
-                    .terminals()
-                    .iter()
-                    .map(|net| net_name(path, bound, net))
-                    .collect::<Result<Vec<_>, _>>()?;
+                // One scalar net per primitive terminal: a scalar binds
+                // itself, a bit-select binds that one bus bit. (A bus
+                // reference here was already rejected by validation; this
+                // is a defensive re-check with the instance path.)
+                let mut terminals = Vec::with_capacity(instance.terminals().len());
+                for net in instance.terminals() {
+                    let reference = NetRef::parse(net)?;
+                    if matches!(reference, NetRef::Bus { .. }) {
+                        return Err(SchematicError(format!(
+                            "instance path '{path_key}' terminal '{net}' is a bus reference but primitive '{}' takes one scalar or bit net per terminal",
+                            kind.canonical_name()
+                        )));
+                    }
+                    terminals.push(net_name(path, bound, &reference.bits()[0])?);
+                }
                 let model_or_value = resolve_parameter(instance.model_or_value(), parameters)?;
                 let mut resolved = BTreeMap::new();
                 for (key, value) in instance.parameters() {
@@ -155,9 +188,24 @@ fn flatten_scope(
                         child.ports().len()
                     )));
                 }
+                // Bind positionally per expanded scalar bit, in normalized
+                // (descending-index) order on both sides. A scalar port
+                // bound to a bit-select connects that bit only; a bus port
+                // needs a connected reference of the same width.
                 let mut child_bound = BTreeMap::new();
                 for (port, terminal) in child.ports().iter().zip(instance.terminals()) {
-                    child_bound.insert(port.clone(), net_name(path, bound, terminal)?);
+                    let port_bits = NetRef::parse(port)?.bits();
+                    let terminal_bits = NetRef::parse(terminal)?.bits();
+                    if port_bits.len() != terminal_bits.len() {
+                        return Err(SchematicError(format!(
+                            "width mismatch at subcircuit instance '{path_key}' of '{master_name}': port '{port}' has width {} but connected terminal '{terminal}' has width {}",
+                            port_bits.len(),
+                            terminal_bits.len()
+                        )));
+                    }
+                    for (port_bit, terminal_bit) in port_bits.iter().zip(&terminal_bits) {
+                        child_bound.insert(port_bit.clone(), net_name(path, bound, terminal_bit)?);
+                    }
                 }
                 let mut child_parameters = parameters.clone();
                 for (key, value) in child.parameters() {
@@ -196,13 +244,17 @@ fn primitive_designator(kind: DeviceKind) -> Result<&'static str, SchematicError
     }
 }
 
-/// Percent-encodes one path component so `/` separators stay unambiguous.
+/// Percent-encodes one path component so `/` separators and bus brackets
+/// stay unambiguous: `%` → `%25`, `/` → `%2F`, `[` → `%5B`, `]` → `%5D`.
+/// Encoding `%` itself keeps the mapping injective over arbitrary names.
 fn encode_component(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for c in value.chars() {
         match c {
             '%' => encoded.push_str("%25"),
             '/' => encoded.push_str("%2F"),
+            '[' => encoded.push_str("%5B"),
+            ']' => encoded.push_str("%5D"),
             c => encoded.push(c),
         }
     }
@@ -216,7 +268,9 @@ fn encode_path(path: &[String]) -> String {
         .join("/")
 }
 
-/// The flattened name of a local net: bound at ports, path-prefixed otherwise.
+/// The flattened name of one canonical scalar local net (a scalar name or
+/// one expanded bus bit such as `data[3]`): bound at ports, where `bound`
+/// maps canonical scalar names to flattened names, path-prefixed otherwise.
 fn net_name(
     path: &[String],
     bound: &BTreeMap<String, String>,
@@ -268,11 +322,14 @@ fn resolve_parameter_inner(
 fn emit(top: &Schematic, devices: &[Device]) -> Result<Netlist, SchematicError> {
     let mut source = format!("ICStudio flattened netlist {}\n", top.name());
     source.push_str(&format!(".subckt {}", top.name()));
+    // A bus port becomes one scalar port per bit, in normalized order.
     for port in top.ports() {
-        let name = encode_component(port);
-        validate_name("port", &name)?;
-        source.push(' ');
-        source.push_str(&name);
+        for bit in NetRef::parse(port)?.bits() {
+            let name = encode_component(&bit);
+            validate_name("port", &name)?;
+            source.push(' ');
+            source.push_str(&name);
+        }
     }
     source.push('\n');
     for device in devices {

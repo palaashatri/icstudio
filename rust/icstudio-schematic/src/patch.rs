@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 
 use crate::SchematicError;
-use crate::ir::{Instance, Master, Schematic, validate_name, validate_value};
+use crate::ir::{Instance, Master, Schematic, validate_name, validate_net_ref, validate_value};
 
 /// One semantic schematic edit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,7 +56,7 @@ impl PatchOp {
 
     pub fn add_port(name: impl Into<String>) -> Result<Self, SchematicError> {
         let name = name.into();
-        validate_name("port", &name)?;
+        validate_net_ref("port", &name)?;
         Ok(PatchOp::AddPort(name))
     }
 
@@ -164,11 +164,17 @@ impl SchematicPatch {
     /// Applies every operation in order; any failure discards all of them.
     ///
     /// The returned schematic keeps the input revision.
+    ///
+    /// The result is re-validated as a whole, so a patch that creates a
+    /// schematic-wide violation that constructors cannot see (for example a
+    /// scalar net colliding with a bus of the same base name) fails and the
+    /// input is left untouched.
     pub fn apply(&self, schematic: &Schematic) -> Result<Schematic, SchematicError> {
         let mut next = schematic.clone();
         for operation in &self.operations {
             next = operation.apply(next)?;
         }
+        next.validate()?;
         Ok(next)
     }
 
