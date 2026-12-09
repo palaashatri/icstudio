@@ -5,8 +5,9 @@
 //! voltages are rendered with six significant digits.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
-use icstudio_netlist::Netlist;
+use icstudio_netlist::{Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape};
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
@@ -15,7 +16,8 @@ use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, Sparams, device_model_package, device_package,
-    load_circuit, run_simulation_with_accuracy, schematic_library, significant,
+    load_circuit, run_netlist_simulation, run_simulation_with_accuracy, schematic_library,
+    significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -123,10 +125,37 @@ impl McpServer {
     }
 
     pub(crate) fn simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
-        let name = match required_string(arguments, "name") {
+        let name = match optional_string(arguments, "name") {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let netlist_arg = match optional_string(arguments, "netlist") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        match (&name, &netlist_arg) {
+            (Some(_), Some(_)) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "simulate accepts either 'name' or 'netlist', not both",
+                );
+            }
+            (None, None) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "simulate requires either 'name' (stored schematic) or 'netlist' \
+                     (SPICE netlist path relative to the active project)",
+                );
+            }
+            _ => {}
+        }
+        if let Some(path) = &netlist_arg
+            && let Err(message) = validate_netlist_path(path)
+        {
+            return error_response(id, -32602, &message);
+        }
         let analysis = match required_string(arguments, "analysis") {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
@@ -279,6 +308,60 @@ impl McpServer {
         };
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if let Some(path) = &netlist_arg {
+            let file = active.join(Path::new(path));
+            let text = match std::fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("cannot read netlist '{path}': {error}"),
+                    );
+                }
+            };
+            let netlist = match parse_netlist_text(&text) {
+                Ok(netlist) => netlist,
+                Err(message) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("invalid netlist '{path}': {message}"),
+                    );
+                }
+            };
+            let Some(models) = device_model_package(&model_package_name) else {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                    ),
+                );
+            };
+            let top = netlist.top().to_string();
+            return match run_netlist_simulation(
+                active, &netlist, &top, &models, &analysis, accuracy, persist,
+            ) {
+                Ok(summary) => tool_result(id, &summary.to_json()),
+                Err(error) => error_response(
+                    id,
+                    match error.kind() {
+                        SimulationErrorKind::Request => -32602,
+                        SimulationErrorKind::Runtime => -32001,
+                    },
+                    error.message(),
+                ),
+            };
+        }
+        let Some(name) = name else {
+            return error_response(
+                id,
+                -32602,
+                "simulate requires either 'name' (stored schematic) or 'netlist' \
+                 (SPICE netlist path relative to the active project)",
+            );
         };
         let request = SimulationRequest {
             schematic_name: name,
@@ -598,6 +681,73 @@ pub(crate) fn optional_string(object: &JsonValue, key: &str) -> Result<Option<St
             .ok_or_else(|| "JSON value is not a string".to_string()),
         None => Ok(None),
     }
+}
+
+/// Validates a `simulate` `netlist` argument: a non-empty path relative to
+/// the active project, with no `..` component escaping it.
+fn validate_netlist_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("netlist path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "netlist path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "netlist path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "netlist path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "netlist path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Parses SPICE netlist text, ignoring inline `;` comments.
+///
+/// The canonical text the PEX surface writes (`backannotated.spice`)
+/// annotates every instance with `; kind=...`, which the structural parser
+/// would otherwise reject as a malformed parameter. The parser also takes
+/// the first non-directive line as the netlist title, so canonical text
+/// (whose title is a `*` comment followed by `.subckt`) would lose its first
+/// instance line to the title; when the first meaningful line is a
+/// directive, supply a title line first so every instance is parsed.
+fn parse_netlist_text(text: &str) -> Result<Netlist, String> {
+    let stripped = text
+        .lines()
+        .map(|line| line.split(';').next().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let needs_title = stripped
+        .iter()
+        .find(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('*')
+        })
+        .is_some_and(|line| line.trim().starts_with('.'));
+    let body = stripped.join("\n");
+    let input = if needs_title {
+        format!("netlist\n{body}")
+    } else {
+        body
+    };
+    SpiceParser::parse(&input).map_err(|error| error.0)
 }
 
 pub(crate) fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String> {

@@ -1513,7 +1513,9 @@ impl Circuit {
     /// previous iteration, so a CMOS device turning on is never evaluated at an
     /// unbounded extrapolation. A step is accepted when every unknown meets the
     /// mode's tolerances (node voltages against `vntol`, branch currents
-    /// against `abstol`, both plus `reltol * |value|`).
+    /// against `abstol`, both plus `reltol * |value|`; for a branch current
+    /// `|value|` is the term scale of its terminal KCL rows, as in the
+    /// residual check below).
     #[allow(clippy::too_many_arguments)]
     fn newton_with_accuracy(
         &self,
@@ -1570,10 +1572,38 @@ impl Circuit {
                     };
                 }
             };
+            // Branch currents are not measured against their own magnitude
+            // alone: a voltage-source or inductor current is set by KCL at
+            // its terminal nodes, so its scale is the term scale of those
+            // node rows (the same scale `residual_converged` applies). In a
+            // transient step the charge rows contain cancelling terms of
+            // size ~(dQ/dV)/h * V; the branch current they determine cannot
+            // be resolved below ~eps times that scale in double precision,
+            // however stationary the voltages are, so judging its step
+            // against `abstol + reltol * |I|` alone never converges. Node
+            // voltages keep the strict per-unknown check.
+            let voltage_unknowns = self.node_names.len() - 1;
+            let mut branch_scales = vec![0.0f64; size];
+            for row in 0..voltage_unknowns {
+                let mut row_scale = system.rhs[row].abs();
+                for (column, value) in system.matrix.row_entries(row) {
+                    row_scale += (value * next[column]).abs();
+                }
+                for (column, value) in system.matrix.row_entries(row) {
+                    if column >= voltage_unknowns && value != 0.0 {
+                        branch_scales[column] = branch_scales[column].max(row_scale);
+                    }
+                }
+            }
             let mut converged = true;
             for (index, (old, new)) in x.iter().zip(next.iter()).enumerate() {
-                let is_voltage = index < self.node_names.len() - 1;
-                if !settings.converged((new - old).abs(), *new, is_voltage) {
+                let is_voltage = index < voltage_unknowns;
+                let scale = if is_voltage {
+                    *new
+                } else {
+                    branch_scales[index].max(new.abs())
+                };
+                if !settings.converged((new - old).abs(), scale, is_voltage) {
                     converged = false;
                     break;
                 }

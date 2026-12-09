@@ -3,12 +3,14 @@
 //! calls) produce the same run id and byte-identical summary JSON for the same
 //! project, schematic, analysis, and package.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
-use icstudio_platform::json::{JsonValue, parse};
+use icstudio_platform::json::{JsonValue, escape, parse};
+use icstudio_project::{Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, Rect};
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 use icstudio_spice::SimulationRequest;
 
@@ -115,6 +117,61 @@ fn mcp_response(root: &std::path::Path, arguments: &str) -> JsonValue {
         )
         .unwrap();
     parse(String::from_utf8(output).unwrap().lines().next().unwrap()).unwrap()
+}
+
+/// Runs one MCP tool call and returns the full JSON-RPC response.
+fn mcp_tool_response(root: &std::path::Path, tool: &str, arguments: &str) -> JsonValue {
+    let server = McpServer::new(root.to_path_buf(), Some(root.to_path_buf()));
+    let request = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\
+         \"params\":{{\"name\":\"{tool}\",\"arguments\":{arguments}}}}}"
+    );
+    let mut output = Vec::new();
+    server
+        .serve(
+            &mut Cursor::new(format!("{request}\n").into_bytes()),
+            &mut output,
+        )
+        .unwrap();
+    parse(String::from_utf8(output).unwrap().lines().next().unwrap()).unwrap()
+}
+
+/// The `structuredContent` of a successful MCP tool response.
+fn structured_of(response: &JsonValue) -> &JsonValue {
+    response
+        .get("result")
+        .unwrap_or_else(|| panic!("successful MCP result: {response:?}"))
+        .get("structuredContent")
+        .expect("structured content")
+}
+
+/// Runs one MCP `simulate` call and returns its `(code, message)` error.
+fn mcp_error(root: &std::path::Path, arguments: &str) -> (i64, String) {
+    let response = mcp_tool_response(root, "simulate", arguments);
+    let error = response
+        .get("error")
+        .unwrap_or_else(|| panic!("MCP error response: {response:?}"));
+    (
+        error.get("code").and_then(JsonValue::as_i64).expect("code"),
+        error
+            .get("message")
+            .and_then(JsonValue::as_str)
+            .expect("message")
+            .to_string(),
+    )
+}
+
+/// First linearly interpolated falling crossing of `threshold`.
+fn falling_crossing(axis: &[f64], values: &[f64], threshold: f64) -> f64 {
+    assert_eq!(axis.len(), values.len());
+    for pair in axis.windows(2).zip(values.windows(2)) {
+        let (times, voltages) = (pair.0, pair.1);
+        if voltages[0] > threshold && voltages[1] <= threshold {
+            let fraction = (voltages[0] - threshold) / (voltages[0] - voltages[1]);
+            return times[0] + fraction * (times[1] - times[0]);
+        }
+    }
+    panic!("no falling crossing of {threshold} in {values:?}");
 }
 
 /// Runs the CLI and returns `(exit status, stderr)`.
@@ -486,6 +543,328 @@ fn cli_and_mcp_report_the_same_unknown_schematic_and_package_messages() {
         mcp,
         "unknown model package 'acme'; expected 'open_demo_level1' or 'open_demo_bsim4'"
     );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An inverter whose input is a pulse (delay 1 ns, 0.1 ns edges), with weak
+/// transistors (W/L of 0.15-0.3), a 5k ohm resistive load to ground, and no
+/// explicit load capacitor: the capacitive load in the post-layout run comes
+/// from the extracted parasitics alone, and at these drive strengths the
+/// extracted ground capacitance, not the input ramp, sets the output delay.
+/// The resistive load keeps the output node in the transistors' triode
+/// region during the transition, where the delay is well posed.
+fn pulsed_inverter() -> Schematic {
+    Schematic::new("inverter")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                .unwrap()
+                .with_parameter("waveform", "pulse:0,1.8,1n,0.1n,0.1n,20n,40n")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MP",
+                DeviceKind::Mosfet,
+                nets(&["out", "in", "vdd", "vdd"]),
+                "pmos",
+            )
+            .unwrap()
+            .with_parameter("w", "0.3u")
+            .unwrap()
+            .with_parameter("l", "1u")
+            .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MN",
+                DeviceKind::Mosfet,
+                nets(&["out", "in", "0", "0"]),
+                "nmos",
+            )
+            .unwrap()
+            .with_parameter("w", "0.15u")
+            .unwrap()
+            .with_parameter("l", "1u")
+            .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("RL", DeviceKind::Resistor, nets(&["out", "0"]), "5k").unwrap(),
+        )
+        .unwrap()
+}
+
+/// Issue #20 end to end: inverter layout -> PEX (MCP `pex.run`, persisted) ->
+/// back-annotated netlist file -> transient simulation of that file through
+/// both the CLI (`--netlist`) and the MCP `simulate` tool (`netlist`). The
+/// post-layout falling edge must cross the half-supply threshold later than
+/// the ideal schematic's, and the CLI and MCP runs must agree exactly.
+#[test]
+fn post_layout_tran_from_pex_netlist_is_slower_and_cli_mcp_agree() {
+    let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "post-layout-demo",
+        icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+    )
+    .unwrap();
+    SchematicStore::save(&root, 0, &pulsed_inverter()).unwrap();
+
+    // One 1000 um x 1 um M1 wire labelled `out`: at 1 ohm/square and
+    // 2 fF/um^2 the deck extracts 1000 ohm of series resistance and
+    // 2000 fF of ground capacitance on the inverter output net.
+    let shape = |layer: u16, min_x: i64, min_y: i64, max_x: i64, max_y: i64| LayoutShape {
+        layer,
+        datatype: 0,
+        geometry: Geometry::Rectangle(Rect::new(min_x, min_y, max_x, max_y).unwrap()),
+    };
+    let mut cells = BTreeMap::new();
+    cells.insert(
+        "TOP".to_string(),
+        LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![shape(1, 0, 0, 1000, 1), shape(5, 0, 0, 1, 1)],
+            instances: Vec::new(),
+        },
+    );
+    LayoutStore::save(
+        &root,
+        &Layout {
+            name: "inverter".to_string(),
+            dbu_in_meters: 1e-6,
+            top: "TOP".to_string(),
+            cells,
+        },
+    )
+    .unwrap();
+
+    // PEX through the MCP surface, persisted with its schematic back-annotated.
+    let deck = "ICSTUDIO_PEX\t1\nconductor\tM1\t1\t0\t1\t2\nlabel\tout\t5\t0\n";
+    let arguments = format!(
+        "{{\"layout\":\"inverter\",\"rules\":\"{}\",\"schematic\":\"inverter\",\"persist\":true}}",
+        escape(deck)
+    );
+    let pex = mcp_tool_response(&root, "pex.run", &arguments);
+    let pex_run = structured_of(&pex)
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persisted PEX run")
+        .to_string();
+    let netlist_rel = format!(".icstudio/pex/{pex_run}/backannotated.spice");
+    let netlist_text =
+        std::fs::read_to_string(root.join(&netlist_rel)).expect("back-annotated SPICE");
+    assert!(
+        netlist_text.contains("Rpar_out out out#par"),
+        "{netlist_text}"
+    );
+    assert!(
+        netlist_text.contains("Cgnd_out out#par 0"),
+        "{netlist_text}"
+    );
+
+    // Ideal transient of the stored schematic, persisted for exact traces.
+    let ideal_text = run_mcp(
+        &root,
+        "{\"name\":\"inverter\",\"analysis\":\"tran\",\"stopTime\":16e-9,\
+         \"timeStep\":1e-11,\"persist\":true}",
+    );
+    let ideal = parse(&ideal_text).expect("ideal summary is JSON");
+    let ideal_run = ideal
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("ideal run id")
+        .to_string();
+    assert!(ideal_run.starts_with("inverter-tran-"), "{ideal_run}");
+
+    // Post-layout transient of the PEX netlist file through CLI and MCP.
+    let path = root.to_string_lossy().to_string();
+    let cli_text = run_cli(&[
+        "simulate".to_string(),
+        "--path".to_string(),
+        path,
+        "--netlist".to_string(),
+        netlist_rel.clone(),
+        "--analysis".to_string(),
+        "tran".to_string(),
+        "--stop-time".to_string(),
+        "16e-9".to_string(),
+        "--time-step".to_string(),
+        "1e-11".to_string(),
+        "--persist".to_string(),
+    ]);
+    let mcp_text = run_mcp(
+        &root,
+        &format!(
+            "{{\"netlist\":\"{netlist_rel}\",\"analysis\":\"tran\",\"stopTime\":16e-9,\
+             \"timeStep\":1e-11,\"persist\":true}}"
+        ),
+    );
+    assert_eq!(cli_text, mcp_text, "CLI and MCP netlist summaries");
+    let post = parse(&mcp_text).expect("post-layout summary is JSON");
+    let post_run = post
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("post-layout run id")
+        .to_string();
+    assert!(post_run.starts_with("inverter-tran-"), "{post_run}");
+    assert_ne!(post_run, ideal_run, "parasitics change the run identity");
+    assert_eq!(
+        post.get("persistedRun").and_then(JsonValue::as_str),
+        Some(post_run.as_str())
+    );
+
+    // Exact persisted traces: the device output node (`out` ideal,
+    // `out#par` post-layout) crosses half supply later after extraction.
+    let stored = |run: &str| {
+        icstudio_results::ResultStore::open(&icstudio_spice::results_root(&root).join(run))
+            .expect("persisted result set")
+    };
+    let ideal_store = stored(&ideal_run);
+    let ideal_out = ideal_store
+        .signals()
+        .get("out")
+        .expect("ideal output signal");
+    let ideal_crossing = falling_crossing(&ideal_out.axis, &ideal_out.values, 0.9);
+
+    let post_store = stored(&post_run);
+    let post_out = post_store
+        .signals()
+        .get("out#par")
+        .expect("post-layout device output signal");
+    let post_crossing = falling_crossing(&post_out.axis, &post_out.values, 0.9);
+    let post_port = post_store
+        .signals()
+        .get("out")
+        .expect("post-layout port signal");
+    let post_port_crossing = falling_crossing(&post_port.axis, &post_port.values, 0.9);
+    assert!(
+        post_crossing > ideal_crossing * 1.5,
+        "post-layout delay {post_crossing} must exceed ideal {ideal_crossing} by a clear margin"
+    );
+    assert!(
+        post_port_crossing > ideal_crossing,
+        "post-layout port delay {post_port_crossing} must exceed ideal {ideal_crossing}"
+    );
+
+    // The bounded previews carry the same direction: at the first preview
+    // sample at or below half supply, the post-layout output is later.
+    let preview_crossing = |summary: &JsonValue, node: &str| -> f64 {
+        let signals = summary
+            .get("signals")
+            .and_then(JsonValue::as_array)
+            .expect("signals");
+        let signal = signals
+            .iter()
+            .find(|signal| signal.get("name").and_then(JsonValue::as_str) == Some(node))
+            .unwrap_or_else(|| panic!("signal '{node}' in {summary:?}"));
+        for pair in signal
+            .get("preview")
+            .and_then(JsonValue::as_array)
+            .expect("preview")
+        {
+            let pair = pair.as_array().expect("preview pair");
+            let (time, voltage) = (pair[0].as_f64().unwrap(), pair[1].as_f64().unwrap());
+            if voltage <= 0.9 {
+                return time;
+            }
+        }
+        panic!("no preview crossing for '{node}'");
+    };
+    let ideal_preview = preview_crossing(&ideal, "out");
+    let post_preview = preview_crossing(&post, "out#par");
+    assert!(
+        post_preview > ideal_preview,
+        "preview delay must grow: ideal {ideal_preview}, post-layout {post_preview}"
+    );
+
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The MCP `simulate` netlist argument: a project-relative SPICE file runs
+/// through the shared bound, while both/neither targets, traversal, absolute
+/// paths, missing files, and malformed SPICE map to the documented codes.
+#[test]
+fn netlist_simulate_rejects_both_neither_traversal_and_missing() {
+    let root = divider_project();
+    std::fs::write(
+        root.join("divider.spice"),
+        "divider\n.subckt divider in out\nV_V1 in 0 1\nR_R1 in out 1k\nR_R2 out 0 1k\n\
+         .ends divider\n",
+    )
+    .unwrap();
+
+    // A project-relative netlist file simulates like the stored schematic.
+    let text = run_mcp(&root, "{\"netlist\":\"divider.spice\",\"analysis\":\"op\"}");
+    let parsed = parse(&text).expect("netlist summary is JSON");
+    assert_eq!(
+        parsed.get("analysis").and_then(JsonValue::as_str),
+        Some("op")
+    );
+    assert!(
+        parsed
+            .get("runId")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .starts_with("divider-op-")
+    );
+    let nodes = parsed
+        .get("nodeVoltages")
+        .and_then(JsonValue::as_array)
+        .expect("node voltages");
+    let out = nodes
+        .iter()
+        .find(|entry| entry.get("node").and_then(JsonValue::as_str) == Some("out"))
+        .and_then(|entry| entry.get("voltage"))
+        .and_then(JsonValue::as_f64)
+        .expect("out voltage");
+    assert_eq!(out, 0.5);
+
+    // Both targets and neither target are malformed requests.
+    let (code, message) = mcp_error(
+        &root,
+        "{\"name\":\"divider\",\"netlist\":\"divider.spice\",\"analysis\":\"op\"}",
+    );
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("not both"), "{message}");
+    let (code, message) = mcp_error(&root, "{\"analysis\":\"op\"}");
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("requires either 'name'"), "{message}");
+
+    // Traversal and absolute paths never leave the active project.
+    let (code, message) = mcp_error(
+        &root,
+        "{\"netlist\":\"../outside.spice\",\"analysis\":\"op\"}",
+    );
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("'..'"), "{message}");
+    let (code, message) = mcp_error(&root, "{\"netlist\":\"/etc/passwd\",\"analysis\":\"op\"}");
+    assert_eq!(code, -32602, "{message}");
+    assert!(message.contains("must be relative"), "{message}");
+
+    // Missing and malformed files are execution failures.
+    let (code, message) = mcp_error(&root, "{\"netlist\":\"nope.spice\",\"analysis\":\"op\"}");
+    assert_eq!(code, -32001, "{message}");
+    assert!(
+        message.contains("cannot read netlist 'nope.spice'"),
+        "{message}"
+    );
+    std::fs::write(root.join("bad.spice"), "junk\n").unwrap();
+    let (code, message) = mcp_error(&root, "{\"netlist\":\"bad.spice\",\"analysis\":\"op\"}");
+    assert_eq!(code, -32001, "{message}");
+    assert!(message.contains("invalid netlist 'bad.spice'"), "{message}");
 
     let _ = std::fs::remove_dir_all(root);
 }

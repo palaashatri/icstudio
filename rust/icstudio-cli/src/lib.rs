@@ -36,7 +36,7 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH --schematic NAME --analysis op|dc|tran|ac|noise [options] [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise [options] [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
@@ -269,7 +269,16 @@ fn commit_mutation(
     Ok(())
 }
 
-/// `simulate --path <project> --schematic NAME --analysis op|dc|tran|ac|noise ...`
+/// `simulate --path <project> (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise ...`
+///
+/// Exactly one of `--schematic` (a stored schematic) and `--netlist` (a SPICE
+/// netlist file, for example the PEX back-annotated `backannotated.spice`) is
+/// required; giving both or neither is a usage error. A relative `--netlist`
+/// path is resolved under the `--path` project first, then under
+/// `--project-root`. Netlist runs share the schematic run-manifest identity:
+/// the run id is derived from the netlist's top circuit name, its canonical
+/// text, the model package, the accuracy mode, and the analysis parameters,
+/// so the CLI and the MCP `simulate` tool agree byte-for-byte.
 ///
 /// Prints the shared [`icstudio_spice::SimulationSummary`] JSON that the MCP
 /// `simulate` tool returns as structured content, unchanged for every analysis
@@ -295,8 +304,22 @@ fn simulate_command(
     let path = take_option(args, "--path")?
         .map(|value| resolve(root, &value))
         .ok_or_else(|| usage("simulate requires --path"))?;
-    let schematic =
-        take_option(args, "--schematic")?.ok_or_else(|| usage("simulate requires --schematic"))?;
+    let schematic = take_option(args, "--schematic")?;
+    let netlist_arg = take_option(args, "--netlist")?;
+    let netlist_path = match (&schematic, &netlist_arg) {
+        (Some(_), Some(_)) => {
+            return Err(usage(
+                "simulate accepts either --schematic or --netlist, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(usage(
+                "simulate requires --schematic NAME or --netlist PATH",
+            ));
+        }
+        (_, Some(value)) => Some(resolve_netlist_path(root, &path, value)),
+        _ => None,
+    };
     let analysis_name =
         take_option(args, "--analysis")?.ok_or_else(|| usage("simulate requires --analysis"))?;
     let package = take_option(args, "--package")?
@@ -312,7 +335,13 @@ fn simulate_command(
             let start = required_number(args, "--start")?;
             let stop = required_number(args, "--stop")?;
             let step = required_number(args, "--step")?;
-            let circuit = load_circuit(&path, &schematic, &package)?;
+            let circuit = source_circuit(
+                &path,
+                schematic.as_deref(),
+                netlist_path.as_deref(),
+                netlist_arg.as_deref(),
+                &package,
+            )?;
             let (source, swept_node) = resolve_independent_source(&circuit, &requested)?;
             dc_context = Some(DcContext {
                 circuit,
@@ -343,7 +372,13 @@ fn simulate_command(
             let output_node = take_option(args, "--output-node")?;
             let input_source = match take_option(args, "--input-source")? {
                 Some(requested) => {
-                    let circuit = load_circuit(&path, &schematic, &package)?;
+                    let circuit = source_circuit(
+                        &path,
+                        schematic.as_deref(),
+                        netlist_path.as_deref(),
+                        netlist_arg.as_deref(),
+                        &package,
+                    )?;
                     Some(resolve_independent_source(&circuit, &requested)?.0)
                 }
                 None => None,
@@ -363,14 +398,42 @@ fn simulate_command(
         }
     };
     require_empty(args)?;
-    let request = icstudio_spice::SimulationRequest {
-        schematic_name: schematic,
-        analysis,
-        device_package: icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
-        model_package: package,
-        persist,
+    let summary = match (&schematic, &netlist_path, &netlist_arg) {
+        (Some(name), None, None) => {
+            let request = icstudio_spice::SimulationRequest {
+                schematic_name: name.clone(),
+                analysis,
+                device_package: icstudio_spice::DEFAULT_DEVICE_PACKAGE.to_string(),
+                model_package: package,
+                persist,
+            };
+            icstudio_spice::run_simulation(&path, &request)
+        }
+        (None, Some(netlist_file), Some(display)) => {
+            let netlist = load_netlist_file(netlist_file, display)?;
+            let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
+                CliError::Failure(format!(
+                    "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ))
+            })?;
+            let top = netlist.top().to_string();
+            icstudio_spice::run_netlist_simulation(
+                &path,
+                &netlist,
+                &top,
+                &models,
+                &analysis,
+                icstudio_spice::AccuracyMode::Moderate,
+                persist,
+            )
+        }
+        _ => {
+            return Err(usage(
+                "simulate accepts either --schematic or --netlist, not both",
+            ));
+        }
     };
-    match icstudio_spice::run_simulation(&path, &request) {
+    match summary {
         Ok(summary) => {
             let text = summary.to_json();
             match &dc_context {
@@ -524,6 +587,103 @@ fn load_circuit(
         package,
     )
     .map_err(|error| CliError::Failure(error.message().to_string()))
+}
+
+/// Resolves a `--netlist` path: absolute paths are used as given, a relative
+/// path is resolved under the project (`--path`) when it exists there, then
+/// under `--project-root`. When neither exists the project-relative
+/// resolution is returned so the error names the primary location.
+fn resolve_netlist_path(root: &Path, project: &Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        return path;
+    }
+    let in_project = project.join(&path);
+    if in_project.exists() {
+        return in_project;
+    }
+    let in_root = root.join(&path);
+    if in_root.exists() {
+        return in_root;
+    }
+    in_project
+}
+
+/// Reads and parses a SPICE netlist file for `--netlist` runs.
+///
+/// Inline `;` comments are stripped before parsing: the canonical text the
+/// PEX surface writes (`SpiceWriter::canonical_text`, used for
+/// `backannotated.spice`) annotates every instance with `; kind=...`, which
+/// the structural parser would otherwise reject as a malformed parameter.
+/// Error messages name the path as the user gave it, matching the MCP
+/// `simulate` tool's messages for the same relative path.
+fn load_netlist_file(path: &Path, display: &str) -> Result<icstudio_netlist::Netlist, CliError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| CliError::Failure(format!("cannot read netlist '{display}': {error}")))?;
+    parse_netlist_text(&text)
+        .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))
+}
+
+/// Parses SPICE netlist text, ignoring inline `;` comments.
+///
+/// The structural parser takes the first non-directive line as the netlist
+/// title, so canonical text (whose title is a `*` comment followed by
+/// `.subckt`) would lose its first instance line to the title. When the
+/// first meaningful line is a directive, supply a title line first so every
+/// instance is parsed.
+fn parse_netlist_text(
+    text: &str,
+) -> Result<icstudio_netlist::Netlist, icstudio_netlist::NetlistError> {
+    let stripped = text
+        .lines()
+        .map(|line| line.split(';').next().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let needs_title = stripped
+        .iter()
+        .find(|line| {
+            let line = line.trim();
+            !line.is_empty() && !line.starts_with('*')
+        })
+        .is_some_and(|line| line.trim().starts_with('.'));
+    let body = stripped.join("\n");
+    let input = if needs_title {
+        format!("netlist\n{body}")
+    } else {
+        body
+    };
+    icstudio_netlist::SpiceParser::parse(&input)
+}
+
+/// The bound circuit behind the simulation target, for DC/noise source
+/// resolution: a stored schematic, or a `--netlist` file bound to the model
+/// package. Binding failures carry the same message `run_netlist_simulation`
+/// would report, so resolution and execution agree.
+fn source_circuit(
+    project: &Path,
+    schematic: Option<&str>,
+    netlist_path: Option<&Path>,
+    netlist_display: Option<&str>,
+    package: &str,
+) -> Result<icstudio_spice::Circuit, CliError> {
+    match (schematic, netlist_path) {
+        (Some(name), None) => load_circuit(project, name, package),
+        (None, Some(file)) => {
+            let display = netlist_display
+                .map(str::to_string)
+                .unwrap_or_else(|| file.display().to_string());
+            let netlist = load_netlist_file(file, &display)?;
+            let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
+                CliError::Failure(format!(
+                    "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ))
+            })?;
+            icstudio_spice::from_netlist_with_model_package(&netlist, &models)
+                .map_err(|error| CliError::Failure(error.to_string()))
+        }
+        _ => Err(usage(
+            "simulate accepts either --schematic or --netlist, not both",
+        )),
+    }
 }
 
 /// Resolves an independent source by netlisted or schematic instance name and
@@ -873,6 +1033,7 @@ mod tests {
             "--analysis op|dc|tran|ac|noise",
             "--source NAME",
             "--output-node NODE",
+            "--netlist PATH",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -1548,6 +1709,202 @@ mod tests {
         assert_eq!(
             err,
             "icstudio: unknown model package 'acme'; expected 'open_demo_level1' or 'open_demo_bsim4'\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Writes the canonical SPICE text of the stored `inverter` schematic to
+    /// `backannotated.spice` in the project root and returns its path.
+    fn inverter_netlist_file(root: &Path) -> PathBuf {
+        use icstudio_schematic::{SchematicStore, netlist};
+
+        let top = SchematicStore::open(root, "inverter").expect("open inverter");
+        let library = icstudio_spice::schematic_library(root).expect("schematic library");
+        let flattened = netlist(&top, &library).expect("flatten inverter");
+        let text =
+            icstudio_netlist::SpiceWriter::canonical_text(&flattened).expect("canonical text");
+        let file = root.join("backannotated.spice");
+        std::fs::write(&file, text).expect("write netlist file");
+        file
+    }
+
+    #[test]
+    fn simulate_netlist_op_and_dc_print_the_shared_summary() {
+        let root = inverter_project();
+        let file = inverter_netlist_file(&root);
+        let path = root.to_string_lossy().to_string();
+        let netlist = file.to_string_lossy().to_string();
+
+        // Operating point from the netlist file, run identity from its top
+        // circuit name and canonical text.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("op")
+        );
+        let run = parsed
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("run id");
+        assert!(run.starts_with("inverter-op-"), "{run}");
+        assert_eq!(node_voltage(&parsed, "vdd"), 1.8);
+        assert_eq!(node_voltage(&parsed, "in"), 0.9);
+
+        // A path relative to the project resolves to the same file and run.
+        let (status, relative, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "backannotated.spice",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(summary(&relative), parsed);
+
+        // DC from the file: the schematic instance name VIN resolves to the
+        // netlisted source, and the transfer curve comes from the summary.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--analysis",
+            "dc",
+            "--source",
+            "VIN",
+            "--start",
+            "0",
+            "--stop",
+            "1.8",
+            "--step",
+            "0.9",
+            "--output-node",
+            "out",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("dc")
+        );
+        assert!(
+            parsed
+                .get("runId")
+                .and_then(|value| value.as_str())
+                .unwrap()
+                .starts_with("inverter-dc-")
+        );
+        assert_eq!(
+            parsed.get("sweptNode").and_then(|value| value.as_str()),
+            Some("in")
+        );
+        let transfer = parsed.get("transfer").expect("transfer curve");
+        assert_eq!(
+            transfer.get("node").and_then(|value| value.as_str()),
+            Some("out")
+        );
+        assert_eq!(
+            transfer.get("samples").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_netlist_rejects_both_neither_missing_and_malformed() {
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Both targets are a usage error.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--netlist",
+            "backannotated.spice",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("either --schematic or --netlist, not both"),
+            "{err}"
+        );
+
+        // Neither target is a usage error naming both options.
+        let (status, out, err) = run_capture(&["simulate", "--path", &path, "--analysis", "op"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("requires --schematic NAME or --netlist PATH"),
+            "{err}"
+        );
+
+        // A missing file names the path as given.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "nope.spice",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read netlist 'nope.spice'"), "{err}");
+
+        // Malformed SPICE is an invalid-netlist error naming the path.
+        std::fs::write(root.join("bad.spice"), "junk\n").expect("write bad netlist");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "bad.spice",
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid netlist 'bad.spice'"), "{err}");
+
+        // An unknown model package reports the shared message, as one line.
+        let file = inverter_netlist_file(&root);
+        let netlist = file.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &netlist,
+            "--analysis",
+            "op",
+            "--package",
+            "acme",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(
+            err,
+            "icstudio: unknown model package 'acme'; \
+             expected 'open_demo_level1' or 'open_demo_bsim4'\n"
         );
         let _ = std::fs::remove_dir_all(root);
     }
