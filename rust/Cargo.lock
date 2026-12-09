@@ -3723,6 +3723,8 @@ dependencies = [
  "icstudio-drc",
  "icstudio-lvs",
  "icstudio-mcp",
+ "icstudio-models",
+ "icstudio-pdk",
  "icstudio-platform",
  "icstudio-project",
  "icstudio-results",

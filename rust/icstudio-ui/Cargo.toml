@@ -29,6 +29,10 @@ icstudio-platform = { path = "../icstudio-platform" }
 icstudio-connectivity = { path = "../icstudio-connectivity" }
 # LVS mismatch reports imported into the unified marker database.
 icstudio-lvs = { path = "../icstudio-lvs" }
+# Parametric cells placed on the layout canvas (PcellCache/PcellRegistry).
+icstudio-models = { path = "../icstudio-models" }
+# Structural device package the built-in PCells are generated over.
+icstudio-pdk = { path = "../icstudio-pdk" }
 
 [dev-dependencies]
 # Headless UI integration testing; feature unifies with the normal dependency in tests.

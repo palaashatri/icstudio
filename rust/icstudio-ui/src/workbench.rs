@@ -26,6 +26,8 @@ use icstudio_connectivity::{
 };
 use icstudio_drc::DrcReport;
 use icstudio_lvs::LvsReport;
+use icstudio_models::{PcellCache, PcellRegistry};
+use icstudio_pdk::DevicePackage;
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
 };
@@ -46,8 +48,8 @@ use crate::design_system::{
 };
 use crate::draw_list::{FLIGHT_LINE_WIDTH, layer_color};
 use crate::layout_edit::{
-    LayoutOperation, apply_layout_operation as edit_layout, path_shape, polygon_shape,
-    rectangle_shape, snap_dbu, via_shape,
+    LayoutOperation, apply_layout_operation as edit_layout, path_shape, pcell_top_bounds,
+    polygon_shape, rectangle_shape, snap_dbu, via_shape,
 };
 use crate::layout_scene::{
     LayoutScene, MAX_DEPTH, Point as LayoutPoint, Rect as CanvasRect, SceneGeometry, ShapeKey,
@@ -985,6 +987,8 @@ enum MenuAction {
     ProbeMode,
     /// Enter Draw mode on the layout canvas.
     DrawMode,
+    /// Enter Place mode on the layout canvas (PCell placement).
+    PlaceMode,
     /// Apply the Hierarchy activity preset.
     PresetHierarchy,
     /// Apply the Design activity preset.
@@ -1003,7 +1007,7 @@ enum MenuAction {
 
 impl MenuAction {
     /// Every command, in palette order.
-    const ALL: [MenuAction; 21] = [
+    const ALL: [MenuAction; 22] = [
         MenuAction::OpenProject,
         MenuAction::Undo,
         MenuAction::Redo,
@@ -1018,6 +1022,7 @@ impl MenuAction {
         MenuAction::MeasureMode,
         MenuAction::ProbeMode,
         MenuAction::DrawMode,
+        MenuAction::PlaceMode,
         MenuAction::PresetHierarchy,
         MenuAction::PresetDesign,
         MenuAction::PresetVerification,
@@ -1044,6 +1049,7 @@ impl MenuAction {
             MenuAction::MeasureMode => "Measure mode",
             MenuAction::ProbeMode => "Probe mode",
             MenuAction::DrawMode => "Draw mode",
+            MenuAction::PlaceMode => "Place mode",
             MenuAction::PresetHierarchy => "Hierarchy activity",
             MenuAction::PresetDesign => "Design activity",
             MenuAction::PresetVerification => "Verification activity",
@@ -1072,6 +1078,7 @@ impl MenuAction {
             MenuAction::MeasureMode => String::new(),
             MenuAction::ProbeMode => "n".to_string(),
             MenuAction::DrawMode => String::new(),
+            MenuAction::PlaceMode => String::new(),
             MenuAction::PresetHierarchy
             | MenuAction::PresetDesign
             | MenuAction::PresetVerification
@@ -1096,7 +1103,8 @@ impl MenuAction {
             | MenuAction::WireMode
             | MenuAction::MeasureMode
             | MenuAction::ProbeMode
-            | MenuAction::DrawMode => "Modes",
+            | MenuAction::DrawMode
+            | MenuAction::PlaceMode => "Modes",
             MenuAction::PresetHierarchy
             | MenuAction::PresetDesign
             | MenuAction::PresetVerification
@@ -1124,6 +1132,9 @@ impl MenuAction {
             MenuAction::MeasureMode => "mode tool ruler distance point",
             MenuAction::ProbeMode => "mode tool net highlight group probe attach",
             MenuAction::DrawMode => "mode tool draw rectangle path polygon via layout create",
+            MenuAction::PlaceMode => {
+                "mode tool place pcell insert nmos pmos resistor capacitor layout"
+            }
             MenuAction::PresetHierarchy => "workspace layout panel dock preset browser",
             MenuAction::PresetDesign => "workspace layout panel dock preset canvas",
             MenuAction::PresetVerification => "workspace layout panel dock preset markers check",
@@ -1151,6 +1162,7 @@ impl MenuAction {
             MenuAction::MeasureMode => "menu-item-mode-measure",
             MenuAction::ProbeMode => "menu-item-mode-probe",
             MenuAction::DrawMode => "menu-item-mode-draw",
+            MenuAction::PlaceMode => "menu-item-mode-place",
             MenuAction::PresetHierarchy => "menu-item-preset-hierarchy",
             MenuAction::PresetDesign => "menu-item-preset-design",
             MenuAction::PresetVerification => "menu-item-preset-verification",
@@ -1178,6 +1190,7 @@ impl MenuAction {
             MenuAction::MeasureMode => "mode-measure",
             MenuAction::ProbeMode => "mode-probe",
             MenuAction::DrawMode => "mode-draw",
+            MenuAction::PlaceMode => "mode-place",
             MenuAction::PresetHierarchy => "preset-hierarchy",
             MenuAction::PresetDesign => "preset-design",
             MenuAction::PresetVerification => "preset-verification",
@@ -1240,17 +1253,21 @@ enum CanvasMode {
     Probe,
     /// Layout drawing: the chosen sub-tool creates shapes on the canvas.
     Draw,
+    /// PCell placement: selecting a PCell in the palette arms this mode and
+    /// the next layout-canvas click places it at the snapped origin.
+    Place,
 }
 
 impl CanvasMode {
     /// Modes in toolbar order.
-    const ALL: [CanvasMode; 6] = [
+    const ALL: [CanvasMode; 7] = [
         CanvasMode::Select,
         CanvasMode::Move,
         CanvasMode::Wire,
         CanvasMode::Measure,
         CanvasMode::Probe,
         CanvasMode::Draw,
+        CanvasMode::Place,
     ];
 
     /// Visible mode name.
@@ -1262,6 +1279,7 @@ impl CanvasMode {
             CanvasMode::Measure => "Measure",
             CanvasMode::Probe => "Probe",
             CanvasMode::Draw => "Draw",
+            CanvasMode::Place => "Place",
         }
     }
 
@@ -1274,6 +1292,7 @@ impl CanvasMode {
             CanvasMode::Measure => "mode-measure",
             CanvasMode::Probe => "mode-probe",
             CanvasMode::Draw => "mode-draw",
+            CanvasMode::Place => "mode-place",
         }
     }
 
@@ -1286,6 +1305,7 @@ impl CanvasMode {
             CanvasMode::Measure => MenuAction::MeasureMode,
             CanvasMode::Probe => MenuAction::ProbeMode,
             CanvasMode::Draw => MenuAction::DrawMode,
+            CanvasMode::Place => MenuAction::PlaceMode,
         }
     }
 
@@ -1300,6 +1320,7 @@ impl CanvasMode {
             CanvasMode::Draw => {
                 "drag a rectangle; click path/polygon points, Enter finishes; click places a via"
             }
+            CanvasMode::Place => "select a PCell, then click the layout canvas to place it",
         }
     }
 }
@@ -1353,6 +1374,164 @@ impl DrawTool {
     /// Whether this sub-tool collects clicked points until finished.
     fn collects_points(self) -> bool {
         matches!(self, DrawTool::Path | DrawTool::Polygon)
+    }
+}
+
+/// One built-in device PCell offered by the layout PCell palette.
+///
+/// The names are exactly the [`PcellRegistry`] built-ins over the structural
+/// device package ([`builtin_pcell_registry`]); placement looks the cell up
+/// in that registry by [`Self::name`] and evaluates it through
+/// [`PcellCache::evaluate`]. [`Self::parameters`] lists the parameter names
+/// each cell accepts: lengths (`w`, `l`) are passed through as strings such
+/// as `2u`, counts (`fingers`, `segments`) as decimal strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PcellChoice {
+    /// `nmos` MOSFET PCell.
+    Nmos,
+    /// `pmos` MOSFET PCell.
+    Pmos,
+    /// `resistor` PCell.
+    Resistor,
+    /// `capacitor` PCell.
+    Capacitor,
+}
+
+impl PcellChoice {
+    /// Palette entries in display order (the registry order).
+    const ALL: [PcellChoice; 4] = [
+        PcellChoice::Nmos,
+        PcellChoice::Pmos,
+        PcellChoice::Resistor,
+        PcellChoice::Capacitor,
+    ];
+
+    /// Registry / PCell ABI name.
+    fn name(self) -> &'static str {
+        match self {
+            PcellChoice::Nmos => "nmos",
+            PcellChoice::Pmos => "pmos",
+            PcellChoice::Resistor => "resistor",
+            PcellChoice::Capacitor => "capacitor",
+        }
+    }
+
+    /// The choice registered under `name`, if it is a built-in.
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|choice| choice.name() == name)
+    }
+
+    /// Stable element id of the palette button.
+    fn id(self) -> &'static str {
+        match self {
+            PcellChoice::Nmos => "pcell-nmos",
+            PcellChoice::Pmos => "pcell-pmos",
+            PcellChoice::Resistor => "pcell-resistor",
+            PcellChoice::Capacitor => "pcell-capacitor",
+        }
+    }
+
+    /// Parameter names this cell accepts, in form order.
+    fn parameters(self) -> &'static [&'static str] {
+        match self {
+            PcellChoice::Nmos | PcellChoice::Pmos => &["w", "l", "fingers"],
+            PcellChoice::Resistor => &["w", "l", "segments"],
+            PcellChoice::Capacitor => &["w", "l"],
+        }
+    }
+
+    /// Value used when the corresponding form field is left empty.
+    fn default_value(self, parameter: &str) -> &'static str {
+        match (self, parameter) {
+            (PcellChoice::Resistor, "w") => "1u",
+            (PcellChoice::Resistor, "l") => "10u",
+            (PcellChoice::Resistor, "segments") => "1",
+            (_, "w") => "2u",
+            (_, "l") => "0.15u",
+            (_, "fingers") => "1",
+            _ => "",
+        }
+    }
+
+    /// Instance-name prefix for a placed cell of this kind.
+    fn instance_prefix(self) -> &'static str {
+        match self {
+            PcellChoice::Nmos | PcellChoice::Pmos => "M",
+            PcellChoice::Resistor => "R",
+            PcellChoice::Capacitor => "C",
+        }
+    }
+}
+
+/// The built-in PCell registry over the clean-room structural device package.
+///
+/// This is the same package the device PCells resolve their layers and
+/// database unit from in `icstudio-models`; the UI adds no layer numbers of
+/// its own.
+fn builtin_pcell_registry() -> Result<PcellRegistry, String> {
+    PcellRegistry::from_device_package(&DevicePackage::sky130_style())
+        .map_err(|error| error.to_string())
+}
+
+/// Builds the ABI parameter map for `choice` from the PCell form fields:
+/// typed text is trimmed and passed through, an empty field uses the cell's
+/// default, and parameters the cell does not accept are never sent.
+fn pcell_parameter_map(
+    form: Option<&LayoutForm>,
+    choice: PcellChoice,
+    cx: &gpui_kit::App,
+) -> BTreeMap<String, String> {
+    let text = |field: Option<&Entity<InputState>>| -> String {
+        field
+            .map(|state| state.read(cx).value().trim().to_string())
+            .unwrap_or_default()
+    };
+    let (w, l, fingers, segments) = match form {
+        Some(form) => (
+            text(Some(&form.pcell_w)),
+            text(Some(&form.pcell_l)),
+            text(Some(&form.pcell_fingers)),
+            text(Some(&form.pcell_segments)),
+        ),
+        None => (String::new(), String::new(), String::new(), String::new()),
+    };
+    let mut parameters = BTreeMap::new();
+    for parameter in choice.parameters() {
+        let typed = match *parameter {
+            "w" => &w,
+            "l" => &l,
+            "fingers" => &fingers,
+            "segments" => &segments,
+            _ => &w,
+        };
+        let value = if typed.is_empty() {
+            choice.default_value(parameter).to_string()
+        } else {
+            typed.clone()
+        };
+        parameters.insert(parameter.to_string(), value);
+    }
+    parameters
+}
+
+/// First unused instance name for `choice` in the layout's top cell
+/// (`M1`, `R1`, \u{2026}), so a placed instance never needs a rename.
+fn next_pcell_instance_name(layout: &Layout, choice: PcellChoice) -> String {
+    let prefix = choice.instance_prefix();
+    let Some(top) = layout.cells.get(&layout.top) else {
+        return format!("{prefix}1");
+    };
+    let mut number = 1_u32;
+    loop {
+        let candidate = format!("{prefix}{number}");
+        if !top
+            .instances
+            .iter()
+            .any(|instance| instance.name == candidate)
+        {
+            return candidate;
+        }
+        number += 1;
     }
 }
 
@@ -1647,6 +1826,14 @@ struct LayoutCanvas {
     draw_points: Vec<(i64, i64)>,
     /// Latest snapped pointer point, for the live point-tool preview.
     draw_cursor: Option<(i64, i64)>,
+    /// PCell armed for placement by the palette, when any. Arming enters
+    /// [`CanvasMode::Place`]; a canvas click then places the cell and stays
+    /// armed (a repeat placement of the same cell fails with the named
+    /// cell-name collision instead of renaming silently).
+    pcell: Option<PcellChoice>,
+    /// Latest snapped pointer point while a PCell is armed, for the ghost
+    /// preview of its generated bounds.
+    pcell_cursor: Option<(i64, i64)>,
     /// Editable store binding; `None` for a read-only layout.
     session: Option<LayoutSession>,
 }
@@ -1690,6 +1877,9 @@ struct LayoutSession {
     revision: u64,
     layout: Layout,
     form: Option<LayoutForm>,
+    /// Content-addressed cache generated PCells are evaluated through, so a
+    /// repeated placement with the same parameters never re-runs the cell.
+    pcell_cache: PcellCache,
 }
 
 /// Text fields backing the layout editing forms.
@@ -1704,6 +1894,14 @@ struct LayoutForm {
     dy: Entity<InputState>,
     /// Path-tool width in dbu; empty falls back to the documented default.
     path_width: Entity<InputState>,
+    /// PCell `w` parameter text (for example `2u`), passed to the PCell ABI.
+    pcell_w: Entity<InputState>,
+    /// PCell `l` parameter text, passed to the PCell ABI.
+    pcell_l: Entity<InputState>,
+    /// PCell `fingers` parameter text (MOSFET cells only).
+    pcell_fingers: Entity<InputState>,
+    /// PCell `segments` parameter text (resistor cell only).
+    pcell_segments: Entity<InputState>,
 }
 
 /// Symbol canvas state: the laid-out scene, selection, and editing session.
@@ -2085,7 +2283,10 @@ impl Workbench {
             draw_drag: None,
             draw_points: Vec::new(),
             draw_cursor: None,
+            pcell: None,
+            pcell_cursor: None,
             session: Some(LayoutSession {
+                pcell_cache: PcellCache::new(root.join(".icstudio/pcell-cache")),
                 root: root.to_path_buf(),
                 name: name.to_string(),
                 revision,
@@ -3981,6 +4182,10 @@ impl Workbench {
                 dx: cx.new(|cx| InputState::new(window, cx)),
                 dy: cx.new(|cx| InputState::new(window, cx)),
                 path_width: cx.new(|cx| InputState::new(window, cx)),
+                pcell_w: cx.new(|cx| InputState::new(window, cx)),
+                pcell_l: cx.new(|cx| InputState::new(window, cx)),
+                pcell_fingers: cx.new(|cx| InputState::new(window, cx)),
+                pcell_segments: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -4095,6 +4300,158 @@ impl Workbench {
             self.active_canvas = ActiveCanvas::Layout;
         }
         self.set_mode(CanvasMode::Draw);
+    }
+
+    /// Whether the layout canvas is in Place mode.
+    fn layout_place_active(&self) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|canvas| canvas.mode == CanvasMode::Place)
+    }
+
+    /// Whether a PCell placement is armed on the layout canvas.
+    fn pcell_is_armed(&self) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|canvas| canvas.mode == CanvasMode::Place && canvas.pcell.is_some())
+    }
+
+    /// Cancels PCell arming (the ghost preview cursor goes with it).
+    fn disarm_pcell(&mut self) {
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.pcell = None;
+            canvas.pcell_cursor = None;
+        }
+    }
+
+    /// Enters Place mode on the layout canvas, making it the active canvas
+    /// when one is open. Arming a PCell in the palette is what makes the
+    /// next click place something; the mode alone places nothing.
+    fn enter_place_mode(&mut self) {
+        if self.layout.is_some() {
+            self.active_canvas = ActiveCanvas::Layout;
+        }
+        self.set_mode(CanvasMode::Place);
+    }
+
+    /// Arms `choice` for placement: the layout canvas becomes active, Place
+    /// mode is entered, and the next snapped click places the generated
+    /// cell. Selecting another palette cell re-arms with that cell.
+    fn arm_pcell(&mut self, choice: PcellChoice) {
+        self.active_canvas = ActiveCanvas::Layout;
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.pcell = Some(choice);
+            canvas.pcell_cursor = None;
+        }
+        self.set_mode(CanvasMode::Place);
+    }
+
+    /// Parameter map for `choice` from the PCell form fields.
+    ///
+    /// Only the parameters in [`PcellChoice::parameters`] are sent; an empty
+    /// field falls back to that cell's documented default, while any typed
+    /// text goes to the PCell ABI unchanged so malformed values surface the
+    /// cell's own parameter error.
+    fn pcell_parameters(
+        &self,
+        choice: PcellChoice,
+        cx: &mut Context<Self>,
+    ) -> BTreeMap<String, String> {
+        pcell_parameter_map(self.layout_form(), choice, cx)
+    }
+
+    /// Places the armed PCell at the snapped `origin` (database units).
+    ///
+    /// The cell is generated through [`PcellCache::evaluate`] and merged by
+    /// [`crate::layout_edit::insert_pcell`] as one
+    /// [`LayoutOperation::InsertPcell`] committed through
+    /// [`Self::commit_layout_operation`]: exactly one revision on success,
+    /// and nothing on disk or in memory (revision included) on a PCell
+    /// parameter error or a named cell-instance collision. The PCell stays
+    /// armed afterwards, so a repeat click reports the collision.
+    fn place_pcell_at(&mut self, origin: (i64, i64), cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(choice) = self.layout.as_ref().and_then(|canvas| canvas.pcell) else {
+            let message = "no PCell is armed; select one in the PCell palette first".to_string();
+            self.last_error = Some(message.clone());
+            return Err(message);
+        };
+        let parameters = self.pcell_parameters(choice, cx);
+        let outcome = (|| -> Result<(Layout, String), String> {
+            let registry = builtin_pcell_registry()?;
+            let session = self
+                .layout
+                .as_mut()
+                .and_then(|canvas| canvas.session.as_mut())
+                .ok_or_else(|| "no editable layout is open".to_string())?;
+            let cell = registry.get(choice.name()).ok_or_else(|| {
+                format!(
+                    "unknown PCell '{}'; known PCells: {}",
+                    choice.name(),
+                    registry.names().join(", ")
+                )
+            })?;
+            let (fragment, _cache_hit) = session
+                .pcell_cache
+                .evaluate(cell, &parameters)
+                .map_err(|error| error.to_string())?;
+            let instance_name = next_pcell_instance_name(&session.layout, choice);
+            Ok((fragment, instance_name))
+        })();
+        let (fragment, instance_name) = match outcome {
+            Ok(pair) => pair,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.commit_layout_operation(LayoutOperation::InsertPcell {
+            fragment,
+            instance_name: instance_name.clone(),
+            origin,
+        })?;
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.selected = Some(LayoutSelection::Instance(vec![instance_name]));
+            canvas.secondary.clear();
+        }
+        Ok(())
+    }
+
+    /// Press handling for Place mode: one snapped click places the armed
+    /// PCell. An unarmed click only explains what to select.
+    fn begin_layout_pcell(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if click_count >= 2 {
+            return;
+        }
+        let Some(snapped) = self.layout_dbu_at(position) else {
+            return;
+        };
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.pcell_cursor = Some(snapped);
+        }
+        if let Err(message) = self.place_pcell_at(snapped, cx) {
+            self.last_error = Some(message);
+        }
+    }
+
+    /// Pointer-move tracking while a PCell is armed; reports whether the
+    /// snapped cursor (and with it the ghost preview) changed.
+    fn update_layout_pcell(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) -> bool {
+        let Some(snapped) = self.layout_dbu_at(position) else {
+            return false;
+        };
+        let Some(canvas) = self.layout.as_mut() else {
+            return false;
+        };
+        if canvas.pcell_cursor == Some(snapped) {
+            return false;
+        }
+        canvas.pcell_cursor = Some(snapped);
+        true
     }
 
     /// Layout-canvas-local pixel position of a window point, when the
@@ -6010,6 +6367,10 @@ impl Workbench {
                     // Esc unwinds one level: cancel the draw gesture
                     // (staying in Draw), then Draw itself, then selection.
                     self.cancel_draw_gesture();
+                } else if self.pcell_is_armed() {
+                    // Esc unwinds one level: disarm the PCell (staying in
+                    // Place), then Place itself falls through to Select.
+                    self.disarm_pcell();
                 } else if self.selected_label_index().is_some() {
                     self.clear_selected_label();
                 } else if self
@@ -6060,6 +6421,7 @@ impl Workbench {
             MenuAction::MeasureMode => self.set_mode(CanvasMode::Measure),
             MenuAction::ProbeMode => self.set_mode(CanvasMode::Probe),
             MenuAction::DrawMode => self.enter_draw_mode(),
+            MenuAction::PlaceMode => self.enter_place_mode(),
             MenuAction::PresetHierarchy => self.apply_activity(Activity::Hierarchy),
             MenuAction::PresetDesign => self.apply_activity(Activity::Design),
             MenuAction::PresetVerification => self.apply_activity(Activity::Verification),
@@ -6123,6 +6485,9 @@ impl Workbench {
         self.marquee = None;
         self.measure_start = None;
         self.measure_end = None;
+        if mode != CanvasMode::Place {
+            self.disarm_pcell();
+        }
     }
 
     /// Canvas under a window position (the layout docks right of the
@@ -7888,6 +8253,11 @@ fn toolbar_separator() -> impl IntoElement {
 }
 
 /// One tool-mode chip: visible state of the mode machine.
+///
+/// The chips use the tighter `xs` horizontal padding so the whole toolbar
+/// (now including Place) still fits the compact editor window: with `sm`
+/// padding the added Place chip pushed the zoom controls past the right
+/// edge of the scrollable toolbar strip.
 fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
     let item = div()
         .id(mode.id())
@@ -7899,7 +8269,7 @@ fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> i
         .flex()
         .items_center()
         .h(gpui_kit::px(metrics.toolbar_control_height))
-        .px(gpui_kit::px(space.sm))
+        .px(gpui_kit::px(space.xs))
         .rounded(gpui_kit::px(radii.md))
         .border(gpui_kit::px(space.hairline))
         .cursor_pointer()
@@ -11097,6 +11467,94 @@ fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoE
         .text_size(gpui_kit::px(type_.caption))
         .text_color(ink(palette.muted)),
     );
+
+    // PCell palette: one button per registry built-in. Selecting a cell
+    // arms placement (Place mode); the parameter fields below it feed the
+    // PCell ABI as strings (`w`/`l` like `2u`, plus `fingers` for MOSFETs
+    // and `segments` for the resistor, where applicable).
+    panel = panel.child(section_header("PCells"));
+    let mut pcell_palette = div()
+        .id("pcell-palette")
+        .test_support()
+        .role(Role::Toolbar)
+        .aria_label("PCell palette")
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline));
+    let registry_names: Vec<String> = builtin_pcell_registry()
+        .map(|registry| {
+            registry
+                .names()
+                .into_iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let pcell_editable = canvas.session.is_some();
+    for name in &registry_names {
+        let Some(choice) = PcellChoice::from_name(name) else {
+            continue;
+        };
+        let armed = canvas.pcell == Some(choice);
+        let parameters = choice.parameters().join(", ");
+        pcell_palette = pcell_palette.child(
+            Button::new(choice.id())
+                .label(format!(
+                    "{} \u{00b7} {parameters}{}",
+                    choice.name(),
+                    if armed { " \u{00b7} armed" } else { "" }
+                ))
+                .compact()
+                .tooltip(format!("Place a {name} PCell"))
+                .disabled(!pcell_editable)
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          window: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.arm_pcell(choice);
+                        this.focus_shell(window, cx);
+                        cx.notify();
+                    },
+                )),
+        );
+    }
+    pcell_palette = pcell_palette.child(
+        Label::new(match canvas.pcell {
+            Some(choice) => format!(
+                "PCell armed: {} \u{00b7} click the layout canvas",
+                choice.name()
+            ),
+            None => "PCell: none selected".to_string(),
+        })
+        .id("pcell-armed")
+        .text_size(gpui_kit::px(type_.label))
+        .text_color(ink(palette.muted)),
+    );
+    panel = panel.child(pcell_palette);
+    if let Some(form) = canvas
+        .session
+        .as_ref()
+        .and_then(|session| session.form.as_ref())
+    {
+        panel = panel
+            .child(field_row([
+                text_field("pcell-w", "w", &form.pcell_w),
+                text_field("pcell-l", "l", &form.pcell_l),
+            ]))
+            .child(field_row([
+                text_field("pcell-fingers", "fingers", &form.pcell_fingers),
+                text_field("pcell-segments", "segments", &form.pcell_segments),
+            ]))
+            .child(
+                Label::new(
+                    "empty PCell fields use defaults \u{00b7} a cell-name collision is rejected, never renamed",
+                )
+                .id("pcell-defaults")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.faint)),
+            );
+    }
     if canvas.scene.truncated() {
         panel = panel.child(
             Label::new(format!("depth limit: {MAX_DEPTH}"))
@@ -11339,6 +11797,11 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     if active == ActiveCanvas::Layout && this.layout_draw_active() {
                         this.begin_layout_draw(event.position, event.click_count, cx);
                     }
+                    // Place presses place the armed PCell at the snapped
+                    // point (one revision, or the named error).
+                    if active == ActiveCanvas::Layout && this.layout_place_active() {
+                        this.begin_layout_pcell(event.position, event.click_count, cx);
+                    }
                     cx.notify();
                 },
             ),
@@ -11357,7 +11820,9 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 } else if this.wire_drag.is_some() {
                     this.update_wire_drag(event.position);
                     cx.notify();
-                } else if this.layout_draw_active() && this.update_layout_draw(event.position) {
+                } else if (this.layout_draw_active() && this.update_layout_draw(event.position))
+                    || (this.layout_place_active() && this.update_layout_pcell(event.position))
+                {
                     cx.notify();
                 }
             },
@@ -11447,9 +11912,11 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
     let area = match mode {
         CanvasMode::Select => area.cursor_default(),
         CanvasMode::Move => area.cursor_move(),
-        CanvasMode::Wire | CanvasMode::Measure | CanvasMode::Probe | CanvasMode::Draw => {
-            area.cursor_crosshair()
-        }
+        CanvasMode::Wire
+        | CanvasMode::Measure
+        | CanvasMode::Probe
+        | CanvasMode::Draw
+        | CanvasMode::Place => area.cursor_crosshair(),
     };
 
     let mut row = div().flex().flex_row().items_start().size_full();
@@ -12252,8 +12719,9 @@ fn layout_canvas(
          window: &mut Window,
          cx: &mut Context<Workbench>| {
             this.focus_shell(window, cx);
-            // In Draw mode a click is a drawing press, never a selection.
-            if this.layout_draw_active() {
+            // In Draw mode a click is a drawing press, never a selection;
+            // in Place mode the press already placed the armed PCell.
+            if this.layout_draw_active() || this.layout_place_active() {
                 return;
             }
             this.cycle_layout_selection(event.position(), event.modifiers().shift);
@@ -12347,6 +12815,31 @@ fn layout_canvas(
         }
     }
 
+    // PCell ghost preview: while a placement is armed, the generated top
+    // cell's bounds paint at the snapped cursor. The preview evaluation is
+    // direct (registry only, no cache writes) so rendering stays pure; the
+    // placement click re-evaluates through PcellCache. Invalid parameters
+    // simply show no ghost — the click then surfaces the PCell error.
+    if let Some(screen) = pcell_preview_rect(canvas, cx)
+        && let Some(choice) = canvas.pcell
+    {
+        area = area.child(
+            div()
+                .id("pcell-preview")
+                .test_support()
+                .role(Role::Group)
+                .aria_label(format!("PCell {} placement preview", choice.name()))
+                .absolute()
+                .left(gpui_kit::px(screen.x))
+                .top(gpui_kit::px(screen.y))
+                .w(gpui_kit::px(screen.width.max(space.hairline)))
+                .h(gpui_kit::px(screen.height.max(space.hairline)))
+                .border(gpui_kit::px(space.hairline * metrics.stroke_strong))
+                .border_color(ink(palette.accent))
+                .bg(wash(palette.accent, ds::alpha::FAINT)),
+        );
+    }
+
     // XL flight lines: dashed segments over the shapes for the probed net
     // only. The colour is a design-system token — the net's highlight-group
     // colour when grouped, else the cross-probe token. Anchors come from
@@ -12394,6 +12887,33 @@ fn layout_canvas(
         }
     }
     area
+}
+
+/// Canvas rectangle of the armed PCell's generated bounds at the snapped
+/// cursor, for the ghost preview; `None` when nothing is armed, the cursor
+/// has not moved over the canvas yet, or the parameters do not evaluate.
+fn pcell_preview_rect(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> Option<CanvasRect> {
+    if canvas.mode != CanvasMode::Place {
+        return None;
+    }
+    let choice = canvas.pcell?;
+    let cursor = canvas.pcell_cursor?;
+    let form = canvas
+        .session
+        .as_ref()
+        .and_then(|session| session.form.as_ref());
+    let parameters = pcell_parameter_map(form, choice, cx);
+    let registry = builtin_pcell_registry().ok()?;
+    let fragment = registry.evaluate(choice.name(), &parameters).ok()?;
+    let bounds = pcell_top_bounds(&fragment)?;
+    let rect = LayoutRect::new(
+        cursor.0.checked_add(bounds.min_x)?,
+        cursor.1.checked_add(bounds.min_y)?,
+        cursor.0.checked_add(bounds.max_x)?,
+        cursor.1.checked_add(bounds.max_y)?,
+    )
+    .ok()?;
+    canvas.viewport.screen_rect(rect)
 }
 
 /// Maps a database-unit point to layout-canvas pixels through `viewport`
@@ -18850,6 +19370,184 @@ mod tests {
                     == Geometry::Rectangle(LayoutRect::new(200, 50, 300, 150).unwrap())),
             "the rejected via must not reach the disk"
         );
+    }
+
+    // --- PCell placement on the layout canvas (Place mode) ---
+
+    #[gpui_kit::test]
+    fn pcell_nmos_click_places_one_revision_with_ghost_preview(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The palette lists every registry built-in, with the parameter
+            // fields for the MOSFET cell.
+            assert!(window.find("pcell-palette").visible());
+            for id in [
+                "pcell-nmos",
+                "pcell-pmos",
+                "pcell-resistor",
+                "pcell-capacitor",
+            ] {
+                assert!(window.find(id).visible(), "{id}");
+            }
+            type_into(window, cx, "pcell-w", "2u");
+            type_into(window, cx, "pcell-l", "1u");
+            type_into(window, cx, "pcell-fingers", "1");
+
+            // Selecting the cell arms placement and enters Place mode.
+            window.click("pcell-nmos", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Place"));
+            let armed = window
+                .find("pcell-armed")
+                .value()
+                .expect("armed label")
+                .to_string();
+            assert!(armed.contains("nmos"), "{armed}");
+
+            // The ghost preview paints the generated bounds at the snapped
+            // cursor before anything is committed.
+            let hover = draw_window_point(window, &layout, (150, 50));
+            mouse_move_at(window, cx, hover, false);
+            assert!(
+                window.find("pcell-preview").visible(),
+                "the PCell ghost preview paints at the cursor"
+            );
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+
+            click_layout_dbu(window, cx, &layout, (150, 50));
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        // Exactly one revision advance, verified from disk: the generated
+        // nmos cell merged in and one instance of it sits at the snapped
+        // click origin in TOP.
+        let reopened = stored_layout(root.path(), 2);
+        let instances = &reopened.cells["TOP"].instances;
+        assert_eq!(instances.len(), 1);
+        assert_eq!(instances[0].name, "M1");
+        assert_eq!(instances[0].cell, "nmos");
+        assert_eq!(instances[0].origin, (150, 50));
+        assert_eq!(instances[0].transform, icstudio_project::Transform::R0);
+
+        // w=2u (2000 dbu), l=1u (1000 dbu), fingers=1: diff 1, poly 1,
+        // contact 3 (two regions + gate), metal1 3, from the structural
+        // package layers (diff 900/0, poly 901/0, contact 68/16, metal 68/20).
+        let shapes = &reopened.cells["nmos"].shapes;
+        assert_eq!(shapes.len(), 8);
+        let count = |layer: u16, datatype: u16| {
+            shapes
+                .iter()
+                .filter(|shape| shape.layer == layer && shape.datatype == datatype)
+                .count()
+        };
+        assert_eq!(count(900, 0), 1, "diffusion");
+        assert_eq!(count(901, 0), 1, "poly finger");
+        assert_eq!(count(68, 16), 3, "contacts");
+        assert_eq!(count(68, 20), 3, "metal1");
+        assert_eq!(
+            shapes[0].geometry,
+            Geometry::Rectangle(LayoutRect::new(0, 1000, 5000, 3000).unwrap()),
+            "diffusion spans the device"
+        );
+        assert_eq!(
+            shapes[1].geometry,
+            Geometry::Rectangle(LayoutRect::new(2000, 0, 3000, 4000).unwrap()),
+            "the single poly finger crosses it"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn pcell_invalid_parameter_commits_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(window, cx, "pcell-w", "abc");
+            window.click("pcell-nmos", cx);
+            click_layout_dbu(window, cx, &layout, (150, 50));
+
+            // The PCell ABI error surfaces by name and nothing is committed.
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(error.contains("parameter 'w'"), "unexpected error: {error}");
+            assert!(error.contains("nmos"), "unexpected error: {error}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 1);
+        assert!(!reopened.cells.contains_key("nmos"));
+        assert!(reopened.cells["TOP"].instances.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn pcell_cell_name_collision_is_rejected_without_a_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(window, cx, "pcell-w", "2u");
+            type_into(window, cx, "pcell-l", "1u");
+            type_into(window, cx, "pcell-fingers", "1");
+            window.click("pcell-nmos", cx);
+            click_layout_dbu(window, cx, &layout, (150, 50));
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+
+            // Still armed: placing the same generated cell again collides on
+            // its name (never a silent rename) and advances nothing.
+            click_layout_dbu(window, cx, &layout, (250, 50));
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(error.contains("collision"), "unexpected error: {error}");
+            assert!(error.contains("'nmos'"), "unexpected error: {error}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 2);
+        assert_eq!(reopened.cells["TOP"].instances.len(), 1);
+        assert_eq!(reopened.cells["TOP"].instances[0].origin, (150, 50));
     }
 
     // --- Editable symbol through the revision-checked store ---
