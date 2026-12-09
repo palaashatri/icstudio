@@ -3597,6 +3597,7 @@ dependencies = [
 name = "icstudio-lvs"
 version = "0.1.0"
 dependencies = [
+ "icstudio-geometry",
  "icstudio-netlist",
  "icstudio-pdk",
  "icstudio-project",

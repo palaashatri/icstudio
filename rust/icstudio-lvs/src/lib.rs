@@ -17,22 +17,33 @@
 //! # Extraction conventions
 //!
 //! The hierarchy is flattened from the top cell, applying every instance
-//! transform. Paths and polygons are reduced to their bounding rectangles:
-//! this is a bounded reference implementation over axis-aligned geometry.
-//! Connectivity is a union-find: shapes on the same layer/datatype merge when
-//! they touch or overlap, and a contact merges every shape it touches.
-//! Diffusion is cut by every gate rectangle before the union, because the
-//! channel under a gate is not a conductor, so the two sides of a MOSFET stay
-//! separate nets. Resistor bodies and capacitor markers are devices, not
-//! conductors: they never merge the nets they touch.
+//! transform. Polygons keep their exact vertices and paths their exact
+//! stroked footprint, so connectivity is decided by exact shape
+//! intersection/touching (closed sets: a shared edge or corner counts): a
+//! shape meeting only a polygon's bounding rectangle, such as one in the
+//! notch of an L, does not join that polygon's net. Rectangles stay on the
+//! exact rectangle predicates. Connectivity is a union-find: shapes on the
+//! same layer/datatype merge when they touch or overlap, and a contact
+//! merges every shape it touches. Diffusion is cut by every gate before the
+//! union — by rectangle subtraction for rectangle pairs, and by an exact
+//! y-slab decomposition into rational trapezoids when the diffusion or a
+//! gate is a polygon — because the channel under a gate is not a conductor,
+//! so the two sides of a MOSFET stay separate nets. A path diffusion or
+//! path gate falls back to bounding-rectangle cutting and overlap for
+//! device recognition (bounded case). Resistor bodies and capacitor markers
+//! are devices, not conductors: they never merge the nets they touch.
 //!
-//! A MOSFET is one gate rectangle overlapping one diffusion rectangle. The
+//! A MOSFET is one gate overlapping one diffusion shape. For rectangles the
 //! overlap is the channel: `L = min(extent_x, extent_y)` and
-//! `W = max(extent_x, extent_y)` in database units. The diffusion is split
-//! along the thin axis; the lower-coordinate side is reported as `drain` and
-//! the higher as `source` (matching accepts the symmetric swap). The `bulk`
-//! terminal is not extracted (no body-contact geometry is modelled); the
-//! netlist's bulk net is left unconstrained during matching.
+//! `W = max(extent_x, extent_y)` in database units. When either shape is a
+//! polygon, the channel is the exact intersection region: `W` is its exact
+//! extent along the wide axis and `L` its exact intersection area divided
+//! by `W`, quantized to the nearest database unit (identical to the
+//! rectangle extents for a rectangular overlap). The diffusion is split
+//! along the thin axis; the lower-coordinate side is reported as `drain`
+//! and the higher as `source` (matching accepts the symmetric swap). The
+//! `bulk` terminal is not extracted (no body-contact geometry is modelled);
+//! the netlist's bulk net is left unconstrained during matching.
 //!
 //! A resistor is one shape on a `resistor` layer. Its longer axis is the
 //! length `L` and the shorter axis the width `W` (ties along X). The two end
@@ -45,7 +56,8 @@
 //! A capacitor needs a shape on a `capacitor` layer as its marker. Every pair
 //! of conducting shapes that overlap both the marker and each other, on
 //! different nets, contributes `FF_PER_UM2 * area` femtofarads where `area` is
-//! the plate overlap inside the marker, in square micrometres; overlaps
+//! the plate overlap inside the marker (exact for rectangle/polygon plates
+//! and markers), in square micrometres; overlaps
 //! between the same net pair are summed. When no plates overlap, a marker
 //! overlapping exactly two nets contributes its own area instead. Values are
 //! reported in farads. Capacitors on the same net pair under different
