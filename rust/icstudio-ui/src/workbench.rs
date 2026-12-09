@@ -42,7 +42,10 @@ use crate::design_system::{
     TYPOGRAPHY as type_, ink, wash,
 };
 use crate::draw_list::layer_color;
-use crate::layout_edit::{LayoutOperation, apply_layout_operation as edit_layout};
+use crate::layout_edit::{
+    LayoutOperation, apply_layout_operation as edit_layout, path_shape, polygon_shape,
+    rectangle_shape, snap_dbu, via_shape,
+};
 use crate::layout_scene::{
     LayoutScene, MAX_DEPTH, Rect as CanvasRect, SceneGeometry, ShapeKey, ShapeRef, Viewport,
     layout_bounds,
@@ -974,6 +977,8 @@ enum MenuAction {
     MeasureMode,
     /// Enter Probe mode.
     ProbeMode,
+    /// Enter Draw mode on the layout canvas.
+    DrawMode,
     /// Apply the Hierarchy activity preset.
     PresetHierarchy,
     /// Apply the Design activity preset.
@@ -992,7 +997,7 @@ enum MenuAction {
 
 impl MenuAction {
     /// Every command, in palette order.
-    const ALL: [MenuAction; 20] = [
+    const ALL: [MenuAction; 21] = [
         MenuAction::OpenProject,
         MenuAction::Undo,
         MenuAction::Redo,
@@ -1006,6 +1011,7 @@ impl MenuAction {
         MenuAction::WireMode,
         MenuAction::MeasureMode,
         MenuAction::ProbeMode,
+        MenuAction::DrawMode,
         MenuAction::PresetHierarchy,
         MenuAction::PresetDesign,
         MenuAction::PresetVerification,
@@ -1031,6 +1037,7 @@ impl MenuAction {
             MenuAction::WireMode => "Wire mode",
             MenuAction::MeasureMode => "Measure mode",
             MenuAction::ProbeMode => "Probe mode",
+            MenuAction::DrawMode => "Draw mode",
             MenuAction::PresetHierarchy => "Hierarchy activity",
             MenuAction::PresetDesign => "Design activity",
             MenuAction::PresetVerification => "Verification activity",
@@ -1058,6 +1065,7 @@ impl MenuAction {
             MenuAction::WireMode => String::new(),
             MenuAction::MeasureMode => String::new(),
             MenuAction::ProbeMode => "n".to_string(),
+            MenuAction::DrawMode => String::new(),
             MenuAction::PresetHierarchy
             | MenuAction::PresetDesign
             | MenuAction::PresetVerification
@@ -1081,7 +1089,8 @@ impl MenuAction {
             | MenuAction::MoveMode
             | MenuAction::WireMode
             | MenuAction::MeasureMode
-            | MenuAction::ProbeMode => "Modes",
+            | MenuAction::ProbeMode
+            | MenuAction::DrawMode => "Modes",
             MenuAction::PresetHierarchy
             | MenuAction::PresetDesign
             | MenuAction::PresetVerification
@@ -1108,6 +1117,7 @@ impl MenuAction {
             MenuAction::WireMode => "mode tool connect pin net route",
             MenuAction::MeasureMode => "mode tool ruler distance point",
             MenuAction::ProbeMode => "mode tool net highlight group probe attach",
+            MenuAction::DrawMode => "mode tool draw rectangle path polygon via layout create",
             MenuAction::PresetHierarchy => "workspace layout panel dock preset browser",
             MenuAction::PresetDesign => "workspace layout panel dock preset canvas",
             MenuAction::PresetVerification => "workspace layout panel dock preset markers check",
@@ -1134,6 +1144,7 @@ impl MenuAction {
             MenuAction::WireMode => "menu-item-mode-wire",
             MenuAction::MeasureMode => "menu-item-mode-measure",
             MenuAction::ProbeMode => "menu-item-mode-probe",
+            MenuAction::DrawMode => "menu-item-mode-draw",
             MenuAction::PresetHierarchy => "menu-item-preset-hierarchy",
             MenuAction::PresetDesign => "menu-item-preset-design",
             MenuAction::PresetVerification => "menu-item-preset-verification",
@@ -1160,6 +1171,7 @@ impl MenuAction {
             MenuAction::WireMode => "mode-wire",
             MenuAction::MeasureMode => "mode-measure",
             MenuAction::ProbeMode => "mode-probe",
+            MenuAction::DrawMode => "mode-draw",
             MenuAction::PresetHierarchy => "preset-hierarchy",
             MenuAction::PresetDesign => "preset-design",
             MenuAction::PresetVerification => "preset-verification",
@@ -1220,16 +1232,19 @@ enum CanvasMode {
     Measure,
     /// Net probe: clicking a net highlights all its attached geometry.
     Probe,
+    /// Layout drawing: the chosen sub-tool creates shapes on the canvas.
+    Draw,
 }
 
 impl CanvasMode {
     /// Modes in toolbar order.
-    const ALL: [CanvasMode; 5] = [
+    const ALL: [CanvasMode; 6] = [
         CanvasMode::Select,
         CanvasMode::Move,
         CanvasMode::Wire,
         CanvasMode::Measure,
         CanvasMode::Probe,
+        CanvasMode::Draw,
     ];
 
     /// Visible mode name.
@@ -1240,6 +1255,7 @@ impl CanvasMode {
             CanvasMode::Wire => "Wire",
             CanvasMode::Measure => "Measure",
             CanvasMode::Probe => "Probe",
+            CanvasMode::Draw => "Draw",
         }
     }
 
@@ -1251,6 +1267,7 @@ impl CanvasMode {
             CanvasMode::Wire => "mode-wire",
             CanvasMode::Measure => "mode-measure",
             CanvasMode::Probe => "mode-probe",
+            CanvasMode::Draw => "mode-draw",
         }
     }
 
@@ -1262,6 +1279,7 @@ impl CanvasMode {
             CanvasMode::Wire => MenuAction::WireMode,
             CanvasMode::Measure => MenuAction::MeasureMode,
             CanvasMode::Probe => MenuAction::ProbeMode,
+            CanvasMode::Draw => MenuAction::DrawMode,
         }
     }
 
@@ -1273,7 +1291,83 @@ impl CanvasMode {
             CanvasMode::Wire => "click or drag from a pin to a second pin",
             CanvasMode::Measure => "click two points to measure",
             CanvasMode::Probe => "click a net to highlight it; 0-7 picks the group",
+            CanvasMode::Draw => {
+                "drag a rectangle; click path/polygon points, Enter finishes; click places a via"
+            }
         }
+    }
+}
+
+/// Sub-tool of [`CanvasMode::Draw`] on the layout canvas.
+///
+/// Escape unwinds one level at a time: an in-progress gesture (a rectangle
+/// drag, or path/polygon points) is cancelled first, then Draw falls back
+/// to Select — the same discipline as every other mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawTool {
+    /// Press-drag-release draws one snapped rectangle.
+    Rectangle,
+    /// Clicks append path vertices; Enter or a double-click finishes.
+    Path,
+    /// Clicks append polygon vertices; Enter or a double-click closes.
+    Polygon,
+    /// Each click places one square via rectangle.
+    Via,
+}
+
+impl DrawTool {
+    /// Sub-tools in toolbar order.
+    const ALL: [DrawTool; 4] = [
+        DrawTool::Rectangle,
+        DrawTool::Path,
+        DrawTool::Polygon,
+        DrawTool::Via,
+    ];
+
+    /// Visible sub-tool name.
+    fn label(self) -> &'static str {
+        match self {
+            DrawTool::Rectangle => "Rectangle",
+            DrawTool::Path => "Path",
+            DrawTool::Polygon => "Polygon",
+            DrawTool::Via => "Via",
+        }
+    }
+
+    /// Stable element id of the toolbar sub-tool chip.
+    fn id(self) -> &'static str {
+        match self {
+            DrawTool::Rectangle => "draw-tool-rectangle",
+            DrawTool::Path => "draw-tool-path",
+            DrawTool::Polygon => "draw-tool-polygon",
+            DrawTool::Via => "draw-tool-via",
+        }
+    }
+
+    /// Whether this sub-tool collects clicked points until finished.
+    fn collects_points(self) -> bool {
+        matches!(self, DrawTool::Path | DrawTool::Polygon)
+    }
+}
+
+/// An in-progress rectangle draw drag, in snapped database units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DrawRectDrag {
+    /// Snapped press point.
+    start: (i64, i64),
+    /// Latest snapped pointer point.
+    current: (i64, i64),
+}
+
+impl DrawRectDrag {
+    /// Normalised rectangle: `(min_x, min_y, max_x, max_y)`.
+    fn bounds(&self) -> (i64, i64, i64, i64) {
+        (
+            self.start.0.min(self.current.0),
+            self.start.1.min(self.current.1),
+            self.start.0.max(self.current.0),
+            self.start.1.max(self.current.1),
+        )
     }
 }
 
@@ -1521,6 +1615,15 @@ struct LayoutCanvas {
     hidden_layers: BTreeSet<(u16, u16)>,
     /// Layer picked in the palette for new geometry.
     active_layer: Option<(u16, u16)>,
+    /// Active Draw sub-tool; remembered while Draw mode is left and
+    /// re-entered.
+    draw_tool: DrawTool,
+    /// Rectangle press-drag-release in progress, if any (snapped dbu).
+    draw_drag: Option<DrawRectDrag>,
+    /// Path/polygon vertices clicked so far, in snapped dbu.
+    draw_points: Vec<(i64, i64)>,
+    /// Latest snapped pointer point, for the live point-tool preview.
+    draw_cursor: Option<(i64, i64)>,
     /// Editable store binding; `None` for a read-only layout.
     session: Option<LayoutSession>,
 }
@@ -1576,6 +1679,8 @@ struct LayoutForm {
     height: Entity<InputState>,
     dx: Entity<InputState>,
     dy: Entity<InputState>,
+    /// Path-tool width in dbu; empty falls back to the documented default.
+    path_width: Entity<InputState>,
 }
 
 /// Symbol canvas state: the laid-out scene, selection, and editing session.
@@ -1918,6 +2023,10 @@ impl Workbench {
             can_redo,
             hidden_layers: BTreeSet::new(),
             active_layer: None,
+            draw_tool: DrawTool::Rectangle,
+            draw_drag: None,
+            draw_points: Vec::new(),
+            draw_cursor: None,
             session: Some(LayoutSession {
                 root: root.to_path_buf(),
                 name: name.to_string(),
@@ -3676,6 +3785,7 @@ impl Workbench {
                 height: cx.new(|cx| InputState::new(window, cx)),
                 dx: cx.new(|cx| InputState::new(window, cx)),
                 dy: cx.new(|cx| InputState::new(window, cx)),
+                path_width: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -3739,6 +3849,315 @@ impl Workbench {
             for state in states {
                 state.update(cx, |state, cx| state.set_value("", window, cx));
             }
+        }
+    }
+
+    /// Whether the layout canvas is in Draw mode.
+    fn layout_draw_active(&self) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|canvas| canvas.mode == CanvasMode::Draw)
+    }
+
+    /// Whether a draw gesture (rectangle drag or collected points) is live.
+    fn draw_in_progress(&self) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|canvas| canvas.draw_drag.is_some() || !canvas.draw_points.is_empty())
+    }
+
+    /// Whether Enter should finish the collected path/polygon points.
+    fn draw_points_finishable(&self) -> bool {
+        self.layout.as_ref().is_some_and(|canvas| {
+            canvas.mode == CanvasMode::Draw
+                && canvas.draw_tool.collects_points()
+                && !canvas.draw_points.is_empty()
+        })
+    }
+
+    /// Cancels any in-progress draw gesture without committing.
+    fn cancel_draw_gesture(&mut self) {
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.draw_drag = None;
+            canvas.draw_points.clear();
+            canvas.draw_cursor = None;
+        }
+    }
+
+    /// Switches the layout Draw sub-tool, cancelling its gesture.
+    fn set_draw_tool(&mut self, tool: DrawTool) {
+        self.cancel_draw_gesture();
+        self.last_error = None;
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.draw_tool = tool;
+        }
+    }
+
+    /// Enters Draw mode on the layout canvas, making it the active canvas
+    /// when one is open (Draw creates layout shapes, never schematic ones).
+    fn enter_draw_mode(&mut self) {
+        if self.layout.is_some() {
+            self.active_canvas = ActiveCanvas::Layout;
+        }
+        self.set_mode(CanvasMode::Draw);
+    }
+
+    /// Layout-canvas-local pixel position of a window point, when the
+    /// point lies inside the layout canvas.
+    fn layout_local_px(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<(f32, f32)> {
+        let canvas = self.layout.as_ref()?;
+        let local = self.canvas_local(position);
+        let x = local.0 - self.layout_canvas_left();
+        let y = local.1;
+        if x < 0.0 || y < 0.0 || x > canvas.viewport.width || y > canvas.viewport.height {
+            return None;
+        }
+        Some((x, y))
+    }
+
+    /// Snapped database-unit position of a window point on the layout
+    /// canvas (snap step [`ds::draw::SNAP_DBU`]).
+    fn layout_dbu_at(&self, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<(i64, i64)> {
+        let px = self.layout_local_px(position)?;
+        let viewport = self.layout.as_ref()?.viewport;
+        Some((
+            snap_dbu(
+                ((px.0 - viewport.offset_x) / viewport.scale).round() as i64,
+                ds::draw::SNAP_DBU,
+            ),
+            snap_dbu(
+                ((px.1 - viewport.offset_y) / viewport.scale).round() as i64,
+                ds::draw::SNAP_DBU,
+            ),
+        ))
+    }
+
+    /// Layer/datatype for drawn geometry: the typed form fields win, and
+    /// an empty field falls back to the layer picked in the palette (LSW).
+    fn draw_layer_datatype(&self, cx: &mut Context<Self>) -> Result<(u16, u16), String> {
+        let (layer_text, datatype_text) = self
+            .layout_form()
+            .map(|form| {
+                (
+                    form.layer.read(cx).value().to_string(),
+                    form.datatype.read(cx).value().to_string(),
+                )
+            })
+            .unwrap_or_default();
+        let active = self.layout.as_ref().and_then(|canvas| canvas.active_layer);
+        Ok((
+            resolve_layer("layer", &layer_text, active.map(|value| value.0))?,
+            resolve_layer("datatype", &datatype_text, active.map(|value| value.1))?,
+        ))
+    }
+
+    /// Path width for drawn geometry: the typed field, else the documented
+    /// default in [`ds::draw::DEFAULT_PATH_WIDTH_DBU`].
+    fn draw_path_width(&self, cx: &mut Context<Self>) -> Result<i64, String> {
+        let text = self
+            .layout_form()
+            .map(|form| form.path_width.read(cx).value().to_string())
+            .unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(ds::draw::DEFAULT_PATH_WIDTH_DBU);
+        }
+        let width = parse_i64("path width", &text)?;
+        if width < 0 {
+            return Err(format!("path width must be non-negative, found {width}"));
+        }
+        Ok(width)
+    }
+
+    /// Builds one drawn shape (resolving its layer) and commits it as a
+    /// single [`LayoutOperation::AddShape`] through the revision-checked
+    /// store: exactly one revision per committed shape, and a rejected or
+    /// stale edit leaves memory and disk untouched with the error shown.
+    fn commit_drawn_shape<F>(&mut self, cx: &mut Context<Self>, make: F) -> Result<(), String>
+    where
+        F: FnOnce(u16, u16) -> Result<LayoutShape, icstudio_project::LayoutError>,
+    {
+        let outcome = (|| -> Result<(), String> {
+            let (layer, datatype) = self.draw_layer_datatype(cx)?;
+            let shape = make(layer, datatype).map_err(|error| error.to_string())?;
+            let cell = self
+                .layout
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .map(|session| session.layout.top.clone())
+                .ok_or("no editable layout is open")?;
+            self.commit_layout_operation(LayoutOperation::AddShape { cell, shape })
+        })();
+        if let Err(message) = &outcome {
+            self.last_error = Some(message.clone());
+        }
+        outcome
+    }
+
+    /// Press handling for Draw mode on the layout canvas.
+    fn begin_layout_draw(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        click_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(local_px) = self.layout_local_px(position) else {
+            return;
+        };
+        let Some(snapped) = self.layout_dbu_at(position) else {
+            return;
+        };
+        let Some(tool) = self.layout.as_ref().map(|canvas| canvas.draw_tool) else {
+            return;
+        };
+        match tool {
+            DrawTool::Rectangle => {
+                if click_count >= 2 {
+                    return;
+                }
+                let Some(canvas) = self.layout.as_mut() else {
+                    return;
+                };
+                // A rectangle starts on empty canvas only: a press on a
+                // visible shape never begins a draw drag.
+                let on_shape = canvas
+                    .scene
+                    .hit_test(local_px.0, local_px.1)
+                    .is_some_and(|shape| {
+                        !canvas
+                            .hidden_layers
+                            .contains(&(shape.layer(), shape.datatype()))
+                    });
+                if on_shape {
+                    return;
+                }
+                canvas.draw_drag = Some(DrawRectDrag {
+                    start: snapped,
+                    current: snapped,
+                });
+                canvas.draw_cursor = Some(snapped);
+            }
+            DrawTool::Path | DrawTool::Polygon => {
+                // The second press of a double-click finishes the shape
+                // instead of appending a duplicate final vertex.
+                if click_count >= 2 {
+                    self.finish_draw_points(cx);
+                    return;
+                }
+                if let Some(canvas) = self.layout.as_mut() {
+                    if canvas.draw_points.last() != Some(&snapped) {
+                        canvas.draw_points.push(snapped);
+                    }
+                    canvas.draw_cursor = Some(snapped);
+                }
+            }
+            DrawTool::Via => {
+                let _ = self.commit_drawn_shape(cx, |layer, datatype| {
+                    via_shape(layer, datatype, snapped, ds::draw::VIA_SIZE_DBU)
+                });
+            }
+        }
+    }
+
+    /// Pointer-move tracking for Draw mode; reports whether the preview
+    /// changed (so the caller can repaint).
+    fn update_layout_draw(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) -> bool {
+        let Some(snapped) = self.layout_dbu_at(position) else {
+            return false;
+        };
+        let Some(canvas) = self.layout.as_mut() else {
+            return false;
+        };
+        match canvas.draw_tool {
+            DrawTool::Rectangle => {
+                let changed = match canvas.draw_drag.as_mut() {
+                    Some(drag) if drag.current != snapped => {
+                        drag.current = snapped;
+                        true
+                    }
+                    _ => false,
+                };
+                if changed {
+                    canvas.draw_cursor = Some(snapped);
+                }
+                changed
+            }
+            tool if tool.collects_points() => {
+                if canvas.draw_points.is_empty() || canvas.draw_cursor == Some(snapped) {
+                    return false;
+                }
+                canvas.draw_cursor = Some(snapped);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Release handling for the rectangle drag: a moved drag commits one
+    /// rectangle; a press released without (snapped) movement commits
+    /// nothing.
+    fn finish_layout_draw_drag(
+        &mut self,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_layout_draw(position);
+        let Some(drag) = self
+            .layout
+            .as_mut()
+            .and_then(|canvas| canvas.draw_drag.take())
+        else {
+            return;
+        };
+        let (min_x, min_y, max_x, max_y) = drag.bounds();
+        if max_x == min_x || max_y == min_y {
+            return;
+        }
+        let _ = self.commit_drawn_shape(cx, |layer, datatype| {
+            rectangle_shape(layer, datatype, (min_x, min_y), (max_x, max_y))
+        });
+    }
+
+    /// Finishes the collected path/polygon points. A validation failure
+    /// (too few points, a bad width) shows the error and keeps the points
+    /// so the gesture can be corrected or cancelled with Esc.
+    fn finish_draw_points(&mut self, cx: &mut Context<Self>) {
+        let Some(tool) = self.layout.as_ref().map(|canvas| canvas.draw_tool) else {
+            return;
+        };
+        let points = self
+            .layout
+            .as_ref()
+            .map(|canvas| canvas.draw_points.clone())
+            .unwrap_or_default();
+        let outcome = match tool {
+            DrawTool::Path => {
+                if points.len() < 2 {
+                    self.last_error = Some(format!(
+                        "path needs at least 2 points, found {}",
+                        points.len()
+                    ));
+                    return;
+                }
+                match self.draw_path_width(cx) {
+                    Ok(width) => self.commit_drawn_shape(cx, |layer, datatype| {
+                        path_shape(layer, datatype, &points, width)
+                    }),
+                    Err(message) => {
+                        self.last_error = Some(message);
+                        return;
+                    }
+                }
+            }
+            DrawTool::Polygon => self.commit_drawn_shape(cx, |layer, datatype| {
+                polygon_shape(layer, datatype, &points)
+            }),
+            _ => return,
+        };
+        if outcome.is_ok()
+            && let Some(canvas) = self.layout.as_mut()
+        {
+            canvas.draw_points.clear();
+            canvas.draw_cursor = None;
         }
     }
 
@@ -5380,6 +5799,10 @@ impl Workbench {
                     self.pending_pin = None;
                 } else if self.marquee.is_some() {
                     self.marquee = None;
+                } else if self.draw_in_progress() {
+                    // Esc unwinds one level: cancel the draw gesture
+                    // (staying in Draw), then Draw itself, then selection.
+                    self.cancel_draw_gesture();
                 } else if self.selected_label_index().is_some() {
                     self.clear_selected_label();
                 } else if self
@@ -5403,6 +5826,7 @@ impl Workbench {
             "n" => self.set_mode(CanvasMode::Probe),
             "?" => self.help_open = !self.help_open,
             "/" if modifiers.shift => self.help_open = !self.help_open,
+            "enter" if self.draw_points_finishable() => self.finish_draw_points(cx),
             "enter" if command => self.simulate_open_schematic(),
             _ => return,
         }
@@ -5428,6 +5852,7 @@ impl Workbench {
             MenuAction::WireMode => self.set_mode(CanvasMode::Wire),
             MenuAction::MeasureMode => self.set_mode(CanvasMode::Measure),
             MenuAction::ProbeMode => self.set_mode(CanvasMode::Probe),
+            MenuAction::DrawMode => self.enter_draw_mode(),
             MenuAction::PresetHierarchy => self.apply_activity(Activity::Hierarchy),
             MenuAction::PresetDesign => self.apply_activity(Activity::Design),
             MenuAction::PresetVerification => self.apply_activity(Activity::Verification),
@@ -5485,6 +5910,7 @@ impl Workbench {
         self.pending_merge = None;
         self.cancel_drag_move();
         self.cancel_wire_drag();
+        self.cancel_draw_gesture();
         self.suppress_next_pin_click = None;
         self.cancel_label_edit();
         self.marquee = None;
@@ -6458,6 +6884,12 @@ impl Render for Workbench {
             _ => (false, false),
         };
         let mode = self.mode();
+        let draw_tool = match (mode, self.active_canvas()) {
+            (CanvasMode::Draw, ActiveCanvas::Layout) => {
+                self.layout.as_ref().map(|canvas| canvas.draw_tool)
+            }
+            _ => None,
+        };
         let breadcrumb = self.breadcrumb();
         // Commands are resolved before the body elements borrow the canvases.
         let palette_state = self.palette_open.then(|| {
@@ -6496,6 +6928,7 @@ impl Render for Workbench {
             .child(toolbar(
                 ToolbarModel {
                     mode,
+                    draw_tool,
                     hierarchy: self.hierarchy_mode,
                     editable_schematic,
                     can_undo,
@@ -7105,9 +7538,51 @@ fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> i
     }
 }
 
+/// One Draw sub-tool chip: visible state of the Draw tool machine.
+fn draw_tool_button(tool: DrawTool, active: bool, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let item = div()
+        .id(tool.id())
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{} draw tool", tool.label()))
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.toolbar_control_height))
+        .px(gpui_kit::px(space.sm))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.set_draw_tool(tool);
+                this.focus_shell(window, cx);
+                cx.notify();
+            },
+        ))
+        .child(tool.label());
+    if active {
+        item.bg(ink(palette.accent_soft))
+            .border_color(ink(palette.accent))
+            .text_color(ink(palette.accent))
+            .font_weight(type_.weight_semibold.into())
+    } else {
+        item.border_color(ink(palette.border))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
 /// Values the toolbar renders, gathered before the body borrows the canvases.
 struct ToolbarModel {
     mode: CanvasMode,
+    /// Active Draw sub-tool on the layout canvas, when Draw is showing.
+    draw_tool: Option<DrawTool>,
     hierarchy: HierarchyMode,
     editable_schematic: bool,
     can_undo: bool,
@@ -7121,6 +7596,7 @@ struct ToolbarModel {
 fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement {
     let ToolbarModel {
         mode,
+        draw_tool,
         hierarchy,
         editable_schematic,
         can_undo,
@@ -7151,6 +7627,14 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
     // Tool-mode group: the visible state of the mode machine.
     for candidate in CanvasMode::ALL {
         bar = bar.child(mode_button(candidate, candidate == mode, cx));
+    }
+    // Draw sub-tools appear only while Draw is the active layout tool.
+    if let Some(active_tool) = draw_tool {
+        bar = bar.child(toolbar_separator());
+        for candidate in DrawTool::ALL {
+            bar = bar.child(draw_tool_button(candidate, candidate == active_tool, cx));
+        }
+        bar = bar.child(toolbar_separator());
     }
     bar = bar
         .child(
@@ -10299,6 +10783,12 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                             this.measure_end = Some(point);
                         }
                     }
+                    // Draw presses land on the layout canvas: they begin a
+                    // rectangle drag, append a path/polygon vertex (a
+                    // double-click press finishes instead), or place a via.
+                    if active == ActiveCanvas::Layout && this.layout_draw_active() {
+                        this.begin_layout_draw(event.position, event.click_count, cx);
+                    }
                     cx.notify();
                 },
             ),
@@ -10317,6 +10807,8 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 } else if this.wire_drag.is_some() {
                     this.update_wire_drag(event.position);
                     cx.notify();
+                } else if this.layout_draw_active() && this.update_layout_draw(event.position) {
+                    cx.notify();
                 }
             },
         ))
@@ -10334,6 +10826,15 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     }
                     if this.wire_drag.is_some() {
                         this.finish_wire_drag(event.position);
+                        changed = true;
+                    }
+                    if this.layout_draw_active()
+                        && this
+                            .layout
+                            .as_ref()
+                            .is_some_and(|canvas| canvas.draw_drag.is_some())
+                    {
+                        this.finish_layout_draw_drag(event.position, cx);
                         changed = true;
                     }
                     if changed {
@@ -10356,6 +10857,15 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     }
                     if this.wire_drag.is_some() {
                         this.finish_wire_drag(event.position);
+                        changed = true;
+                    }
+                    if this.layout_draw_active()
+                        && this
+                            .layout
+                            .as_ref()
+                            .is_some_and(|canvas| canvas.draw_drag.is_some())
+                    {
+                        this.finish_layout_draw_drag(event.position, cx);
                         changed = true;
                     }
                     if changed {
@@ -10387,7 +10897,9 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
     let area = match mode {
         CanvasMode::Select => area.cursor_default(),
         CanvasMode::Move => area.cursor_move(),
-        CanvasMode::Wire | CanvasMode::Measure | CanvasMode::Probe => area.cursor_crosshair(),
+        CanvasMode::Wire | CanvasMode::Measure | CanvasMode::Probe | CanvasMode::Draw => {
+            area.cursor_crosshair()
+        }
     };
 
     let mut row = div().flex().flex_row().items_start().size_full();
@@ -11174,6 +11686,10 @@ fn layout_canvas(
          window: &mut Window,
          cx: &mut Context<Workbench>| {
             this.focus_shell(window, cx);
+            // In Draw mode a click is a drawing press, never a selection.
+            if this.layout_draw_active() {
+                return;
+            }
             this.cycle_layout_selection(event.position(), event.modifiers().shift);
             cx.notify();
         },
@@ -11197,6 +11713,72 @@ fn layout_canvas(
             });
         let probed = probe.is_some_and(|probe| probe.shapes.contains(&shape.key()));
         area = area.child(layout_shape(shape, index, is_selected, probed, highlights));
+    }
+
+    // Draw previews paint over the committed shapes but under markers:
+    // the snapped rectangle rubber band, and the live path/polygon
+    // polyline (one segment per pair of collected vertices, a dot per
+    // vertex, and a rubber segment from the last vertex to the pointer).
+    if let Some(drag) = canvas.draw_drag {
+        let (min_x, min_y, max_x, max_y) = drag.bounds();
+        if let Ok(rect) = LayoutRect::new(min_x, min_y, max_x, max_y)
+            && let Some(screen) = canvas.viewport.screen_rect(rect)
+        {
+            area = area.child(
+                div()
+                    .id("draw-preview-rect")
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label("rectangle draw preview")
+                    .absolute()
+                    .left(gpui_kit::px(screen.x))
+                    .top(gpui_kit::px(screen.y))
+                    .w(gpui_kit::px(screen.width.max(space.hairline)))
+                    .h(gpui_kit::px(screen.height.max(space.hairline)))
+                    .border(gpui_kit::px(space.hairline * metrics.stroke_strong))
+                    .border_color(ink(palette.accent))
+                    .bg(wash(palette.accent, ds::alpha::FAINT)),
+            );
+        }
+    }
+    if !canvas.draw_points.is_empty() {
+        let mut preview_points: Vec<(f32, f32)> = canvas
+            .draw_points
+            .iter()
+            .map(|point| layout_screen_point(canvas.viewport, *point))
+            .collect();
+        if let Some(cursor) = canvas.draw_cursor {
+            let cursor_screen = layout_screen_point(canvas.viewport, cursor);
+            if preview_points.last() != Some(&cursor_screen) {
+                preview_points.push(cursor_screen);
+            }
+        }
+        for (index, pair) in preview_points.windows(2).enumerate() {
+            area = area.child(draw_segment(
+                pair[0],
+                pair[1],
+                format!("draw-preview-segment-{index}"),
+            ));
+        }
+        for (index, point) in canvas.draw_points.iter().enumerate() {
+            let (x, y) = layout_screen_point(canvas.viewport, *point);
+            area = area.child(
+                div()
+                    .id(format!("draw-preview-point-{index}"))
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(format!("draw vertex {index}"))
+                    .absolute()
+                    .left(gpui_kit::px(x - space.xs))
+                    .top(gpui_kit::px(y - space.xs))
+                    .w(gpui_kit::px(space.md))
+                    .h(gpui_kit::px(space.md))
+                    .rounded(gpui_kit::px(radii.full))
+                    .border(gpui_kit::px(space.hairline))
+                    .border_color(ink(palette.accent))
+                    .bg(ink(palette.panel_raised)),
+            );
+        }
     }
 
     // Markers are absolute database-unit rectangles, so they map through the
@@ -11230,6 +11812,35 @@ fn layout_canvas(
         }
     }
     area
+}
+
+/// Maps a database-unit point to layout-canvas pixels through `viewport`
+/// (the inverse of the draw tools' pointer conversion).
+fn layout_screen_point(viewport: Viewport, dbu: (i64, i64)) -> (f32, f32) {
+    (
+        dbu.0 as f32 * viewport.scale + viewport.offset_x,
+        dbu.1 as f32 * viewport.scale + viewport.offset_y,
+    )
+}
+
+/// One preview segment between two canvas points, drawn as its bounding
+/// box (the wire-drag preview uses the same convention).
+fn draw_segment(from: (f32, f32), to: (f32, f32), id: String) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Group)
+        .aria_label("draw preview segment")
+        .absolute()
+        .left(gpui_kit::px(from.0.min(to.0)))
+        .top(gpui_kit::px(from.1.min(to.1)))
+        .w(gpui_kit::px(
+            (to.0 - from.0).abs().max(space.hairline * 2.0),
+        ))
+        .h(gpui_kit::px(
+            (to.1 - from.1).abs().max(space.hairline * 2.0),
+        ))
+        .bg(ink(palette.accent))
 }
 
 /// Library name of the open layout, when an editable session holds it.
@@ -13966,6 +14577,31 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
                 ),
         )
         .child(
+            Label::new(format!(
+                "Draw: {} \u{00b7} snap {} dbu",
+                canvas.draw_tool.label(),
+                ds::draw::SNAP_DBU
+            ))
+            .id("draw-tool-status")
+            .text_size(gpui_kit::px(type_.label))
+            .text_color(ink(palette.muted)),
+        )
+        .child(field_row([text_field(
+            "draw-path-width",
+            "path width",
+            &form.path_width,
+        )]))
+        .child(
+            Label::new(format!(
+                "path width empty = {} dbu \u{00b7} via {} dbu \u{00b7} layer/datatype empty = active layer",
+                ds::draw::DEFAULT_PATH_WIDTH_DBU,
+                ds::draw::VIA_SIZE_DBU
+            ))
+            .id("draw-defaults")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.faint)),
+        )
+        .child(
             Label::new(format!("Add rectangle to {top}"))
                 .id("add-rect-title")
                 .text_size(gpui_kit::px(type_.label))
@@ -15855,6 +16491,467 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    // --- Mouse drawing tools on the layout canvas (Draw mode) ---
+
+    /// TOP holds two corner rectangles on layers 1/0 and 7/3, leaving the
+    /// middle of the canvas empty for drawing gestures.
+    fn draw_fixture_layout() -> Layout {
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                rectangle(1, 0, 0, 0, 100, 100),
+                rectangle(7, 3, 400, 200, 500, 300),
+            ],
+            instances: Vec::new(),
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "chip".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    fn root_with_draw_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let revision =
+            LayoutStore::save_at(root.path(), 0, &draw_fixture_layout()).expect("save fixture");
+        assert_eq!(revision, 1);
+        root
+    }
+
+    /// Canvas-local pixel position of a dbu point under the fitted
+    /// viewport, so tests can aim at exact snapped coordinates.
+    fn draw_screen(layout: &Layout, dbu: (i64, i64)) -> (f32, f32) {
+        let viewport = fitted_layout_viewport(layout);
+        (
+            dbu.0 as f32 * viewport.scale + viewport.offset_x,
+            dbu.1 as f32 * viewport.scale + viewport.offset_y,
+        )
+    }
+
+    fn draw_window_point(
+        window: &mut Window,
+        layout: &Layout,
+        dbu: (i64, i64),
+    ) -> gpui_kit::Point<gpui_kit::Pixels> {
+        let origin = window.find("layout-canvas").bounds().origin;
+        let (x, y) = draw_screen(layout, dbu);
+        point(origin.x + px(x), origin.y + px(y))
+    }
+
+    fn click_layout_dbu(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        layout: &Layout,
+        dbu: (i64, i64),
+    ) {
+        let (x, y) = draw_screen(layout, dbu);
+        window.click_at("layout-canvas", point(px(x), px(y)), cx);
+    }
+
+    fn double_click_layout_dbu(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        layout: &Layout,
+        dbu: (i64, i64),
+    ) {
+        let (x, y) = draw_screen(layout, dbu);
+        window.click_with_options(
+            "layout-canvas",
+            gpui_kit::test::ClickOptions::new()
+                .with_offset(point(px(x), px(y)))
+                .with_count(2),
+            cx,
+        );
+    }
+
+    fn enter_draw_tool(window: &mut Window, cx: &mut gpui_kit::App, tool_id: &'static str) {
+        window.click("mode-draw", cx);
+        window.click(tool_id, cx);
+    }
+
+    #[gpui_kit::test]
+    fn draw_rectangle_drag_commits_one_snapped_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The palette pick supplies the layer while the typed fields
+            // stay empty.
+            window.click("layout-layer-7-3", cx);
+            assert_eq!(
+                window.find("layout-active-layer").value(),
+                Some("active layer: 7/3")
+            );
+
+            enter_draw_tool(window, cx, "draw-tool-rectangle");
+            assert_eq!(window.find("status-mode").value(), Some("mode: Draw"));
+            assert!(window.find("draw-tool-rectangle").visible());
+
+            let from = draw_window_point(window, &layout, (150, 50));
+            let to = draw_window_point(window, &layout, (300, 150));
+            mouse_down_at(window, cx, from, 1);
+            mouse_move_at(window, cx, to, true);
+            assert!(
+                window.find("draw-preview-rect").visible(),
+                "the snapped rectangle preview paints during the drag"
+            );
+            mouse_up_at(window, cx, to);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            assert!(window.try_find("draw-preview-rect").is_none());
+        })
+        .unwrap();
+
+        // Exactly one revision carrying the drawn rectangle on the active
+        // layer, verified from disk.
+        let reopened = stored_layout(root.path(), 2);
+        assert_eq!(reopened.cells["TOP"].shapes.len(), 3);
+        let added = reopened.cells["TOP"].shapes.last().expect("drawn shape");
+        assert_eq!(added.layer, 7);
+        assert_eq!(added.datatype, 3);
+        assert_eq!(
+            added.geometry,
+            Geometry::Rectangle(LayoutRect::new(150, 50, 300, 150).unwrap())
+        );
+        if let Geometry::Rectangle(rect) = added.geometry {
+            for coordinate in [rect.min_x, rect.min_y, rect.max_x, rect.max_y] {
+                assert_eq!(coordinate % ds::draw::SNAP_DBU, 0, "snapped coordinate");
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn draw_escape_cancels_the_gesture_then_unwinds_draw(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            enter_draw_tool(window, cx, "draw-tool-rectangle");
+
+            let from = draw_window_point(window, &layout, (150, 50));
+            let to = draw_window_point(window, &layout, (300, 150));
+            mouse_down_at(window, cx, from, 1);
+            mouse_move_at(window, cx, to, true);
+            assert!(window.find("draw-preview-rect").visible());
+
+            // First Esc cancels only the gesture: still in Draw, and the
+            // following release commits nothing.
+            window.press("escape", cx);
+            assert!(window.try_find("draw-preview-rect").is_none());
+            assert_eq!(window.find("status-mode").value(), Some("mode: Draw"));
+            mouse_up_at(window, cx, to);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+
+            // Second Esc unwinds Draw to Select.
+            window.press("escape", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+
+            // Collected path points unwind the same way: first Esc drops
+            // the points (still Draw), second Esc leaves Draw.
+            enter_draw_tool(window, cx, "draw-tool-path");
+            click_layout_dbu(window, cx, &layout, (150, 50));
+            assert!(window.find("draw-preview-point-0").visible());
+            window.press("escape", cx);
+            assert!(window.try_find("draw-preview-point-0").is_none());
+            assert_eq!(window.find("status-mode").value(), Some("mode: Draw"));
+            window.press("escape", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 1);
+        assert_eq!(
+            reopened.cells["TOP"].shapes.len(),
+            2,
+            "the cancelled drag must not reach the disk"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn draw_rectangle_press_without_movement_commits_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-7-3", cx);
+            enter_draw_tool(window, cx, "draw-tool-rectangle");
+            click_layout_dbu(window, cx, &layout, (150, 50));
+            // A press on an existing shape never starts a rectangle drag.
+            click_layout_dbu(window, cx, &layout, (50, 50));
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 1);
+        assert_eq!(reopened.cells["TOP"].shapes.len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn draw_typed_layer_fields_win_over_the_active_layer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-7-3", cx);
+            type_into(window, cx, "add-rect-layer", "2");
+            type_into(window, cx, "add-rect-datatype", "9");
+            enter_draw_tool(window, cx, "draw-tool-rectangle");
+
+            let from = draw_window_point(window, &layout, (150, 50));
+            let to = draw_window_point(window, &layout, (300, 150));
+            window.drag(from, to, cx);
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 2);
+        let added = reopened.cells["TOP"].shapes.last().expect("drawn shape");
+        assert_eq!((added.layer, added.datatype), (2, 9), "typed fields win");
+        assert_eq!(
+            added.geometry,
+            Geometry::Rectangle(LayoutRect::new(150, 50, 300, 150).unwrap())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn draw_path_clicks_commit_exact_points(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-7-3", cx);
+            enter_draw_tool(window, cx, "draw-tool-path");
+
+            click_layout_dbu(window, cx, &layout, (150, 50));
+            click_layout_dbu(window, cx, &layout, (300, 50));
+            click_layout_dbu(window, cx, &layout, (300, 150));
+            assert!(
+                window.find("draw-preview-point-2").visible(),
+                "the live polyline preview shows the collected vertices"
+            );
+            window.press("enter", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            assert!(window.try_find("draw-preview-point-2").is_none());
+
+            // A typed width overrides the default; a double-click finish
+            // commits the second path in one more revision.
+            type_into(window, cx, "draw-path-width", "30");
+            click_layout_dbu(window, cx, &layout, (150, 250));
+            double_click_layout_dbu(window, cx, &layout, (250, 250));
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 3")
+            );
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 3);
+        let shapes = &reopened.cells["TOP"].shapes;
+        assert_eq!(shapes.len(), 4);
+        assert_eq!((shapes[2].layer, shapes[2].datatype), (7, 3));
+        assert_eq!(
+            shapes[2].geometry,
+            Geometry::Path {
+                points: vec![(150, 50), (300, 50), (300, 150)],
+                width: ds::draw::DEFAULT_PATH_WIDTH_DBU,
+            }
+        );
+        assert_eq!(
+            shapes[3].geometry,
+            Geometry::Path {
+                points: vec![(150, 250), (250, 250)],
+                width: 30,
+            }
+        );
+    }
+
+    #[gpui_kit::test]
+    fn draw_polygon_needs_three_points_and_closes_implicitly(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-7-3", cx);
+            enter_draw_tool(window, cx, "draw-tool-polygon");
+
+            click_layout_dbu(window, cx, &layout, (150, 50));
+            click_layout_dbu(window, cx, &layout, (300, 50));
+            // Finishing with two points is an error, not a commit; the
+            // points stay collected so the gesture can be completed.
+            window.press("enter", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(error.contains("at least 3"), "unexpected error: {error}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+
+            click_layout_dbu(window, cx, &layout, (200, 150));
+            double_click_layout_dbu(window, cx, &layout, (200, 150));
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 2);
+        let added = reopened.cells["TOP"].shapes.last().expect("drawn shape");
+        assert_eq!((added.layer, added.datatype), (7, 3));
+        // Exactly the three clicked vertices: no repeated closing point.
+        assert_eq!(
+            added.geometry,
+            Geometry::Polygon(vec![(150, 50), (300, 50), (200, 150)])
+        );
+    }
+
+    #[gpui_kit::test]
+    fn draw_via_places_a_square_on_the_active_layer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-7-3", cx);
+            enter_draw_tool(window, cx, "draw-tool-via");
+            click_layout_dbu(window, cx, &layout, (250, 100));
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        let reopened = stored_layout(root.path(), 2);
+        assert_eq!(reopened.cells["TOP"].shapes.len(), 3);
+        let added = reopened.cells["TOP"].shapes.last().expect("drawn via");
+        assert_eq!((added.layer, added.datatype), (7, 3));
+        assert_eq!(
+            added.geometry,
+            Geometry::Rectangle(LayoutRect::new(200, 50, 300, 150).unwrap()),
+            "a {} dbu square centred on the click",
+            ds::draw::VIA_SIZE_DBU
+        );
+    }
+
+    #[gpui_kit::test]
+    fn draw_stale_revision_is_rejected_without_overwriting(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_draw_fixture();
+        let layout = draw_fixture_layout();
+
+        // The workbench reads revision 1 first...
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        // ...then another writer advances the file behind its back.
+        let (mut external, revision) = LayoutStore::open(root.path(), "chip").expect("open");
+        assert_eq!(revision, 1);
+        external
+            .cells
+            .get_mut("TOP")
+            .unwrap()
+            .shapes
+            .push(rectangle(9, 0, 0, 0, 10, 10));
+        assert_eq!(LayoutStore::save_at(root.path(), 1, &external).unwrap(), 2);
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-7-3", cx);
+            enter_draw_tool(window, cx, "draw-tool-via");
+            click_layout_dbu(window, cx, &layout, (250, 100));
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("revision conflict: expected 1, current 2"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        // The newer file on disk was not overwritten by the rejected via.
+        let on_disk = stored_layout(root.path(), 2);
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 3);
+        assert!(
+            !on_disk.cells["TOP"]
+                .shapes
+                .iter()
+                .any(|shape| shape.geometry
+                    == Geometry::Rectangle(LayoutRect::new(200, 50, 300, 150).unwrap())),
+            "the rejected via must not reach the disk"
+        );
     }
 
     // --- Editable symbol through the revision-checked store ---

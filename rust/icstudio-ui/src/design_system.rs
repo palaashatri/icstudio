@@ -407,6 +407,21 @@ pub const WAVEFORM_COLORS: [u32; 6] = [0x2563EB, 0xDC2626, 0x16A34A, 0xD97706, 0
 /// Database units moved by one arrow-key nudge of a layout shape.
 pub const NUDGE_DBU: i64 = 10;
 
+/// Mouse drawing-tool defaults for the layout canvas, in database units.
+///
+/// Every vertex placed by a draw tool is snapped to a multiple of
+/// [`draw::SNAP_DBU`]; the path tool falls back to
+/// [`draw::DEFAULT_PATH_WIDTH_DBU`] when its width field is empty, and the
+/// via tool places a centred square of side [`draw::VIA_SIZE_DBU`].
+pub mod draw {
+    /// Snap step applied to every drawn point, in database units.
+    pub const SNAP_DBU: i64 = 50;
+    /// Path width used when the path-width field is empty, in database units.
+    pub const DEFAULT_PATH_WIDTH_DBU: i64 = 20;
+    /// Side of the square rectangle placed by the via tool, in database units.
+    pub const VIA_SIZE_DBU: i64 = 100;
+}
+
 /// Window sizes used by headless tests, kept beside the layout metrics they
 /// have to fit.
 pub mod window {

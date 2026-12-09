@@ -149,6 +149,135 @@ pub fn apply_layout_operation(
     }
 }
 
+/// Snaps one coordinate to the nearest multiple of `step` database units.
+///
+/// Ties (exactly half a step) round toward positive infinity. A
+/// non-positive step leaves the value unchanged, so callers can pass a
+/// configured step without guarding the degenerate case.
+pub fn snap_dbu(value: i64, step: i64) -> i64 {
+    if step <= 0 {
+        return value;
+    }
+    let remainder = value.rem_euclid(step);
+    let down = value - remainder;
+    if remainder * 2 < step {
+        down
+    } else {
+        down.checked_add(step).unwrap_or(i64::MAX)
+    }
+}
+
+/// Snaps both coordinates of a point with [`snap_dbu`].
+pub fn snap_point(point: (i64, i64), step: i64) -> (i64, i64) {
+    (snap_dbu(point.0, step), snap_dbu(point.1, step))
+}
+
+/// Builds the rectangle spanned by two corners, normalised so `min <= max`
+/// on each axis (a drag may run in any direction).
+pub fn rectangle_shape(
+    layer: u16,
+    datatype: u16,
+    start: (i64, i64),
+    end: (i64, i64),
+) -> Result<LayoutShape, LayoutError> {
+    let rect = Rect::new(
+        start.0.min(end.0),
+        start.1.min(end.1),
+        start.0.max(end.0),
+        start.1.max(end.1),
+    )?;
+    let shape = LayoutShape {
+        layer,
+        datatype,
+        geometry: Geometry::Rectangle(rect),
+    };
+    shape.validate()?;
+    Ok(shape)
+}
+
+/// Builds a path through `points` with the given total `width` (database
+/// units). Validation requires at least two points and a non-negative
+/// width.
+pub fn path_shape(
+    layer: u16,
+    datatype: u16,
+    points: &[(i64, i64)],
+    width: i64,
+) -> Result<LayoutShape, LayoutError> {
+    let shape = LayoutShape {
+        layer,
+        datatype,
+        geometry: Geometry::Path {
+            points: points.to_vec(),
+            width,
+        },
+    };
+    shape.validate()?;
+    Ok(shape)
+}
+
+/// Builds a polygon from `points`, whose closing point is implied.
+///
+/// A final point that repeats the first is dropped so explicitly closed
+/// outlines store the same shape as implicitly closed ones. Validation
+/// requires at least three points after that normalisation.
+pub fn polygon_shape(
+    layer: u16,
+    datatype: u16,
+    points: &[(i64, i64)],
+) -> Result<LayoutShape, LayoutError> {
+    let mut points = points.to_vec();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let shape = LayoutShape {
+        layer,
+        datatype,
+        geometry: Geometry::Polygon(points),
+    };
+    shape.validate()?;
+    Ok(shape)
+}
+
+/// Builds the square via rectangle of side `size_dbu` centred on `center`.
+///
+/// An odd size extends one extra unit toward positive infinity on each
+/// axis, keeping the side exact; coordinate overflow is rejected.
+pub fn via_shape(
+    layer: u16,
+    datatype: u16,
+    center: (i64, i64),
+    size_dbu: i64,
+) -> Result<LayoutShape, LayoutError> {
+    if size_dbu <= 0 {
+        return Err(LayoutError(format!(
+            "via size must be positive, found {size_dbu}"
+        )));
+    }
+    let checked = |value: i64, delta: i64| {
+        value.checked_add(delta).ok_or_else(|| {
+            LayoutError(format!(
+                "coordinate overflow: {value} cannot move by {delta}"
+            ))
+        })
+    };
+    let low = size_dbu / 2;
+    let high = size_dbu - low;
+    let rect = Rect::new(
+        checked(center.0, -low)?,
+        checked(center.1, -low)?,
+        checked(center.0, high)?,
+        checked(center.1, high)?,
+    )?;
+    let shape = LayoutShape {
+        layer,
+        datatype,
+        geometry: Geometry::Rectangle(rect),
+    };
+    shape.validate()?;
+    Ok(shape)
+}
+
 /// Cell reached from the top cell by following instance names.
 fn resolve_cell(layout: &Layout, instance_path: &[String]) -> Result<String, LayoutError> {
     let mut cell_name = layout.top.clone();
@@ -383,6 +512,112 @@ mod tests {
             moved.cells["TOP"].shapes[0].geometry,
             Geometry::Polygon(vec![(-1, -2), (9, -2), (4, 3)])
         );
+    }
+
+    #[test]
+    fn snapping_rounds_to_the_nearest_step_with_ties_up() {
+        assert_eq!(snap_dbu(0, 50), 0);
+        assert_eq!(snap_dbu(24, 50), 0);
+        assert_eq!(
+            snap_dbu(25, 50),
+            50,
+            "a tie rounds toward positive infinity"
+        );
+        assert_eq!(snap_dbu(26, 50), 50);
+        assert_eq!(snap_dbu(74, 50), 50);
+        assert_eq!(snap_dbu(-24, 50), 0);
+        assert_eq!(
+            snap_dbu(-25, 50),
+            0,
+            "a negative tie rounds toward positive infinity"
+        );
+        assert_eq!(snap_dbu(-26, 50), -50);
+        assert_eq!(snap_dbu(-74, 50), -50);
+        assert_eq!(snap_dbu(-76, 50), -100);
+        assert_eq!(snap_dbu(123, 0), 123, "a degenerate step is a no-op");
+        assert_eq!(snap_point((26, -26), 50), (50, -50));
+    }
+
+    #[test]
+    fn drawn_shape_builders_normalise_and_validate() {
+        // A rectangle drag may run up-left; corners normalise.
+        let shape = rectangle_shape(2, 3, (100, 80), (20, 10)).unwrap();
+        assert_eq!(shape.layer, 2);
+        assert_eq!(shape.datatype, 3);
+        assert_eq!(
+            shape.geometry,
+            Geometry::Rectangle(Rect::new(20, 10, 100, 80).unwrap())
+        );
+
+        let path = path_shape(1, 0, &[(0, 0), (50, 50)], 20).unwrap();
+        assert_eq!(
+            path.geometry,
+            Geometry::Path {
+                points: vec![(0, 0), (50, 50)],
+                width: 20
+            }
+        );
+        assert!(
+            path_shape(1, 0, &[(0, 0)], 20)
+                .unwrap_err()
+                .0
+                .contains("at least 2"),
+            "a one-point path is rejected"
+        );
+        assert!(
+            path_shape(1, 0, &[(0, 0), (1, 1)], -1)
+                .unwrap_err()
+                .0
+                .contains("non-negative"),
+            "a negative width is rejected"
+        );
+
+        // Polygons close implicitly: an explicit repeat of the first point
+        // is dropped, and fewer than three points are rejected.
+        let polygon = polygon_shape(4, 1, &[(0, 0), (50, 0), (50, 50), (0, 0)]).unwrap();
+        assert_eq!(
+            polygon.geometry,
+            Geometry::Polygon(vec![(0, 0), (50, 0), (50, 50)])
+        );
+        assert!(
+            polygon_shape(4, 1, &[(0, 0), (50, 0)])
+                .unwrap_err()
+                .0
+                .contains("at least 3"),
+            "a two-point polygon is rejected"
+        );
+
+        // A via is centred on its click; an odd side stays exact.
+        let via = via_shape(7, 3, (100, 100), 100).unwrap();
+        assert_eq!(
+            via.geometry,
+            Geometry::Rectangle(Rect::new(50, 50, 150, 150).unwrap())
+        );
+        let odd = via_shape(7, 3, (100, 100), 5).unwrap();
+        assert_eq!(
+            odd.geometry,
+            Geometry::Rectangle(Rect::new(98, 98, 103, 103).unwrap())
+        );
+        assert!(
+            via_shape(7, 3, (0, 0), 0).is_err(),
+            "a zero-size via is rejected"
+        );
+    }
+
+    #[test]
+    fn drawn_shapes_commit_through_add_shape() {
+        let layout = fixture();
+        let shape = polygon_shape(6, 2, &[(0, 0), (50, 0), (25, 50)]).unwrap();
+        let added = apply_layout_operation(
+            &layout,
+            &LayoutOperation::AddShape {
+                cell: "TOP".to_string(),
+                shape,
+            },
+        )
+        .unwrap();
+        assert_eq!(added.cells["TOP"].shapes.len(), 2);
+        assert_eq!(layout.cells["TOP"].shapes.len(), 1, "input is untouched");
     }
 
     #[test]
