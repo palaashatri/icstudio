@@ -1,4 +1,4 @@
-# Virtuoso comparison scorecard, recomputed at HEAD 04d4dca.
+# Virtuoso comparison scorecard, recomputed at HEAD db6085f.
 # Clean-room: this file compares ICStudio with the workflow described in
 # GitHub issue #42 only, using ICStudio's own code/docs as evidence. No
 # Cadence material was used. ICStudio is MIT-licensed (ADR-0002).
@@ -10,13 +10,13 @@ record = "virtuoso-scorecard"
 repository = "palaashatri/icstudio"
 baseline_commit = "0777cd4"
 baseline_total_points = 4.02
-at_head = "04d4dca"
+at_head = "db6085f"
 scope = "macOS-only; capability is assessed from shipped code and tests, not from a live GUI session or a Linux run."
 total_weight = 100
-total_points = 14.68
-method = "Weighted rubric from issue #42 (weights unchanged). Percent per area is interpolated against the anchors below and must name a shipped surface in shipped_surfaces; no area reaches the 50 anchor, and only Automation reaches 25."
+total_points = 17.05
+method = "Weighted rubric from issue #42 (weights unchanged). Percent per area is interpolated against the anchors below and must name a shipped surface in shipped_surfaces; no area reaches the 50 anchor, Automation stays at the 25 usable-subset anchor, and Waveform viewer now reaches 25 on the bounded VCD round-trip plus cursors/measures."
 mixed_signal_note = "Mixed-signal/HDL (issue #40) has no separate weight: as in #42 it stays folded into the Simulator and ADE weights, because it blocks 22 of the 36 unsupported public exercises in the replication record."
-honest_absence = "Still absent at HEAD: real open-PDK data (sky130/open_pdks layers, devices, models, decks), OpenAccess data and tooling, SKILL/CIW (any in-app scripting console or session log), Spectre-scale models and solver scale (parallelism, production device models, PSS/HB), and foundry rule decks. Percentages therefore measure usable subsets on demo/toy designs with clean-room models and hand-entered generic decks, not a qualified Virtuoso course flow on a real PDK."
+honest_absence = "Still absent at HEAD: real open-PDK data (sky130/open_pdks layers, devices, models, decks), OpenAccess data and tooling, SKILL/CIW (any in-app scripting console or session log), Spectre-scale models and solver scale (parallelism, production device models, PSS/HB, product-wired sparse/adaptive controls), and foundry rule decks. Percentages therefore measure usable subsets on demo/toy designs with clean-room models and hand-entered generic decks, not a qualified Virtuoso course flow on a real PDK."
 
 [anchors]
 absent = 0
@@ -44,18 +44,19 @@ remaining_gap = "No GUI create/copy/rename/delete or filtering, stored design fi
 [[area]]
 name = "Schematic Editor"
 weight = 12
-percent = 20
-points = 2.4
+percent = 30
+points = 3.6
 gap_issue = "#30 (#22, #23)"
 shipped_surfaces = [
-  "rust/icstudio-ui/src/schematic_scene.rs: drawn device symbols (SymbolKind shapes), pins, deterministic layout and orthogonal routed wires (route_nets/WireSegment)",
+  "rust/icstudio-schematic/src/ir.rs: graphical IR - instance positions on SCHEMATIC_GRID, pin-to-pin Wire (Wire/PinRef), NetLabel anchors, and NetRef bus/bit-select parsing with expansion (NetRef::bits); rust/icstudio-schematic/src/codec.rs format versions 1 and 2 (v2 pos/wire/label records, v1 re-emitted byte-for-byte when no graphical data)",
+  "rust/icstudio-ui/src/schematic_scene.rs: IR > placement sidecar > deterministic 3-column grid precedence (layout_with_positions), drawn device symbols/pins, orthogonal auto-routed wires, graphical wires resolved between pin anchors (resolve_graphical_wires/SceneWire) and net labels rendered at IR anchors; rust/icstudio-ui/src/draw_list.rs paints graphical wires and labels",
   "rust/icstudio-ui/src/workbench.rs place_device (device palette) and place_symbol (stored-symbol palette), add/remove instance and parameter editing through revision-checked patches",
-  "rust/icstudio-ui/src/workbench.rs connect_pins/pin_clicked: pin-to-pin wire mode merges nets (#23), holding warned merges for confirmation",
-  "rust/icstudio-ui/src/placement.rs plus Move mode in workbench.rs: instance placement nudged and persisted in a UI sidecar file, loaded via layout_with_positions",
-  "rust/icstudio-ui/src/workbench.rs check_open_schematic (ERC Check into the marker browser) and simulate_open_schematic",
-  "rust/icstudio-schematic hierarchical netlister used by the shared simulate path",
+  "rust/icstudio-ui/src/workbench.rs connect_pins/pin_clicked: pin-to-pin wire mode merges nets (#23) holding warned merges for confirmation, and both-empty terminals create a graphical IR Wire (add_wire_between); press-drag-release wire drag with rubber-band preview (begin_wire_drag/finish_wire_drag, wire_drag_overlay)",
+  "rust/icstudio-ui/src/workbench.rs drag-move: begin_drag_move/update_drag_move/finish_drag_move commits exactly one set_position patch into the IR for store-backed schematics (placement sidecar in rust/icstudio-ui/src/placement.rs remains only the ephemeral fallback tier)",
+  "rust/icstudio-ui/src/workbench.rs inline label editing: open_label_edit on double-click, commit_label_edit/add_label through one revision-checked patch, label selection and Delete via remove_label",
+  "rust/icstudio-ui/src/workbench.rs check_open_schematic (ERC Check into the marker browser) and simulate_open_schematic, plus the icstudio-schematic hierarchical netlister (bus expansion) used by the shared simulate path",
 ]
-remaining_gap = "The schematic IR still stores connectivity only: placement is a UI sidecar (deleting it restores the fixed 3-column auto-layout), wires are scene-derived rather than user-drawn design data, and there are no buses, net labels, instance orientation/rotation, port-direction editing or descend-into-hierarchy editing."
+remaining_gap = "Crosses the 25 usable-subset anchor for basic capture only, far from the 50 anchor: no multi-segment mouse wire routing beyond the press-drag rubber-band (no click-to-place vertices, vertex editing or wire selection model), no bus graphical rendering specialization (bus NetRefs expand electrically but render as ordinary pin-to-pin wires/labels), the IR is still connectivity-based for named nets (wires are pin-to-pin only), the default layout is still the fixed 3-column grid when no IR positions exist, and there is no instance orientation/rotation, port-direction editing on the IR, or descend-into-hierarchy editing."
 
 [[area]]
 name = "Symbols and CDF"
@@ -74,18 +75,17 @@ remaining_gap = "No CDF equivalent: no per-master parameter schema, defaults or 
 [[area]]
 name = "Simulator"
 weight = 15
-percent = 18
-points = 2.7
+percent = 19
+points = 2.85
 gap_issue = "#33 (#15, #16, #21, #40 folded in)"
 shipped_surfaces = [
   "rust/icstudio-cli/src/lib.rs simulate (--schematic/--netlist, op/dc/tran/ac/noise), rust/icstudio-mcp/src/tools.rs simulate_tool (stored schematic or project-relative netlist), rust/icstudio-ui/src/workbench.rs simulate_open_schematic",
   "rust/icstudio-spice/src/simulate.rs DcSummary: JSON sweptNode plus outputs summarizing every non-swept node (#14), so a DC transfer curve is readable from CLI/MCP",
-  "rust/icstudio-spice/src/netlist.rs parse_waveform: waveform=pulse:.../sine:... sources through the schematic netlist path (#15; PWL is rejected by design at HEAD)",
-  "rust/icstudio-spice/src/lib.rs robust_transient_step: gmin stepping seeded by the previous time point (#16 clocked-DFF/NAND-adder regressions pass)",
-  "rust/icstudio-models/src/level1.rs with_demo_capacitances applied in package.rs open_demo_level1, stamped as gate/junction displacement currents (#21), with NMOS kp > PMOS kp",
-  "Library-only, earning little here: rust/icstudio-spice/src/adaptive.rs transient_adaptive (LTE step control) and linalg.rs SolverKind::Sparse BiCGStab/ILU(0), neither called by a product simulate path at HEAD; bounded Verilog-A in veriloga.rs likewise has no product entry point",
+  "rust/icstudio-spice/src/netlist.rs parse_waveform: waveform=pulse:.../sine:... sources through the schematic netlist path (#15; PWL is rejected at HEAD)",
+  "rust/icstudio-spice/src/lib.rs robust_transient_step: gmin stepping seeded by the previous time point (#16 clocked-DFF/NAND-adder regressions pass), and MOSFET demo capacitances with_demo_capacitances in rust/icstudio-models/src/level1.rs applied in package.rs open_demo_level1, stamped as gate/junction displacement currents (#21), with NMOS kp > PMOS kp",
+  "Library-only, earning very little (hence 19 not higher): rust/icstudio-spice/src/adaptive.rs transient_adaptive (LTE step control) and linalg.rs SolverKind::Sparse BiCGStab/ILU(0) via Circuit::with_solver - no product simulate caller (CLI/MCP/GUI) was found outside icstudio-spice tests/sparse.rs and tests/adaptive.rs; bounded Verilog-A in veriloga.rs likewise has no GUI/CLI/MCP entry point",
 ]
-remaining_gap = "Product transient is still fixed-step backward Euler on demo/subset models (Level-1, BSIM4-class subset, diode); no Spectre-scale sparse/parallel production solve, no LTE control in the product, no PSS/HB, no PWL sources, no qualified model libraries or model sections, and no AMS partition flow (#40 folded in here)."
+remaining_gap = "Product transient is still fixed-step backward Euler on demo/subset models (Level-1, BSIM4-class subset, diode) with fixed solver identity icstudio-reference in simulate.rs: no product sparse/adaptive controls, no Spectre-scale sparse/parallel production solve, no PSS/HB, no PWL sources, no qualified model libraries or model sections, and no AMS partition flow (#40 folded in here)."
 
 [[area]]
 name = "ADE"
@@ -94,7 +94,7 @@ percent = 8
 points = 0.8
 gap_issue = "#32 (#14, #40 folded in)"
 shipped_surfaces = [
-  "Single-run simulation as the test setup: CLI/MCP simulate with analysis options (dc --source/--start/--stop/--step/--output-node, tran --stop-time/--time-step, ac/noise frequency ranges) and GUI simulate_open_schematic",
+  "Single-run simulation as the test setup: CLI/MCP simulate with analysis options (dc --source/--start/--stop/--step/--output-node, tran --stop-time/--time-step, ac/noise frequency ranges, --netlist) and GUI simulate_open_schematic",
   "Persisted result sets with a shared run manifest across CLI/MCP/GUI (icstudio-results store; manifest equivalence tests), reopenable in the waveform view (#12 --results flag)",
   "Library-only, earning very little: rust/icstudio-experiment/src corners.rs run_corners, montecarlo.rs seeded Monte Carlo and optimize.rs yield/sensitivity, none exposed on CLI, MCP or GUI at HEAD",
 ]
@@ -103,44 +103,47 @@ remaining_gap = "No ADE environment: no named tests/library of setups, design va
 [[area]]
 name = "Waveform viewer and calculator (ViVA)"
 weight = 6
-percent = 18
-points = 1.08
+percent = 25
+points = 1.5
 gap_issue = "#34"
 shipped_surfaces = [
   "rust/icstudio-ui/src/waveform_view.rs WaveformView with CursorPair A/B: shared/unlinked cursors, sample/free snap, click/drag placement, arrow nudging, and cursor_readout (interpolated values at both cursors, delta and slope)",
   "rust/icstudio-ui/src/waveform_measure.rs measurement templates evaluated over the cursor window, with live inspector preview in workbench.rs",
   "rust/icstudio-waveform/src/lib.rs calculator operations (derivative, integral, mean, rms, min/max, peak-to-peak, value_at, crossings, delay, resample, window)",
   "rust/icstudio-ui/src/workbench.rs open_stored_results plus the --results flag and stored-results listing (#12), and signal visibility toggles in waveform_view.rs",
+  "VCD import (bounded, at most 256 declared signals in rust/icstudio-results/src/vcd.rs read_vcd): GUI workbench.rs import_vcd/import_typed_vcd signals-panel path and MCP tools.rs waveform_import_vcd_tool (waveform.import_vcd, project-relative path, traversal rejected, optional persist through the result store)",
+  "VCD export (digitized one-bit per signal over float_signals_to_vcd_trace/write_vcd, optional threshold): GUI workbench.rs export_vcd/export_typed_vcd signals-panel path and MCP tools.rs waveform_export_vcd_tool (waveform.export_vcd, project-relative output, traversal rejected)",
 ]
-remaining_gap = "No strips/subwindows, log/dB/phase axes, Smith chart, eye diagram, histograms or sweep/corner family plots; no calculator expression stack feeding ADE outputs; no CSV/PNG export or CLI/MCP results show/export; no VCD/FST import into the viewer (bounded VCD exists only as a results-library codec, FST is unsupported)."
+remaining_gap = "Reaches the 25 usable-subset anchor on cursors/measures plus the bounded VCD round-trip only: no strips/subwindows, log/dB/phase axes, Smith chart, eye diagram, histograms or sweep/corner family plots; no calculator expression stack feeding ADE outputs; no CSV/PNG export; export digitizes analog signals at a threshold rather than preserving values; FST import is unsupported (read_fst always errors)."
 
 [[area]]
 name = "Layout Editor (L/XL)"
 weight = 15
-percent = 10
-points = 1.5
+percent = 12
+points = 1.8
 gap_issue = "#35"
 shipped_surfaces = [
   "rust/icstudio-ui/src/layout_scene.rs hierarchical layout scene (bounded depth flattening, viewport mapping, hit testing) opened via --layout/open_stored_layout in workbench.rs",
   "rust/icstudio-ui/src/layout_edit.rs LayoutOperation (add/move/remove shapes by instance path) driven by workbench.rs layout_editor forms: typed add-rectangle, move-selected and remove-selected, with undo/redo on the revision-checked store",
   "Layer palette (LSW subset) in workbench.rs: per-layer/datatype visibility rows and layer/datatype pick for new geometry",
   "Hierarchy selection mode toggle and cross_probe.rs resolution of layout shapes to schematic nets in workbench.rs",
+  "Library-only, earning little: rust/icstudio-project/src/router.rs deterministic Manhattan A* route_net/route_nets with batch rip-up and reroute, optional multi-layer vias and preferred-direction costs emitting Path wires and Rectangle vias - no GUI/CLI/MCP caller found at HEAD",
 ]
-remaining_gap = "No pointer-drawn rectangle/path/polygon creation (geometry is entered through typed forms), no stretch/rotate/measurement commands, no PCell or instance insertion into layout, no connectivity-driven XL editing, and depth-8 bounded flattening in the scene. The LSW operates over stored layer/datatypes, not a real technology (#36)."
+remaining_gap = "No pointer-drawn rectangle/path/polygon creation (geometry is entered through typed forms), no stretch/rotate/measurement commands, no PCell or instance insertion into layout, no connectivity-driven XL editing, no product surface for the router library, and depth-8 bounded flattening in the scene. The LSW operates over stored layer/datatypes, not a real technology (#36)."
 
 [[area]]
 name = "Technology, PDK, PCells"
 weight = 7
-percent = 8
-points = 0.56
+percent = 10
+points = 0.7
 gap_issue = "#36"
 shipped_surfaces = [
-  "rust/icstudio-pdk/src/display.rs DisplayResources/DisplayLayer with a deterministic codec (layer/datatype display binding)",
-  "rust/icstudio-pdk/src/technology_file.rs TechnologyInfo bounded subset parser (explicitly rejects via/def lines) and device.rs structural DevicePackage scaffolds (sky130_style/gf180_style, qualified = false)",
-  "rust/icstudio-models/src/pcell.rs PcellAbi/PcellCache/PackageManager (deterministic content-addressed PCell cache and package installs)",
-  "rust/icstudio-models/src/device_pcell.rs MosPcell/ResistorPcell/CapacitorPcell generators producing integer-DBU layouts through the PCell ABI",
+  "rust/icstudio-pdk/src/display.rs DisplayResources/DisplayLayer with a deterministic ICSTUDIO_DISPLAY v1 codec (layer/datatype display binding, for_technology derivation)",
+  "rust/icstudio-pdk/src/technology_file.rs TechnologyInfo bounded subset parser (documented as not a foundry techfile parser; explicitly rejects via/def lines; to_technology drops and reports unmapped layers) and device.rs structural DevicePackage scaffolds (sky130_style/gf180_style, qualified = false)",
+  "rust/icstudio-project/src/lefdef.rs LefLibrary::to_technology: a local Technology view built from parsed LEF layers/vias (library-only, no product caller)",
+  "rust/icstudio-models/src/pcell.rs PcellAbi/PcellCache/PackageManager (deterministic content-addressed PCell cache and package installs) and device_pcell.rs MosPcell/ResistorPcell/CapacitorPcell generators producing integer-DBU layouts through the PCell ABI",
 ]
-remaining_gap = "No real open-PDK data of any kind: no sky130/open_pdks layers, devices, models or decks, no PDK importer, no via definitions or manufacturing grid, and the pdk crate still does not execute PCells, rule decks or compact models. Library surfaces above earn little until real PDK data exists."
+remaining_gap = "No real open-PDK data of any kind: no sky130/open_pdks layers, devices, models or decks, no PDK importer, no via definitions or manufacturing grid from a real PDK, display/technology/LEF surfaces have no GUI/CLI/MCP caller, and the pdk crate still does not execute PCells, rule decks or compact models. Library surfaces above earn little until real PDK data exists."
 
 [[area]]
 name = "DRC/LVS"
@@ -150,11 +153,11 @@ points = 1.8
 gap_issue = "#37 (#17, #18, #19)"
 shipped_surfaces = [
   "rust/icstudio-drc/src/engine.rs: same-layer union merge (connected_components, rectangle_union_edges, union_min_width_squared) with exact Euclidean width/spacing over exact polygons and path footprints (#17, #18)",
-  "rust/icstudio-lvs/src/extract.rs ExactGeom extraction: exact polygon/path intersection connectivity, y-slab polygon diffusion cutting, exact channel W/L for polygon gates (#18)",
+  "rust/icstudio-lvs/src/extract.rs ExactGeom extraction: exact polygon/path intersection connectivity (touches_exact), y-slab polygon diffusion cutting, exact channel W/L for polygon gates (#18)",
   "rust/icstudio-lvs/src/netlist.rs parse_si/parameter_meters: SPICE unit suffixes accepted (2um, 150nm, 10kohm) and unparseable W/L reported as a parameter mismatch (#19)",
   "Product reach: MCP drc.run/lvs.run (rust/icstudio-mcp/src/drc.rs, lvs.rs) and GUI DRC marker browsing via --drc-run/open_stored_drc with canvas overlays",
 ]
-remaining_gap = "The DRC deck still defines only min-width, min-spacing and enclosure over raw layers (deck.rs RuleKind has three kinds): no derived layers, booleans, sizing, antenna/ERC deck rules or foundry decks. LVS flattens hierarchy, does not extract bulk, falls back to bounding-rectangle cutting for path-diffusion/path-gate recognition, and has no short isolation or hierarchical processing."
+remaining_gap = "The DRC deck still defines only min-width, min-spacing and enclosure over raw layers (deck.rs RuleKind has three kinds): no derived layers, booleans, sizing, antenna/ERC deck rules or foundry decks. LVS flattens hierarchy, does not extract bulk (bulk net unconstrained), and has no short isolation or hierarchical processing."
 
 [[area]]
 name = "PEX and post-layout loop"
@@ -163,25 +166,27 @@ percent = 18
 points = 0.9
 gap_issue = "#38 (#20)"
 shipped_surfaces = [
-  "rust/icstudio-pex/src/extract.rs exact-form net extraction (exact area and coupling overlap for rectangle/polygon/path shapes) and annotate.rs back_annotate writing a re-parseable SPICE netlist with correct farad units",
+  "rust/icstudio-pex/src/extract.rs exact-form net extraction (exact area and coupling overlap for rectangle/polygon/path shapes, Sutherland-Hodgman rectangle-polygon clipping and exact filled polygon-polygon intersection in overlap.rs) and annotate.rs back_annotate writing a re-parseable SPICE netlist with correct farad units",
   "rust/icstudio-spice/src/simulate.rs run_netlist_simulation shared by CLI simulate --netlist (rust/icstudio-cli/src/lib.rs) and MCP simulate netlist (rust/icstudio-mcp/src/tools.rs), so the extracted netlist simulates through the product (#20)",
   "rust/icstudio-pex/tests/post_layout.rs regression: layout -> PEX -> back-annotate -> transient with a measurable RC delay",
   "MCP pex.run tool (rust/icstudio-mcp/src/pex.rs) for extraction jobs",
 ]
-remaining_gap = "No extracted view (av_extracted-style cellview), config/hierarchy binding or editor, DSPF/SPEF output, or process-stack coupling model beyond declared per-layer densities. Resistance is a documented series-chain convention over flattened shapes, not a solved resistor network, and GUI-guided extract-to-simulate is file-mediated (the user names the netlist) rather than view-bound."
+remaining_gap = "No extracted view (av_extracted-style cellview), config/hierarchy binding or editor, DSPF/SPEF output, or process-stack coupling model beyond declared per-layer densities - no Quantus-scale extraction. Resistance is a documented series-chain convention over flattened shapes (longer bounding-box extent, average width), not a solved resistor network, and GUI-guided extract-to-simulate is file-mediated (the user names the netlist) rather than view-bound."
 
 [[area]]
 name = "Interoperability"
 weight = 4
-percent = 12
-points = 0.48
+percent = 16
+points = 0.64
 gap_issue = "#39"
 shipped_surfaces = [
   "GDSII read/write in rust/icstudio-project/src/layout.rs (read_gds/write_gds) used by the layout store, and product tapeout flows: CLI tapeout package/verify (rust/icstudio-cli/src/tapeout.rs) and MCP tapeout.package/tapeout.verify (rust/icstudio-mcp/src/tapeout.rs) collecting the stored GDSII and requiring a round trip",
-  "SPICE text as a product surface: CLI/MCP simulate --netlist/netlist parsing arbitrary project-relative SPICE netlists (including PEX output)",
-  "Library-only, earning little: bounded OASIS read/write (rust/icstudio-project/src/oasis.rs, no CLI/MCP/GUI command and external cross-validation pending), CDL and Spectre parsers/writers (rust/icstudio-netlist/src/cdl.rs, spectre.rs), bounded VCD read/write (rust/icstudio-results/src/vcd.rs)",
+  "SPICE text as a product surface: CLI/MCP simulate --netlist/netlist parsing arbitrary project-relative SPICE netlists (including PEX output), and bounded VCD as a product surface via GUI/MCP waveform import/export (#34)",
+  "Library-only, earning little: bounded OASIS read/write (rust/icstudio-project/src/oasis.rs, no CLI/MCP/GUI command and external cross-validation pending)",
+  "Library-only, earning little: bounded CDL and Spectre subset parsers/writers lowering to the structural netlist IR (rust/icstudio-netlist/src/cdl.rs CdlParser/CdlWriter, spectre.rs SpectreParser/SpectreWriter; tests/interop.rs) with no CLI/MCP/GUI caller found",
+  "Library-only, earning little: bounded LEF/DEF import subset (rust/icstudio-project/src/lefdef.rs parse_lef/parse_def, LefLibrary::to_technology, DefDesign::to_layout into the native layout model; the module has no writer) with no CLI/MCP/GUI caller found",
 ]
-remaining_gap = "No Stream or OpenAccess, no LEF/DEF, no spiceIn-style schematic import, and no user-facing import/export commands for OASIS/CDL/Spectre/VCD; FST is unsupported. The bounded GDSII/OASIS/CDL subsets have not been cross-validated against an external tool (KLayout/gdstk) at HEAD."
+remaining_gap = "No Stream or OpenAccess, no LEF/DEF writeback and no user-facing import/export commands for OASIS/CDL/Spectre/LEF/DEF, no spiceIn-style schematic import, and FST is unsupported. The bounded GDSII/OASIS/CDL/Spectre/LEF/DEF subsets have not been cross-validated against an external tool (KLayout/gdstk) at HEAD."
 
 [[area]]
 name = "Automation (CIW/SKILL)"
@@ -190,20 +195,20 @@ percent = 25
 points = 0.75
 gap_issue = "#41"
 shipped_surfaces = [
-  "MCP stdio gateway tool catalogue (rust/icstudio-mcp/src/lib.rs): schematic.inspect/patch, layout.inspect/patch, simulate, drc.run, lvs.run, pex.run, digital.simulate, rf.sparams, fastspice.report, tapeout.package/verify, job.status/cancel, branch/review tools, agent.recipe and icstudio.recipe.inverter, all revision-checked or dry-run where mutating",
+  "MCP stdio gateway tool catalogue (rust/icstudio-mcp/src/lib.rs): schematic.inspect/patch, layout.inspect/patch, simulate, waveform.import_vcd/waveform.export_vcd, drc.run, lvs.run, pex.run, digital.simulate, rf.sparams, fastspice.report, tapeout.package/verify, job.status/cancel, branch/review tools, agent.recipe and icstudio.recipe.inverter, all revision-checked or dry-run where mutating",
   "CLI surface (rust/icstudio-cli/src/lib.rs): project create/add-library/add-cell/add-view, simulate, tapeout package/verify, truth/capabilities/checkpoint",
   "Workbench command palette in rust/icstudio-ui/src/workbench.rs dispatching the same MenuAction set as the menus/toolbar, so GUI actions are addressable commands",
 ]
-remaining_gap = "This is the 25 anchor (usable subset), unchanged in kind since #42: there is no in-app CIW-style console, no SKILL-equivalent interactive scripting, no saveable/replayable session/action log, and no startup/bindkey customisation; the CLI also lacks the MCP-only authoring/verification commands (#26). SKILL itself is proprietary and deliberately not provided (clean-room)."
+remaining_gap = "This is the 25 anchor (usable subset), unchanged in kind since #42 despite the larger MCP catalogue: there is no in-app CIW-style console, no SKILL-equivalent interactive scripting, no saveable/replayable session/action log, and no startup/bindkey customisation; the CLI also lacks the MCP-only authoring/verification commands (#26). SKILL itself is proprietary and deliberately not provided (clean-room)."
 
 [what_changed_since_4_100]
-note = "Concrete shipped surfaces at HEAD 04d4dca that raise the score from the 0777cd4 baseline of ~4/100 (computed 4.02). Each item names the user-reachable surface; library-only items are listed because they complete a product path, and earn little on their own."
+note = "Concrete shipped surfaces at HEAD db6085f that raise the score from the 0777cd4 baseline of ~4/100 (computed 4.02). Each item names the user-reachable surface; library-only items are listed because they complete a model path, and earn little on their own."
 changed = [
   "GUI can open designs (#12 fixed): --schematic/--layout/--drc-run/--results flags in icstudio-ui main.rs, open_stored_* in workbench.rs, hierarchy stored-designs listing with click-to-open, and typed-path project open. At baseline not one step of the course flow was possible in the desktop app.",
-  "Wire merge (#23 fixed): workbench pin-to-PIN Wire mode merges nets through the patch path with confirmation for ground/supply/driven merges, instead of moving a single pin.",
+  "Graphical schematic IR and editing (#22/#30 subset): icstudio-schematic ir.rs positions/wires/labels plus NetRef bus expansion, codec v2 (codec.rs pos/wire/label, v1 byte-identical when empty), UI IR > sidecar > grid precedence with wire/label rendering (schematic_scene.rs, draw_list.rs), drag-move persisting one set_position patch into the IR (workbench.rs finish_drag_move), press-drag wire creation with rubber-band preview and graphical wires for empty terminals (add_wire_between), and inline label editing (commit_label_edit). Buses expand electrically but have no graphical rendering specialization, and there is no multi-segment routing beyond drag.",
+  "Wire merge (#23 fixed): workbench pin-to-pin Wire mode merges nets through the patch path with confirmation for ground/supply/driven merges, instead of moving a single pin.",
   "Symbol editor (#31 subset): Symbol IR/store/codec/patch/binding in icstudio-schematic, symbol_scene canvas, and workbench symbol-editor forms with revision-checked commits and place_symbol into schematics; CDF remains absent.",
-  "Schematic scene beyond text boxes (#22/#30 subset): drawn device symbols, routed wires, palette placement, Move-mode placement sidecar, ERC Check and simulate-from-GUI.",
-  "Waveform cursors (#34 subset): A/B CursorPair with drag/snap/readout in waveform_view.rs and measurement templates in waveform_measure.rs over the icstudio-waveform calculator.",
+  "Waveform cursors, measures and VCD round-trip (#34 subset): A/B CursorPair with drag/snap/readout in waveform_view.rs, measurement templates in waveform_measure.rs over the icstudio-waveform calculator, GUI signals-panel VCD import/export (workbench.rs import_vcd/export_vcd) and MCP waveform.import_vcd/waveform.export_vcd (tools.rs) over the bounded icstudio-results VCD codec; strips/scales/RF plots and FST remain absent.",
   "DC swept-node summary (#14): DcSummary sweptNode + outputs in icstudio-spice simulate.rs, so CLI/MCP DC sweeps report circuit outputs, not only the swept input.",
   "Pulse/sine sources (#15): parse_waveform pulse:/sine: through the schematic netlist path available to CLI/MCP/GUI transient runs (PWL still absent).",
   "Transient robustness (#16): robust_transient_step gmin stepping seeded by the previous point; clocked DFF and NAND-only full-adder regressions pass in robustness.rs.",
@@ -211,10 +216,12 @@ changed = [
   "DRC merge and exact geometry (#17/#18): same-layer union width/spacing/enclosure in icstudio-drc, exact polygon/path extraction in icstudio-lvs and exact-form coupling/area in icstudio-pex (no more bounding-box connectivity/spacing, Chebyshev corners removed).",
   "LVS SI/parsers (#19): parse_si/SPICE-suffix handling in icstudio-lvs netlist.rs with unparseable W/L as a mismatch, matching the SPICE engine.",
   "Post-layout simulate flags (#20 completed): CLI simulate --netlist and MCP simulate netlist run PEX back-annotated netlists through the product, closing the engine-only gap recorded at baseline.",
-  "Layout editor subset (#35): layout_editor typed add/move/remove with undo/redo, LSW layer palette, hierarchy mode and cross-probing over opened layouts.",
-  "Interop product surfaces (#39 subset): tapeout package/verify on CLI+MCP collecting and round-trip-verifying GDSII; bounded OASIS/CDL/Spectre/VCD remain library-only.",
+  "Layout editor subset (#35): layout_editor typed add/move/remove with undo/redo, LSW layer palette, hierarchy mode and cross-probing over opened layouts; the Manhattan A* router (icstudio-project router.rs route_net/route_nets) is library-only with no product caller.",
+  "Interop product surfaces (#39 subset): tapeout package/verify on CLI+MCP collecting and round-trip-verifying GDSII, SPICE/VCD product surfaces via simulate --netlist and waveform import/export; bounded OASIS, CDL/Spectre parsers/writers and the LEF/DEF import subset (parse_lef/parse_def/to_layout, no writer) remain library-only with no OA.",
+  "Committed exercise harness (#13 partial): .project/validation/exercise-harness/run.sh with committed fixtures drives representative inverter/NAND/mirror and DRC/LVS/PEX exercises through shipped CLI/MCP surfaces; the replication record itself is unchanged (replicated = 0, no GUI run re-executed).",
+  "Toolchain pin and MSRV inheritance (#27): rust/rust-toolchain.toml pins 1.100.1 + clippy + rustfmt and rust/Cargo.toml [workspace.package] rust-version 1.100 is inherited by every member crate (rust-version.workspace = true).",
 ]
 still_absent = [
   "Real open-PDK data, foundry decks, OpenAccess, SKILL/CIW scripting, and Spectre-scale models/solvers remain absent (see honest_absence); the score is for demo-model toy designs and hand-entered generic decks.",
-  "Issue #13's replication record has not been re-run through the newly opened GUI, so exercise reproducibility is still recorded as 0 replicated in .project/validation/cadence-exercise-replication.toml.",
+  "Issue #13 harness is committed and the GUI now opens designs, but the replication record GUI runs have still not been re-executed, so exercise reproducibility is still recorded as 0 replicated in .project/validation/cadence-exercise-replication.toml.",
 ]
