@@ -10,10 +10,16 @@
     {"kind":"text","x":32.0000,"y":50.0000,"text":"primitive:resistor 1k","color":"#1a1a1a"},
     {"kind":"dot","x":24.0000,"y":60.0000,"radius":4.0000,"color":"#2563eb","label":"in"},
     {"kind":"dot","x":184.0000,"y":60.0000,"radius":4.0000,"color":"#2563eb","label":"out"},
+    {"kind":"polyline","points":[[36.0000,71.5200],[89.0000,71.5200]],"width":1.0000,"color":"#3f3f46","label":"R1 symbol 0 line"},
+    {"kind":"polyline","points":[[89.0000,63.5200],[119.0000,63.5200],[119.0000,79.5200],[89.0000,79.5200],[89.0000,63.5200]],"width":1.0000,"color":"#3f3f46","label":"R1 symbol 1 rect"},
+    {"kind":"polyline","points":[[119.0000,71.5200],[172.0000,71.5200]],"width":1.0000,"color":"#3f3f46","label":"R1 symbol 2 line"},
     {"kind":"rect","x":216.0000,"y":24.0000,"width":160.0000,"height":72.0000,"color":"#ffffff","label":"R2"},
     {"kind":"text","x":224.0000,"y":32.0000,"text":"R2","color":"#1a1a1a"},
     {"kind":"text","x":224.0000,"y":50.0000,"text":"primitive:resistor 2k","color":"#1a1a1a"},
     {"kind":"dot","x":216.0000,"y":60.0000,"radius":4.0000,"color":"#2563eb","label":"out"},
-    {"kind":"dot","x":376.0000,"y":60.0000,"radius":4.0000,"color":"#2563eb","label":"gnd"}
+    {"kind":"dot","x":376.0000,"y":60.0000,"radius":4.0000,"color":"#2563eb","label":"gnd"},
+    {"kind":"polyline","points":[[228.0000,71.5200],[281.0000,71.5200]],"width":1.0000,"color":"#3f3f46","label":"R2 symbol 0 line"},
+    {"kind":"polyline","points":[[281.0000,63.5200],[311.0000,63.5200],[311.0000,79.5200],[281.0000,79.5200],[281.0000,63.5200]],"width":1.0000,"color":"#3f3f46","label":"R2 symbol 1 rect"},
+    {"kind":"polyline","points":[[311.0000,71.5200],[364.0000,71.5200]],"width":1.0000,"color":"#3f3f46","label":"R2 symbol 2 line"}
   ]
 }

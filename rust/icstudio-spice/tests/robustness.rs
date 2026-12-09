@@ -414,3 +414,290 @@ fn conflicting_ideal_voltage_sources_still_error_clearly() {
         "unexpected error message: {error}"
     );
 }
+
+/// Gives one independent source a pulse waveform (its DC value stays the
+/// operating-point seed).
+#[allow(clippy::too_many_arguments)]
+fn pulse(
+    circuit: &mut Circuit,
+    source: &str,
+    initial: f64,
+    pulsed: f64,
+    delay: f64,
+    rise: f64,
+    width: f64,
+    period: f64,
+) {
+    for element in circuit.elements_mut() {
+        if let icstudio_spice::Element::VoltageSource { name, waveform, .. } = element
+            && name == source
+        {
+            *waveform = Some(icstudio_spice::Waveform::Pulse {
+                initial,
+                pulsed,
+                delay,
+                rise,
+                fall: rise,
+                width,
+                period,
+            });
+        }
+    }
+}
+
+#[test]
+fn clocked_d_flip_flop_transient_converges_and_captures() {
+    // Issue #16: the documented DFF transient used constant D/CLK. Clock it
+    // through two real edges: Q must capture D=1 and then D=0, with QB
+    // complementary throughout.
+    let (mut circuit, vdd, inputs) = biased(&["d", "clk"]);
+    let (d, clk) = (inputs[0], inputs[1]);
+    let q = circuit.node("q");
+    let qb = circuit.node("qb");
+    dff(&mut circuit, d, clk, q, qb, vdd);
+    set(&mut circuit, "VD", 0.0);
+    set(&mut circuit, "VCLK", 0.0);
+    // Clock: rises at 1 ns, falls at 6 ns, rises again at 11 ns.
+    pulse(&mut circuit, "VCLK", 0.0, VDD, 1e-9, 1e-10, 5e-9, 1e-8);
+    // D: high from 0.2 ns to 6.2 ns, low afterwards (next edge samples 0).
+    pulse(&mut circuit, "VD", 0.0, VDD, 0.2e-9, 1e-10, 6e-9, 2e-8);
+    let waveforms = circuit
+        .transient(5e-11, 16e-8)
+        .unwrap_or_else(|error| panic!("clocked D flip-flop transient: {error}"));
+    let q_trace = &waveforms.traces["q"];
+    let qb_trace = &waveforms.traces["qb"];
+    // 5e-11 s per point: 0.5 ns = 10, 2 ns = 40, 12 ns = 240.
+    let sample = |index: usize| (q_trace[index], qb_trace[index]);
+    let (q0, qb0) = sample(10);
+    assert!(
+        q0 < VDD / 2.0 && qb0 > VDD / 2.0,
+        "before edge: q={q0} qb={qb0}"
+    );
+    let (q1, qb1) = sample(40);
+    assert!(
+        q1 > VDD / 2.0 && qb1 < VDD / 2.0,
+        "after D=1 capture: q={q1} qb={qb1}"
+    );
+    let (q2, qb2) = sample(240);
+    assert!(
+        q2 < VDD / 2.0 && qb2 > VDD / 2.0,
+        "after D=0 capture: q={q2} qb={qb2}"
+    );
+}
+
+#[test]
+fn nand_only_full_adder_converges_for_every_input() {
+    // The exercise's 9-NAND full adder (issue #16), not the XOR/AND one.
+    for (a, b, cin) in [
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, VDD),
+        (0.0, VDD, 0.0),
+        (0.0, VDD, VDD),
+        (VDD, 0.0, 0.0),
+        (VDD, 0.0, VDD),
+        (VDD, VDD, 0.0),
+        (VDD, VDD, VDD),
+    ] {
+        let (mut circuit, vdd, inputs) = biased(&["a", "b", "cin"]);
+        let (na, nb, nc) = (inputs[0], inputs[1], inputs[2]);
+        let n1 = circuit.node("n1");
+        let n2 = circuit.node("n2");
+        let n3 = circuit.node("n3");
+        let n4 = circuit.node("n4");
+        let n5 = circuit.node("n5");
+        let n6 = circuit.node("n6");
+        let n7 = circuit.node("n7");
+        let sum = circuit.node("sum");
+        let cout = circuit.node("cout");
+        nand2(&mut circuit, "X1", na, nb, n1, vdd);
+        nand2(&mut circuit, "X2", na, n1, n2, vdd);
+        nand2(&mut circuit, "X3", nb, n1, n3, vdd);
+        nand2(&mut circuit, "X4", n2, n3, n4, vdd);
+        nand2(&mut circuit, "X5", n4, nc, n5, vdd);
+        nand2(&mut circuit, "X6", n4, n5, n6, vdd);
+        nand2(&mut circuit, "X7", nc, n5, n7, vdd);
+        nand2(&mut circuit, "X8", n6, n7, sum, vdd);
+        nand2(&mut circuit, "X9", n5, n1, cout, vdd);
+        set(&mut circuit, "VA", a);
+        set(&mut circuit, "VB", b);
+        set(&mut circuit, "VCIN", cin);
+        let point = solve(&circuit, &format!("NAND full adder at {a},{b},{cin}"));
+        let expected_sum = if (a > 0.0) ^ (b > 0.0) ^ (cin > 0.0) {
+            VDD
+        } else {
+            0.0
+        };
+        let expected_cout = if [a, b, cin].iter().filter(|v| **v > 0.0).count() >= 2 {
+            VDD
+        } else {
+            0.0
+        };
+        let s = point.voltage("sum").unwrap();
+        let c = point.voltage("cout").unwrap();
+        assert!(
+            (s - expected_sum).abs() < 0.05,
+            "sum at {a},{b},{cin}: expected {expected_sum}, got {s}"
+        );
+        assert!(
+            (c - expected_cout).abs() < 0.05,
+            "cout at {a},{b},{cin}: expected {expected_cout}, got {c}"
+        );
+    }
+}
+
+/// A NAND2 as a stored-style schematic (the issue's W/L: 2u/0.15u both).
+fn nand2_schematic() -> icstudio_schematic::Schematic {
+    use icstudio_schematic::{DeviceKind, Instance, Schematic};
+    let nets = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let mosfet = |name: &str, terminals: &[&str], model: &str| {
+        Instance::primitive(name, DeviceKind::Mosfet, nets(terminals), model)
+            .unwrap()
+            .with_parameter("w", "2u")
+            .unwrap()
+            .with_parameter("l", "0.15u")
+            .unwrap()
+    };
+    Schematic::new("nand2")
+        .unwrap()
+        .with_port("a")
+        .unwrap()
+        .with_port("b")
+        .unwrap()
+        .with_port("y")
+        .unwrap()
+        .with_port("vdd")
+        .unwrap()
+        .with_port("vss")
+        .unwrap()
+        .with_instance(mosfet("MP1", &["y", "a", "vdd", "vdd"], "pmos"))
+        .unwrap()
+        .with_instance(mosfet("MP2", &["y", "b", "vdd", "vdd"], "pmos"))
+        .unwrap()
+        .with_instance(mosfet("MN1", &["y", "a", "mid", "vss"], "nmos"))
+        .unwrap()
+        .with_instance(mosfet("MN2", &["mid", "b", "vss", "vss"], "nmos"))
+        .unwrap()
+}
+
+/// The issue's 9-NAND full adder plus supplies, as a stored-style top
+/// schematic.
+fn nand_full_adder_schematic() -> icstudio_schematic::Schematic {
+    use icstudio_schematic::{DeviceKind, Instance, Schematic};
+    let nets = |names: &[&str]| {
+        names
+            .iter()
+            .map(|name| name.to_string())
+            .collect::<Vec<_>>()
+    };
+    let nand = |name: &str, a: &str, b: &str, y: &str| {
+        Instance::subcircuit(name, "nand2", nets(&[a, b, y, "vdd", "0"]))
+    };
+    Schematic::new("fa")
+        .unwrap()
+        .with_port("sum")
+        .unwrap()
+        .with_port("cout")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VA", DeviceKind::VoltageSource, nets(&["a", "0"]), "0").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VB", DeviceKind::VoltageSource, nets(&["b", "0"]), "0").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VCIN", DeviceKind::VoltageSource, nets(&["cin", "0"]), "0")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(nand("X1", "a", "b", "n1").unwrap())
+        .unwrap()
+        .with_instance(nand("X2", "a", "n1", "n2").unwrap())
+        .unwrap()
+        .with_instance(nand("X3", "b", "n1", "n3").unwrap())
+        .unwrap()
+        .with_instance(nand("X4", "n2", "n3", "n4").unwrap())
+        .unwrap()
+        .with_instance(nand("X5", "n4", "cin", "n5").unwrap())
+        .unwrap()
+        .with_instance(nand("X6", "n4", "n5", "n6").unwrap())
+        .unwrap()
+        .with_instance(nand("X7", "cin", "n5", "n7").unwrap())
+        .unwrap()
+        .with_instance(nand("X8", "n6", "n7", "sum").unwrap())
+        .unwrap()
+        .with_instance(nand("X9", "n5", "n1", "cout").unwrap())
+        .unwrap()
+}
+
+#[test]
+fn nand_full_adder_subcircuit_path_converges_for_every_input() {
+    // Issue #16 reproduction 2: the 9-NAND adder through the hierarchy
+    // netlister and the shipped demo model cards, the same path the CLI uses
+    // (minus argv parsing).
+    use icstudio_models::DeviceModelPackage;
+    use icstudio_spice::from_netlist_with_model_package;
+    let library = std::collections::BTreeMap::from([("nand2".to_string(), nand2_schematic())]);
+    let netlist = icstudio_schematic::netlist(&nand_full_adder_schematic(), &library).unwrap();
+    let models = DeviceModelPackage::open_demo_level1();
+    for (a, b, cin) in [
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, VDD),
+        (0.0, VDD, 0.0),
+        (0.0, VDD, VDD),
+        (VDD, 0.0, 0.0),
+        (VDD, 0.0, VDD),
+        (VDD, VDD, 0.0),
+        (VDD, VDD, VDD),
+    ] {
+        let mut circuit = from_netlist_with_model_package(&netlist, &models).unwrap();
+        set(&mut circuit, "V_VA", a);
+        set(&mut circuit, "V_VB", b);
+        set(&mut circuit, "V_VCIN", cin);
+        // A microvolt below ground is a gmin-level numerical excursion, not a
+        // wrong operating region; KCL is still checked at 1e-9 A.
+        let point = circuit
+            .operating_point()
+            .unwrap_or_else(|error| panic!("NAND FA subcircuit at {a},{b},{cin}: {error}"));
+        let label = format!("NAND FA subcircuit at {a},{b},{cin}");
+        for (index, name) in circuit.node_names().iter().enumerate() {
+            let voltage = point.node_voltages()[index];
+            assert!(
+                voltage.is_finite() && (-1e-5..=VDD + 1e-5).contains(&voltage),
+                "{label}: node '{name}' is outside the rails: {voltage}"
+            );
+        }
+        assert_kcl(&circuit, &point, &label);
+        let expected_sum = if (a > 0.0) ^ (b > 0.0) ^ (cin > 0.0) {
+            VDD
+        } else {
+            0.0
+        };
+        let expected_cout = if [a, b, cin].iter().filter(|v| **v > 0.0).count() >= 2 {
+            VDD
+        } else {
+            0.0
+        };
+        let s = point.voltage("sum").unwrap();
+        let c = point.voltage("cout").unwrap();
+        assert!(
+            (s - expected_sum).abs() < 0.1,
+            "sum at {a},{b},{cin}: expected {expected_sum}, got {s}"
+        );
+        assert!(
+            (c - expected_cout).abs() < 0.1,
+            "cout at {a},{b},{cin}: expected {expected_cout}, got {c}"
+        );
+    }
+}

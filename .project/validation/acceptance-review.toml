@@ -327,7 +327,7 @@ note = "Resolving these would require editing .project/truth.json or .project/ca
 items = [
   "truth.json records M7 as not-started with completion 0.0 while M7 validation records (MCP audit, security audit, schema freeze, parity audit, accuracy envelopes, capability matrix) exist.",
   "capability-matrix.toml reproduces that truth state (M7 not-started), so it does not reflect the M7 evidence either.",
-  "truth.json's M6 evidence claims thermal, photonics and 3D EM parity checks, while capabilities.json marks CAP-THERMAL, CAP-PHOTONICS and CAP-EM-3D 'planned' and truth.json's own known_risks says EM, thermal, photonics and optimization engines are not implemented.",
+  "truth.json's M6 evidence claims thermal, photonics and 3D EM parity checks, while capabilities.json marks CAP-THERMAL, CAP-PHOTONICS and CAP-EM-3D 'planned'. The solver modules and their tests exist (icstudio-pex thermal/photonics/em3d); known_risks was corrected to call them unqualified reference implementations instead of 'not implemented', but the capability statuses remain unresolved.",
 ]
 
 # ---------------------------------------------------------------------------

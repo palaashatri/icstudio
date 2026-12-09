@@ -14,7 +14,7 @@
         ".github/workflows/ci.yml runs cargo fmt --all -- --check, cargo clippy --workspace --all-targets -- -D warnings, and cargo test --workspace --locked on ubuntu-latest, macos-latest, and windows-latest, plus the Linux container image",
         "Dockerfile.build: reproducible non-root Rust factory image (rust:1.100.1-slim-bookworm) built against the committed rust/Cargo.lock",
         "icstudio-platform LicencePolicy and Cargo.lock SBOM generation enforce the dependency licence allowlist",
-        ".project/truth.json records GitHub Actions run 47826700814 passing the Rust workspace on all three platforms plus the Linux container image"
+        ".project/truth.json records GitHub Actions run 47992682890 (commit 1e3bfc4) as green on every job; run 47826700814 was cited earlier but failed"
       ],
       "limitations": [
         "Release packaging, signing, and notarization are not implemented (CAP-RELEASE)"

@@ -2,6 +2,7 @@
 name = "icstudio-lvs"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio native layout-versus-schematic: text extraction decks, flattened net/device extraction, and structural graph matching"
 publish = false

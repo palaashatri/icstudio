@@ -2,6 +2,7 @@
 name = "icstudio-project"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio authoritative project model + deterministic .icst codec (Rust port of icstudio-project, ADR-0002)"
 publish = false

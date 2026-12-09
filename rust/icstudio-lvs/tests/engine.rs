@@ -470,3 +470,56 @@ fn a_wrong_resistor_terminal_is_diagnosed() {
         report.mismatches
     );
 }
+
+/// Runs the inverter layout against a netlist whose MOSFET cards were edited.
+fn inverter_report_with(cards: &str) -> LvsReport {
+    let netlist = SpiceParser::parse(cards).unwrap();
+    let layout = single_cell_layout("inv_layout", inverter_shapes());
+    run(&layout, &netlist, &inverter_deck()).unwrap()
+}
+
+#[test]
+fn an_unparseable_width_is_a_parameter_mismatch_not_a_silent_pass() {
+    // Before the fix a `None` width compared as "in tolerance" (issue #19).
+    let report = inverter_report_with(&INVERTER_SPICE.replace("w=100n", "w=wide"));
+    assert!(!report.matched, "{report:?}");
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.kind == MismatchKind::ParameterMismatch && m.detail.contains("unparseable")),
+        "{:?}",
+        report.mismatches
+    );
+}
+
+#[test]
+fn a_width_with_a_unit_suffix_is_compared_not_skipped() {
+    // `2um` is 2e-6 m; the extracted 100 nm device must not match it.
+    let report = inverter_report_with(&INVERTER_SPICE.replace("w=100n", "w=2um"));
+    assert!(!report.matched, "{report:?}");
+    assert!(
+        report
+            .mismatches
+            .iter()
+            .any(|m| m.kind == MismatchKind::ParameterMismatch),
+        "{:?}",
+        report.mismatches
+    );
+}
+
+#[test]
+fn a_missing_width_is_not_a_mismatch() {
+    // The netlist simply omits W: there is nothing to compare, so the device
+    // matches. A warnings channel for this is still missing from the report.
+    let report = inverter_report_with(&INVERTER_SPICE.replace(" w=100n", ""));
+    assert!(report.matched, "{report:?}");
+    assert!(
+        !report
+            .mismatches
+            .iter()
+            .any(|m| m.kind == MismatchKind::ParameterMismatch),
+        "{:?}",
+        report.mismatches
+    );
+}

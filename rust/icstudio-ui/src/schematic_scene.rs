@@ -139,6 +139,185 @@ pub enum PinSide {
     Right,
 }
 
+/// Device class drawn inside an instance box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolKind {
+    /// Two-terminal resistor.
+    Resistor,
+    /// Two-terminal capacitor.
+    Capacitor,
+    /// Two-terminal voltage source.
+    VoltageSource,
+    /// Four-terminal MOSFET.
+    Mosfet,
+    /// Subcircuit block.
+    Subcircuit,
+}
+
+impl SymbolKind {
+    /// Classifies a durable master text (`primitive:<device>` or
+    /// `subckt:<name>`); unknown masters draw as a subcircuit block.
+    pub fn of(master: &str) -> Self {
+        match master {
+            "primitive:resistor" => SymbolKind::Resistor,
+            "primitive:capacitor" => SymbolKind::Capacitor,
+            "primitive:voltage_source" => SymbolKind::VoltageSource,
+            "primitive:mosfet" => SymbolKind::Mosfet,
+            _ => SymbolKind::Subcircuit,
+        }
+    }
+
+    /// Visible name of the device class.
+    pub fn label(self) -> &'static str {
+        match self {
+            SymbolKind::Resistor => "resistor",
+            SymbolKind::Capacitor => "capacitor",
+            SymbolKind::VoltageSource => "voltage source",
+            SymbolKind::Mosfet => "MOSFET",
+            SymbolKind::Subcircuit => "subcircuit",
+        }
+    }
+}
+
+/// One axis-aligned paint primitive of a device symbol.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SymbolShape {
+    /// Horizontal or vertical stroke.
+    Line {
+        /// Stroke start.
+        from: Point,
+        /// Stroke end.
+        to: Point,
+    },
+    /// Axis-aligned outline.
+    Rect {
+        /// Outline rectangle.
+        rect: Rect,
+    },
+    /// Circle, painted as its bounding box.
+    Circle {
+        /// Centre.
+        center: Point,
+        /// Radius.
+        radius: f32,
+    },
+}
+
+/// Symbol geometry of one device class inside an instance box.
+///
+/// Everything is axis-aligned so both the gpui canvas (divs) and the draw-list
+/// golden can paint the same shapes. The text label occupies the top of the
+/// box, so the symbol body sits in the lower half.
+pub fn symbol_shapes(kind: SymbolKind, rect: Rect) -> Vec<SymbolShape> {
+    let center_x = rect.x + rect.width / 2.0;
+    let center_y = rect.y + rect.height * 0.66;
+    let lead = rect.width / 2.0 - 12.0;
+    let line = |from: Point, to: Point| SymbolShape::Line { from, to };
+    let point = |x: f32, y: f32| Point::new(x, y);
+    match kind {
+        SymbolKind::Resistor => vec![
+            line(
+                point(center_x - lead, center_y),
+                point(center_x - 15.0, center_y),
+            ),
+            SymbolShape::Rect {
+                rect: Rect::new(center_x - 15.0, center_y - 8.0, 30.0, 16.0),
+            },
+            line(
+                point(center_x + 15.0, center_y),
+                point(center_x + lead, center_y),
+            ),
+        ],
+        SymbolKind::Capacitor => vec![
+            line(
+                point(center_x - lead, center_y),
+                point(center_x - 6.0, center_y),
+            ),
+            line(
+                point(center_x - 6.0, center_y - 10.0),
+                point(center_x - 6.0, center_y + 10.0),
+            ),
+            line(
+                point(center_x + 6.0, center_y - 10.0),
+                point(center_x + 6.0, center_y + 10.0),
+            ),
+            line(
+                point(center_x + 6.0, center_y),
+                point(center_x + lead, center_y),
+            ),
+        ],
+        SymbolKind::VoltageSource => vec![
+            line(
+                point(center_x - lead, center_y),
+                point(center_x - 14.0, center_y),
+            ),
+            SymbolShape::Circle {
+                center: point(center_x, center_y),
+                radius: 14.0,
+            },
+            line(
+                point(center_x + 14.0, center_y),
+                point(center_x + lead, center_y),
+            ),
+            // Plus and minus marks inside the circle.
+            line(
+                point(center_x - 6.0, center_y - 4.0),
+                point(center_x - 2.0, center_y - 4.0),
+            ),
+            line(
+                point(center_x - 4.0, center_y - 6.0),
+                point(center_x - 4.0, center_y - 2.0),
+            ),
+            line(
+                point(center_x + 2.0, center_y + 4.0),
+                point(center_x + 6.0, center_y + 4.0),
+            ),
+        ],
+        SymbolKind::Mosfet => vec![
+            // Gate lead and gate bar.
+            line(
+                point(center_x - lead, center_y),
+                point(center_x - 12.0, center_y),
+            ),
+            line(
+                point(center_x - 12.0, center_y - 10.0),
+                point(center_x - 12.0, center_y + 10.0),
+            ),
+            // Channel bar.
+            line(
+                point(center_x - 6.0, center_y - 12.0),
+                point(center_x - 6.0, center_y + 12.0),
+            ),
+            // Drain, gate-adjacent body, and source stubs.
+            line(
+                point(center_x - 6.0, center_y - 8.0),
+                point(center_x + 30.0, center_y - 8.0),
+            ),
+            line(
+                point(center_x - 6.0, center_y),
+                point(center_x + 30.0, center_y),
+            ),
+            line(
+                point(center_x - 6.0, center_y + 8.0),
+                point(center_x + 30.0, center_y + 8.0),
+            ),
+        ],
+        SymbolKind::Subcircuit => vec![
+            SymbolShape::Rect {
+                rect: Rect::new(center_x - 40.0, center_y - 14.0, 80.0, 28.0),
+            },
+            line(
+                point(center_x - lead, center_y),
+                point(center_x - 40.0, center_y),
+            ),
+            line(
+                point(center_x + 40.0, center_y),
+                point(center_x + lead, center_y),
+            ),
+        ],
+    }
+}
+
 /// One terminal pin of a placed instance.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScenePin {
@@ -185,6 +364,7 @@ pub struct SceneInstance {
     rect: Rect,
     pins: Vec<ScenePin>,
     parameters: BTreeMap<String, String>,
+    symbol: SymbolKind,
 }
 
 impl SceneInstance {
@@ -221,6 +401,16 @@ impl SceneInstance {
     /// Instance parameters.
     pub fn parameters(&self) -> &BTreeMap<String, String> {
         &self.parameters
+    }
+
+    /// Device class drawn inside the box.
+    pub fn symbol(&self) -> SymbolKind {
+        self.symbol
+    }
+
+    /// Paint primitives of the device symbol, in box coordinates.
+    pub fn symbol_shapes(&self) -> Vec<SymbolShape> {
+        symbol_shapes(self.symbol, self.rect)
     }
 }
 
@@ -276,7 +466,19 @@ pub struct SchematicScene {
 impl SchematicScene {
     /// Lays out a schematic deterministically.
     pub fn layout(schematic: &Schematic) -> Self {
-        let instances = layout_instances(schematic);
+        Self::layout_with_positions(schematic, &BTreeMap::new())
+    }
+
+    /// Lays out a schematic, overriding grid slots with explicit positions.
+    ///
+    /// Positions are canvas-space top-left corners keyed by instance name;
+    /// missing entries keep their deterministic grid slot. The schematic IR
+    /// has no coordinates, so these come from the UI placement sidecar.
+    pub fn layout_with_positions(
+        schematic: &Schematic,
+        positions: &BTreeMap<String, Point>,
+    ) -> Self {
+        let instances = layout_instances(schematic, positions);
         let wires = route_nets(&instances);
         let bounds = scene_bounds(&instances, &wires);
         SchematicScene {
@@ -354,7 +556,10 @@ impl SchematicScene {
     }
 }
 
-fn layout_instances(schematic: &Schematic) -> Vec<SceneInstance> {
+fn layout_instances(
+    schematic: &Schematic,
+    positions: &BTreeMap<String, Point>,
+) -> Vec<SceneInstance> {
     // `BTreeMap` iteration is instance-name order, which fixes the grid slots.
     schematic
         .instances()
@@ -363,15 +568,21 @@ fn layout_instances(schematic: &Schematic) -> Vec<SceneInstance> {
         .map(|(slot, instance)| {
             let column = slot % COLUMNS;
             let row = slot / COLUMNS;
-            let rect = Rect::new(
+            let grid = Rect::new(
                 MARGIN + column as f32 * (INSTANCE_WIDTH + INSTANCE_GAP),
                 MARGIN + row as f32 * (INSTANCE_HEIGHT + INSTANCE_GAP),
                 INSTANCE_WIDTH,
                 INSTANCE_HEIGHT,
             );
+            let rect = positions
+                .get(instance.name())
+                .map(|position| Rect::new(position.x, position.y, INSTANCE_WIDTH, INSTANCE_HEIGHT))
+                .unwrap_or(grid);
+            let master = instance.master().text();
             SceneInstance {
                 name: instance.name().to_string(),
-                master: instance.master().text(),
+                symbol: SymbolKind::of(&master),
+                master,
                 model: instance.model_or_value().to_string(),
                 rect,
                 pins: layout_pins(instance.terminals(), rect),
@@ -739,5 +950,85 @@ mod tests {
         assert_eq!(voltage_text(0.9004), "0.900");
         assert_eq!(voltage_text(-0.0004), "0.000");
         assert_eq!(voltage_text(1.0), "1.000");
+    }
+
+    #[test]
+    fn explicit_positions_override_the_grid() {
+        let schematic = many_fixture();
+        let mut positions = BTreeMap::new();
+        positions.insert("R4".to_string(), Point::new(5.0, 7.0));
+        let scene = SchematicScene::layout_with_positions(&schematic, &positions);
+
+        let moved = scene.instance("R4").expect("R4");
+        assert_eq!(
+            moved.rect(),
+            Rect::new(5.0, 7.0, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+        );
+        // Pins follow the moved box.
+        for pin in moved.pins() {
+            assert!(pin.position().x == moved.rect().x || pin.position().x == moved.rect().right());
+            assert!(
+                pin.position().y >= moved.rect().y && pin.position().y <= moved.rect().bottom()
+            );
+        }
+        // Unpositioned instances keep their deterministic grid slots.
+        assert_eq!(scene.instance("R1").expect("R1").rect().x, MARGIN);
+        assert_eq!(scene.instance("R2").expect("R2").rect().y, MARGIN);
+        // The plain layout is the empty-position case.
+        assert_eq!(
+            SchematicScene::layout(&schematic),
+            SchematicScene::layout_with_positions(&schematic, &BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn device_symbols_are_classified_and_distinct() {
+        assert_eq!(SymbolKind::of("primitive:resistor"), SymbolKind::Resistor);
+        assert_eq!(
+            SymbolKind::of("primitive:voltage_source"),
+            SymbolKind::VoltageSource
+        );
+        assert_eq!(SymbolKind::of("subckt:inv"), SymbolKind::Subcircuit);
+
+        let rect = Rect::new(0.0, 0.0, INSTANCE_WIDTH, INSTANCE_HEIGHT);
+        let kinds = [
+            SymbolKind::Resistor,
+            SymbolKind::Capacitor,
+            SymbolKind::VoltageSource,
+            SymbolKind::Mosfet,
+            SymbolKind::Subcircuit,
+        ];
+        let mut seen: Vec<Vec<SymbolShape>> = Vec::new();
+        for kind in kinds {
+            let shapes = symbol_shapes(kind, rect);
+            assert!(!shapes.is_empty(), "{kind:?} draws nothing");
+            assert!(
+                !seen.contains(&shapes),
+                "{kind:?} duplicates another symbol"
+            );
+            for shape in &shapes {
+                let points: Vec<Point> = match shape {
+                    SymbolShape::Line { from, to } => vec![*from, *to],
+                    SymbolShape::Rect { rect } => vec![
+                        Point::new(rect.x, rect.y),
+                        Point::new(rect.right(), rect.bottom()),
+                    ],
+                    SymbolShape::Circle { center, radius } => vec![
+                        Point::new(center.x - radius, center.y - radius),
+                        Point::new(center.x + radius, center.y + radius),
+                    ],
+                };
+                for point in points {
+                    assert!(
+                        point.x >= rect.x
+                            && point.x <= rect.right()
+                            && point.y >= rect.y
+                            && point.y <= rect.bottom(),
+                        "{kind:?} point {point:?} escapes {rect:?}"
+                    );
+                }
+            }
+            seen.push(shapes);
+        }
     }
 }

@@ -275,16 +275,9 @@ pub fn post_layout_rf() -> Check {
         const LOW_PASS: &str =
             "post-layout RF low pass\n.subckt lp in out\nR1 in out 5\nC1 out 0 1p\n.ends lp\n";
         let netlist = SpiceParser::parse(LOW_PASS).map_err(|error| error.0)?;
-        // The PEX report expresses capacitance in femtofarads (the deck unit);
-        // the SPICE netlist is in farads, so convert before back-annotation.
-        let mut scaled = extraction.clone();
-        for net in &mut scaled.nets {
-            net.ground_capacitance *= 1e-15;
-            for value in net.coupling.values_mut() {
-                *value *= 1e-15;
-            }
-        }
-        let annotated = back_annotate(&netlist, &scaled).map_err(|error| error.0)?;
+        // back_annotate writes the extractor's femtofarads as SPICE farads
+        // (the `f` suffix), so no caller-side conversion is needed.
+        let annotated = back_annotate(&netlist, &extraction).map_err(|error| error.0)?;
 
         let ideal_netlist = SpiceParser::parse(LOW_PASS).map_err(|error| error.0)?;
         let models = BTreeMap::new();

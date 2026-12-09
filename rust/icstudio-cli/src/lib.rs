@@ -13,7 +13,9 @@ use icstudio_command::{
 };
 use icstudio_platform::{
     DependencyLicences, ProgrammeEvidence, check_dependency_licences, generate_sbom,
-    licence::LicencePolicy, parse_cargo_lock,
+    json::{JsonValue, Members, escape, parse_top_level_members},
+    licence::LicencePolicy,
+    parse_cargo_lock,
 };
 use icstudio_project::{ObjectId, Revision};
 
@@ -34,8 +36,15 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
+\x20 simulate --path PATH --schematic NAME --analysis op|dc|tran|ac|noise [options] [--persist]\n\
+\x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
+\x20   tran: --stop-time S --time-step S\n\
+\x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
+\x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
+\x20   [--package PACKAGE]\n\
 \x20 tapeout package --path PATH --design NAME\n\
-\x20 tapeout verify --path PATH --design NAME\n";
+\x20 tapeout verify --path PATH --design NAME\n\
+\x20 help\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -262,13 +271,19 @@ fn commit_mutation(
 
 /// `simulate --path <project> --schematic NAME --analysis op|dc|tran|ac|noise ...`
 ///
-/// Prints exactly the shared [`icstudio_spice::SimulationSummary`] JSON that
-/// the MCP `simulate` tool returns as structured content. `--package` selects
-/// the compact device-model package (default [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]);
-/// the structural device package is the shared default because the CLI has no
-/// separate option for it.
+/// Prints the shared [`icstudio_spice::SimulationSummary`] JSON that the MCP
+/// `simulate` tool returns as structured content, unchanged for every analysis
+/// except one DC-only addition: `--output-node NODE` appends a bounded
+/// `transfer` curve for that node, read from the summary's per-node `outputs`.
+/// The summary's legacy `output` block describes the swept source's positive
+/// node, which `sweptNode` names explicitly.
 ///
-/// Analysis parameters: `--source/--start/--stop/--step` (dc),
+/// `--package` selects the compact device-model package (default
+/// [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]); the structural device package is
+/// the shared default because the CLI has no separate option for it.
+///
+/// Analysis parameters: `--source/--start/--stop/--step` (dc; `--source`
+/// accepts either the schematic instance name or the netlisted name),
 /// `--stop-time/--time-step` (tran), `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
@@ -287,15 +302,34 @@ fn simulate_command(
     let package = take_option(args, "--package")?
         .unwrap_or_else(|| icstudio_spice::DEFAULT_MODEL_PACKAGE.to_string());
     let persist = take_flag(args, "--persist");
+    let mut dc_context: Option<DcContext> = None;
     let analysis = match analysis_name.as_str() {
         "op" => icstudio_spice::Analysis::Op,
-        "dc" => icstudio_spice::Analysis::Dc {
-            source: take_option(args, "--source")?
-                .ok_or_else(|| usage("simulate --analysis dc requires --source"))?,
-            start: required_number(args, "--start")?,
-            stop: required_number(args, "--stop")?,
-            step: required_number(args, "--step")?,
-        },
+        "dc" => {
+            let requested = take_option(args, "--source")?
+                .ok_or_else(|| usage("simulate --analysis dc requires --source"))?;
+            let output_node = take_option(args, "--output-node")?;
+            let start = required_number(args, "--start")?;
+            let stop = required_number(args, "--stop")?;
+            let step = required_number(args, "--step")?;
+            let circuit = load_circuit(&path, &schematic, &package)?;
+            let (source, swept_node) = resolve_independent_source(&circuit, &requested)?;
+            dc_context = Some(DcContext {
+                circuit,
+                source: source.clone(),
+                swept_node,
+                output_node,
+                start,
+                stop,
+                step,
+            });
+            icstudio_spice::Analysis::Dc {
+                source,
+                start,
+                stop,
+                step,
+            }
+        }
         "tran" => icstudio_spice::Analysis::Tran {
             stop_time: required_number(args, "--stop-time")?,
             time_step: required_number(args, "--time-step")?,
@@ -305,13 +339,23 @@ fn simulate_command(
             stop_frequency: required_number(args, "--stop-frequency")?,
             points: required_usize(args, "--points")?,
         },
-        "noise" => icstudio_spice::Analysis::Noise {
-            start_frequency: required_number(args, "--start-frequency")?,
-            stop_frequency: required_number(args, "--stop-frequency")?,
-            points: required_usize(args, "--points")?,
-            output_node: take_option(args, "--output-node")?,
-            input_source: take_option(args, "--input-source")?,
-        },
+        "noise" => {
+            let output_node = take_option(args, "--output-node")?;
+            let input_source = match take_option(args, "--input-source")? {
+                Some(requested) => {
+                    let circuit = load_circuit(&path, &schematic, &package)?;
+                    Some(resolve_independent_source(&circuit, &requested)?.0)
+                }
+                None => None,
+            };
+            icstudio_spice::Analysis::Noise {
+                start_frequency: required_number(args, "--start-frequency")?,
+                stop_frequency: required_number(args, "--stop-frequency")?,
+                points: required_usize(args, "--points")?,
+                output_node,
+                input_source,
+            }
+        }
         other => {
             return Err(usage(format!(
                 "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', or 'noise'"
@@ -328,10 +372,258 @@ fn simulate_command(
     };
     match icstudio_spice::run_simulation(&path, &request) {
         Ok(summary) => {
-            writeln!(out, "{}", summary.to_json())?;
+            let text = summary.to_json();
+            match &dc_context {
+                Some(context) => writeln!(out, "{}", dc_summary_json(&text, context)?)?,
+                None => writeln!(out, "{text}")?,
+            }
             Ok(())
         }
         Err(error) => Err(CliError::Failure(error.message().to_string())),
+    }
+}
+
+/// The circuit and sweep parameters of a DC analysis, kept so the CLI can name
+/// the swept node and compute an optional transfer curve.
+struct DcContext {
+    circuit: icstudio_spice::Circuit,
+    source: String,
+    swept_node: String,
+    output_node: Option<String>,
+    start: f64,
+    stop: f64,
+    step: f64,
+}
+
+impl DcContext {
+    /// Bounded `transfer` member for `node`.
+    ///
+    /// Prefers the shared DC summary's per-node `outputs` (already computed by
+    /// the engine); falls back to one extra sweep for an older summary shape.
+    fn transfer(&self, members: &Members, node: &str) -> Result<String, CliError> {
+        if node == self.swept_node {
+            return Err(usage(format!(
+                "'{node}' is the swept source node, not a circuit output; choose another --output-node"
+            )));
+        }
+        if let Some(outputs) = members
+            .get("outputs")
+            .map(|member| &member.value)
+            .and_then(JsonValue::as_array)
+        {
+            if let Some(signal) = outputs
+                .iter()
+                .find(|signal| signal.get("name").and_then(JsonValue::as_str) == Some(node))
+            {
+                return transfer_from_signal(node, signal).ok_or_else(|| {
+                    CliError::Failure(format!(
+                        "the DC summary for output node '{node}' is malformed"
+                    ))
+                });
+            }
+            let available: Vec<&str> = outputs
+                .iter()
+                .filter_map(|signal| signal.get("name").and_then(JsonValue::as_str))
+                .collect();
+            return Err(usage(format!(
+                "unknown output node '{node}'; available: {}",
+                if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available.join(", ")
+                }
+            )));
+        }
+        self.sweep_transfer(node)
+    }
+
+    /// Fallback for summaries without per-node `outputs`: run the same sweep.
+    fn sweep_transfer(&self, node: &str) -> Result<String, CliError> {
+        if !self.circuit.node_names().iter().any(|name| name == node) {
+            return Err(usage(format!(
+                "unknown output node '{node}'; available: {}",
+                bounded_names(self.circuit.node_names())
+            )));
+        }
+        let (sweeps, _) = self
+            .circuit
+            .dc_sweep_with_accuracy(
+                &self.source,
+                self.start,
+                self.stop,
+                self.step,
+                icstudio_spice::AccuracyMode::default(),
+            )
+            .map_err(|error| CliError::Failure(error.to_string()))?;
+        let mut samples = Vec::new();
+        for index in bounded_indices(sweeps.len(), icstudio_spice::MAX_SUMMARY_POINTS) {
+            let (input, solution) = &sweeps[index];
+            let output = solution
+                .voltage(node)
+                .map_err(|error| CliError::Failure(error.to_string()))?;
+            if !output.is_finite() {
+                return Err(CliError::Failure(format!(
+                    "simulation produced a non-finite value {output} at '{node}'"
+                )));
+            }
+            samples.push(format!(
+                "{{\"input\":{},\"output\":{}}}",
+                json_number(*input),
+                json_number(output)
+            ));
+        }
+        Ok(format!(
+            "\"transfer\":{{\"node\":\"{}\",\"points\":[{}]}}",
+            escape(node),
+            samples.join(",")
+        ))
+    }
+}
+
+/// A CLI transfer curve from one shared `outputs` signal summary.
+fn transfer_from_signal(node: &str, signal: &JsonValue) -> Option<String> {
+    let samples = signal.get("samples")?.as_i64()?;
+    let minimum = number_text(signal.get("min")?)?;
+    let maximum = number_text(signal.get("max")?)?;
+    let mut points = Vec::new();
+    for pair in signal.get("preview")?.as_array()? {
+        let pair = pair.as_array()?;
+        let [input, output] = pair else { return None };
+        points.push(format!(
+            "{{\"input\":{},\"output\":{}}}",
+            number_text(input)?,
+            number_text(output)?
+        ));
+    }
+    Some(format!(
+        "\"transfer\":{{\"node\":\"{}\",\"samples\":{samples},\"min\":{minimum},\"max\":{maximum},\
+\"points\":[{}]}}",
+        escape(node),
+        points.join(",")
+    ))
+}
+
+/// Exact JSON number text.
+fn number_text(value: &JsonValue) -> Option<&str> {
+    match value {
+        JsonValue::Number(raw) => Some(raw),
+        _ => None,
+    }
+}
+
+/// Loads the stored schematic into its bound native circuit for the CLI.
+fn load_circuit(
+    path: &Path,
+    schematic: &str,
+    package: &str,
+) -> Result<icstudio_spice::Circuit, CliError> {
+    icstudio_spice::load_circuit(
+        path,
+        schematic,
+        icstudio_spice::DEFAULT_DEVICE_PACKAGE,
+        package,
+    )
+    .map_err(|error| CliError::Failure(error.message().to_string()))
+}
+
+/// Resolves an independent source by netlisted or schematic instance name and
+/// returns `(netlisted name, positive-node name)`.
+fn resolve_independent_source(
+    circuit: &icstudio_spice::Circuit,
+    requested: &str,
+) -> Result<(String, String), CliError> {
+    use icstudio_spice::Element;
+
+    let mut available = Vec::new();
+    let mut matches = Vec::new();
+    for element in circuit.elements() {
+        let (name, positive) = match element {
+            Element::VoltageSource { name, positive, .. }
+            | Element::CurrentSource { name, positive, .. } => (name, *positive),
+            _ => continue,
+        };
+        available.push(name.clone());
+        let instance = name.split_once('_').map_or(name.as_str(), |(_, rest)| rest);
+        if name == requested || instance == requested {
+            matches.push((name.clone(), positive));
+        }
+    }
+    match matches.as_slice() {
+        [(name, positive)] => Ok((name.clone(), circuit.node_names()[*positive].clone())),
+        [] => Err(usage(format!(
+            "unknown independent source '{requested}'; available: {}",
+            if available.is_empty() {
+                "none".to_string()
+            } else {
+                available.join(", ")
+            }
+        ))),
+        many => Err(usage(format!(
+            "ambiguous independent source '{requested}'; matches: {}",
+            many.iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+    }
+}
+
+/// Appends the optional `transfer` curve to the shared DC summary.
+///
+/// The shared summary already keeps the legacy `output` block for
+/// compatibility and names the swept source node in `sweptNode` (issue #14),
+/// so the CLI does not rename it: CLI, MCP and SDK must print the same JSON.
+fn dc_summary_json(summary: &str, context: &DcContext) -> Result<String, CliError> {
+    let Some(node) = &context.output_node else {
+        return Ok(summary.to_string());
+    };
+    let members =
+        parse_top_level_members(summary).map_err(|error| CliError::Failure(error.to_string()))?;
+    let transfer = context.transfer(&members, node)?;
+    let mut text = summary.trim_end().to_string();
+    text.pop();
+    text.push(',');
+    text.push_str(&transfer);
+    text.push('}');
+    Ok(text)
+}
+
+/// Names kept from a list for an error message.
+fn bounded_names(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    let mut shown: Vec<&str> = names
+        .iter()
+        .take(icstudio_spice::MAX_SUMMARY_NODES)
+        .map(String::as_str)
+        .collect();
+    if names.len() > shown.len() {
+        shown.push("...");
+    }
+    shown.join(", ")
+}
+
+/// Indices kept from `len` samples: all of them, or an evenly strided preview
+/// of at most `limit` with both endpoints included.
+fn bounded_indices(len: usize, limit: usize) -> Vec<usize> {
+    if len <= limit || limit < 2 {
+        return (0..len.min(limit)).collect();
+    }
+    let stride = (len - 1).div_ceil(limit - 1);
+    let mut indices: Vec<usize> = (0..len).step_by(stride).collect();
+    if indices.last().copied() != Some(len - 1) {
+        indices.push(len - 1);
+    }
+    indices
+}
+
+/// A finite `f64` as JSON number text.
+fn json_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
     }
 }
 
@@ -557,6 +849,36 @@ mod tests {
     }
 
     #[test]
+    fn usage_lists_every_dispatched_command() {
+        for command in [
+            "project",
+            "validate",
+            "truth",
+            "capabilities",
+            "checkpoint",
+            "resume-check",
+            "license-check",
+            "sbom",
+            "simulate",
+            "tapeout",
+            "help",
+        ] {
+            assert!(
+                USAGE.contains(&format!("  {command}")),
+                "USAGE omits the dispatched command '{command}'"
+            );
+        }
+        // The simulate entry documents its analyses, DC source and transfer curve.
+        for text in [
+            "--analysis op|dc|tran|ac|noise",
+            "--source NAME",
+            "--output-node NODE",
+        ] {
+            assert!(USAGE.contains(text), "USAGE omits '{text}'");
+        }
+    }
+
+    #[test]
     fn unknown_command_is_a_usage_error() {
         let (status, out, err) = run_capture(&["frobnicate"]);
         assert_eq!(status, 1);
@@ -713,60 +1035,135 @@ mod tests {
     }
 
     #[test]
-    fn simulate_dc_prints_the_swept_output() {
+    fn simulate_dc_names_the_swept_node_and_offers_a_transfer_curve() {
         let root = simulate_project();
         let path = root.to_string_lossy().to_string();
-        let (status, out, err) = run_capture(&[
-            "simulate",
-            "--path",
-            &path,
-            "--schematic",
-            "divider",
-            "--analysis",
-            "dc",
-            "--source",
-            "V_V1",
-            "--start",
-            "0",
-            "--stop",
-            "2",
-            "--step",
-            "1",
-        ]);
+        fn dc_args<'a>(path: &'a str, source: &'a str) -> Vec<&'a str> {
+            vec![
+                "simulate",
+                "--path",
+                path,
+                "--schematic",
+                "divider",
+                "--analysis",
+                "dc",
+                "--source",
+                source,
+                "--start",
+                "0",
+                "--stop",
+                "2",
+                "--step",
+                "1",
+            ]
+        }
+
+        // The schematic instance name is accepted, not only the netlisted name.
+        let (status, out, err) = run_capture(&dc_args(&path, "V1"));
         assert_eq!(status, 0, "{err}");
-        let summary = summary(&out);
+        let parsed = summary(&out);
         assert_eq!(
-            summary.get("analysis").and_then(|value| value.as_str()),
+            parsed.get("analysis").and_then(|value| value.as_str()),
             Some("dc")
         );
         assert!(
-            summary
+            parsed
                 .get("runId")
                 .and_then(|value| value.as_str())
                 .unwrap()
                 .starts_with("divider-dc-")
         );
         assert_eq!(
-            summary.get("points").and_then(|value| value.as_i64()),
+            parsed.get("points").and_then(|value| value.as_i64()),
             Some(3)
         );
         assert_eq!(
-            summary.get("source").and_then(|value| value.as_str()),
+            parsed.get("source").and_then(|value| value.as_str()),
             Some("V_V1")
         );
-        let output = summary.get("output").expect("output summary");
+        // The swept node is the source's positive node, named explicitly.
         assert_eq!(
-            output.get("min").and_then(|value| value.as_f64()),
-            Some(0.0)
+            parsed.get("sweptNode").and_then(|value| value.as_str()),
+            Some("in")
         );
+        let swept = parsed.get("output").expect("swept stimulus summary");
+        assert_eq!(swept.get("min").and_then(|value| value.as_f64()), Some(0.0));
+        assert_eq!(swept.get("max").and_then(|value| value.as_f64()), Some(2.0));
         assert_eq!(
-            output.get("max").and_then(|value| value.as_f64()),
+            swept.get("final").and_then(|value| value.as_f64()),
             Some(2.0)
         );
+        // The shared JSON keeps the legacy `output` block for compatibility;
+        // `sweptNode` above says that its values are the swept stimulus.
+        let output = parsed.get("output").expect("legacy output block");
         assert_eq!(
             output.get("final").and_then(|value| value.as_f64()),
             Some(2.0)
         );
+
+        // The netlisted name keeps working.
+        let (status, out, err) = run_capture(&dc_args(&path, "V_V1"));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("sweptNode")
+                .and_then(|value| value.as_str()),
+            Some("in")
+        );
+
+        // An explicit output node adds the bounded transfer curve: the divider
+        // halves a 2 V input.
+        let mut arguments = dc_args(&path, "V1");
+        arguments.extend(["--output-node", "out"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let transfer = parsed.get("transfer").expect("transfer curve");
+        assert_eq!(
+            transfer.get("node").and_then(|value| value.as_str()),
+            Some("out")
+        );
+        // `samples` proves the curve came from the shared per-node `outputs`
+        // summary rather than the CLI's fallback sweep.
+        assert_eq!(
+            transfer.get("samples").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let points = transfer
+            .get("points")
+            .and_then(|value| value.as_array())
+            .expect("transfer points");
+        assert_eq!(points.len(), 3);
+        let last = points.last().unwrap();
+        assert_eq!(
+            last.get("input").and_then(|value| value.as_f64()),
+            Some(2.0)
+        );
+        let output = last
+            .get("output")
+            .and_then(|value| value.as_f64())
+            .expect("transfer output");
+        assert!((output - 1.0).abs() < 1e-6, "transfer output {output}");
+
+        // Unknown source and node names are rejected with the valid names.
+        let (status, out, err) = run_capture(&dc_args(&path, "NOPE"));
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown independent source 'NOPE'"), "{err}");
+        assert!(err.contains("V_V1"), "{err}");
+
+        let mut arguments = dc_args(&path, "V1");
+        arguments.extend(["--output-node", "missing"]);
+        let (status, _, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(err.contains("unknown output node 'missing'"), "{err}");
+
+        // The swept source node is not an output.
+        let mut arguments = dc_args(&path, "V1");
+        arguments.extend(["--output-node", "in"]);
+        let (status, _, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(err.contains("'in' is the swept source node"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -947,7 +1344,7 @@ mod tests {
                 "5",
             ];
             if analysis == "noise" {
-                arguments.extend(["--output-node", "out", "--input-source", "V_VIN"]);
+                arguments.extend(["--output-node", "out", "--input-source", "VIN"]);
             }
             let (status, out, err) = run_capture(&arguments);
             assert_eq!(status, 0, "{analysis}: {err}");
@@ -994,6 +1391,27 @@ mod tests {
                 assert!(summary.get("integratedOutputVariance").is_some());
             }
         }
+        // An unknown noise input source is rejected with the valid names.
+        let (status, _, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "noise",
+            "--start-frequency",
+            "1e3",
+            "--stop-frequency",
+            "1e6",
+            "--points",
+            "3",
+            "--input-source",
+            "NOPE",
+        ]);
+        assert_eq!(status, 1);
+        assert!(err.contains("unknown independent source 'NOPE'"), "{err}");
+        assert!(err.contains("V_VIN"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 

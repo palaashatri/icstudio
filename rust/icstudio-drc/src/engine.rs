@@ -41,6 +41,8 @@
 //! with checked 128-bit intermediates; overflow is reported as a [`DrcError`],
 //! never wrapped.
 
+use std::collections::BTreeMap;
+
 use icstudio_geometry::{
     PathGeometry, Polygon, Rect as ExactRect, SquaredDistance, edge_rect_min_squared_distance,
 };
@@ -384,6 +386,331 @@ fn axis_gap(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> i128 {
         .max(0)
 }
 
+/// Whether two same-layer shapes form one drawn region: they overlap or
+/// share an edge. A single-point (corner) touch stays two polygons, so a
+/// spacing rule still reports it as a violation.
+fn shapes_merge(a: &ShapeGeometry, b: &ShapeGeometry) -> Result<bool, DrcError> {
+    match (a, b) {
+        (ShapeGeometry::Rect(first), ShapeGeometry::Rect(second)) => {
+            let dx = interval_overlap(first.min_x, first.max_x, second.min_x, second.max_x);
+            let dy = interval_overlap(first.min_y, first.max_y, second.min_y, second.max_y);
+            Ok(dx >= 0 && dy >= 0 && (dx > 0 || dy > 0))
+        }
+        _ => {
+            let distance = pair_distance(a, b)?;
+            distance_is_zero(&distance)
+        }
+    }
+}
+
+/// Signed overlap of two closed intervals: positive when they share a span,
+/// zero when they only touch, negative when they are apart.
+fn interval_overlap(a_min: i64, a_max: i64, b_min: i64, b_max: i64) -> i128 {
+    i128::from(a_max.min(b_max)) - i128::from(a_min.max(b_min))
+}
+
+/// Whether a shape pair touches or overlaps (exact distance zero).
+fn distance_is_zero(distance: &PairDistance) -> Result<bool, DrcError> {
+    match distance {
+        PairDistance::AxisGaps { dx, dy } => Ok(*dx == 0 && *dy == 0),
+        PairDistance::Rational(squared) => Ok(squared.is_zero()),
+        PairDistance::Path(path) => path.is_zero().map_err(|error| DrcError(error.to_string())),
+    }
+}
+
+/// Connected components of `members` (indices into `shapes`), where two shapes
+/// on the same layer join when they touch or overlap.
+///
+/// Same-layer touching shapes are one drawn polygon, so every geometric check
+/// must see the union rather than the pieces (issue #17).
+fn connected_components(
+    shapes: &[FlatShape],
+    members: &[usize],
+) -> Result<Vec<Vec<usize>>, DrcError> {
+    let position: BTreeMap<usize, usize> = members
+        .iter()
+        .enumerate()
+        .map(|(slot, &index)| (index, slot))
+        .collect();
+    let mut parent: Vec<usize> = (0..members.len()).collect();
+    fn find(parent: &mut [usize], mut index: usize) -> usize {
+        while parent[index] != index {
+            parent[index] = parent[parent[index]];
+            index = parent[index];
+        }
+        index
+    }
+    for (slot, &i) in members.iter().enumerate() {
+        for &j in &members[slot + 1..] {
+            if shapes[i].layer != shapes[j].layer || shapes[i].datatype != shapes[j].datatype {
+                continue;
+            }
+            if shapes_merge(&shapes[i].geometry, &shapes[j].geometry)? {
+                let (ri, rj) = (
+                    find(&mut parent, position[&i]),
+                    find(&mut parent, position[&j]),
+                );
+                if ri != rj {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (slot, &index) in members.iter().enumerate() {
+        let root = find(&mut parent, slot);
+        groups.entry(root).or_default().push(index);
+    }
+    Ok(groups.into_values().collect())
+}
+
+/// Merged closed y-intervals of one x-slab.
+fn merged_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    intervals.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (low, high) in intervals {
+        match merged.last_mut() {
+            Some(last) if low <= last.1 => last.1 = last.1.max(high),
+            _ => merged.push((low, high)),
+        }
+    }
+    merged
+}
+
+/// Boundary edges of the union of axis-aligned rectangles.
+///
+/// Sweeps the x-slabs between consecutive rectangle edges: within a slab the
+/// covered y-intervals are constant, so horizontal boundary edges are the
+/// interval ends and vertical boundary edges are the y-ranges covered on
+/// exactly one side of each slab boundary.
+fn rectangle_union_edges(rects: &[Rect]) -> Vec<Edge> {
+    let mut xs: Vec<i64> = rects
+        .iter()
+        .flat_map(|rect| [rect.min_x, rect.max_x])
+        .collect();
+    xs.sort_unstable();
+    xs.dedup();
+    let slabs: Vec<Vec<(i64, i64)>> = xs
+        .windows(2)
+        .map(|pair| {
+            let (x0, x1) = (pair[0], pair[1]);
+            merged_intervals(
+                rects
+                    .iter()
+                    .filter(|rect| rect.min_x <= x0 && rect.max_x >= x1)
+                    .map(|rect| (rect.min_y, rect.max_y))
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut edges = Vec::new();
+    for (index, intervals) in slabs.iter().enumerate() {
+        let (x0, x1) = (xs[index], xs[index + 1]);
+        for &(low, high) in intervals {
+            edges.push(((x0, low), (x1, low)));
+            edges.push(((x0, high), (x1, high)));
+        }
+    }
+    // Vertical boundary at each slab boundary: XOR of the covered y-ranges on
+    // the left and the right side.
+    for boundary in 0..=slabs.len() {
+        let x = xs[boundary];
+        let left = if boundary == 0 {
+            &[][..]
+        } else {
+            &slabs[boundary - 1][..]
+        };
+        let right = if boundary == slabs.len() {
+            &[][..]
+        } else {
+            &slabs[boundary][..]
+        };
+        let mut ys: Vec<i64> = left
+            .iter()
+            .chain(right.iter())
+            .flat_map(|&(low, high)| [low, high])
+            .collect();
+        ys.sort_unstable();
+        ys.dedup();
+        let covered = |intervals: &[(i64, i64)], y: i64| {
+            intervals.iter().any(|&(low, high)| low <= y && y < high)
+        };
+        let mut run: Option<i64> = None;
+        for y in ys {
+            let exposed = covered(left, y) != covered(right, y);
+            match (exposed, run) {
+                (true, None) => run = Some(y),
+                (false, Some(start)) => {
+                    edges.push(((x, start), (x, y)));
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+    }
+    edges
+}
+
+/// Bounding rectangle of a non-empty rectangle set.
+fn union_bounds(rects: &[Rect]) -> Rect {
+    Rect {
+        min_x: rects.iter().map(|rect| rect.min_x).min().unwrap(),
+        min_y: rects.iter().map(|rect| rect.min_y).min().unwrap(),
+        max_x: rects.iter().map(|rect| rect.max_x).max().unwrap(),
+        max_y: rects.iter().map(|rect| rect.max_y).max().unwrap(),
+    }
+}
+
+/// Merges collinear boundary pieces that touch: a union boundary split only
+/// because two rectangles meet must not look like a corner at the split.
+fn merge_collinear_edges(edges: &[Edge]) -> Vec<Edge> {
+    let mut horizontal: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+    let mut vertical: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+    for &(a, b) in edges {
+        if a.1 == b.1 {
+            horizontal
+                .entry(a.1)
+                .or_default()
+                .push((a.0.min(b.0), a.0.max(b.0)));
+        } else if a.0 == b.0 {
+            vertical
+                .entry(a.0)
+                .or_default()
+                .push((a.1.min(b.1), a.1.max(b.1)));
+        }
+    }
+    let mut merged = Vec::new();
+    for (y, spans) in horizontal {
+        for (low, high) in merge_spans(spans) {
+            merged.push(((low, y), (high, y)));
+        }
+    }
+    for (x, spans) in vertical {
+        for (low, high) in merge_spans(spans) {
+            merged.push(((x, low), (x, high)));
+        }
+    }
+    merged
+}
+
+fn merge_spans(mut spans: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    spans.sort_unstable();
+    let mut merged: Vec<(i64, i64)> = Vec::new();
+    for (low, high) in spans {
+        match merged.last_mut() {
+            Some(last) if low <= last.1 => last.1 = last.1.max(high),
+            _ => merged.push((low, high)),
+        }
+    }
+    merged
+}
+
+/// Exact minimum width of a union boundary: the minimum Euclidean distance
+/// between boundary elements that do not share a vertex, with the vertex
+/// against non-incident edge terms that catch sharp spikes.
+///
+/// `None` when the boundary has no edge (an empty union): the caller treats
+/// it as zero width.
+fn union_min_width_squared(edges: &[Edge]) -> Result<Option<SquaredDistance>, DrcError> {
+    let edges = merge_collinear_edges(edges);
+    let mut best: Option<SquaredDistance> = None;
+    for (index, &(a, b)) in edges.iter().enumerate() {
+        for &(c, d) in &edges[index + 1..] {
+            if shares_vertex(a, b, c, d) {
+                continue;
+            }
+            best = Some(merge(best, segment_segment_squared_distance(a, b, c, d)?));
+        }
+    }
+    let mut vertices: Vec<(i64, i64)> = edges.iter().flat_map(|&(a, b)| [a, b]).collect();
+    vertices.sort_unstable();
+    vertices.dedup();
+    for vertex in vertices {
+        for &(a, b) in &edges {
+            if vertex == a || vertex == b {
+                continue;
+            }
+            best = Some(merge(best, point_segment_squared_distance(vertex, a, b)?));
+        }
+    }
+    Ok(best)
+}
+
+/// Whether `target` is covered by the union of `outer` rectangles.
+fn rect_union_covers(outer: &[Rect], target: Rect) -> bool {
+    if outer.is_empty() {
+        return false;
+    }
+    // Degenerate targets (a point or a segment) have no area to sweep; check
+    // the covered span directly instead of returning a vacuous true.
+    if target.min_x == target.max_x && target.min_y == target.max_y {
+        return outer.iter().any(|rect| {
+            rect.min_x <= target.min_x
+                && target.min_x <= rect.max_x
+                && rect.min_y <= target.min_y
+                && target.min_y <= rect.max_y
+        });
+    }
+    if target.min_x == target.max_x {
+        let intervals = outer
+            .iter()
+            .filter(|rect| rect.min_x <= target.min_x && target.min_x <= rect.max_x)
+            .map(|rect| (rect.min_y.max(target.min_y), rect.max_y.min(target.max_y)))
+            .filter(|(low, high)| low < high)
+            .collect();
+        return covers_span(intervals, target.min_y, target.max_y);
+    }
+    if target.min_y == target.max_y {
+        let intervals = outer
+            .iter()
+            .filter(|rect| rect.min_y <= target.min_y && target.min_y <= rect.max_y)
+            .map(|rect| (rect.min_x.max(target.min_x), rect.max_x.min(target.max_x)))
+            .filter(|(low, high)| low < high)
+            .collect();
+        return covers_span(intervals, target.min_x, target.max_x);
+    }
+    let mut xs = vec![target.min_x, target.max_x];
+    for rect in outer {
+        if rect.max_x > target.min_x && rect.min_x < target.max_x {
+            xs.push(rect.min_x.max(target.min_x));
+            xs.push(rect.max_x.min(target.max_x));
+        }
+    }
+    xs.sort_unstable();
+    xs.dedup();
+    for pair in xs.windows(2) {
+        let (x0, x1) = (pair[0], pair[1]);
+        if x0 >= x1 {
+            continue;
+        }
+        let intervals = outer
+            .iter()
+            .filter(|rect| rect.min_x <= x0 && rect.max_x >= x1)
+            .map(|rect| (rect.min_y.max(target.min_y), rect.max_y.min(target.max_y)))
+            .filter(|(low, high)| low < high)
+            .collect();
+        if !covers_span(intervals, target.min_y, target.max_y) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the merged `intervals` cover `[low, high]`.
+fn covers_span(intervals: Vec<(i64, i64)>, low: i64, high: i64) -> bool {
+    let mut covered = low;
+    for (start, end) in merged_intervals(intervals) {
+        if start > covered {
+            return false;
+        }
+        covered = covered.max(end);
+        if covered >= high {
+            return true;
+        }
+    }
+    covered >= high
+}
+
 /// Exact squared distance between two filled polygons: zero when they
 /// intersect (including containment), otherwise the minimum over all edge
 /// pairs of the exact segment-segment distance.
@@ -553,63 +880,123 @@ fn check_min_width(
     out: &mut Vec<Violation>,
 ) -> Result<(), DrcError> {
     let spec = &rule.layers[0];
-    for shape in shapes.iter().filter(|shape| on(shape, spec)) {
-        let marker = shape.geometry.bounds()?;
-        match &shape.geometry {
-            ShapeGeometry::Rect(rect) => {
-                let width = i128::from(rect.max_x) - i128::from(rect.min_x);
-                let height = i128::from(rect.max_y) - i128::from(rect.min_y);
-                if width < i128::from(rule.value) || height < i128::from(rule.value) {
+    let members: Vec<usize> = shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| on(shape, spec))
+        .map(|(index, _)| index)
+        .collect();
+    for component in connected_components(shapes, &members)? {
+        let rects: Option<Vec<Rect>> = component
+            .iter()
+            .map(|&index| match shapes[index].geometry {
+                ShapeGeometry::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        match rects {
+            Some(rects) => {
+                // A zero-area rectangle has width zero by definition; it is
+                // reported, never fed to the union sweep (issue #17 review).
+                let (degenerate, proper): (Vec<Rect>, Vec<Rect>) = rects
+                    .iter()
+                    .partition(|rect| rect.min_x == rect.max_x || rect.min_y == rect.max_y);
+                let mut narrow = !degenerate.is_empty() && rule.value > 0;
+                if !proper.is_empty() {
+                    // The merged region is what the foundry sees: two
+                    // abutting 60-DBU pieces are one 120-DBU wire, not two
+                    // narrow ones.
+                    narrow |= union_min_width_squared(&rectangle_union_edges(&proper))?
+                        .map(|width| below_square(width, rule.value))
+                        .unwrap_or(rule.value > 0);
+                }
+                if narrow {
                     out.push(Violation {
                         rule: rule.name.clone(),
                         kind: rule.kind,
                         layers: vec![spec.clone()],
-                        marker,
-                        cell: shape.cell.clone(),
+                        marker: union_bounds(&rects),
+                        cell: shapes[component[0]].cell.clone(),
                         message: format!(
-                            "min_width: shape is {width} x {height} DBU, below {} DBU",
+                            "min_width: merged region of {} shape(s) is narrower than {} DBU",
+                            rects.len(),
                             rule.value
                         ),
                     });
                 }
             }
-            ShapeGeometry::Polygon(polygon) => {
-                let width = polygon_min_width_squared(polygon)?;
-                if below_square(width, rule.value) {
-                    out.push(Violation {
-                        rule: rule.name.clone(),
-                        kind: rule.kind,
-                        layers: vec![spec.clone()],
-                        marker,
-                        cell: shape.cell.clone(),
-                        message: format!(
-                            "min_width: polygon with {} vertices is narrower than {} DBU \
-                             (bbox {} x {} DBU)",
-                            polygon.vertex_count(),
-                            rule.value,
-                            i128::from(marker.max_x) - i128::from(marker.min_x),
-                            i128::from(marker.max_y) - i128::from(marker.min_y)
-                        ),
-                    });
+            None => {
+                for &index in &component {
+                    check_shape_width(rule, &shapes[index], out)?;
                 }
             }
-            ShapeGeometry::Path(path) => {
-                if path.narrower_than(rule.value)? {
-                    out.push(Violation {
-                        rule: rule.name.clone(),
-                        kind: rule.kind,
-                        layers: vec![spec.clone()],
-                        marker,
-                        cell: shape.cell.clone(),
-                        message: format!(
-                            "min_width: path of width {} DBU over {} segment(s) is narrower \
-                             than {} DBU",
-                            path.width(),
-                            path.segments().len(),
-                            rule.value
-                        ),
-                    });
-                }
+        }
+    }
+    Ok(())
+}
+
+/// Width of one shape, for components that contain non-rectangle geometry.
+fn check_shape_width(
+    rule: &Rule,
+    shape: &FlatShape,
+    out: &mut Vec<Violation>,
+) -> Result<(), DrcError> {
+    let spec = &rule.layers[0];
+    let marker = shape.geometry.bounds()?;
+    match &shape.geometry {
+        ShapeGeometry::Rect(rect) => {
+            let width = i128::from(rect.max_x) - i128::from(rect.min_x);
+            let height = i128::from(rect.max_y) - i128::from(rect.min_y);
+            if width < i128::from(rule.value) || height < i128::from(rule.value) {
+                out.push(Violation {
+                    rule: rule.name.clone(),
+                    kind: rule.kind,
+                    layers: vec![spec.clone()],
+                    marker,
+                    cell: shape.cell.clone(),
+                    message: format!(
+                        "min_width: shape is {width} x {height} DBU, below {} DBU",
+                        rule.value
+                    ),
+                });
+            }
+        }
+        ShapeGeometry::Polygon(polygon) => {
+            let width = polygon_min_width_squared(polygon)?;
+            if below_square(width, rule.value) {
+                out.push(Violation {
+                    rule: rule.name.clone(),
+                    kind: rule.kind,
+                    layers: vec![spec.clone()],
+                    marker,
+                    cell: shape.cell.clone(),
+                    message: format!(
+                        "min_width: polygon with {} vertices is narrower than {} DBU \
+                         (bbox {} x {} DBU)",
+                        polygon.vertex_count(),
+                        rule.value,
+                        i128::from(marker.max_x) - i128::from(marker.min_x),
+                        i128::from(marker.max_y) - i128::from(marker.min_y)
+                    ),
+                });
+            }
+        }
+        ShapeGeometry::Path(path) => {
+            if path.narrower_than(rule.value)? {
+                out.push(Violation {
+                    rule: rule.name.clone(),
+                    kind: rule.kind,
+                    layers: vec![spec.clone()],
+                    marker,
+                    cell: shape.cell.clone(),
+                    message: format!(
+                        "min_width: path of width {} DBU over {} segment(s) is narrower \
+                         than {} DBU",
+                        path.width(),
+                        path.segments().len(),
+                        rule.value
+                    ),
+                });
             }
         }
     }
@@ -623,27 +1010,58 @@ fn check_min_spacing(
 ) -> Result<(), DrcError> {
     let first = &rule.layers[0];
     let second = &rule.layers[1];
+    let members: Vec<usize> = shapes
+        .iter()
+        .enumerate()
+        .filter(|(_, shape)| on(shape, first) || on(shape, second))
+        .map(|(index, _)| index)
+        .collect();
+    // Touching same-layer shapes are one polygon; spacing only applies
+    // between distinct polygons (and as notch spacing inside one).
+    let components = connected_components(shapes, &members)?;
+    let mut component_of: BTreeMap<usize, usize> = BTreeMap::new();
+    for (id, component) in components.iter().enumerate() {
+        for &index in component {
+            component_of.insert(index, id);
+        }
+    }
     for (index, a) in shapes.iter().enumerate() {
-        for b in &shapes[index + 1..] {
+        for (offset, b) in shapes[index + 1..].iter().enumerate() {
+            let other = index + 1 + offset;
             let matches = (on(a, first) && on(b, second)) || (on(a, second) && on(b, first));
             if !matches {
                 continue;
             }
             let distance = pair_distance(&a.geometry, &b.geometry)?;
-            if closer_than(&distance, rule.value)? {
-                let marker = spacing_marker(a.geometry.bounds()?, b.geometry.bounds()?, rule.value);
-                out.push(Violation {
-                    rule: rule.name.clone(),
-                    kind: rule.kind,
-                    layers: vec![first.clone(), second.clone()],
-                    marker,
-                    cell: a.cell.clone(),
-                    message: format!(
+            if !closer_than(&distance, rule.value)? {
+                continue;
+            }
+            let merged = a.layer == b.layer
+                && a.datatype == b.datatype
+                && component_of.contains_key(&index)
+                && component_of.get(&index) == component_of.get(&other);
+            if merged && distance_is_zero(&distance)? {
+                continue;
+            }
+            let marker = spacing_marker(a.geometry.bounds()?, b.geometry.bounds()?, rule.value);
+            out.push(Violation {
+                rule: rule.name.clone(),
+                kind: rule.kind,
+                layers: vec![first.clone(), second.clone()],
+                marker,
+                cell: a.cell.clone(),
+                message: if merged {
+                    format!(
+                        "min_spacing: notch inside merged {} geometry is narrower than {} DBU",
+                        first.name, rule.value
+                    )
+                } else {
+                    format!(
                         "min_spacing: shapes on {} and {} are closer than {} DBU",
                         first.name, second.name, rule.value
-                    ),
-                });
-            }
+                    )
+                },
+            });
         }
     }
     Ok(())
@@ -677,12 +1095,27 @@ fn check_enclosure(
         .iter()
         .filter(|shape| on(shape, enclosing_spec))
         .collect();
+    // When every enclosing shape is a rectangle, the enclosing region is
+    // their union: a via covered by two abutting metal pieces is enclosed.
+    let enclosing_rects: Option<Vec<Rect>> = enclosing
+        .iter()
+        .map(|shape| match shape.geometry {
+            ShapeGeometry::Rect(rect) => Some(rect),
+            _ => None,
+        })
+        .collect();
     for shape in shapes.iter().filter(|shape| on(shape, enclosed_spec)) {
         let mut contained = false;
-        for outer in &enclosing {
-            if encloses_shape(&outer.geometry, &shape.geometry, rule.value)? {
-                contained = true;
-                break;
+        if let (Some(rects), ShapeGeometry::Rect(inner)) = (&enclosing_rects, &shape.geometry) {
+            let expanded = expand(*inner, rule.value)?;
+            contained = rect_union_covers(rects, expanded);
+        }
+        if !contained {
+            for outer in &enclosing {
+                if encloses_shape(&outer.geometry, &shape.geometry, rule.value)? {
+                    contained = true;
+                    break;
+                }
             }
         }
         if !contained {
@@ -700,6 +1133,17 @@ fn check_enclosure(
         }
     }
     Ok(())
+}
+
+/// `rect` grown by `margin` on every side.
+fn expand(rect: Rect, margin: i64) -> Result<Rect, DrcError> {
+    let overflow = || DrcError("enclosure margin overflows 64-bit coordinates".to_string());
+    Ok(Rect {
+        min_x: rect.min_x.checked_sub(margin).ok_or_else(overflow)?,
+        min_y: rect.min_y.checked_sub(margin).ok_or_else(overflow)?,
+        max_x: rect.max_x.checked_add(margin).ok_or_else(overflow)?,
+        max_y: rect.max_y.checked_add(margin).ok_or_else(overflow)?,
+    })
 }
 
 /// Whether `inner` is contained in `outer` with at least `margin` between

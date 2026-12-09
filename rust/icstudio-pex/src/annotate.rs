@@ -12,6 +12,11 @@
 //! circuit, and a mutual capacitance whose other net does not occur in the
 //! same circuit. When a net has zero extracted resistance no series resistor
 //! is inserted and its parasitics attach to the original net.
+//!
+//! Units: [`PexResult`] reports resistance in ohms and capacitance in
+//! femtofarads, so every inserted capacitor is written with the SPICE `f`
+//! suffix. A bare number would be read as farads by the simulator and make a
+//! 10 fF parasitic look like 10 F (issue #20).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -129,7 +134,7 @@ fn circuit_text(circuit: &Circuit, parasitics: &PexResult) -> Result<String, Pex
             out.push_str(&format!(
                 "{name} {} 0 {}\n",
                 extracted_node(net, &matched),
-                number(entry.ground_capacitance)
+                farads(entry.ground_capacitance)
             ));
         }
     }
@@ -147,7 +152,7 @@ fn circuit_text(circuit: &Circuit, parasitics: &PexResult) -> Result<String, Pex
                 "{name} {} {} {}\n",
                 extracted_node(net, &matched),
                 extracted_node(other, &matched),
-                number(*capacitance)
+                farads(*capacitance)
             ));
         }
     }
@@ -182,4 +187,9 @@ fn unique_name(used: &mut BTreeSet<String>, base: String) -> String {
 /// Shortest round-trip rendering of a finite SPICE value.
 fn number(value: f64) -> String {
     format!("{value}")
+}
+
+/// A capacitance in femtofarads as SPICE text in farads (`10` -> `10f`).
+fn farads(femtofarads: f64) -> String {
+    format!("{}f", number(femtofarads))
 }

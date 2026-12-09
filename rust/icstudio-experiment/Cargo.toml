@@ -2,6 +2,7 @@
 name = "icstudio-experiment"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio experiment skeleton: revision-bound run plans (Rust port of icstudio-experiment, ADR-0002)"
 publish = false

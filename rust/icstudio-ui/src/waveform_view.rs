@@ -117,6 +117,30 @@ impl WaveformView {
         }
     }
 
+    /// Makes every signal visible.
+    pub fn show_all(&mut self) {
+        self.hidden.clear();
+    }
+
+    /// Hides every signal.
+    pub fn hide_all(&mut self) {
+        self.hidden = self.results.signals().keys().cloned().collect();
+    }
+
+    /// Shows only `name`; unknown names are a no-op.
+    pub fn show_only(&mut self, name: &str) {
+        if !self.results.signals().contains_key(name) {
+            return;
+        }
+        self.hidden = self
+            .results
+            .signals()
+            .keys()
+            .filter(|candidate| candidate.as_str() != name)
+            .cloned()
+            .collect();
+    }
+
     /// The selected signal, if any.
     pub fn selected(&self) -> Option<&str> {
         self.selected.as_deref()
@@ -766,6 +790,26 @@ mod tests {
         // Unknown signals are ignored.
         view.toggle("missing");
         assert_eq!(view.visible(), ["v(in)", "v(out)"]);
+    }
+
+    #[test]
+    fn browser_controls_show_hide_and_isolate_signals() {
+        let mut view = fixture();
+        view.hide_all();
+        assert!(view.visible().is_empty());
+        assert!(view.plot_rect(100.0, 100.0).is_empty());
+
+        view.show_all();
+        assert_eq!(view.visible(), ["v(in)", "v(out)"]);
+
+        view.show_only("v(out)");
+        assert_eq!(view.visible(), ["v(out)"]);
+        assert!(view.plot_rect(100.0, 100.0).contains_key("v(out)"));
+        assert!(!view.plot_rect(100.0, 100.0).contains_key("v(in)"));
+
+        // Unknown names do not change the visible set.
+        view.show_only("missing");
+        assert_eq!(view.visible(), ["v(out)"]);
     }
 
     #[test]

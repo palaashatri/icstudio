@@ -10,6 +10,7 @@ use crate::markers::{
     Marker, MarkerAnchor, MarkerDb, MarkerFilter, MarkerGeometry, MarkerId, MarkerSource,
     RunProvenance, Severity,
 };
+use gpui_kit::base::Disableable;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
@@ -19,13 +20,16 @@ use gpui_kit::{
     Role, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TestSupportExt, Toggled,
     Window, canvas as paint_canvas, div, point, quad, size,
 };
-use icstudio_connectivity::ErcReport;
+use icstudio_connectivity::{
+    DevicePin, ErcNetlist, ErcReport, ErcRules, Net as ErcNet, PinDirection as ErcPinDirection,
+    PinMap, Port, Terminal, check as erc_check,
+};
 use icstudio_drc::DrcReport;
 use icstudio_lvs::LvsReport;
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
 };
-use icstudio_results::ResultSet;
+use icstudio_results::{ResultSet, ResultStore};
 use icstudio_schematic::{
     DeviceKind, Instance, Master, PatchOp, PinBinding, PinDirection, PinShape, Schematic,
     SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch,
@@ -43,13 +47,14 @@ use crate::layout_scene::{
     LayoutScene, MAX_DEPTH, Rect as CanvasRect, SceneGeometry, ShapeKey, ShapeRef, Viewport,
     layout_bounds,
 };
-use crate::project::{ObjectId, ProjectSnapshot};
+use crate::project::{ObjectId, ProjectSnapshot, ProjectStore};
 use crate::review::{
     self, Disposition, FindingId, IssueDraft, ReviewArtifact, ReviewState,
     Severity as ReviewSeverity,
 };
 use crate::schematic_scene::{
-    PIN_RADIUS, PinSide, SceneInstance, ScenePin, SchematicScene, WireSegment, voltage_text,
+    PIN_RADIUS, PinSide, Point as ScenePoint, SceneInstance, ScenePin, SchematicScene,
+    SymbolShape as DeviceShape, WireSegment, voltage_text,
 };
 use crate::staged::{CommonField, FieldKind, StagedEdit, common_field, infer_kind};
 use crate::symbol_scene::{
@@ -69,6 +74,8 @@ pub const APP_TITLE: &str = "ICStudio";
 pub const MAX_DRC_MARKERS: usize = 200;
 /// Directory of persisted DRC reports under a project root.
 const DRC_DIRECTORY: &str = ".icstudio/drc";
+/// Directory of persisted result sets under a project root.
+const RESULTS_DIRECTORY: &str = ".icstudio/results";
 /// File name of a persisted DRC report.
 const DRC_REPORT_FILE: &str = "report.json";
 /// Length of a pin created from the symbol editor form, in database units.
@@ -105,6 +112,96 @@ struct Selection {
     id: ObjectId,
 }
 
+/// Design files stored under the project root beside the project database.
+///
+/// The project DB holds libraries/cells/views as metadata; schematics,
+/// layouts, result sets and DRC runs are separate stores, so the Hierarchy
+/// panel lists them by name from here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct StoredDesigns {
+    schematics: Vec<String>,
+    layouts: Vec<String>,
+    symbols: Vec<String>,
+    results: Vec<String>,
+    drc_runs: Vec<String>,
+    /// First listing error, shown in the Hierarchy panel.
+    error: Option<String>,
+}
+
+impl StoredDesigns {
+    /// Whether every store is empty.
+    fn is_empty(&self) -> bool {
+        self.schematics.is_empty()
+            && self.layouts.is_empty()
+            && self.symbols.is_empty()
+            && self.results.is_empty()
+            && self.drc_runs.is_empty()
+    }
+
+    /// Total stored design files.
+    fn total(&self) -> usize {
+        self.schematics.len()
+            + self.layouts.len()
+            + self.symbols.len()
+            + self.results.len()
+            + self.drc_runs.len()
+    }
+}
+
+/// One kind of stored design file listed in the Hierarchy panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredKind {
+    Schematic,
+    Layout,
+    Symbol,
+    Results,
+    Drc,
+}
+
+impl StoredKind {
+    /// Kinds in display order.
+    const ALL: [StoredKind; 5] = [
+        StoredKind::Schematic,
+        StoredKind::Layout,
+        StoredKind::Symbol,
+        StoredKind::Results,
+        StoredKind::Drc,
+    ];
+
+    /// Visible name of the store.
+    fn label(self) -> &'static str {
+        match self {
+            StoredKind::Schematic => "schematic",
+            StoredKind::Layout => "layout",
+            StoredKind::Symbol => "symbol",
+            StoredKind::Results => "results",
+            StoredKind::Drc => "DRC",
+        }
+    }
+
+    /// Names stored for this kind, in sorted order.
+    fn names(self, stored: &StoredDesigns) -> &[String] {
+        match self {
+            StoredKind::Schematic => &stored.schematics,
+            StoredKind::Layout => &stored.layouts,
+            StoredKind::Symbol => &stored.symbols,
+            StoredKind::Results => &stored.results,
+            StoredKind::Drc => &stored.drc_runs,
+        }
+    }
+
+    /// Element-id prefix of rows for this kind.
+    fn id_prefix(self) -> &'static str {
+        match self {
+            StoredKind::Schematic => "schematic",
+            StoredKind::Layout => "layout",
+            StoredKind::Symbol => "symbol",
+            StoredKind::Results => "results",
+            StoredKind::Drc => "drc",
+        }
+    }
+}
+
 /// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
@@ -117,6 +214,8 @@ struct SchematicCanvas {
     session: Option<SchematicSession>,
     /// Last simulation summary, kept for the inspector and pin annotations.
     simulation: Option<SimulationSummary>,
+    /// Explicit canvas positions, persisted as UI session state.
+    placements: BTreeMap<String, ScenePoint>,
 }
 
 impl SchematicCanvas {
@@ -823,29 +922,30 @@ impl MenuAction {
         }
     }
 
-    /// Shortcut hint shown beside the command.
-    fn shortcut(self) -> &'static str {
+    /// Shortcut hint shown beside the command, using this platform's
+    /// command-key label.
+    fn shortcut(self) -> String {
         match self {
-            MenuAction::OpenProject => "",
-            MenuAction::Undo => "\u{2318}Z",
-            MenuAction::Redo => "\u{21E7}\u{2318}Z",
-            MenuAction::Delete => "\u{232B}",
-            MenuAction::ZoomIn => "+",
-            MenuAction::ZoomOut => "-",
-            MenuAction::ZoomFit => "0",
-            MenuAction::CycleSidebar => "",
-            MenuAction::SelectMode => "Esc",
-            MenuAction::MoveMode => "",
-            MenuAction::WireMode => "",
-            MenuAction::MeasureMode => "",
-            MenuAction::ProbeMode => "n",
+            MenuAction::OpenProject => String::new(),
+            MenuAction::Undo => command_shortcut("Z"),
+            MenuAction::Redo => shift_command_shortcut("Z"),
+            MenuAction::Delete => delete_shortcut().to_string(),
+            MenuAction::ZoomIn => "+".to_string(),
+            MenuAction::ZoomOut => "-".to_string(),
+            MenuAction::ZoomFit => "0".to_string(),
+            MenuAction::CycleSidebar => String::new(),
+            MenuAction::SelectMode => "Esc".to_string(),
+            MenuAction::MoveMode => String::new(),
+            MenuAction::WireMode => String::new(),
+            MenuAction::MeasureMode => String::new(),
+            MenuAction::ProbeMode => "n".to_string(),
             MenuAction::PresetHierarchy
             | MenuAction::PresetDesign
             | MenuAction::PresetVerification
             | MenuAction::PresetWaveform
-            | MenuAction::ResetLayout => "",
-            MenuAction::Simulate => "\u{2318}\u{21A9}",
-            MenuAction::ShowHelp => "?",
+            | MenuAction::ResetLayout => String::new(),
+            MenuAction::Simulate => command_shortcut("\u{21A9}"),
+            MenuAction::ShowHelp => "?".to_string(),
         }
     }
 
@@ -952,6 +1052,36 @@ impl MenuAction {
     }
 }
 
+/// Shortcut text for the command key, e.g. `⌘K` on macOS and `Ctrl+K` on
+/// Linux and Windows.
+fn platform_shortcut(key: &str, shift: bool, macos: bool) -> String {
+    match (macos, shift) {
+        (true, false) => format!("\u{2318}{key}"),
+        (true, true) => format!("\u{21E7}\u{2318}{key}"),
+        (false, false) => format!("Ctrl+{key}"),
+        (false, true) => format!("Ctrl+Shift+{key}"),
+    }
+}
+
+/// Command-key shortcut on this platform.
+fn command_shortcut(key: &str) -> String {
+    platform_shortcut(key, false, cfg!(target_os = "macos"))
+}
+
+/// Shift+command shortcut on this platform.
+fn shift_command_shortcut(key: &str) -> String {
+    platform_shortcut(key, true, cfg!(target_os = "macos"))
+}
+
+/// Label of the delete key on this platform.
+fn delete_shortcut() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "\u{232B}"
+    } else {
+        "Del"
+    }
+}
+
 /// Active tool of a canvas.
 ///
 /// Modes are visible (toolbar chip and status bar), escapable (Esc always
@@ -1040,6 +1170,26 @@ struct SchematicSession {
     form: Option<SchematicForm>,
 }
 
+/// A net merge held back because it would short supplies, tie a signal to a
+/// supply, or join two driven nets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingMerge {
+    /// Pin whose net survives.
+    from: (String, usize),
+    /// Pin whose net is renamed.
+    to: (String, usize),
+    /// Human-readable reason the merge needs confirmation.
+    warning: String,
+}
+
+/// One computed net merge: the atomic patch and what it touches.
+struct MergePlan {
+    /// Atomic remove/add operations, one pair per affected instance.
+    operations: Vec<PatchOp>,
+    /// Safety warning that turns the merge into a confirmation.
+    warning: Option<String>,
+}
+
 /// Text fields backing the editing forms.
 ///
 /// They are created on the first render (an [`InputState`] needs a window) and
@@ -1113,6 +1263,8 @@ pub struct Workbench {
     last_canvas_position: Option<(f32, f32)>,
     /// First pin of a pending wire connection: (instance, pin index).
     pending_pin: Option<(String, usize)>,
+    /// Net merge waiting for confirmation of a safety warning.
+    pending_merge: Option<PendingMerge>,
     /// Whether the keyboard-shortcut overlay is open.
     help_open: bool,
     /// Open top-level menu, if any.
@@ -1148,6 +1300,12 @@ pub struct Workbench {
     highlights: HighlightGroups,
     /// Net most recently probed; the target of a group assignment.
     probed_net: Option<String>,
+    /// Design files stored under the project root, refreshed when it changes.
+    stored: StoredDesigns,
+    /// Last DRC run id loaded into the marker database.
+    last_drc_run: Option<String>,
+    /// Project-root entry of the Hierarchy panel, created on first render.
+    project_path: Option<Entity<InputState>>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -1208,6 +1366,14 @@ struct LayoutCanvas {
     secondary: Vec<LayoutSelection>,
     /// Last click point in canvas pixels, for overlap cycling.
     last_click: Option<(f32, f32)>,
+    /// Whether the store has an earlier state to undo.
+    can_undo: bool,
+    /// Whether the store has a later state to redo.
+    can_redo: bool,
+    /// Layers hidden by the layer palette.
+    hidden_layers: BTreeSet<(u16, u16)>,
+    /// Layer picked in the palette for new geometry.
+    active_layer: Option<(u16, u16)>,
     /// Editable store binding; `None` for a read-only layout.
     session: Option<LayoutSession>,
 }
@@ -1345,6 +1511,8 @@ struct SymbolForm {
 /// Error reading a persisted DRC report into the workbench.
 #[derive(Debug)]
 pub enum DrcReportError {
+    /// No project root is bound to the workbench.
+    NoProjectRoot,
     /// The run id is not one safe path component.
     InvalidRunId(String),
     /// The report file could not be read.
@@ -1356,6 +1524,7 @@ pub enum DrcReportError {
 impl std::fmt::Display for DrcReportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            DrcReportError::NoProjectRoot => f.write_str("no project root is open"),
             DrcReportError::InvalidRunId(message) => f.write_str(message),
             DrcReportError::Io(error) => write!(f, "DRC report file error: {error}"),
             DrcReportError::Report(error) => write!(f, "invalid DRC report: {}", error.0),
@@ -1374,7 +1543,7 @@ impl From<std::io::Error> for DrcReportError {
 impl Workbench {
     /// Build a workbench, optionally bound read-only to an opened project.
     pub fn new(snapshot: Option<ProjectSnapshot>, project_root: Option<PathBuf>) -> Self {
-        Self {
+        let mut workbench = Self {
             snapshot,
             project_root,
             selection: None,
@@ -1407,6 +1576,7 @@ impl Workbench {
             viewport: CanvasViewport::default(),
             last_canvas_position: None,
             pending_pin: None,
+            pending_merge: None,
             help_open: false,
             open_menu: None,
             marquee: None,
@@ -1425,7 +1595,42 @@ impl Workbench {
             hierarchy_mode: HierarchyMode::Through,
             highlights: HighlightGroups::default(),
             probed_net: None,
+            stored: StoredDesigns::default(),
+            last_drc_run: None,
+            project_path: None,
+        };
+        workbench.refresh_stored();
+        workbench
+    }
+
+    /// Re-reads the stored design listing of the project root.
+    ///
+    /// Listing failures are remembered per workbench, not printed: an empty
+    /// store and a missing store both list nothing.
+    fn refresh_stored(&mut self) {
+        let Some(root) = self.project_root.clone() else {
+            self.stored = StoredDesigns::default();
+            return;
+        };
+        let mut stored = StoredDesigns::default();
+        match SchematicStore::list(&root) {
+            Ok(names) => stored.schematics = names,
+            Err(error) => stored.error = Some(error.to_string()),
         }
+        match LayoutStore::list(&root) {
+            Ok(names) => stored.layouts = names,
+            Err(error) => stored.error = Some(error.to_string()),
+        }
+        match SymbolStore::list(&root) {
+            Ok(names) => stored.symbols = names,
+            Err(error) => stored.error = Some(error.to_string()),
+        }
+        match ResultStore::list(&results_directory(&root)) {
+            Ok(names) => stored.results = names,
+            Err(error) => stored.error = Some(error.to_string()),
+        }
+        stored.drc_runs = list_runs(&root.join(DRC_DIRECTORY));
+        self.stored = stored;
     }
 
     /// Focus handle of the shell, created on first render (it needs a context).
@@ -1448,6 +1653,7 @@ impl Workbench {
             selected: SelectionSet::default(),
             session: None,
             simulation: None,
+            placements: BTreeMap::new(),
         });
         self.needs_fit = true;
         self
@@ -1465,8 +1671,14 @@ impl Workbench {
     }
 
     fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
+        // Placement is UI session state; a corrupt sidecar keeps the
+        // auto-layout and surfaces the error instead of failing the open.
+        let (placements, placement_error) = match crate::placement::load(root, name) {
+            Ok(placements) => (placements, None),
+            Err(error) => (BTreeMap::new(), Some(error)),
+        };
         self.schematic = Some(SchematicCanvas {
-            scene: SchematicScene::layout(&schematic),
+            scene: SchematicScene::layout_with_positions(&schematic, &placements),
             mode: CanvasMode::Select,
             selected: SelectionSet::default(),
             session: Some(SchematicSession {
@@ -1477,9 +1689,10 @@ impl Workbench {
                 form: None,
             }),
             simulation: None,
+            placements,
         });
         self.needs_fit = true;
-        self.last_error = None;
+        self.last_error = placement_error;
     }
 
     /// Opens a durable layout from a project root for editing.
@@ -1507,6 +1720,7 @@ impl Workbench {
 
     fn install_layout(&mut self, root: &Path, name: &str, layout: Layout, revision: u64) {
         let viewport = fitted_layout_viewport(&layout);
+        let (can_undo, can_redo) = layout_history(root, name);
         self.layout = Some(LayoutCanvas {
             scene: LayoutScene::build(&layout, &layout.top, viewport),
             mode: CanvasMode::Select,
@@ -1516,6 +1730,10 @@ impl Workbench {
             selected: None,
             secondary: Vec::new(),
             last_click: None,
+            can_undo,
+            can_redo,
+            hidden_layers: BTreeSet::new(),
+            active_layer: None,
             session: Some(LayoutSession {
                 root: root.to_path_buf(),
                 name: name.to_string(),
@@ -1525,6 +1743,153 @@ impl Workbench {
             }),
         });
         self.last_error = None;
+    }
+
+    // --- Stored designs ---
+
+    /// Opens a stored schematic from the bound project root.
+    ///
+    /// An open layout is kept, so the two canvases can cross-probe.
+    pub fn open_stored_schematic(&mut self, name: &str) -> Result<(), SchematicError> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| SchematicError("no project root is open".to_string()))?;
+        let schematic = SchematicStore::open(&root, name)?;
+        self.install_schematic(&root, name, schematic);
+        Ok(())
+    }
+
+    /// Opens a stored layout from the bound project root.
+    ///
+    /// Pending journal entries are replayed first; an open schematic is kept.
+    pub fn open_stored_layout(&mut self, name: &str) -> Result<(), LayoutStoreError> {
+        let root = self.project_root.clone().ok_or_else(|| {
+            LayoutStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no project root is open",
+            ))
+        })?;
+        LayoutStore::recover(&root)?;
+        let (layout, revision) = LayoutStore::open(&root, name)?;
+        self.install_layout(&root, name, layout, revision);
+        Ok(())
+    }
+
+    /// Opens a persisted result set from `<root>/.icstudio/results/<run>`.
+    pub fn open_stored_results(&mut self, run: &str) -> Result<(), icstudio_results::ResultError> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| icstudio_results::ResultError("no project root is open".to_string()))?;
+        let results = ResultStore::open(&results_directory(&root).join(run))?;
+        self.open_results(results);
+        Ok(())
+    }
+
+    /// Opens a persisted DRC report from `<root>/.icstudio/drc/<run>`.
+    pub fn open_stored_drc(&mut self, run: &str) -> Result<(), DrcReportError> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or(DrcReportError::NoProjectRoot)?;
+        self.load_drc_report(&root, run)
+    }
+
+    /// Opens a stored symbol in the symbol editor.
+    pub fn open_stored_symbol(&mut self, name: &str) -> Result<(), SymbolError> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| SymbolError("no project root is open".to_string()))?;
+        let symbol = SymbolStore::open(&root, name)?;
+        self.install_symbol(&root, name, symbol);
+        Ok(())
+    }
+
+    /// Opens one stored design file by kind.
+    fn open_stored(&mut self, kind: StoredKind, name: &str) {
+        let outcome = match kind {
+            StoredKind::Schematic => self.open_stored_schematic(name).map_err(|e| e.to_string()),
+            StoredKind::Layout => self.open_stored_layout(name).map_err(|e| e.to_string()),
+            StoredKind::Symbol => self.open_stored_symbol(name).map_err(|e| e.to_string()),
+            StoredKind::Results => self.open_stored_results(name).map_err(|e| e.to_string()),
+            StoredKind::Drc => self.open_stored_drc(name).map_err(|e| e.to_string()),
+        };
+        match outcome {
+            Ok(()) => self.last_error = None,
+            Err(message) => self.last_error = Some(message),
+        }
+    }
+
+    /// Places a subcircuit instance for a stored symbol: the symbol's pins
+    /// become the instance's terminal nets (the symbol palette).
+    fn place_symbol(&mut self, symbol_name: &str) {
+        let Some(root) = self.project_root.clone() else {
+            self.last_error = Some("no project root is open".to_string());
+            return;
+        };
+        let symbol = match SymbolStore::open(&root, symbol_name) {
+            Ok(symbol) => symbol,
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                return;
+            }
+        };
+        let name = self.next_instance_name("X");
+        let terminals: Vec<String> = symbol
+            .pins()
+            .iter()
+            .map(|pin| format!("{name}_{}", pin.name()))
+            .collect();
+        let instance = match Instance::subcircuit(&name, symbol_name, terminals) {
+            Ok(instance) => instance,
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                return;
+            }
+        };
+        if self.add_instance(instance).is_ok() {
+            if let Some(canvas) = self.schematic.as_mut() {
+                canvas.select_only(&name);
+            }
+            self.anchor_instance(&name);
+        }
+    }
+
+    /// Runs ERC over the open schematic and imports the report as markers.
+    ///
+    /// Returns the number of violations; the marker browser is activated so
+    /// the result is visible. Pin directions come from the primitive device
+    /// model (voltage sources drive, MOSFET gates receive, passives are
+    /// passive) and ports are bidirectional until the IR carries directions.
+    pub fn check_open_schematic(&mut self) -> usize {
+        let Some(schematic) = self.schematic_in_session().cloned() else {
+            self.last_error = Some("no editable schematic is open".to_string());
+            return 0;
+        };
+        let report = erc_check(&erc_netlist(&schematic), &ErcRules::default());
+        let revision = self
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.revision.0)
+            .unwrap_or(0);
+        self.markers.import_erc(
+            &report,
+            RunProvenance {
+                run_id: "check".to_string(),
+                revision,
+            },
+        );
+        self.workspace.activate(PanelKind::Markers);
+        self.last_error = None;
+        report.len()
+    }
+
+    /// Shows a result set on the waveform canvas and activates its browser.
+    fn open_results(&mut self, results: ResultSet) {
+        self.waveform = Some(WaveformView::new(results));
+        self.workspace.activate(PanelKind::Signals);
     }
 
     // --- Symbol editor ---
@@ -1893,6 +2258,7 @@ impl Workbench {
             },
         );
         self.marker_layout = Some(report.layout.clone());
+        self.last_drc_run = Some(run_id.to_string());
         // The marker browser is the reason the report was loaded.
         self.workspace.activate(PanelKind::Markers);
         Ok(())
@@ -2736,6 +3102,13 @@ impl Workbench {
                     .iter()
                     .any(|row| row.path().starts_with(path)),
             });
+            let history = canvas
+                .session
+                .as_ref()
+                .map(|session| layout_history(&session.root, &session.name))
+                .unwrap_or((false, false));
+            canvas.can_undo = history.0;
+            canvas.can_redo = history.1;
         }
         self.refresh_cross_probe();
         self.last_error = None;
@@ -3030,8 +3403,9 @@ impl Workbench {
         };
         let [layer, datatype, x, y, width, height] = texts;
         let outcome = (|| -> Result<(), String> {
-            let layer = parse_u16("layer", &layer)?;
-            let datatype = parse_u16("datatype", &datatype)?;
+            let active = self.layout.as_ref().and_then(|canvas| canvas.active_layer);
+            let layer = resolve_layer("layer", &layer, active.map(|value| value.0))?;
+            let datatype = resolve_layer("datatype", &datatype, active.map(|value| value.1))?;
             let x = parse_i64("x", &x)?;
             let y = parse_i64("y", &y)?;
             let width = parse_i64("w", &width)?;
@@ -3467,6 +3841,7 @@ impl Workbench {
 
     /// Applies a click on an instance to the selection set.
     fn select_instance(&mut self, name: &str, shift: bool) {
+        self.last_error = None;
         if let Some(canvas) = self.schematic.as_mut() {
             if shift {
                 canvas.toggle_selected(name);
@@ -3487,59 +3862,108 @@ impl Workbench {
         }
     }
 
-    /// Merges two pins onto one net through an atomic remove/add patch.
+    /// Merges two pins onto one net through one atomic patch.
     ///
-    /// The patch vocabulary has no set-terminal operation, so the target
-    /// instance is rebuilt with the source pin's net and both operations are
-    /// applied as one patch: both succeed or neither does.
+    /// Unlike a pin move, every terminal on the target pin's net is renamed to
+    /// the source pin's net, so a shared net is never split. A merge that
+    /// shorts a supply to ground, ties a signal to a supply, or joins two
+    /// driven nets is held for confirmation instead of applied.
     fn connect_pins(&mut self, from: (String, usize), to: (String, usize)) {
-        let outcome = (|| -> Result<(), String> {
-            let session = self
-                .schematic
-                .as_ref()
-                .and_then(|canvas| canvas.session.as_ref())
-                .ok_or_else(|| no_schematic().to_string())?;
-            let source = session
-                .schematic
-                .instances()
-                .get(&from.0)
-                .ok_or_else(|| format!("instance '{}' does not exist", from.0))?;
-            let net = source
-                .terminals()
-                .get(from.1)
-                .ok_or_else(|| format!("pin {} of '{}' does not exist", from.1, from.0))?
-                .clone();
-            let target = session
-                .schematic
-                .instances()
-                .get(&to.0)
-                .ok_or_else(|| format!("instance '{}' does not exist", to.0))?;
-            let mut terminals = target.terminals().to_vec();
-            let terminal = terminals
-                .get_mut(to.1)
-                .ok_or_else(|| format!("pin {} of '{}' does not exist", to.1, to.0))?;
-            if *terminal == net {
-                return Ok(());
+        match self.merge_plan(&from, &to) {
+            Ok(plan) => {
+                if let Some(warning) = plan.warning.clone() {
+                    self.pending_merge = Some(PendingMerge { from, to, warning });
+                    return;
+                }
+                self.commit_merge(plan);
             }
-            *terminal = net;
+            Err(message) => self.last_error = Some(message),
+        }
+    }
+
+    /// Computes a net merge without touching the store: the nets, the affected
+    /// instances, the atomic remove/add patch, and any safety warning.
+    fn merge_plan(
+        &self,
+        from: &(String, usize),
+        to: &(String, usize),
+    ) -> Result<MergePlan, String> {
+        let session = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .ok_or_else(|| no_schematic().to_string())?;
+        let keep = pin_net(&session.schematic, from)?;
+        let rename = pin_net(&session.schematic, to)?;
+        if keep == rename {
+            return Ok(MergePlan {
+                operations: Vec::new(),
+                warning: None,
+            });
+        }
+        let warning = merge_warning(&session.schematic, &keep, &rename);
+        let mut operations = Vec::new();
+        for instance in session.schematic.instances().values() {
+            if !instance.terminals().contains(&rename) {
+                continue;
+            }
+            let terminals = instance
+                .terminals()
+                .iter()
+                .map(|terminal| {
+                    if *terminal == rename {
+                        keep.clone()
+                    } else {
+                        terminal.clone()
+                    }
+                })
+                .collect();
             let rebuilt = Instance::from_parts(
-                target.name(),
-                target.master().clone(),
+                instance.name(),
+                instance.master().clone(),
                 terminals,
-                target.model_or_value(),
-                target.parameters().clone(),
+                instance.model_or_value(),
+                instance.parameters().clone(),
             )
             .map_err(|error| error.to_string())?;
-            let operations = vec![
-                PatchOp::remove_instance(&to.0).map_err(|error| error.to_string())?,
-                PatchOp::AddInstance(rebuilt),
-            ];
-            self.apply_patch(operations)
-                .map_err(|error| error.to_string())
-        })();
-        if let Err(message) = outcome {
-            self.last_error = Some(message);
+            operations.push(PatchOp::remove_instance(instance.name()).map_err(|e| e.to_string())?);
+            operations.push(PatchOp::AddInstance(rebuilt));
         }
+        Ok(MergePlan {
+            operations,
+            warning,
+        })
+    }
+
+    /// Applies a computed merge; a no-op merge only clears the pending state.
+    fn commit_merge(&mut self, plan: MergePlan) {
+        if plan.operations.is_empty() {
+            self.pending_merge = None;
+            return;
+        }
+        match self.apply_patch(plan.operations) {
+            Ok(()) => self.pending_merge = None,
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
+    /// Confirms the warned merge the user accepted.
+    fn confirm_merge(&mut self) {
+        let Some(pending) = self.pending_merge.take() else {
+            return;
+        };
+        match self.merge_plan(&pending.from, &pending.to) {
+            Ok(mut plan) => {
+                plan.warning = None;
+                self.commit_merge(plan);
+            }
+            Err(message) => self.last_error = Some(message),
+        }
+    }
+
+    /// Drops the warned merge without touching the design.
+    fn cancel_merge(&mut self) {
+        self.pending_merge = None;
     }
 
     /// Delete key: the selected layout shape, else every selected instance.
@@ -3554,8 +3978,9 @@ impl Workbench {
     /// Arrow-key nudge.
     ///
     /// A selected layout shape has real geometry, so it moves through the
-    /// revision-checked `MoveShape` operation. Schematic instances have no
-    /// stored coordinates in the IR, so there the arrows pan the canvas.
+    /// revision-checked `MoveShape` operation. A selected schematic instance
+    /// moves its UI placement sidecar by one grid step. Otherwise the arrows
+    /// pan the canvas.
     fn nudge(&mut self, dx: i64, dy: i64) {
         if self
             .layout
@@ -3572,7 +3997,61 @@ impl Workbench {
             });
             return;
         }
+        if self
+            .schematic
+            .as_ref()
+            .is_some_and(|canvas| canvas.mode == CanvasMode::Move)
+            && self.selected_instance_name().is_some()
+        {
+            self.move_selected_instance(dx, dy);
+            return;
+        }
         self.pan_by(dx as f32 * ds::zoom::PAN, dy as f32 * ds::zoom::PAN);
+    }
+
+    /// Moves the selected schematic instance by one grid step in the UI scene
+    /// and persists the placement sidecar.
+    ///
+    /// The schematic IR has no coordinates, so this is UI placement, not a
+    /// design edit: it never advances the schematic revision.
+    fn move_selected_instance(&mut self, dx: i64, dy: i64) {
+        let Some(name) = self.selected_instance_name() else {
+            return;
+        };
+        let Some(canvas) = self.schematic.as_mut() else {
+            return;
+        };
+        let Some(session) = canvas.session.as_ref() else {
+            return;
+        };
+        let root = session.root.clone();
+        let schematic_name = session.name.clone();
+        let schematic = session.schematic.clone();
+        let current = canvas
+            .placements
+            .get(&name)
+            .copied()
+            .or_else(|| {
+                canvas.scene.instance(&name).map(|instance| {
+                    let rect = instance.rect();
+                    ScenePoint::new(rect.x, rect.y)
+                })
+            })
+            .unwrap_or(ScenePoint::new(
+                crate::schematic_scene::MARGIN,
+                crate::schematic_scene::MARGIN,
+            ));
+        let next = ScenePoint::new(
+            (current.x + dx as f32 * metrics.grid_step).max(0.0),
+            (current.y + dy as f32 * metrics.grid_step).max(0.0),
+        );
+        canvas.placements.insert(name, next);
+        canvas.scene = SchematicScene::layout_with_positions(&schematic, &canvas.placements);
+        let placements = canvas.placements.clone();
+        match crate::placement::save(&root, &schematic_name, &placements) {
+            Ok(()) => self.last_error = None,
+            Err(error) => self.last_error = Some(error),
+        }
     }
 
     /// Pans every open canvas by canvas pixels.
@@ -3814,7 +4293,7 @@ impl Workbench {
         let command = modifiers.control || modifiers.platform;
         // The command palette owns the keyboard while it is open.
         if self.palette_open {
-            self.handle_palette_key(event, command, cx);
+            self.handle_palette_key(event, command, window, cx);
             return;
         }
         if command && matches!(key, "k" | "K") {
@@ -3896,6 +4375,8 @@ impl Workbench {
                     self.help_open = false;
                 } else if self.waveform_drag.is_some() {
                     self.waveform_drag = None;
+                } else if self.pending_merge.is_some() {
+                    self.pending_merge = None;
                 } else if self.pending_pin.is_some() {
                     self.pending_pin = None;
                 } else if self.marquee.is_some() {
@@ -3920,11 +4401,9 @@ impl Workbench {
     }
 
     /// Runs one menu command.
-    fn menu_action(&mut self, action: MenuAction) {
+    fn menu_action(&mut self, action: MenuAction, window: &mut Window, cx: &mut Context<Self>) {
         match action {
-            MenuAction::OpenProject => {
-                // Real open-project dialog lands with project-service wiring (ADR-0002).
-            }
+            MenuAction::OpenProject => self.begin_open_project(window, cx),
             MenuAction::Undo => self.undo(),
             MenuAction::Redo => self.redo(),
             MenuAction::Delete => self.delete_selection(),
@@ -3973,6 +4452,7 @@ impl Workbench {
     /// owned. Every canvas keeps its own mode; this only changes the active
     /// one.
     fn set_mode(&mut self, mode: CanvasMode) {
+        self.last_error = None;
         self.default_mode = mode;
         match self.active_canvas() {
             ActiveCanvas::Schematic => {
@@ -3993,6 +4473,7 @@ impl Workbench {
             }
         }
         self.pending_pin = None;
+        self.pending_merge = None;
         self.marquee = None;
         self.measure_start = None;
         self.measure_end = None;
@@ -4097,22 +4578,28 @@ impl Workbench {
     }
 
     /// Runs the highlighted palette command through the shared dispatcher.
-    fn run_palette_selection(&mut self) {
+    fn run_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let entries = self.palette_entries();
         if let Some(action) = entries.get(self.palette_selected).copied() {
             self.palette_open = false;
-            self.menu_action(action);
+            self.menu_action(action, window, cx);
         }
     }
 
     /// Keyboard handling while the command palette is open: arrows navigate,
     /// Enter runs, Esc closes, and printable keys extend the fuzzy query.
-    fn handle_palette_key(&mut self, event: &KeyDownEvent, command: bool, cx: &mut Context<Self>) {
+    fn handle_palette_key(
+        &mut self,
+        event: &KeyDownEvent,
+        command: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event.keystroke.key.as_str() {
             "escape" => self.close_palette(),
             "up" => self.move_palette_selection(-1),
             "down" => self.move_palette_selection(1),
-            "enter" => self.run_palette_selection(),
+            "enter" => self.run_palette_selection(window, cx),
             "backspace" => {
                 if self.palette_query.pop().is_some() {
                     self.palette_selected = 0;
@@ -4140,9 +4627,7 @@ impl Workbench {
     /// the layout first, then the schematic, and the waveform panel is not
     /// shown.
     pub fn with_results(mut self, results: ResultSet) -> Self {
-        self.waveform = Some(WaveformView::new(results));
-        // The signal list lives in the Signals tab; open it with the results.
-        self.workspace.activate(PanelKind::Signals);
+        self.open_results(results);
         self
     }
 
@@ -4317,6 +4802,46 @@ impl Workbench {
         }
     }
 
+    /// Opens a project root into this workbench: snapshot, workspace file,
+    /// stored design listing, and a cleared design surface.
+    ///
+    /// There is no native file-dialog API in this gpui-kit version, so the
+    /// Hierarchy picker is a typed path with an explicit Open button.
+    fn open_project(&mut self, root: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        match ProjectStore::open_snapshot(root) {
+            Ok(snapshot) => {
+                self.snapshot = Some(snapshot);
+                self.project_root = Some(root.to_path_buf());
+                self.selection = None;
+                self.schematic = None;
+                self.layout = None;
+                self.symbol = None;
+                self.waveform = None;
+                self.markers = MarkerDb::new();
+                self.last_drc_run = None;
+                self.marker_layout = None;
+                self.marker_selected = None;
+                self.cross_probe = None;
+                self.pending_pin = None;
+                self.pending_merge = None;
+                self.schematic_undo.clear();
+                self.schematic_redo.clear();
+                self.restore_workspace(root);
+                self.refresh_stored();
+                self.last_error = None;
+                if let Some(state) = self.project_path.clone() {
+                    state.update(cx, |state, cx| state.set_value("", window, cx));
+                }
+            }
+            Err(error) => {
+                self.last_error = Some(format!(
+                    "cannot open project at {}: {error}",
+                    root.display()
+                ));
+            }
+        }
+    }
+
     /// Current layout plus the named workspaces, as persisted.
     fn workspace_file(&self) -> WorkspaceFile {
         WorkspaceFile {
@@ -4389,6 +4914,41 @@ impl Workbench {
         }
     }
 
+    /// Creates the project-root input on first render.
+    fn ensure_project_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_path.is_none() {
+            self.project_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Reveals the Hierarchy panel and focuses the typed project-root field.
+    fn begin_open_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.activate(PanelKind::Hierarchy);
+        match self.project_path.clone() {
+            Some(state) => {
+                let focus = state.read(cx).presentation().focus_handle().clone();
+                focus.focus(window, cx);
+            }
+            None => {
+                self.last_error =
+                    Some("project picker is not ready; open the Hierarchy panel".to_string());
+            }
+        }
+    }
+
+    /// Opens the path typed into the Hierarchy project picker.
+    fn open_project_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.project_path.clone() else {
+            return;
+        };
+        let text = state.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            self.last_error = Some("enter a project root path".to_string());
+            return;
+        }
+        self.open_project(&PathBuf::from(text), window, cx);
+    }
+
     /// Name currently typed into the workspace field.
     fn workspace_name_value(&self, cx: &Context<Self>) -> String {
         self.workspace_name
@@ -4403,6 +4963,37 @@ impl Workbench {
             Some(snapshot) => snapshot.summary_json(),
             None => "ICStudio: no project opened".to_string(),
         }
+    }
+
+    /// One line per open canvas or loaded report, printed after the headless
+    /// summary so a launch with design flags proves what was opened.
+    pub fn design_summary(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(canvas) = self.schematic.as_ref() {
+            lines.push(format!(
+                "schematic {}: {} instance(s)",
+                canvas.scene.name(),
+                canvas.scene.instances().len()
+            ));
+        }
+        if let Some(canvas) = self.layout.as_ref() {
+            lines.push(format!(
+                "layout {}: {} shape(s)",
+                canvas.scene.top(),
+                canvas.scene.shapes().len()
+            ));
+        }
+        if let Some(view) = self.waveform.as_ref() {
+            lines.push(format!(
+                "results {}: {} signal(s)",
+                view.results().manifest().run_id,
+                view.signals().len()
+            ));
+        }
+        if let Some(run) = self.last_drc_run.as_deref() {
+            lines.push(format!("drc {run}: {} marker(s)", self.markers.len()));
+        }
+        lines
     }
 
     fn status_text(&self) -> SharedString {
@@ -4446,6 +5037,117 @@ fn no_schematic() -> SchematicError {
     SchematicError("no editable schematic is open".to_string())
 }
 
+/// Net bound to one instance pin.
+fn pin_net(schematic: &Schematic, pin: &(String, usize)) -> Result<String, String> {
+    let instance = schematic
+        .instances()
+        .get(&pin.0)
+        .ok_or_else(|| format!("instance '{}' does not exist", pin.0))?;
+    instance
+        .terminals()
+        .get(pin.1)
+        .cloned()
+        .ok_or_else(|| format!("pin {} of '{}' does not exist", pin.1, pin.0))
+}
+
+/// Electrical class of a conventional net name, matched case-insensitively.
+fn net_class(net: &str) -> Option<&'static str> {
+    let lower = net.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "gnd" | "gnd!" => Some("ground"),
+        "vdd" | "vdd!" | "vcc" | "vss" | "vss!" | "vee" => Some("supply"),
+        _ => None,
+    }
+}
+
+/// Whether an ideal voltage source drives `net`.
+fn is_driven(schematic: &Schematic, net: &str) -> bool {
+    schematic.instances().values().any(|instance| {
+        *instance.master() == Master::Primitive(DeviceKind::VoltageSource)
+            && instance.terminals().iter().any(|terminal| terminal == net)
+    })
+}
+
+/// Warning text for renaming `rename` into `keep`, or `None` when the merge is
+/// electrically safe.
+fn merge_warning(schematic: &Schematic, keep: &str, rename: &str) -> Option<String> {
+    match (net_class(keep), net_class(rename)) {
+        (Some(a), Some(b)) => Some(format!("shorting {a} net '{keep}' with {b} net '{rename}'")),
+        (Some(class), None) => Some(format!("connecting net '{rename}' to {class} '{keep}'")),
+        (None, Some(class)) => Some(format!("connecting net '{rename}' ({class}) to '{keep}'")),
+        (None, None) if is_driven(schematic, keep) && is_driven(schematic, rename) => {
+            Some(format!("merging two driven nets '{keep}' and '{rename}'"))
+        }
+        _ => None,
+    }
+}
+
+/// Pin name of one terminal of an instance, by device convention.
+fn terminal_pin_name(master: &Master, index: usize) -> String {
+    let names: &[&str] = match master {
+        Master::Primitive(DeviceKind::Mosfet) => &["d", "g", "s", "b"],
+        Master::Primitive(DeviceKind::Resistor)
+        | Master::Primitive(DeviceKind::Capacitor)
+        | Master::Primitive(DeviceKind::VoltageSource) => &["p", "n"],
+        _ => &[],
+    };
+    names
+        .get(index)
+        .map(|name| name.to_string())
+        .unwrap_or_else(|| format!("t{index}"))
+}
+
+/// Electrical direction ERC assumes for one terminal.
+///
+/// The schematic IR has no per-pin directions for primitives, so this is the
+/// device-class convention: a voltage source drives, a MOSFET gate receives,
+/// drain/source are bidirectional, and everything else is passive.
+fn erc_pin_direction(master: &Master, index: usize) -> ErcPinDirection {
+    match master {
+        Master::Primitive(DeviceKind::VoltageSource) => ErcPinDirection::Output,
+        Master::Primitive(DeviceKind::Mosfet) => match index {
+            1 => ErcPinDirection::Input,
+            0 | 2 => ErcPinDirection::Bidirectional,
+            _ => ErcPinDirection::Passive,
+        },
+        _ => ErcPinDirection::Passive,
+    }
+}
+
+/// ERC input built from a schematic: one net per terminal name, a pin
+/// registry with device directions, and the schematic ports.
+fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
+    let mut nets: BTreeMap<String, Vec<Terminal>> = BTreeMap::new();
+    let mut pins = PinMap::new();
+    for instance in schematic.instances().values() {
+        for (index, net) in instance.terminals().iter().enumerate() {
+            let pin = terminal_pin_name(instance.master(), index);
+            nets.entry(net.clone()).or_default().push(Terminal {
+                instance: instance.name().to_string(),
+                pin: pin.clone(),
+            });
+            if let Ok(device_pin) = DevicePin::new(
+                instance.name(),
+                pin,
+                erc_pin_direction(instance.master(), index),
+            ) {
+                pins.insert(device_pin);
+            }
+        }
+    }
+    let nets = nets
+        .into_iter()
+        .filter_map(|(name, terminals)| ErcNet::new(name, terminals).ok())
+        .collect();
+    let mut netlist = ErcNetlist::new(nets, pins);
+    for port in schematic.ports() {
+        if let Ok(port) = Port::new(port.clone(), port.clone(), ErcPinDirection::Bidirectional) {
+            netlist = netlist.with_port(port);
+        }
+    }
+    netlist
+}
+
 /// One safe path component: the same rule as the MCP run-id resources.
 fn valid_run_id(run_id: &str) -> bool {
     !run_id.is_empty()
@@ -4469,6 +5171,33 @@ fn read_drc_report(root: &Path, run_id: &str) -> Result<DrcReport, DrcReportErro
     DrcReport::from_json(&text).map_err(DrcReportError::Report)
 }
 
+/// Directory holding persisted result sets under a project root.
+fn results_directory(root: &Path) -> PathBuf {
+    root.join(RESULTS_DIRECTORY)
+}
+
+/// Undo/redo availability of a stored layout; unreadable history is neither.
+fn layout_history(root: &Path, name: &str) -> (bool, bool) {
+    match LayoutStore::history_summary(root, name) {
+        Ok(summary) => (summary.can_undo, summary.can_redo),
+        Err(_) => (false, false),
+    }
+}
+
+/// Sorted subdirectory names of `directory`; a missing directory is empty.
+fn list_runs(directory: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .collect();
+    runs.sort();
+    runs
+}
+
 /// Fits the whole flattened layout into the fixed canvas viewport.
 fn fitted_layout_viewport(layout: &Layout) -> Viewport {
     match layout_bounds(layout, &layout.top) {
@@ -4488,6 +5217,15 @@ fn parse_u16(field: &str, text: &str) -> Result<u16, String> {
         .map_err(|_| format!("{field} must be an unsigned 16-bit integer, found {text:?}"))
 }
 
+/// A layer/datatype form field: typed text wins, else the layer palette pick.
+fn resolve_layer(field: &str, text: &str, active: Option<u16>) -> Result<u16, String> {
+    if text.trim().is_empty() {
+        active.ok_or_else(|| format!("{field} is empty and no layer is selected"))
+    } else {
+        parse_u16(field, text)
+    }
+}
+
 fn parse_i64(field: &str, text: &str) -> Result<i64, String> {
     text.trim()
         .parse::<i64>()
@@ -4505,6 +5243,7 @@ impl Render for Workbench {
         self.ensure_layout_form(window, cx);
         self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
+        self.ensure_project_path(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
         self.ensure_multi_inputs(window, cx);
@@ -4544,6 +5283,16 @@ impl Render for Workbench {
             .as_ref()
             .is_some_and(|canvas| canvas.session.is_some());
         let drc_count = Some(self.markers.len()).filter(|count| *count > 0);
+        // Undo/redo availability follows the same state the handlers use:
+        // the durable layout history, or the in-memory schematic stacks.
+        let (can_undo, can_redo) = match (&self.layout, &self.schematic) {
+            (Some(layout), _) => (layout.can_undo, layout.can_redo),
+            (None, Some(schematic)) => (
+                schematic.session.is_some() && !self.schematic_undo.is_empty(),
+                schematic.session.is_some() && !self.schematic_redo.is_empty(),
+            ),
+            _ => (false, false),
+        };
         let mode = self.mode();
         let breadcrumb = self.breadcrumb();
         // Commands are resolved before the body elements borrow the canvases.
@@ -4581,11 +5330,15 @@ impl Render for Workbench {
             ))
             .child(menu_bar(self.open_menu, cx))
             .child(toolbar(
-                mode,
-                self.hierarchy_mode,
-                editable_schematic,
-                drc_count,
-                zoom,
+                ToolbarModel {
+                    mode,
+                    hierarchy: self.hierarchy_mode,
+                    editable_schematic,
+                    can_undo,
+                    can_redo,
+                    drc_count,
+                    zoom,
+                },
                 cx,
             ));
 
@@ -4611,6 +5364,7 @@ impl Render for Workbench {
                     mode,
                     measure: self.measure_start.zip(self.measure_end),
                     highlights: &self.highlights,
+                    symbols: &self.stored.symbols,
                 },
                 cx,
             ))
@@ -4755,10 +5509,10 @@ fn command_palette(
             .on_click(cx.listener(
                 move |this: &mut Workbench,
                       _: &ClickEvent,
-                      _: &mut Window,
+                      window: &mut Window,
                       cx: &mut Context<Workbench>| {
                     this.palette_open = false;
-                    this.menu_action(action);
+                    this.menu_action(action, window, cx);
                     cx.notify();
                 },
             ))
@@ -4818,7 +5572,7 @@ fn command_palette(
                                 .text_size(gpui_kit::px(type_.caption))
                                 .text_color(ink(palette.muted)),
                         )
-                        .child(chip("Ctrl K", "command-palette-key", false)),
+                        .child(chip(command_shortcut("K"), "command-palette-key", false)),
                 )
                 .child(
                     div()
@@ -5105,10 +5859,10 @@ fn menu_dropdown(menu: Menu, cx: &mut Context<Workbench>) -> impl IntoElement {
                 .on_click(cx.listener(
                     move |this: &mut Workbench,
                           _: &ClickEvent,
-                          _: &mut Window,
+                          window: &mut Window,
                           cx: &mut Context<Workbench>| {
                         this.open_menu = None;
-                        this.menu_action(action);
+                        this.menu_action(action, window, cx);
                         cx.notify();
                     },
                 ))
@@ -5146,7 +5900,7 @@ fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> i
         .tab_index(0)
         .flex()
         .items_center()
-        .h(gpui_kit::px(metrics.row_height))
+        .h(gpui_kit::px(metrics.toolbar_control_height))
         .px(gpui_kit::px(space.sm))
         .rounded(gpui_kit::px(radii.md))
         .border(gpui_kit::px(space.hairline))
@@ -5157,7 +5911,7 @@ fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> i
                   _: &ClickEvent,
                   window: &mut Window,
                   cx: &mut Context<Workbench>| {
-                this.menu_action(mode.action());
+                this.menu_action(mode.action(), window, cx);
                 this.focus_shell(window, cx);
                 cx.notify();
             },
@@ -5175,16 +5929,29 @@ fn mode_button(mode: CanvasMode, active: bool, cx: &mut Context<Workbench>) -> i
     }
 }
 
-/// Action toolbar: grouped modes, project, edit, simulate, marker, palette, and
-/// zoom commands. Every action control is a real gpui-kit [`Button`].
-fn toolbar(
+/// Values the toolbar renders, gathered before the body borrows the canvases.
+struct ToolbarModel {
     mode: CanvasMode,
     hierarchy: HierarchyMode,
     editable_schematic: bool,
+    can_undo: bool,
+    can_redo: bool,
     drc_count: Option<usize>,
     zoom: u32,
-    cx: &mut Context<Workbench>,
-) -> impl IntoElement {
+}
+
+/// Action toolbar: grouped modes, project, edit, simulate, marker, palette, and
+/// zoom commands. Every action control is a real gpui-kit [`Button`].
+fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement {
+    let ToolbarModel {
+        mode,
+        hierarchy,
+        editable_schematic,
+        can_undo,
+        can_redo,
+        drc_count,
+        zoom,
+    } = model;
     let drc_label = match drc_count {
         Some(count) => format!("DRC {count}"),
         None => "DRC \u{2014}".to_string(),
@@ -5200,6 +5967,7 @@ fn toolbar(
         .h(gpui_kit::px(metrics.toolbar_height))
         .px(gpui_kit::px(space.md))
         .gap(gpui_kit::px(space.xs))
+        .overflow_x_scroll()
         .bg(ink(palette.panel))
         .border_b(gpui_kit::px(space.hairline))
         .border_color(ink(palette.border));
@@ -5218,7 +5986,7 @@ fn toolbar(
                 .tab_index(0)
                 .flex()
                 .items_center()
-                .h(gpui_kit::px(metrics.row_height))
+                .h(gpui_kit::px(metrics.toolbar_control_height))
                 .px(gpui_kit::px(space.sm))
                 .rounded(gpui_kit::px(radii.md))
                 .border(gpui_kit::px(space.hairline))
@@ -5249,6 +6017,42 @@ fn toolbar(
         )
         .child(toolbar_separator());
 
+    // Palette and help stay near the left so a narrow window never clips the
+    // only way to reach the command palette or the shortcut sheet.
+    bar = bar
+        .child(
+            Button::new("command-palette-toggle")
+                .label("Commands")
+                .compact()
+                .tooltip(format!("Command palette ({})", command_shortcut("K")))
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.open_palette();
+                        this.focus_shell(window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("help-toggle")
+                .label("?")
+                .compact()
+                .tooltip("Keyboard shortcuts")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.help_open = !this.help_open;
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(toolbar_separator());
+
     // Project group.
     bar = bar
         .child(
@@ -5259,9 +6063,9 @@ fn toolbar(
                 .on_click(cx.listener(
                     |this: &mut Workbench,
                      _: &ClickEvent,
-                     _: &mut Window,
+                     window: &mut Window,
                      cx: &mut Context<Workbench>| {
-                        this.menu_action(MenuAction::OpenProject);
+                        this.menu_action(MenuAction::OpenProject, window, cx);
                         cx.notify();
                     },
                 )),
@@ -5273,6 +6077,7 @@ fn toolbar(
                 .label("Undo")
                 .compact()
                 .tooltip("Undo the last committed edit")
+                .disabled(!can_undo)
                 .on_click(cx.listener(
                     |this: &mut Workbench,
                      _: &ClickEvent,
@@ -5288,6 +6093,7 @@ fn toolbar(
                 .label("Redo")
                 .compact()
                 .tooltip("Redo the next committed edit")
+                .disabled(!can_redo)
                 .on_click(cx.listener(
                     |this: &mut Workbench,
                      _: &ClickEvent,
@@ -5305,12 +6111,29 @@ fn toolbar(
                 .label("Simulate")
                 .compact()
                 .tooltip("Run the opened schematic")
+                .disabled(!editable_schematic)
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.menu_action(MenuAction::Simulate, window, cx);
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Button::new("toolbar-check")
+                .label("Check")
+                .compact()
+                .tooltip("Run electrical rule checks on the opened schematic")
+                .disabled(!editable_schematic)
                 .on_click(cx.listener(
                     |this: &mut Workbench,
                      _: &ClickEvent,
                      _: &mut Window,
                      cx: &mut Context<Workbench>| {
-                        this.menu_action(MenuAction::Simulate);
+                        this.check_open_schematic();
                         cx.notify();
                     },
                 )),
@@ -5377,6 +6200,7 @@ fn toolbar(
                 .label(device.glyph())
                 .compact()
                 .tooltip(device.label())
+                .disabled(!editable_schematic)
                 .on_click(cx.listener(
                     move |this: &mut Workbench,
                           _: &ClickEvent,
@@ -5448,38 +6272,6 @@ fn toolbar(
                      _: &mut Window,
                      cx: &mut Context<Workbench>| {
                         this.zoom_fit();
-                        cx.notify();
-                    },
-                )),
-        )
-        .child(toolbar_separator())
-        .child(
-            Button::new("command-palette-toggle")
-                .label("Commands")
-                .compact()
-                .tooltip("Command palette (Ctrl K)")
-                .on_click(cx.listener(
-                    |this: &mut Workbench,
-                     _: &ClickEvent,
-                     window: &mut Window,
-                     cx: &mut Context<Workbench>| {
-                        this.open_palette();
-                        this.focus_shell(window, cx);
-                        cx.notify();
-                    },
-                )),
-        )
-        .child(
-            Button::new("help-toggle")
-                .label("?")
-                .compact()
-                .tooltip("Keyboard shortcuts")
-                .on_click(cx.listener(
-                    |this: &mut Workbench,
-                     _: &ClickEvent,
-                     _: &mut Window,
-                     cx: &mut Context<Workbench>| {
-                        this.help_open = !this.help_open;
                         cx.notify();
                     },
                 )),
@@ -5639,24 +6431,40 @@ fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> i
 
 /// Modal keyboard-shortcut sheet.
 fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
-    let shortcuts: [(&str, &str); 14] = [
-        ("\u{2318}K", "Command palette"),
-        ("+ / \u{2212}", "Zoom in / out"),
-        ("0", "Fit design to view"),
-        ("Arrow keys", "Pan canvas / nudge selected shape"),
-        ("n", "Probe mode"),
-        ("0-7", "Highlight group while probing"),
-        ("\u{232B}", "Delete selection"),
-        ("\u{2318}Z / \u{21E7}\u{2318}Z", "Undo / redo"),
-        ("\u{2318}\u{21A9}", "Run operating point"),
-        ("a / b / x / s", "Waveform cursor A / B, shared X, snap"),
+    let shortcuts: [(String, &str); 14] = [
+        (command_shortcut("K"), "Command palette"),
+        ("+ / \u{2212}".to_string(), "Zoom in / out"),
+        ("0".to_string(), "Fit design to view"),
         (
-            "\u{2190} / \u{2192}",
-            "Waveform: nudge cursor (\u{21E7} = 10)",
+            "Arrow keys".to_string(),
+            "Pan canvas / nudge selected shape",
         ),
-        ("m", "Waveform: next measurement template"),
-        ("Esc", "Cancel gesture, leave tool, clear selection"),
-        ("?", "Toggle this sheet"),
+        ("n".to_string(), "Probe mode"),
+        ("0-7".to_string(), "Highlight group while probing"),
+        (delete_shortcut().to_string(), "Delete selection"),
+        (
+            format!(
+                "{} / {}",
+                command_shortcut("Z"),
+                shift_command_shortcut("Z")
+            ),
+            "Undo / redo",
+        ),
+        (command_shortcut("\u{21A9}"), "Run operating point"),
+        (
+            "a / b / x / s".to_string(),
+            "Waveform cursor A / B, shared X, snap",
+        ),
+        (
+            "\u{2190} / \u{2192}".to_string(),
+            "Waveform: nudge cursor (Shift = 10)",
+        ),
+        ("m".to_string(), "Waveform: next measurement template"),
+        (
+            "Esc".to_string(),
+            "Cancel gesture, leave tool, clear selection",
+        ),
+        ("?".to_string(), "Toggle this sheet"),
     ];
     let mut rows = div().flex().flex_col().gap(gpui_kit::px(space.xs));
     for (index, (keys, description)) in shortcuts.into_iter().enumerate() {
@@ -5738,6 +6546,8 @@ fn hierarchy_panel(
     snapshot: Option<&ProjectSnapshot>,
     selection: Option<&Selection>,
     layout: Option<&LayoutCanvas>,
+    stored: &StoredDesigns,
+    project_path: Option<&Entity<InputState>>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut content = div()
@@ -5758,6 +6568,7 @@ fn hierarchy_panel(
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.muted)),
             );
+            content = content.child(stored_designs_section(stored, cx));
 
             let is_selected = |kind: SelectionKind, id: ObjectId| {
                 selection.is_some_and(|s| s.kind == kind && s.id == id)
@@ -5807,6 +6618,7 @@ fn hierarchy_panel(
             }
         }
         None => {
+            content = content.child(stored_designs_section(stored, cx));
             content = content.child(empty_state(
                 "sidebar-hierarchy-empty",
                 "No project open",
@@ -5818,14 +6630,210 @@ fn hierarchy_panel(
     if let Some(layout) = layout {
         content = content.child(layout_tree(layout, cx));
     }
+
+    // Typed project-root picker: this gpui-kit version has no native file
+    // dialog, so Open reveals this field and the button applies its path.
+    content = content.child(section_header("Open project"));
+    if let Some(state) = project_path {
+        content = content.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    div()
+                        .h(gpui_kit::px(metrics.field_height))
+                        .child(Input::new(state).id("open-project-path").aria_label("Project root path")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(gpui_kit::px(space.xs))
+                        .child(
+                            Button::new("open-project-apply")
+                                .label("Open")
+                                .compact()
+                                .tooltip("Open the typed project root")
+                                .on_click(cx.listener(
+                                    |this: &mut Workbench,
+                                     _: &ClickEvent,
+                                     window: &mut Window,
+                                     cx: &mut Context<Workbench>| {
+                                        this.open_project_path(window, cx);
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                        .child(
+                            Label::new("typed path \u{00b7} no native dialog")
+                                .id("open-project-hint")
+                                .text_size(gpui_kit::px(type_.caption))
+                                .text_color(ink(palette.faint)),
+                        ),
+                ),
+        );
+    }
     content
+}
+
+/// Stored design files beside the project DB: listed by name, opened on click.
+fn stored_designs_section(stored: &StoredDesigns, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+    let mut section = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(section_header("Stored designs"));
+    if stored.is_empty() {
+        section = section.child(
+            Label::new("no stored schematics, layouts, symbols, results, or DRC runs")
+                .id("hierarchy-stored-empty")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.faint)),
+        );
+        return section;
+    }
+    section = section.child(
+        Label::new(format!("{} stored design file(s)", stored.total()))
+            .id("hierarchy-stored-counts")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+    );
+    for kind in StoredKind::ALL {
+        for name in kind.names(stored) {
+            section = section.child(stored_row(cx, kind, name));
+        }
+    }
+    if let Some(error) = stored.error.as_deref() {
+        section = section.child(
+            Label::new(format!("stored designs: {error}"))
+                .id("hierarchy-stored-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    section
+}
+
+/// One stored design file row; clicking opens it on the matching canvas.
+fn stored_row(cx: &mut Context<Workbench>, kind: StoredKind, name: &str) -> impl IntoElement {
+    let name_owned = name.to_string();
+    div()
+        .id(format!("hierarchy-{}-{name}", kind.id_prefix()))
+        .test_support()
+        .role(Role::TreeItem)
+        .aria_label(format!("{} {name}", kind.label()))
+        .tab_index(0)
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.open_stored(kind, &name_owned);
+                cx.notify();
+            },
+        ))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.sm))
+        .h(gpui_kit::px(metrics.row_height))
+        .pl(gpui_kit::px(space.xs))
+        .pr(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .cursor_pointer()
+        .hover(|style| style.bg(ink(palette.hover)))
+        .child(
+            div()
+                .w(gpui_kit::px(space.xs))
+                .h(gpui_kit::px(space.xs))
+                .rounded(gpui_kit::px(radii.sm))
+                .bg(ink(match kind {
+                    StoredKind::Schematic => palette.accent,
+                    StoredKind::Layout => palette.success,
+                    StoredKind::Symbol => palette.pin,
+                    StoredKind::Results => palette.wire,
+                    StoredKind::Drc => palette.marker,
+                })),
+        )
+        .child(
+            Label::new(format!("{} {name}", kind.label()))
+                .id(format!("hierarchy-{}-{name}-label", kind.id_prefix()))
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.text)),
+        )
 }
 
 /// Signals panel content: the waveform signal list or its empty state.
 fn signals_panel(waveform: Option<&WaveformView>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
     let mut content = div().flex().flex_col().gap(gpui_kit::px(space.xs));
     match waveform {
-        Some(view) => content = content.child(waveform_signal_list(view, cx)),
+        Some(view) => {
+            content = content.child(waveform_signal_list(view, cx));
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(gpui_kit::px(space.xs))
+                    .mt(gpui_kit::px(space.xs))
+                    .child(
+                        Button::new("waveform-show-all")
+                            .label("Show all")
+                            .compact()
+                            .tooltip("Plot every signal")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    if let Some(view) = this.waveform.as_mut() {
+                                        view.show_all();
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("waveform-hide-all")
+                            .label("Hide all")
+                            .compact()
+                            .tooltip("Hide every trace")
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    if let Some(view) = this.waveform.as_mut() {
+                                        view.hide_all();
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("waveform-plot-only")
+                            .label("Plot only")
+                            .compact()
+                            .tooltip("Plot only the selected signal")
+                            .disabled(view.selected().is_none())
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    if let Some(view) = this.waveform.as_mut()
+                                        && let Some(name) = view.selected().map(str::to_string)
+                                    {
+                                        view.show_only(&name);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+        }
         None => {
             content = content.child(empty_state(
                 "sidebar-signals-empty",
@@ -6848,23 +7856,15 @@ fn dock_area(workbench: &Workbench, dock: Dock, cx: &mut Context<Workbench>) -> 
     let home =
         active.is_some_and(|panel| workbench.workspace.panel_dock(panel) == Some(panel.home()));
     let control = |id: String, label: &'static str, aria: String| {
-        div()
-            .id(id)
-            .test_support()
-            .role(Role::Button)
-            .aria_label(aria)
-            .tab_index(0)
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(gpui_kit::px(metrics.row_height_compact))
-            .h(gpui_kit::px(metrics.row_height_compact))
-            .rounded(gpui_kit::px(radii.sm))
-            .cursor_pointer()
-            .text_size(gpui_kit::px(type_.caption))
-            .text_color(ink(palette.muted))
-            .hover(|style| style.bg(ink(palette.hover)))
-            .child(label)
+        // 24 px pointer target (WCAG 2.2 SC 2.5.8) with a tooltip carrying the
+        // same name as the accessible label.
+        Button::new(id)
+            .label(label)
+            .compact()
+            .tooltip(aria.clone())
+            .accessibility_label(aria)
+            .w(gpui_kit::px(space.xxl))
+            .h(gpui_kit::px(space.xxl))
     };
     tabs = tabs
         .child(div().flex_grow(1.0))
@@ -6999,6 +7999,8 @@ fn dock_content(
                 workbench.snapshot.as_ref(),
                 workbench.selection.as_ref(),
                 workbench.layout.as_ref(),
+                &workbench.stored,
+                workbench.project_path.as_ref(),
                 cx,
             )));
         }
@@ -7053,6 +8055,7 @@ fn dock_content(
                     cross_probe: workbench.cross_probe.as_ref(),
                     last_error: workbench.last_error.as_deref(),
                     pending_pin: workbench.pending_pin.as_ref(),
+                    pending_merge: workbench.pending_merge.as_ref(),
                     highlights: &workbench.highlights,
                 },
                 cx,
@@ -7438,6 +8441,129 @@ fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoE
             .text_size(gpui_kit::px(type_.caption))
             .text_color(ink(palette.muted)),
     );
+
+    // Layer palette (LSW): one row per layer present in the scene, with a
+    // visibility toggle and a pick that the add-rectangle form uses.
+    panel = panel.child(section_header("Layers"));
+    let mut layer_rows = div()
+        .id("layout-layer-palette")
+        .test_support()
+        .role(Role::List)
+        .aria_label("Layout layers")
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline));
+    for (layer, datatype) in canvas.scene.visible_layers() {
+        let key = (*layer, *datatype);
+        let visible = !canvas.hidden_layers.contains(&key);
+        let active = canvas.active_layer == Some(key);
+        let count = canvas
+            .scene
+            .shapes()
+            .iter()
+            .filter(|shape| (shape.layer(), shape.datatype()) == key)
+            .count();
+        let color = layer_color(*layer, *datatype);
+        let row_id = format!("layout-layer-{layer}-{datatype}");
+        layer_rows = layer_rows.child(
+            div()
+                .id(row_id.clone())
+                .test_support()
+                .role(Role::Button)
+                .aria_label(format!("layer {layer}/{datatype}, {count} shape(s)"))
+                .aria_selected(active)
+                .tab_index(0)
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.sm))
+                .h(gpui_kit::px(metrics.row_height))
+                .px(gpui_kit::px(space.xs))
+                .rounded(gpui_kit::px(radii.sm))
+                .cursor_pointer()
+                .hover(|style| style.bg(ink(palette.hover)))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        if let Some(canvas) = this.layout.as_mut() {
+                            canvas.active_layer = Some(key);
+                        }
+                        cx.notify();
+                    },
+                ))
+                .child(
+                    div()
+                        .id(format!("layout-layer-toggle-{layer}-{datatype}"))
+                        .test_support()
+                        .role(Role::CheckBox)
+                        .aria_label(format!("show layer {layer}/{datatype}"))
+                        .aria_toggled(if visible {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
+                        .w(gpui_kit::px(space.lg))
+                        .h(gpui_kit::px(space.lg))
+                        .rounded(gpui_kit::px(radii.sm))
+                        .border(gpui_kit::px(space.hairline))
+                        .border_color(ink(if visible {
+                            palette.accent
+                        } else {
+                            palette.border_strong
+                        }))
+                        .bg(ink(if visible {
+                            palette.accent
+                        } else {
+                            palette.panel_raised
+                        }))
+                        .cursor_pointer()
+                        .on_click(cx.listener(
+                            move |this: &mut Workbench,
+                                  _: &ClickEvent,
+                                  _: &mut Window,
+                                  cx: &mut Context<Workbench>| {
+                                if let Some(canvas) = this.layout.as_mut()
+                                    && !canvas.hidden_layers.remove(&key)
+                                {
+                                    canvas.hidden_layers.insert(key);
+                                }
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .w(gpui_kit::px(space.md))
+                        .h(gpui_kit::px(space.md))
+                        .rounded(gpui_kit::px(radii.sm))
+                        .bg(ink(color)),
+                )
+                .child(
+                    Label::new(format!("{layer}/{datatype}"))
+                        .id(format!("{row_id}-label"))
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(if active { palette.accent } else { palette.text })),
+                )
+                .child(
+                    Label::new(format!("{count}"))
+                        .id(format!("{row_id}-count"))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.faint)),
+                ),
+        );
+    }
+    panel = panel.child(layer_rows);
+    panel = panel.child(
+        Label::new(match canvas.active_layer {
+            Some((layer, datatype)) => format!("active layer: {layer}/{datatype}"),
+            None => "active layer: none".to_string(),
+        })
+        .id("layout-active-layer")
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(palette.muted)),
+    );
     if canvas.scene.truncated() {
         panel = panel.child(
             Label::new(format!("depth limit: {MAX_DEPTH}"))
@@ -7525,6 +8651,8 @@ struct CanvasPanels<'a> {
     mode: CanvasMode,
     measure: Option<(MeasurePoint, MeasurePoint)>,
     highlights: &'a HighlightGroups,
+    /// Stored symbols offered by the in-canvas symbol palette.
+    symbols: &'a [String],
 }
 
 /// Centre canvas: the open layout and/or schematic, else the DRC
@@ -7548,6 +8676,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         mode,
         measure,
         highlights,
+        symbols,
     } = panels;
 
     let area = div()
@@ -7623,7 +8752,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             .relative()
             .flex_grow(1.0)
             .h(gpui_kit::px(metrics.canvas_height));
-        row = row.child(schematic_content(
+        let mut column = schematic_content(
             column,
             schematic,
             probe,
@@ -7631,7 +8760,11 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             pending_pin,
             highlights,
             cx,
-        ));
+        );
+        if !symbols.is_empty() {
+            column = column.child(symbol_palette(schematic, symbols, cx));
+        }
+        row = row.child(column);
     }
     if let Some(layout) = layout {
         has_canvas = true;
@@ -7955,6 +9088,58 @@ fn schematic_content(
     area
 }
 
+/// In-canvas symbol palette: one entry per stored symbol. Placing an entry
+/// creates a subcircuit instance whose terminals are the symbol's pins.
+fn symbol_palette(
+    schematic: &SchematicCanvas,
+    symbols: &[String],
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let editable = schematic.session.is_some();
+    let mut list = div()
+        .id("symbol-palette")
+        .test_support()
+        .role(Role::Toolbar)
+        .aria_label("Symbol palette")
+        .absolute()
+        .left(gpui_kit::px(space.md))
+        .top(gpui_kit::px(space.md))
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .p(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border_strong))
+        .bg(ink(palette.panel_raised))
+        .child(
+            Label::new("Symbols")
+                .id("symbol-palette-label")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        );
+    for symbol in symbols {
+        let name = symbol.clone();
+        list = list.child(
+            Button::new(SharedString::from(format!("symbol-palette-{name}")))
+                .label(name.clone())
+                .compact()
+                .tooltip(format!("Place {name} from its symbol pins"))
+                .disabled(!editable)
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.place_symbol(&name);
+                        cx.notify();
+                    },
+                )),
+        );
+    }
+    list
+}
+
 /// Layout canvas: absolutely positioned, clickable shape boxes in draw order,
 /// then the DRC marker overlays on top.
 fn layout_canvas(
@@ -7990,6 +9175,14 @@ fn layout_canvas(
     ));
 
     for (index, shape) in canvas.scene.shapes().iter().enumerate() {
+        // The layer palette hides layers without changing the scene, so
+        // shape indices (and their element ids) stay stable.
+        if canvas
+            .hidden_layers
+            .contains(&(shape.layer(), shape.datatype()))
+        {
+            continue;
+        }
         let is_selected = canvas
             .selected_entries()
             .iter()
@@ -8854,6 +10047,66 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
     list
 }
 
+/// One device-symbol primitive inside an instance card, positioned in
+/// card-local coordinates (the card sits at the instance rectangle origin).
+fn device_symbol_shape(
+    instance: &SceneInstance,
+    index: usize,
+    shape: DeviceShape,
+    rect: crate::schematic_scene::Rect,
+) -> impl IntoElement {
+    let stroke = palette.wire;
+    match shape {
+        DeviceShape::Line { from, to } => {
+            let (x, y, width, height) = if from.y == to.y {
+                (
+                    from.x.min(to.x),
+                    from.y,
+                    (to.x - from.x).abs().max(space.hairline),
+                    space.hairline,
+                )
+            } else {
+                (
+                    from.x,
+                    from.y.min(to.y),
+                    space.hairline,
+                    (to.y - from.y).abs().max(space.hairline),
+                )
+            };
+            div()
+                .id(format!("schematic-symbol-{}-{index}", instance.name()))
+                .test_support()
+                .absolute()
+                .left(gpui_kit::px(x - rect.x))
+                .top(gpui_kit::px(y - rect.y))
+                .w(gpui_kit::px(width))
+                .h(gpui_kit::px(height))
+                .bg(ink(stroke))
+        }
+        DeviceShape::Rect { rect: outline } => div()
+            .id(format!("schematic-symbol-{}-{index}", instance.name()))
+            .test_support()
+            .absolute()
+            .left(gpui_kit::px(outline.x - rect.x))
+            .top(gpui_kit::px(outline.y - rect.y))
+            .w(gpui_kit::px(outline.width.max(space.hairline)))
+            .h(gpui_kit::px(outline.height.max(space.hairline)))
+            .border(gpui_kit::px(space.hairline))
+            .border_color(ink(stroke)),
+        DeviceShape::Circle { center, radius } => div()
+            .id(format!("schematic-symbol-{}-{index}", instance.name()))
+            .test_support()
+            .absolute()
+            .left(gpui_kit::px(center.x - radius - rect.x))
+            .top(gpui_kit::px(center.y - radius - rect.y))
+            .w(gpui_kit::px(radius * 2.0))
+            .h(gpui_kit::px(radius * 2.0))
+            .rounded(gpui_kit::px(radii.full))
+            .border(gpui_kit::px(space.hairline))
+            .border_color(ink(stroke)),
+    }
+}
+
 /// One thin div per orthogonal wire segment; clicking it cross-probes its net,
 /// and in Probe mode pins that net to the active highlight group.
 fn wire_segment(
@@ -9030,6 +10283,9 @@ fn instance_box(
             card = card.child(pin_annotation(instance, pin, annotation, viewport));
         }
     }
+    for (index, shape) in instance.symbol_shapes().into_iter().enumerate() {
+        card = card.child(device_symbol_shape(instance, index, shape, rect));
+    }
     if let Some(group) = group {
         card = card.aria_description(format!("highlight group {group}"));
     } else if dimmed {
@@ -9066,6 +10322,16 @@ fn pin_dot(
             .map(|group| highlights.color(group))
             .unwrap_or(palette.pin)
     };
+    // Pin dots sit on the box edge, so half of a dot would fall outside the
+    // card and become unclickable. Keep the whole 2*PIN_RADIUS target inside.
+    let dot_x = (pin_x - box_x - PIN_RADIUS).clamp(
+        0.0,
+        (viewport.map_len(rect.width) - PIN_RADIUS * 2.0).max(0.0),
+    );
+    let dot_y = (pin_y - box_y - PIN_RADIUS).clamp(
+        0.0,
+        (viewport.map_len(rect.height) - PIN_RADIUS * 2.0).max(0.0),
+    );
     div()
         .id(format!("schematic-pin-{}-{}", instance.name(), index))
         .test_support()
@@ -9086,8 +10352,8 @@ fn pin_dot(
             },
         ))
         .absolute()
-        .left(gpui_kit::px(pin_x - box_x - PIN_RADIUS))
-        .top(gpui_kit::px(pin_y - box_y - PIN_RADIUS))
+        .left(gpui_kit::px(dot_x))
+        .top(gpui_kit::px(dot_y))
         .w(gpui_kit::px(PIN_RADIUS * 2.0))
         .h(gpui_kit::px(PIN_RADIUS * 2.0))
         .rounded(gpui_kit::px(radii.full))
@@ -9154,6 +10420,7 @@ struct InspectorPanels<'a> {
     cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
     pending_pin: Option<&'a (String, usize)>,
+    pending_merge: Option<&'a PendingMerge>,
     highlights: &'a HighlightGroups,
 }
 
@@ -9178,6 +10445,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         cross_probe,
         last_error,
         pending_pin,
+        pending_merge,
         highlights,
     } = panels;
 
@@ -9203,11 +10471,92 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 .border(gpui_kit::px(space.hairline))
                 .border_color(ink(palette.error))
                 .bg(wash(palette.error, ds::alpha::FAINT))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(gpui_kit::px(space.xs))
                 .child(
                     Label::new(format!("error: {error}"))
                         .id("inspector-error")
                         .text_size(gpui_kit::px(type_.label))
                         .text_color(ink(palette.error)),
+                )
+                .child(
+                    Button::new("inspector-error-dismiss")
+                        .label("Dismiss")
+                        .compact()
+                        .tooltip("Clear this message")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.last_error = None;
+                                cx.notify();
+                            },
+                        )),
+                ),
+        );
+    }
+
+    if let Some(pending) = pending_merge {
+        panel = panel.child(
+            div()
+                .m(gpui_kit::px(space.md))
+                .p(gpui_kit::px(space.sm))
+                .rounded(gpui_kit::px(radii.md))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.warning))
+                .bg(wash(palette.warning, ds::alpha::FAINT))
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    // gpui has no aria-live property; the Alert role is the
+                    // live-region signal screen readers announce.
+                    div()
+                        .id("inspector-merge-warning")
+                        .test_support()
+                        .role(Role::Alert)
+                        .aria_label(format!("merge warning: {}", pending.warning))
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.warning))
+                        .child(format!("merge warning: {}", pending.warning)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(gpui_kit::px(space.xs))
+                        .child(
+                            Button::new("merge-confirm")
+                                .label("Merge anyway")
+                                .compact()
+                                .on_click(cx.listener(
+                                    |this: &mut Workbench,
+                                     _: &ClickEvent,
+                                     _: &mut Window,
+                                     cx: &mut Context<Workbench>| {
+                                        this.confirm_merge();
+                                        cx.notify();
+                                    },
+                                )),
+                        )
+                        .child(
+                            Button::new("merge-cancel")
+                                .label("Cancel")
+                                .compact()
+                                .on_click(cx.listener(
+                                    |this: &mut Workbench,
+                                     _: &ClickEvent,
+                                     _: &mut Window,
+                                     cx: &mut Context<Workbench>| {
+                                        this.cancel_merge();
+                                        cx.notify();
+                                    },
+                                )),
+                        ),
                 ),
         );
     }
@@ -12831,6 +14180,53 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         (root, window)
     }
 
+    /// Saves `schematic` in a fresh temp project and opens it in a window.
+    fn schematic_window(
+        cx: &mut TestAppContext,
+        schematic: Schematic,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &schematic).expect("save schematic");
+        let workbench =
+            Workbench::open_schematic(root.path(), schematic.name()).expect("open schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+        (root, window)
+    }
+
+    /// M1 (d,g,s,b) beside R1 and R2, which share `out` on their first pin.
+    fn merge_fixture() -> Schematic {
+        let m1 = Instance::primitive(
+            "M1",
+            DeviceKind::Mosfet,
+            vec!["d".into(), "g".into(), "s".into(), "b".into()],
+            "nmos",
+        )
+        .expect("M1");
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "1k",
+        )
+        .expect("R1");
+        let r2 = Instance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "2k",
+        )
+        .expect("R2");
+        Schematic::new("merge")
+            .expect("schematic")
+            .with_instance(m1)
+            .expect("add M1")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2")
+    }
+
     /// Zoom percentage shown in the status bar.
     fn zoom_percent(window: &Window) -> u32 {
         window
@@ -12872,6 +14268,341 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
         })
         .unwrap();
+    }
+
+    #[test]
+    fn shortcut_labels_follow_the_platform() {
+        assert_eq!(platform_shortcut("K", false, true), "\u{2318}K");
+        assert_eq!(platform_shortcut("K", false, false), "Ctrl+K");
+        assert_eq!(platform_shortcut("Z", true, true), "\u{21E7}\u{2318}Z");
+        assert_eq!(
+            platform_shortcut("Z", true, false),
+            "Ctrl+Shift+Z",
+            "Linux and Windows spell out both modifiers"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dock_controls_meet_the_minimum_pointer_target(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let bounds = window.find("dock-collapse-left").bounds();
+            assert!(
+                bounds.size.width >= px(24.0) && bounds.size.height >= px(24.0),
+                "dock control is smaller than 24 px: {bounds:?}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn error_banner_is_dismissible_and_clears_when_the_next_action_starts(cx: &mut TestAppContext) {
+        let (_root, window) = editable_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Focus the shell (a mode chip does) so key presses dispatch.
+            window.click("mode-select", cx);
+
+            // Delete with nothing selected records an error.
+            window.press("delete", cx);
+            assert!(window.find("inspector-error").visible());
+            window.click("inspector-error-dismiss", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // A later unrelated action clears the previous message instead of
+            // leaving it through the whole session.
+            window.press("delete", cx);
+            assert!(window.find("inspector-error").visible());
+            window.click("mode-measure", cx);
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn toolbar_actions_are_disabled_when_they_cannot_run(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_workbench(cx, Workbench::new(None, None));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("toolbar-undo").disabled(), Some(true));
+            assert_eq!(window.find("toolbar-redo").disabled(), Some(true));
+            assert_eq!(window.find("toolbar-simulate").disabled(), Some(true));
+            assert_eq!(window.find("palette-r").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn toolbar_history_buttons_follow_layout_history(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("toolbar-undo").disabled(),
+                Some(true),
+                "a freshly opened layout has no earlier state"
+            );
+
+            // Moving a shape records one history entry.
+            window.click("layout-shape-0", cx);
+            window.click("mode-move", cx);
+            window.press("right", cx);
+            // Enabled buttons do not expose a disabled flag at all.
+            assert_ne!(window.find("toolbar-undo").disabled(), Some(true));
+            assert_eq!(window.find("toolbar-redo").disabled(), Some(true));
+
+            window.click("toolbar-undo", cx);
+            assert_eq!(window.find("toolbar-undo").disabled(), Some(true));
+            assert_ne!(window.find("toolbar-redo").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn opening_a_project_from_the_picker_loads_the_snapshot(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::create_dir_all(root.path().join(".icstudio")).expect("state directory");
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/project/expected-final.icst"),
+            root.path().join(".icstudio/project.icst"),
+        )
+        .expect("copy project snapshot");
+        SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save schematic");
+        let manifest = icstudio_results::RunManifest {
+            run_id: "run1".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 8,
+            analysis: "op".to_string(),
+            input_hash: "picker".to_string(),
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        let results = icstudio_results::ResultSet::new(
+            manifest,
+            [icstudio_results::Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0],
+                values: vec![0.0, 1.0],
+            }],
+        )
+        .expect("result set");
+        icstudio_results::ResultStore::save(&root.path().join(".icstudio/results/run1"), &results)
+            .expect("save results");
+
+        let (window, content) = open_workbench(cx, Workbench::new(None, None));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(
+                window,
+                cx,
+                "open-project-path",
+                root.path().to_str().expect("UTF-8 root"),
+            );
+            window.click("open-project-apply", cx);
+            window.render_frame(cx);
+
+            let stored = content.read(cx).stored.clone();
+            assert_eq!(stored.schematics, ["amp"], "stored designs: {stored:?}");
+
+            let workbench = content.read(cx);
+            assert!(workbench.snapshot.is_some(), "project snapshot loaded");
+            assert_eq!(workbench.project_root.as_deref(), Some(root.path()));
+            assert!(window.find("hierarchy-counts").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lists_and_opens_stored_designs(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::create_dir_all(root.path().join(".icstudio")).expect("state directory");
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/project/expected-final.icst"),
+            root.path().join(".icstudio/project.icst"),
+        )
+        .expect("copy project snapshot");
+        SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save schematic");
+        let manifest = icstudio_results::RunManifest {
+            run_id: "run1".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 8,
+            analysis: "op".to_string(),
+            input_hash: "picker".to_string(),
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        let results = icstudio_results::ResultSet::new(
+            manifest,
+            [icstudio_results::Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0],
+                values: vec![0.0, 1.0],
+            }],
+        )
+        .expect("result set");
+        icstudio_results::ResultStore::save(&root.path().join(".icstudio/results/run1"), &results)
+            .expect("save results");
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Both stores are listed by name beside the project DB tree.
+            assert!(window.find("hierarchy-stored-counts").visible());
+            assert!(window.find("hierarchy-schematic-amp-label").visible());
+            assert!(window.find("hierarchy-results-run1-label").visible());
+
+            // Opening the persisted result set shows the waveform and its
+            // signal browser.
+            window.click("hierarchy-results-run1-label", cx);
+            assert!(window.find("waveform-plot").visible());
+            assert!(window.find("waveform-signal-v(out)").visible());
+
+            // Results activate the Signals tab; return to Hierarchy before
+            // opening the stored schematic.
+            window.click("sidebar-tab-hierarchy", cx);
+            window.click("hierarchy-schematic-amp-label", cx);
+            assert!(window.find("schematic-instance-M1").visible());
+            assert!(window.find("schematic-instance-R1").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn move_mode_repositions_and_persists_schematic_instances(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let before = window.find("schematic-instance-M1").bounds().origin;
+            window.click("schematic-instance-M1", cx);
+            window.click("mode-move", cx);
+            window.press("right", cx);
+            let after = window.find("schematic-instance-M1").bounds().origin;
+            assert!(
+                after.x > before.x,
+                "instance moved right: {before:?} -> {after:?}"
+            );
+            assert_eq!(after.y, before.y);
+        })
+        .unwrap();
+
+        let placements = crate::placement::load(root.path(), "amp").expect("placement sidecar");
+        assert_eq!(
+            placements.get("M1").copied(),
+            Some(ScenePoint::new(
+                crate::schematic_scene::MARGIN + metrics.grid_step,
+                crate::schematic_scene::MARGIN
+            ))
+        );
+        // A fresh open applies the stored placement to the scene.
+        let reopened = Workbench::open_schematic(root.path(), "amp").expect("reopen");
+        let scene = &reopened.schematic.as_ref().expect("canvas").scene;
+        assert_eq!(
+            scene.instance("M1").expect("M1").rect().x,
+            placements["M1"].x
+        );
+    }
+
+    #[gpui_kit::test]
+    fn symbol_palette_places_subcircuits_from_symbol_pins(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_symbol_fixture();
+        SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save schematic");
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("symbol-palette-inv_sym").visible());
+            window.click("symbol-palette-inv_sym", cx);
+            if let Some(error) = window.try_find("inspector-error") {
+                panic!("place failed: {:?}", error.value());
+            }
+            assert!(window.find("schematic-instance-X1").visible());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "amp").expect("reopen schematic");
+        let placed = &stored.instances()["X1"];
+        assert_eq!(placed.master(), &Master::Subcircuit("inv_sym".to_string()));
+        assert_eq!(placed.terminals(), ["X1_A", "X1_Y"]);
+    }
+
+    #[gpui_kit::test]
+    fn layer_palette_toggles_shape_visibility_and_picks_the_draw_layer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("layout-shape-0").visible());
+            assert_eq!(
+                window.find("layout-active-layer").value(),
+                Some("active layer: none")
+            );
+
+            // Hiding layer 1/0 removes its TOP rectangle from the canvas.
+            window.click("layout-layer-toggle-1-0", cx);
+            assert!(window.try_find("layout-shape-0").is_none());
+            window.click("layout-layer-toggle-1-0", cx);
+            assert!(window.find("layout-shape-0").visible());
+
+            // Picking a layer feeds the add-rectangle form.
+            window.click("layout-layer-3-1", cx);
+            assert_eq!(
+                window.find("layout-active-layer").value(),
+                Some("active layer: 3/1")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn signal_browser_controls_filter_the_plot(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, analytic_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("waveform-legend-v(in)").visible());
+            window.click("waveform-hide-all", cx);
+            assert!(window.try_find("waveform-legend-v(in)").is_none());
+            window.click("waveform-show-all", cx);
+            assert!(window.find("waveform-legend-v(in)").visible());
+
+            window.click("waveform-select-v(in)", cx);
+            window.click("waveform-plot-only", cx);
+            assert!(window.find("waveform-legend-v(in)").visible());
+            assert!(window.try_find("waveform-legend-v(out)").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn layer_fields_prefer_typed_text_over_the_palette_pick() {
+        assert_eq!(resolve_layer("layer", "", Some(3)), Ok(3));
+        assert_eq!(resolve_layer("layer", "  ", Some(3)), Ok(3));
+        assert_eq!(resolve_layer("layer", "7", Some(3)), Ok(7));
+        assert!(resolve_layer("layer", "", None).is_err());
+        assert!(resolve_layer("layer", "x", Some(3)).is_err());
     }
 
     #[gpui_kit::test]
@@ -14401,6 +16132,234 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             stored.instances()["R1"].terminals()[0],
             stored.instances()["M1"].terminals()[0]
         );
+    }
+
+    #[gpui_kit::test]
+    fn wiring_merges_every_terminal_of_the_target_net(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, merge_fixture());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            window.click("schematic-pin-M1-0", cx);
+            window.click("schematic-pin-R1-0", cx);
+            assert!(window.try_find("inspector-merge-warning").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        // Every pin that was on R1's `out` net moved to M1's `d` net, so the
+        // shared net is not split by the merge.
+        let stored = SchematicStore::open(root.path(), "merge").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2);
+        let drain = stored.instances()["M1"].terminals()[0].clone();
+        assert_eq!(stored.instances()["R1"].terminals()[0], drain);
+        assert_eq!(stored.instances()["R2"].terminals()[0], drain);
+    }
+
+    #[gpui_kit::test]
+    fn merging_into_ground_warns_and_cancel_changes_nothing(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, merge_fixture());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+            assert!(window.find("inspector-pending-pin").visible());
+            window.click("schematic-pin-R1-1", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("inspector-pending-pin").is_none(),
+                "second pin click did not reach the pin"
+            );
+            assert_eq!(
+                SchematicStore::open(root.path(), "merge")
+                    .expect("reopen")
+                    .revision(),
+                1,
+                "a warned merge must wait for confirmation"
+            );
+            let warning = window
+                .find("inspector-merge-warning")
+                .label()
+                .expect("merge warning")
+                .to_string();
+            assert!(warning.contains("ground"), "{warning}");
+            assert_eq!(
+                window.find("inspector-merge-warning").role(),
+                Some(Role::Alert),
+                "the warning is an alert live region"
+            );
+            window.click("merge-cancel", cx);
+            assert!(window.try_find("inspector-merge-warning").is_none());
+        })
+        .unwrap();
+
+        // Cancelling left the store at its original revision.
+        let stored = SchematicStore::open(root.path(), "merge").expect("reopen schematic");
+        assert_eq!(stored.revision(), 1);
+        assert_eq!(stored.instances()["R1"].terminals(), ["out", "gnd"]);
+    }
+
+    #[gpui_kit::test]
+    fn confirmed_ground_merge_renames_the_whole_target_net(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, merge_fixture());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+            assert!(window.find("inspector-pending-pin").visible());
+            window.click("schematic-pin-R1-1", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("inspector-pending-pin").is_none(),
+                "second pin click did not reach the pin"
+            );
+            assert_eq!(
+                SchematicStore::open(root.path(), "merge")
+                    .expect("reopen")
+                    .revision(),
+                1,
+                "a warned merge must wait for confirmation"
+            );
+            assert!(window.find("inspector-merge-warning").visible());
+            window.click("merge-confirm", cx);
+            assert!(window.try_find("inspector-merge-warning").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "merge").expect("reopen schematic");
+        assert_eq!(stored.instances()["R1"].terminals(), ["out", "out"]);
+        assert_eq!(stored.instances()["R2"].terminals()[1], "out");
+    }
+
+    #[test]
+    fn connect_pins_holds_a_warned_merge_for_confirmation() {
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &merge_fixture()).expect("save schematic");
+        let mut workbench = Workbench::open_schematic(root.path(), "merge").expect("open");
+        workbench.connect_pins(("R1".to_string(), 0), ("R1".to_string(), 1));
+        let pending = workbench.pending_merge.as_ref().expect("pending merge");
+        assert!(pending.warning.contains("ground"), "{}", pending.warning);
+        // Nothing was saved while the warning waits.
+        assert_eq!(
+            SchematicStore::open(root.path(), "merge")
+                .expect("reopen")
+                .revision(),
+            1
+        );
+        workbench.confirm_merge();
+        assert!(workbench.pending_merge.is_none());
+        assert_eq!(
+            SchematicStore::open(root.path(), "merge")
+                .expect("reopen")
+                .revision(),
+            2
+        );
+    }
+
+    #[test]
+    fn merge_warnings_cover_ground_supply_and_driven_nets() {
+        let v1 = Instance::primitive(
+            "V1",
+            DeviceKind::VoltageSource,
+            vec!["n1".into(), "0".into()],
+            "1",
+        )
+        .expect("V1");
+        let v2 = Instance::primitive(
+            "V2",
+            DeviceKind::VoltageSource,
+            vec!["n2".into(), "0".into()],
+            "1",
+        )
+        .expect("V2");
+        let schematic = Schematic::new("warn")
+            .expect("schematic")
+            .with_instance(v1)
+            .expect("add V1")
+            .with_instance(v2)
+            .expect("add V2");
+
+        assert!(
+            merge_warning(&schematic, "n1", "n2")
+                .expect("two driven nets warn")
+                .contains("driven")
+        );
+        assert!(
+            merge_warning(&schematic, "n1", "0")
+                .expect("ground warns")
+                .contains("ground")
+        );
+        assert!(
+            merge_warning(&schematic, "vdd", "gnd")
+                .expect("supply to ground warns")
+                .contains("shorting")
+        );
+        // Conventional net names are matched case-insensitively.
+        assert!(merge_warning(&schematic, "n1", "GND").is_some());
+        assert!(
+            merge_warning(&schematic, "VDD", "Gnd")
+                .expect("uppercase supply and mixed-case ground warn")
+                .contains("shorting")
+        );
+        // A plain signal merge is safe.
+        assert_eq!(merge_warning(&schematic, "n1", "n3"), None);
+    }
+
+    #[gpui_kit::test]
+    fn check_imports_erc_violations_as_markers(cx: &mut TestAppContext) {
+        // `floating` is a one-pin net with no port; `gnd` has a port.
+        let resistor = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["floating".into(), "gnd".into()],
+            "1k",
+        )
+        .expect("R1");
+        let schematic = Schematic::new("check")
+            .expect("schematic")
+            .with_port("gnd")
+            .expect("port")
+            .with_instance(resistor)
+            .expect("add R1");
+        let (_root, window) = schematic_window(cx, schematic);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("toolbar-check", cx);
+            assert_eq!(window.find("marker-count").value(), Some("1 of 1 markers"));
+            let row = window
+                .find("drc-marker-row-0")
+                .label()
+                .expect("marker row")
+                .to_string();
+            assert!(row.contains("floating_pin"), "{row}");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn erc_pin_directions_follow_the_device_model() {
+        let mosfet = Master::Primitive(DeviceKind::Mosfet);
+        assert_eq!(terminal_pin_name(&mosfet, 1), "g");
+        assert_eq!(erc_pin_direction(&mosfet, 1), ErcPinDirection::Input);
+        assert_eq!(
+            erc_pin_direction(&mosfet, 0),
+            ErcPinDirection::Bidirectional
+        );
+        let source = Master::Primitive(DeviceKind::VoltageSource);
+        assert_eq!(erc_pin_direction(&source, 0), ErcPinDirection::Output);
+        let subcircuit = Master::Subcircuit("inv".to_string());
+        assert_eq!(terminal_pin_name(&subcircuit, 3), "t3");
+        assert_eq!(erc_pin_direction(&subcircuit, 0), ErcPinDirection::Passive);
     }
 
     #[gpui_kit::test]

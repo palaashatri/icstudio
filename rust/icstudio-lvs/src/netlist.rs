@@ -24,10 +24,15 @@ pub struct ExpectedDevice {
     pub model: String,
     /// Terminal net names in SPICE order.
     pub terminals: Vec<String>,
-    /// Channel width in meters, when `w` is given.
+    /// Channel width in meters, when `w` is given and parses.
     pub width: Option<f64>,
-    /// Channel length in meters, when `l` is given.
+    /// Channel length in meters, when `l` is given and parses.
     pub length: Option<f64>,
+    /// True when a `w` parameter is present but is not a SPICE value. A
+    /// missing `w` is not an error; an unparseable one is a mismatch.
+    pub width_unparseable: bool,
+    /// True when an `l` parameter is present but is not a SPICE value.
+    pub length_unparseable: bool,
     /// Two-terminal value in SI units (ohms for R, farads for C), parsed from
     /// the SPICE value text with [`parse_si`]; `None` for MOSFETs or when the
     /// text is not a SPICE value.
@@ -95,13 +100,17 @@ impl ExpectedGraph {
                             instance.terminals.len()
                         )));
                     }
+                    let (width, width_unparseable) = parameter_meters(&instance.parameters, "w");
+                    let (length, length_unparseable) = parameter_meters(&instance.parameters, "l");
                     devices.push(ExpectedDevice {
                         name: instance.name.clone(),
                         kind: instance.kind,
                         model: instance.model_or_value.clone(),
                         terminals: instance.terminals.clone(),
-                        width: parameter_meters(&instance.parameters, "w"),
-                        length: parameter_meters(&instance.parameters, "l"),
+                        width,
+                        length,
+                        width_unparseable,
+                        length_unparseable,
                         value: None,
                     });
                 }
@@ -121,6 +130,8 @@ impl ExpectedGraph {
                         terminals: instance.terminals.clone(),
                         width: None,
                         length: None,
+                        width_unparseable: false,
+                        length_unparseable: false,
                         value: parse_si(&instance.model_or_value),
                     });
                 }
@@ -137,15 +148,30 @@ impl ExpectedGraph {
 }
 
 /// A parameter value in meters, read case-insensitively.
-fn parameter_meters(parameters: &BTreeMap<String, String>, name: &str) -> Option<f64> {
-    parameters
+///
+/// Returns `(value, unparseable)`: the second flag is true when the parameter
+/// is present but is not a SPICE value, which the matcher reports as a
+/// mismatch rather than silently skipping the comparison.
+fn parameter_meters(parameters: &BTreeMap<String, String>, name: &str) -> (Option<f64>, bool) {
+    match parameters
         .iter()
         .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        .and_then(|(_, value)| parse_si(value))
+    {
+        Some((_, value)) => match parse_si(value) {
+            Some(parsed) => (Some(parsed), false),
+            None => (None, true),
+        },
+        None => (None, false),
+    }
 }
 
 /// Parses a SPICE-style SI literal: a decimal number with an optional
-/// case-insensitive suffix (`f`, `p`, `n`, `u`, `m`, `k`, `meg`, `g`, `t`).
+/// case-insensitive suffix. The first suffix letter selects the scale (`t`
+/// 1e12, `g` 1e9, `meg` 1e6, `k` 1e3, `m` 1e-3, `u` 1e-6, `n` 1e-9, `p`
+/// 1e-12, `f` 1e-15, `a` 1e-18, `mil` 25.4e-6); remaining letters are unit
+/// suffixes and are ignored, so `2um`, `150nm` and `1.8V` parse. This mirrors
+/// `icstudio_spice::netlist::parse_spice_value` so a value accepted by the
+/// simulator is never silently rejected by LVS.
 ///
 /// Returns `None` for malformed text or a non-finite result.
 pub fn parse_si(text: &str) -> Option<f64> {
@@ -159,18 +185,28 @@ pub fn parse_si(text: &str) -> Option<f64> {
         let Ok(value) = number.parse::<f64>() else {
             continue;
         };
-        let scale = match suffix {
-            "" => 1.0,
-            "f" => 1e-15,
-            "p" => 1e-12,
-            "n" => 1e-9,
-            "u" => 1e-6,
-            "m" => 1e-3,
-            "k" => 1e3,
-            "meg" => 1e6,
-            "g" => 1e9,
-            "t" => 1e12,
-            _ => continue,
+        let scale = if suffix.is_empty() {
+            1.0
+        } else if suffix.starts_with("meg") {
+            1e6
+        } else if suffix.starts_with("mil") {
+            25.4e-6
+        } else {
+            match suffix.chars().next().unwrap() {
+                't' => 1e12,
+                'g' => 1e9,
+                'k' => 1e3,
+                'm' => 1e-3,
+                'u' => 1e-6,
+                'n' => 1e-9,
+                'p' => 1e-12,
+                'f' => 1e-15,
+                'a' => 1e-18,
+                // Unit letters (`V`, `Hz`, `ohm`, ...) carry no scale.
+                'v' | 'h' | 'z' | 'o' | 's' | 'w' => 1.0,
+                // An unknown letter is a typo, not a unit.
+                _ => continue,
+            }
         };
         let result = value * scale;
         return result.is_finite().then_some(result);
@@ -191,7 +227,18 @@ mod tests {
         assert_eq!(parse_si("1e-9"), Some(1e-9));
         assert_eq!(parse_si("1.5e3"), Some(1500.0));
         assert_eq!(parse_si("nope"), None);
-        assert_eq!(parse_si("1x"), None);
         assert_eq!(parse_si(""), None);
+    }
+
+    #[test]
+    fn si_literals_accept_units_like_the_spice_engine() {
+        // The SPICE engine accepts these; LVS must agree instead of
+        // silently dropping the parameter (issue #19).
+        assert_eq!(parse_si("2um"), Some(2e-6));
+        let nm = parse_si("150nm").expect("150nm parses");
+        assert!((nm - 150e-9).abs() < 1e-20, "150nm = {nm}");
+        assert_eq!(parse_si("1.8V"), Some(1.8));
+        assert_eq!(parse_si("10kohm"), Some(10e3));
+        assert_eq!(parse_si("1x"), None);
     }
 }

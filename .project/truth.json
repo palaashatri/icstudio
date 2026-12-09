@@ -15,7 +15,7 @@
         "Rust workspace builds and tests locally (cargo test --workspace)",
         "Rust evidence services exist in icstudio-platform (truth score, capability report, checkpoint/resume, SBOM licence policy)",
         "MCP stdio gateway and locked protocol baseline are present in Rust",
-        "GitHub Actions run 47826700814 passed the Rust workspace on ubuntu-latest, macos-latest, and windows-latest plus the Linux container image",
+        "GitHub Actions run 47992682890 (commit 1e3bfc4) is green on every job; the earlier citation of run 47826700814 is withdrawn because that run failed",
         "Accepted Rust checkpoint CP-RUST-M0-M1"
       ]
     },
@@ -30,7 +30,7 @@
         "The conformance corpus now lives at rust/oracle (moved out of the retired Java tree)",
         "gpui workbench reads the shared project model; CLI and MCP delegate to the same Rust services",
         "SurfaceEquivalenceTest: CLI, workbench, and MCP expose the same summary and revision for the recorded M1 final snapshot",
-        "GitHub Actions run 47826700814 passed the Rust workspace on ubuntu-latest, macos-latest, and windows-latest plus the Linux container image",
+        "GitHub Actions run 47992682890 (commit 1e3bfc4) is green on every job; the earlier citation of run 47826700814 is withdrawn because that run failed",
         "Accepted Rust checkpoint CP-RUST-M0-M1"
       ]
     },
@@ -135,7 +135,7 @@
     }
   ],
   "known_risks": [
-    "Java 25/Swing is retired; the Rust stack re-earned M0/M1, but M2-M8 have no CI-backed acceptance yet",
+    "Java 25/Swing is retired; M0-M6 are accepted on local evidence and checkpoints (M0/M1 also cite cross-platform CI), while M7-M8 have no CI-backed acceptance yet",
     "The MCP gateway uses a bounded bootstrap JSON parser rather than a complete schema-generated implementation",
     "The release-build workflow defines native targets but has not yet been exercised by a version tag",
     "The reference spatial index is not a production R-tree or hierarchical layout index",
@@ -145,7 +145,7 @@
     "SPICE and GDSII support is partial: a native reference SPICE core and GDSII framing exist, but full interoperability and model coverage do not",
     "The result database stores bounded scalar vectors without streaming compression plotting or solver integration",
     "M6 is accepted with a documented deviation (ADR-0004): no OpenStack or multi-node runner verified resource scaling or distributed cancellation; the evidence is single-host macOS",
-    "No qualified full design flow or tapeout evidence exists; EM, thermal, photonics, and optimization engines are not implemented"
+    "No qualified full design flow or tapeout evidence exists; the EM, thermal and photonics solvers are unqualified reference implementations (parity-tested), and the optimizer is library-only (not exposed on CLI/MCP/GUI)"
   ],
   "historical_baseline": {
     "checkpoint": "CP-JAVA-M1-KERNEL",

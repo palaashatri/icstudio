@@ -145,11 +145,11 @@ impl DeviceModelPackage {
             models: BTreeMap::from([
                 (
                     "nmos".to_string(),
-                    DeviceModel::Level1(MosfetModel::nmos(0.4, 1.0e-3)),
+                    DeviceModel::Level1(MosfetModel::nmos(0.4, 2.0e-3)),
                 ),
                 (
                     "pmos".to_string(),
-                    DeviceModel::Level1(MosfetModel::pmos(0.4, 2.0e-3)),
+                    DeviceModel::Level1(MosfetModel::pmos(0.4, 1.0e-3)),
                 ),
             ]),
         }
@@ -225,6 +225,22 @@ mod tests {
             }))
         ));
         assert!(package.device("nope").is_none());
+    }
+
+    #[test]
+    fn demo_level1_cards_order_nmos_stronger_than_pmos() {
+        // Electron mobility exceeds hole mobility, so kp_n > kp_p (issue #21).
+        let package = DeviceModelPackage::open_demo_level1();
+        let kp = |name: &str| match package.device(name) {
+            Some(DeviceModel::Level1(card)) => card.kp,
+            other => panic!("{name}: {other:?}"),
+        };
+        assert!(
+            kp("nmos") > kp("pmos"),
+            "nmos kp {} must exceed pmos kp {}",
+            kp("nmos"),
+            kp("pmos")
+        );
     }
 
     #[test]

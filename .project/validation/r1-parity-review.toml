@@ -7,6 +7,14 @@ phase = "R1"
 adr = "ADR-0002"
 stack = "Rust + gpui + gpui-kit"
 reviewed_commit = "7155175"
+# Evidence integrity (issue #11): the reviewed commit has no green CI run.
+# GitHub Actions run 48011792041 for head 7155175 concluded "cancelled", as did
+# the runs for the next two commits that recorded this acceptance. The review
+# rests on the local tests cited per criterion, not on a green pipeline.
+ci_evidence = "run 48011792041 (7155175): cancelled; no green run for the reviewed commit"
+# Scope limit (issue #12): the UI criteria were checked with headless unit
+# tests of the scenes and workbench, not by running the desktop binary.
+ui_scope = "headless unit tests only; the shipped app was not exercised"
 
 [[criterion]]
 id = "gpui-shell"

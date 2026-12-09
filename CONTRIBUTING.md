@@ -11,7 +11,16 @@ Read these first:
 ## 1. Prerequisites
 
 - **macOS** for the current scope. The desktop workbench and the recorded release artifacts are macOS (`aarch64-apple-darwin`), and the M6/M7/M8 evidence review is macOS-only. [`docs/CONSTITUTION.md`](docs/CONSTITUTION.md) §7.3 also names Windows 11 and Linux as production targets, and CI runs Ubuntu and Windows jobs, but those are recorded CI runs, not part of the current acceptance review.
-- **Rust 1.100.1** (stable) with Cargo. CI installs exactly `1.100.1` (`.github/workflows/ci.yml`, "Install pinned Rust toolchain"), and `rustc --version` reports `1.100.1` in this working environment. There is no `rust-toolchain.toml` checked in, so select the version yourself (for example with `rustup`).
+- **Rust 1.100.1** (stable) with Cargo. The repository pins exactly that version in `rust/rust-toolchain.toml` (channel `1.100.1` plus the `clippy` and `rustfmt` components), so `rustup` selects it automatically; CI installs the same version (`.github/workflows/ci.yml`, "Install pinned Rust toolchain"). An older stable toolchain fails in a dependency with an unhelpful `trim_prefix_suffix` error, which is why the pin exists.
+- **Linux system libraries** (the UI crates link X11/Wayland, Vulkan and fontconfig). On Debian/Ubuntu:
+  ```bash
+  sudo apt-get update
+  sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+    libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+    libxcb-xfixes0-dev libegl1-mesa-dev libgl1-mesa-dev libvulkan-dev \
+    mesa-vulkan-drivers pkg-config libfontconfig1-dev
+  ```
+  Running the GUI headlessly additionally needs Xvfb plus a Vulkan ICD (lavapipe, shipped by `mesa-vulkan-drivers`). These are the packages CI installs; they were not re-derived here.
 - **`just`** (the justfile runner) is optional but convenient; the Cargo commands are canonical.
 - **Docker** is optional: `Dockerfile.build` is a reproducible Linux Rust factory image (`rust:1.100.1-slim-bookworm`).
 - No Java or Maven. The Java 25 + Swing application was retired and removed under ADR-0002; the Rust workspace is the only stack.

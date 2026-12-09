@@ -63,10 +63,10 @@ fn the_back_annotated_inverter_contains_the_parasitic_devices() {
     let c = circuit.instances().get("Cgnd_out").unwrap();
     assert_eq!(c.kind, DeviceKind::Capacitor);
     assert_eq!(c.terminals, ["out#par", "0"]);
-    assert_eq!(c.model_or_value, "5");
+    assert_eq!(c.model_or_value, "5f");
     let cc = circuit.instances().get("Ccc_in_out").unwrap();
     assert_eq!(cc.terminals, ["in#par", "out#par"]);
-    assert_eq!(cc.model_or_value, "1.5");
+    assert_eq!(cc.model_or_value, "1.5f");
     assert!(circuit.instances().contains_key("Rpar_in"));
     assert!(circuit.instances().contains_key("Cgnd_in"));
     // The zero-parasitic vdd net is untouched.

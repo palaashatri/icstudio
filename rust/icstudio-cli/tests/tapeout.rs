@@ -102,6 +102,10 @@ fn inverter_schematic(name: &str) -> Schematic {
                 nets(&["out", "in", "vdd", "vdd"]),
                 "pmos",
             )
+            .unwrap()
+            .with_parameter("w", "100n")
+            .unwrap()
+            .with_parameter("l", "10n")
             .unwrap(),
         )
         .unwrap()
@@ -112,6 +116,10 @@ fn inverter_schematic(name: &str) -> Schematic {
                 nets(&["out", "in", "vss", "vss"]),
                 "nmos",
             )
+            .unwrap()
+            .with_parameter("w", "100n")
+            .unwrap()
+            .with_parameter("l", "10n")
             .unwrap(),
         )
         .unwrap()

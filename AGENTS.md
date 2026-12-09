@@ -8,12 +8,12 @@ This file is the short instruction sheet for coding agents. The full product, so
 
 - **One authoritative stack: Rust + gpui + gpui-kit** (ADR-0002, `.project/decisions/ADR-0002-rust-gpui-pivot.toml`). The Cargo workspace is rooted at `rust/Cargo.toml`; the desktop is `icstudio-ui` (gpui-kit 0.12.0), and `icstudio-cli`/`icstudio-mcp` delegate to the same Rust services.
 - The Java 25 + Swing application of ADR-0001 was **retired and removed** at migration phase R3. There is no `java/`, `pom.xml`, `mvnw`, or Maven wrapper; the Java history remains in git and in the ADR record. The recorded M1 behaviour survives as the conformance corpus at `rust/oracle/`.
-- Live truth is **0/100** (`.project/truth.json`), reset per ADR-0002. M0 and M1 are `migration-required`; M2–M8 are `not-started`. No milestone is re-earned until cross-platform CI evidence and accepted Rust checkpoints exist.
-- M2 (schematic to reference simulation) has first slices (schematic IR/netlisting, native SPICE, waveform calculator) but its mandatory gates are not complete. Start M2 work only through a workpack.
+- Live truth is **82/100** (`.project/truth.json`): M0-M6 are `accepted` (M6 under the documented ADR-0004 deviation) and M7-M8 are `not-started`. The same record's `known_risks` says M2-M8 have no CI-backed acceptance yet, and `.project/validation/acceptance-review.toml` still records internal work and external blockers; acceptance does not waive those gates.
+- Start milestone work through a workpack. Do not raise a status in `truth.json` or `capabilities.json` without the evidence the constitution requires.
 
 ## Commands
 
-Toolchain: stable Rust (1.100.1 verified locally) with Cargo. Run commands from `rust/`.
+Toolchain: Rust 1.100.1, pinned in `rust/rust-toolchain.toml` (with clippy and rustfmt), so `rustup` selects it automatically. Run commands from `rust/`. Linux system libraries (and Xvfb plus a Vulkan ICD for a headless GUI) are listed in [`CONTRIBUTING.md`](CONTRIBUTING.md#1-prerequisites).
 
 ```bash
 cargo build --workspace
@@ -27,7 +27,7 @@ cargo run -p icstudio-ui -- --headless --project DIR
 cargo run -p icstudio-mcp
 ```
 
-The root `justfile` is legacy Java-era convenience and is being re-pointed at the Rust workspace; prefer the Cargo commands above until it is updated.
+The root `justfile` wraps the same Cargo tasks (`just verify`, `just ci`, `just package <version>`, `just installers <version>`); the Cargo commands above are canonical.
 
 ## Repository layout
 

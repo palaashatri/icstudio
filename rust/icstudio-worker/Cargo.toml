@@ -2,6 +2,7 @@
 name = "icstudio-worker"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio isolated worker process and versioned RPC envelopes (Rust port of icstudio-worker, ADR-0002)"
 publish = false

@@ -2,6 +2,7 @@
 name = "icstudio-models"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio compact device models: a documented BSIM4-class subset for the reference SPICE engine"
 publish = false

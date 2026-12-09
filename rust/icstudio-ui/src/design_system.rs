@@ -285,6 +285,8 @@ pub struct Metrics {
     pub row_height: f32,
     /// Height of a dense metadata row.
     pub row_height_compact: f32,
+    /// Height of one toolbar control, shared by mode chips and buttons.
+    pub toolbar_control_height: f32,
     /// Height of an inspector section header.
     pub section_header_height: f32,
     /// Height of a text input.
@@ -335,6 +337,9 @@ pub const METRICS: Metrics = Metrics {
     tab_height: 28.0,
     row_height: 22.0,
     row_height_compact: 20.0,
+    // Matches the gpui-kit default button height (h_8) so mode chips and
+    // action buttons share one baseline in the toolbar.
+    toolbar_control_height: 32.0,
     section_header_height: 24.0,
     field_height: 26.0,
     canvas_width: 520.0,

@@ -2,6 +2,7 @@
 name = "icstudio-spice"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio native circuit simulator: MNA, Newton iteration, operating point, DC, AC, and transient analyses"
 publish = false

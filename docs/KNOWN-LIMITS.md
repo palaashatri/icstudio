@@ -109,9 +109,11 @@ the data nor the tool is present in this environment. They are
   requires the user-provided `ICSTUDIO_BASELINE_KEY`.
 - Release binaries are ad-hoc linker-signed; there is no Developer ID signing
   or notarization.
-- No milestone has been re-earned: live truth is 0/100 and requires
-  cross-platform CI evidence and accepted Rust checkpoints
-  (`.project/truth.json`, `README.md`).
+- Milestone credit is recorded, not independently audited: `.project/truth.json`
+  records 82/100 with M0-M6 accepted (M6 under the ADR-0004 deviation) and
+  M7-M8 not started. The same record's `known_risks` says M2-M8 have no
+  CI-backed acceptance yet, and `.project/validation/acceptance-review.toml`
+  still lists internal work and external blockers.
 
 ## 6. P0 backlog status
 

@@ -2,6 +2,7 @@
 name = "icstudio-results"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio result store: run provenance, exact IEEE-754 signal vectors, deterministic codec (Rust port of icstudio-result-db, ADR-0002)"
 publish = false

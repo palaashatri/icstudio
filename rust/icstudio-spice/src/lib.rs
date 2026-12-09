@@ -44,7 +44,9 @@ pub use fastspice::{
     Block, BlockSummary, FastSpiceOutcome, FastSpiceReport, Group, MAX_REPORT_BLOCKS, Partitioning,
     RepeatedInstances,
 };
-pub use netlist::{from_netlist, from_netlist_with_model_package, parse_spice_value};
+pub use netlist::{
+    from_netlist, from_netlist_with_model_package, parse_spice_value, parse_waveform,
+};
 pub use noise::{NoiseParameters, NoiseResult};
 pub use oracle::{
     OracleEngine, OracleReport, available, find_binary, run_operating_point, sanitized_node_names,
@@ -55,8 +57,8 @@ pub use simulate::{
     MAX_SUMMARY_POINTS, MAX_SUMMARY_SIGNALS, NoiseSummary, SOLVER, SOLVER_VERSION, SignalSummary,
     SimulationError, SimulationErrorKind, SimulationRequest, SimulationSummary, SweepSummary,
     UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS, build_run_manifest, device_model_package,
-    device_package, load_circuit, mosfet_model, results_root, run_identity, run_simulation,
-    run_simulation_with_accuracy, schematic_library, significant,
+    device_package, load_circuit, mosfet_model, results_root, run_identity, run_netlist_simulation,
+    run_simulation, run_simulation_with_accuracy, schematic_library, significant,
 };
 pub use verilog::{VerilogError, parse_verilog};
 pub use veriloga::{
@@ -434,6 +436,26 @@ impl Circuit {
             dc,
             ac: Complex::ZERO,
             waveform: None,
+        })
+    }
+
+    /// Voltage source driven by an arbitrary time-domain waveform during
+    /// transient. The DC value seeds the operating point with the waveform's
+    /// value at `t = 0`.
+    pub fn voltage_waveform(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        waveform: Waveform,
+    ) -> &mut Self {
+        self.push(Element::VoltageSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc: waveform.value(0.0),
+            ac: Complex::ZERO,
+            waveform: Some(waveform),
         })
     }
 
@@ -1179,6 +1201,18 @@ impl Circuit {
     /// Backward-Euler transient analysis from the DC operating point.
     pub fn transient(&self, time_step: f64, stop_time: f64) -> Result<TransientSolution, SimError> {
         self.transient_waveforms(time_step, stop_time)
+            .map(|(solution, _)| solution)
+    }
+
+    /// [`Circuit::transient`], also returning the Newton iterations spent
+    /// across every time step (including continuation retries), so a summary
+    /// does not report zero work for a real transient.
+    pub fn transient_with_iterations(
+        &self,
+        time_step: f64,
+        stop_time: f64,
+    ) -> Result<(TransientSolution, usize), SimError> {
+        self.transient_waveforms(time_step, stop_time)
     }
 
     /// Runs a transient analysis and stores every node waveform as an exact
@@ -1190,6 +1224,7 @@ impl Circuit {
         stop_time: f64,
     ) -> Result<icstudio_results::ResultSet, SimError> {
         self.transient_waveforms(time_step, stop_time)?
+            .0
             .result_set(manifest)
     }
 
@@ -1266,7 +1301,7 @@ impl Circuit {
         &self,
         time_step: f64,
         stop_time: f64,
-    ) -> Result<TransientSolution, SimError> {
+    ) -> Result<(TransientSolution, usize), SimError> {
         if !time_step.is_finite() || time_step <= 0.0 || !stop_time.is_finite() || stop_time <= 0.0
         {
             return Err(invalid(
@@ -1283,6 +1318,7 @@ impl Circuit {
         let initial = vec![None; self.elements.len()];
         let mut committed = self.verilog_a_dynamics(&x_prev, &initial, None)?;
         let mut times = vec![0.0];
+        let mut iterations = 0usize;
         let mut traces: BTreeMap<String, Vec<f64>> = BTreeMap::new();
         for name in &self.node_names {
             traces.insert(name.clone(), vec![0.0]);
@@ -1294,17 +1330,9 @@ impl Circuit {
 
         for step in 1..=steps {
             let time = step as f64 * time_step;
-            let transient = VerilogATransient {
-                time_step,
-                committed: &committed,
-            };
-            let solution = self.newton(
-                x_prev.clone(),
-                Some(time),
-                1.0,
-                Some(&transient),
-                |system, iter| self.stamp_transient_companions(system, &x_prev, time_step, iter),
-            )?;
+            let (solution, spent) =
+                self.robust_transient_step(&x_prev, &committed, time, time_step)?;
+            iterations += spent;
             x_prev = solution.x();
             committed = self.verilog_a_dynamics(&x_prev, &committed, Some(time_step))?;
             times.push(time);
@@ -1313,7 +1341,90 @@ impl Circuit {
                 traces.get_mut(name).unwrap().push(value);
             }
         }
-        Ok(TransientSolution { times, traces })
+        Ok((TransientSolution { times, traces }, iterations))
+    }
+
+    /// One transient step with the same continuation ladder as the DC
+    /// operating point: a direct Newton solve, then gmin stepping seeded by
+    /// the previous time point. A CMOS network switching through a clock edge
+    /// is as hard as a DC flip point, so a bare Newton solve is not enough
+    /// (issue #16).
+    fn robust_transient_step(
+        &self,
+        previous: &[f64],
+        committed: &[Option<BTreeMap<veriloga::Position, f64>>],
+        time: f64,
+        time_step: f64,
+    ) -> Result<(Solution, usize), SimError> {
+        let transient = VerilogATransient {
+            time_step,
+            committed,
+        };
+        let direct = self.newton_with_accuracy(
+            previous.to_vec(),
+            Some(time),
+            1.0,
+            GMIN,
+            AccuracyMode::default(),
+            Some(&transient),
+            |system, iteration| {
+                self.stamp_transient_companions(system, previous, time_step, iteration)
+            },
+        );
+        let mut iterations = direct.iterations;
+        let mut last_error = match direct.solution {
+            Ok(solution) => return Ok((solution, iterations)),
+            Err(error) => error,
+        };
+        // Gmin stepping from a large shunt down to the nominal one, each
+        // accepted solution seeding the next.
+        let mut x = previous.to_vec();
+        let mut gmin = GMIN_START;
+        let mut stepped = false;
+        while gmin > GMIN {
+            let attempt = self.newton_with_accuracy(
+                x.clone(),
+                Some(time),
+                1.0,
+                gmin,
+                AccuracyMode::default(),
+                Some(&transient),
+                |system, iteration| {
+                    self.stamp_transient_companions(system, previous, time_step, iteration)
+                },
+            );
+            iterations += attempt.iterations;
+            match attempt.solution {
+                Ok(solution) => {
+                    x = solution.x();
+                    stepped = true;
+                }
+                Err(error) => {
+                    last_error = error;
+                    break;
+                }
+            }
+            gmin /= 10.0;
+        }
+        if stepped {
+            let attempt = self.newton_with_accuracy(
+                x,
+                Some(time),
+                1.0,
+                GMIN,
+                AccuracyMode::default(),
+                Some(&transient),
+                |system, iteration| {
+                    self.stamp_transient_companions(system, previous, time_step, iteration)
+                },
+            );
+            iterations += attempt.iterations;
+            match attempt.solution {
+                Ok(solution) => return Ok((solution, iterations)),
+                Err(error) => last_error = error,
+            }
+        }
+        Err(last_error)
     }
 
     fn stamp_transient_companions(

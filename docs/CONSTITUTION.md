@@ -396,7 +396,7 @@ Migration proceeds under ADR-0002 in conformance-first phases:
 3. **R2 - Authoritative state in Rust:** project model, commands, journal, geometry, CLI/MCP over the same Rust services; differential conformance against the recorded oracle.
 4. **R3 - Remove Java + Swing:** delete the Java stack, amend this constitution and `AGENTS.md`, reset truth, re-earn checkpoints.
 
-Status: R0-R2 have produced the Rust workspace and gpui workbench, full local replay of the recorded M1 kernel corpus, and first M2 solver slices. R3 was executed on 2026-12-07: the Java stack was removed and this constitution, `AGENTS.md`, the evidence services, and the truth state were amended for Rust. Cross-platform CI and accepted Rust checkpoints are still required; live truth is **0/100** and no milestone is re-earned until that evidence exists.
+Status: R0-R2 have produced the Rust workspace and gpui workbench, full local replay of the recorded M1 kernel corpus, and first M2 solver slices. R3 was executed on 2026-12-07: the Java stack was removed and this constitution, `AGENTS.md`, the evidence services, and the truth state were amended for Rust. `.project/truth.json` now records 82/100 with M0-M6 accepted (M6 under the documented ADR-0004 deviation) and M7-M8 not started. Cross-platform CI and accepted Rust checkpoints remain the gate for further milestone credit; the M6/M7 acceptance review still records internal work and external blockers.
 
 # 8. Core data model
 

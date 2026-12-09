@@ -3667,9 +3667,11 @@ name = "icstudio-pex"
 version = "0.1.0"
 dependencies = [
  "icstudio-geometry",
+ "icstudio-models",
  "icstudio-netlist",
  "icstudio-pdk",
  "icstudio-project",
+ "icstudio-spice",
 ]
 
 [[package]]

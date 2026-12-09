@@ -15,6 +15,17 @@ cli = "rust/target/debug/icstudio-cli"
 mcp = "rust/target/debug/icstudio-mcp"
 device_package = "sky130_style (structural scaffold, unqualified)"
 model_package = "open_demo_level1 (clean-room demo Level-1 MOSFET cards)"
+gui = "not used for any run: the desktop workbench cannot open a stored schematic, layout, report or result set (issue #12), so every run is CLI, MCP or a library API"
+
+[corrections]
+# Honest status of the headline numbers, added after the hostile audit
+# (issue #13). The entries themselves are kept as recorded; these notes say
+# what they can and cannot prove.
+gui_not_used = "No exercise was run in the GUI. The workbench cannot open a design (issue #12), so no GUI claim in this record was ever exercised."
+private_harness = "About 20 commands invoke `harness` and the layout steps use `mklayout`; neither tool is in this repository, and the $SCRATCH projects, layouts and decks were not committed. Entries whose headline numbers came from them are `partially-replicated`, not `replicated`."
+dc_summary = "`icstudio-cli simulate --analysis dc` reported the swept source's positive node as `output` (issue #14), so a line such as 'dc sweep of a: output min 0 max 1.8 V' describes the input ramp, not a gate output. The summary now names the swept node and summarizes every other node; this record has not been re-run."
+solver_changes = "The `singular MNA matrix` entries were recorded before 0777cd4 and the later transient continuation work (issue #16). They are stale: the 6T SRAM write is known to work now, and the clocked-D flip-flop transient has a passing regression in `rust/icstudio-spice/tests/robustness.rs`. They have not been re-run on the private projects."
+post_layout = "No post-layout simulation was run: `simulate` accepts stored schematics, not the PEX back-annotated netlist (issue #20)."
 
 [sources]
 "Arunkumar-UCEK" = 33  # https://github.com/Arunkumar-UCEK?tab=repositories
@@ -27,19 +38,20 @@ total_repositories = 38
 
 [summary]
 exercises = 63
-replicated = 8
-partially_replicated = 14
+replicated = 0
+partially_replicated = 22
 unsupported = 36
 not_applicable = 5
 cadence_used = false
-statement = "Cadence itself was never used: no Cadence binary, licence, PDK, rule deck or UI step was involved. Every run in this record is an ICStudio CLI, MCP, or library-API run on small equivalent circuits with ICStudio built-in open demo models."
+statement = "Cadence itself was never used: no Cadence binary, licence, PDK, rule deck or UI step was involved. Every run in this record is an ICStudio CLI, MCP, or library-API run on small equivalent circuits with ICStudio built-in open demo models. No run used the GUI, and the `replicated` count is zero until an exercise can be reproduced through a shipped surface (see [corrections])."
 
 [[exercise]]
 repo = "Arunkumar-UCEK/EXP1-Design-Implementation-of-CMOS-Inverter-Design-using-Cadence-EDA-Tool"
 title = "CMOS inverter schematic with DC (voltage transfer characteristic) and transient simulation"
 source = "https://github.com/Arunkumar-UCEK/EXP1-Design-Implementation-of-CMOS-Inverter-Design-using-Cadence-EDA-Tool"
 workflow = "schematic entry/netlist + simulation (op, dc, tran)"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis op", "icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis dc --source V_VIN --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/inverter inverter dc V_VIN 0 1.8 0.3", "harness $SCRATCH/inverter inverter tran 1e-10 2e-8 pulse=V_VIN:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
 observed = "op: converged, out=1.8 V at in=0 V (41 iterations). CLI dc: converged, 7 points, output min 0 max 1.8 V (99 iterations). Per-point VTC: in 0/0.3/0.6/0.9/1.2/1.5/1.8 V -> out 1.8/1.8/1.7937/1.7330/0.1072/0/0 V. tran: out toggles 1.8<->0 V following the 0-1.8 V pulse on in."
 
@@ -48,7 +60,8 @@ repo = "Arunkumar-UCEK/HDL-Programs"
 title = "2-input CMOS NAND gate schematic and transient simulation"
 source = "https://github.com/Arunkumar-UCEK/HDL-Programs"
 workflow = "schematic entry/netlist + simulation (op, tran)"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["icstudio-cli simulate --path $SCRATCH/nand2 --schematic nand --analysis op", "icstudio-cli simulate --path $SCRATCH/nand2 --schematic nand --analysis dc --source V_VA --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/nand2 nand tran 1e-10 3.2e-8 nodes=a,b,y pulse=V_VA:0:1.8:0:1e-10:1e-10:3e-9:8e-9 pulse=V_VB:0:1.8:0:1e-10:1e-10:7e-9:1.6e-8"]
 observed = "op: converged, y=1.8 V with a=b=0 V (42 iterations). dc sweep of a: 7 points, output min 0 max 1.8 V (72 iterations). tran with both inputs pulsing: y min 0 V, max 1.8 V (the NAND output pulls low only while both inputs are high)."
 
@@ -57,7 +70,8 @@ repo = "Arunkumar-UCEK/HDL-Programs"
 title = "2-input CMOS NOR gate schematic with DC and transient simulation"
 source = "https://github.com/Arunkumar-UCEK/HDL-Programs"
 workflow = "schematic entry/netlist + simulation (op, dc, tran)"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["icstudio-cli simulate --path $SCRATCH/nor2 --schematic nor --analysis op", "icstudio-cli simulate --path $SCRATCH/nor2 --schematic nor --analysis dc --source V_VA --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/nor2 nor tran 1e-10 2e-8 nodes=a,b,y pulse=V_VA:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
 observed = "op: converged, y=1.8 V with a=b=0 V (65 iterations). dc sweep of a: 7 points, output min 0 max 1.8 V (123 iterations). tran with b=0 and a pulsing: y toggles 1.8<->0 V, i.e. y = NOT a (NOR with b=0)."
 
@@ -69,6 +83,7 @@ workflow = "schematic entry/netlist + simulation (op, dc, tran)"
 status = "partially-replicated"
 commands = ["icstudio-cli simulate --path $SCRATCH/mux21 --schematic mux --analysis op", "icstudio-cli simulate --path $SCRATCH/mux21 --schematic mux --analysis dc --source V_VS --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/mux21 mux tran 1e-10 2e-8 nodes=s,a,b,y pulse=V_VS:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
 observed = "op: converged (228 iterations), y ~ -1.3e-229 V with a=0, b=1.8, s=0 V. dc sweep of s: error 'singular MNA matrix' (exit 1). tran with s pulsing and a=0, b=1.8: y=0 V when s=0 and y=1.8 V when s=1, i.e. the MUX selects a or b correctly."
+stale_note = "Recorded before the solver changes that followed 0777cd4; this entry has not been re-run against the current tree."
 issue = "DC sweep fails with 'singular MNA matrix'; only the transient analysis demonstrated the MUX function."
 
 [[exercise]]
@@ -79,6 +94,7 @@ workflow = "schematic entry/netlist + simulation (op, dc, tran)"
 status = "partially-replicated"
 commands = ["icstudio-cli simulate --path $SCRATCH/dff --schematic dff_top --analysis op", "icstudio-cli simulate --path $SCRATCH/dff --schematic dff_top --analysis dc --source V_VCLK --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/dff dff_top tran 1e-11 4e-8 nodes=d,clk,q pulse=V_VCLK:0:1.8:0:1e-11:1e-11:4e-9:1e-8 pulse=V_VD:0:1.8:2e-9:1e-11:1e-11:8e-9:2e-8"]
 observed = "op: converged=false after 212 iterations, warning 'singular MNA matrix', no node voltages. dc sweep of clk: 'Newton iteration did not converge under moderate accuracy after 200 iterations'. tran: 'singular MNA matrix'. The master-slave NAND latch schematic was stored and netlisted; a standalone 2-NAND latch converged (q=1.8 V, qb=1.8 V)."
+stale_note = "Recorded before the solver changes that followed 0777cd4; this entry has not been re-run against the current tree."
 issue = "The full D flip-flop does not converge in op/dc/tran; the solver reports singular matrices on the cross-coupled NAND storage nodes."
 
 [[exercise]]
@@ -99,6 +115,7 @@ workflow = "schematic entry/netlist + simulation (op, dc, tran)"
 status = "partially-replicated"
 commands = ["icstudio-cli simulate --path $SCRATCH/fadd --schematic fa --analysis op", "icstudio-cli simulate --path $SCRATCH/fadd --schematic fa --analysis dc --source V_VA --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/fadd fa tran 1e-10 3e-8 nodes=a,b,cin,sum,cout pulse=V_VA:0:1.8:0:1e-10:1e-10:2e-9:8e-9 pulse=V_VB:0:1.8:0:1e-10:1e-10:4e-9:1.6e-8 pulse=V_VC:0:1.8:0:1e-10:1e-10:8e-9:3.2e-8"]
 observed = "op: converged=false after 11 iterations, warning 'singular MNA matrix', no node voltages. dc: error 'singular MNA matrix'. tran: error 'singular MNA matrix'. The NAND-based schematic was stored and netlisted successfully."
+stale_note = "Recorded before the solver changes that followed 0777cd4; this entry has not been re-run against the current tree."
 issue = "The native SPICE operating point fails on the multi-stage CMOS network with 'singular MNA matrix' (also under MCP accuracy=liberal), so neither DC nor transient analysis completes."
 
 [[exercise]]
@@ -109,6 +126,7 @@ workflow = "schematic entry/netlist + simulation (op, dc, tran)"
 status = "partially-replicated"
 commands = ["icstudio-cli simulate --path $SCRATCH/mult2 --schematic mul --analysis op", "icstudio-cli simulate --path $SCRATCH/mult2 --schematic mul --analysis dc --source V_VA0 --start 0 --stop 1.8 --step 0.3"]
 observed = "op: converged=false after 14 iterations, warning 'singular MNA matrix', no node voltages. dc: error 'singular MNA matrix'. The schematic was stored and netlisted successfully."
+stale_note = "Recorded before the solver changes that followed 0777cd4; this entry has not been re-run against the current tree."
 issue = "Same solver failure as the full adder: the operating point cannot be solved for the multi-stage CMOS network."
 
 [[exercise]]
@@ -536,7 +554,8 @@ repo = "JimmyL76/VLSI-Design-Labs"
 title = "Lab 0: inverter schematic with logic and analog simulation"
 source = "https://github.com/JimmyL76/VLSI-Design-Labs"
 workflow = "schematic entry/netlist + simulation (op, dc, tran)"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis op", "icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis dc --source V_VIN --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/inverter inverter tran 1e-10 2e-8 pulse=V_VIN:0:1.8:0:1e-10:1e-10:5e-9:1e-8"]
 observed = "op: out=1.8 V at in=0. dc: 7 points, output min 0 max 1.8 V; VTC transitions between in=0.9 V (out 1.733 V) and in=1.2 V (out 0.107 V). tran: out toggles 1.8<->0 V with the input pulse."
 issue = "The source uses Cadence Virtuoso/Spectre and FreePDK45; ICStudio's native SPICE ran with its built-in open demo Level-1 models instead. No Cadence tool was used."
@@ -546,7 +565,8 @@ repo = "JimmyL76/VLSI-Design-Labs"
 title = "Lab 0: inverter layout with DRC and LVS"
 source = "https://github.com/JimmyL76/VLSI-Design-Labs"
 workflow = "layout + DRC/LVS"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["mklayout $SCRATCH/inverter  # saves layouts inv and inv_bad through LayoutStore::save", "tools/call {\"name\":\"drc.run\",\"arguments\":{\"layout\":\"inv\",\"rules\":\"<generic 6-rule geometric deck>\",\"persist\":true}}", "tools/call {\"name\":\"lvs.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<generic LVS extraction deck>\",\"persist\":true}}"]
 observed = "DRC 'inv': checkedRules=6, checkedShapes=14, violationCount=0. LVS 'inv' vs 'inverter': matched=true, extractedDevices=2, matchedDevices=2, mismatchCount=0 (NMOS W/L and PMOS W/L matched within the 5% tolerance)."
 issue = "The layout is a hand-built inverter in ICStudio's GDSII subset (not the source's FreePDK45 layout) and the decks are generic geometric checks, not foundry rule decks."
@@ -636,7 +656,8 @@ repo = "anoushkaaap/Cadence-Virtuoso-Circuits"
 title = "CMOS inverter: schematic, analysis, layout (file 'CMOS Inverter' contains only section headings)"
 source = "https://github.com/anoushkaaap/Cadence-Virtuoso-Circuits"
 workflow = "schematic entry/netlist + simulation + layout DRC/LVS/PEX"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis op", "icstudio-cli simulate --path $SCRATCH/inverter --schematic inverter --analysis dc --source V_VIN --start 0 --stop 1.8 --step 0.3", "harness $SCRATCH/inverter inverter tran 1e-10 2e-8 pulse=V_VIN:0:1.8:0:1e-10:1e-10:5e-9:1e-8", "tools/call {\"name\":\"drc.run\",\"arguments\":{\"layout\":\"inv\",\"rules\":\"<generic 6-rule geometric deck>\",\"persist\":true}}", "tools/call {\"name\":\"lvs.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<generic LVS extraction deck>\",\"persist\":true}}", "tools/call {\"name\":\"pex.run\",\"arguments\":{\"layout\":\"inv\",\"schematic\":\"inverter\",\"rules\":\"<PEX deck>\",\"persist\":true}}"]
 observed = "op: out=1.8 V at in=0 V. dc: 7 points, output min 0 max 1.8 V; VTC transitions between in=0.9 V (out 1.733 V) and in=1.2 V (out 0.107 V). tran: out toggles 1.8<->0 V. Layout: DRC 0 violations (6 rules, 14 shapes), LVS matched 2/2 devices, PEX 2.15 ohm / 2.96 fF."
 issue = "The repository file is a heading template (Description/Schematic/Analysis/Layout) with no schematic, device sizes, or analysis settings. The equivalent circuit was run with ICStudio demo models and a hand-built layout; no Cadence material was used."
@@ -646,7 +667,8 @@ repo = "anoushkaaap/Cadence-Virtuoso-Circuits"
 title = "Current mirror: schematic and analysis (file 'Current Mirror' contains only section headings)"
 source = "https://github.com/anoushkaaap/Cadence-Virtuoso-Circuits"
 workflow = "schematic entry/netlist + simulation (op, dc)"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["icstudio-cli simulate --path $SCRATCH/mirror --schematic mirror --analysis op", "harness $SCRATCH/mirror mirror dc V_VDD 0.6 1.8 0.3"]
 observed = "op: converged in 8 iterations, n1=out=0.537608 V at VDD=1.8 V. dc sweep of VDD 0.6->1.8 V: n1=out follows 0.4478->0.5376 V, so Iref=Iout=(VDD-n1)/10k = 126.2 uA at 1.8 V (matched devices and equal drain voltages)."
 issue = "The repository file is a heading template (Description/Analysis) with no topology, sizes, or bias values. An NMOS mirror with W/L=2u/0.15u and 10k reference/load resistors was chosen as the equivalent; the diode-connected reference makes Vds equal, so the run shows ideal mirroring but no channel-length-modulation error."
@@ -656,7 +678,8 @@ repo = "anoushkaaap/Cadence-Virtuoso-Circuits"
 title = "NAND gate: schematic, testbench and analysis (file 'NAND Gate Implementation' contains only section headings)"
 source = "https://github.com/anoushkaaap/Cadence-Virtuoso-Circuits"
 workflow = "schematic entry/netlist + simulation (op, tran)"
-status = "replicated"
+status = "partially-replicated"
+downgrade_reason = "The headline numbers came from the uncommitted `harness`/`mklayout` tools, so this is not reproducible through a shipped surface. See the [corrections] section."
 commands = ["icstudio-cli simulate --path $SCRATCH/nand2 --schematic nand --analysis op", "harness $SCRATCH/nand2 nand tran 1e-10 3.2e-8 nodes=a,b,y pulse=V_VA:0:1.8:0:1e-10:1e-10:3e-9:8e-9 pulse=V_VB:0:1.8:0:1e-10:1e-10:7e-9:1.6e-8"]
 observed = "op: y=1.8 V with a=b=0 V (42 iterations). tran with both inputs pulsing: y min 0 V, max 1.8 V - the output pulls low only while both inputs are high."
 issue = "The repository file is a heading template (Description/Schematic/Testbench + Schematic/Analysis) with no testbench code or input stimuli. The equivalent 2-input NAND was simulated with a pulse stimulus written for this record."

@@ -420,19 +420,33 @@ impl From<icstudio_results::ResultError> for SimulationError {
     }
 }
 
-/// Bounded DC-sweep summary of the swept source's positive node.
+/// Bounded DC-sweep summary.
+///
+/// The legacy `minimum`/`maximum`/`final_value` fields describe the **swept
+/// source's positive node** (the stimulus), not a circuit output; the JSON
+/// keeps them under `output` for compatibility and also names the swept node.
+/// Every other non-ground node is summarized under `outputs`, so a transfer
+/// curve can be read from a DC sweep (issue #14).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DcSummary {
     /// Number of sweep points.
     pub points: usize,
     /// Swept independent source.
     pub source: String,
-    /// Minimum output voltage.
+    /// Positive node of the swept source.
+    pub swept_node: String,
+    /// Minimum stimulus voltage.
     pub minimum: f64,
-    /// Maximum output voltage.
+    /// Maximum stimulus voltage.
     pub maximum: f64,
-    /// Output voltage at the last point.
+    /// Stimulus voltage at the last point.
     pub final_value: f64,
+    /// Summaries of every non-ground node except the swept node, in circuit
+    /// node order. Empty when the circuit has more than
+    /// [`MAX_SUMMARY_SIGNALS`] such nodes: a partial list would make a
+    /// caller reject an output node that exists, so absence means "re-sweep
+    /// for the node you need" instead.
+    pub outputs: Vec<SignalSummary>,
 }
 
 /// One signal's bounded statistics inside a [`SweepSummary`].
@@ -594,16 +608,26 @@ impl SimulationSummary {
         };
         let accuracy = self.accuracy_json();
         match (&self.dc, &self.sweep) {
-            (Some(dc), _) => format!(
-                "{{\"analysis\":\"dc\",\"runId\":\"{}\",{accuracy},\"points\":{},\"source\":\"{}\",\
-\"output\":{{\"min\":{},\"max\":{},\"final\":{}}}{persisted}}}",
-                escape(&self.run_id),
-                dc.points,
-                escape(&dc.source),
-                format_voltage(dc.minimum),
-                format_voltage(dc.maximum),
-                format_voltage(dc.final_value)
-            ),
+            (Some(dc), _) => {
+                let outputs = dc
+                    .outputs
+                    .iter()
+                    .map(signal_json)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!(
+                    "{{\"analysis\":\"dc\",\"runId\":\"{}\",{accuracy},\"points\":{},\"source\":\"{}\",\
+\"sweptNode\":\"{}\",\"output\":{{\"min\":{},\"max\":{},\"final\":{}}},\"outputs\":[{}]{persisted}}}",
+                    escape(&self.run_id),
+                    dc.points,
+                    escape(&dc.source),
+                    escape(&dc.swept_node),
+                    format_voltage(dc.minimum),
+                    format_voltage(dc.maximum),
+                    format_voltage(dc.final_value),
+                    outputs
+                )
+            }
             (None, Some(sweep)) => {
                 let noise = match &self.noise {
                     Some(noise) => format!(
@@ -749,8 +773,11 @@ pub fn device_model_package(name: &str) -> Option<DeviceModelPackage> {
 /// A name that is not a MOSFET device of the package has no model.
 pub fn mosfet_model(package: &DevicePackage, name: &str) -> Option<MosfetModel> {
     match package.device(name)?.kind {
-        icstudio_pdk::PrimitiveDeviceKind::Nmos => Some(MosfetModel::nmos(0.4, 1e-3)),
-        icstudio_pdk::PrimitiveDeviceKind::Pmos => Some(MosfetModel::pmos(0.4, 2e-3)),
+        // Electron mobility is higher than hole mobility, so the n-channel
+        // demo card is the stronger one (issue #21); PMOS devices are drawn
+        // wider to compensate.
+        icstudio_pdk::PrimitiveDeviceKind::Nmos => Some(MosfetModel::nmos(0.4, 2e-3)),
+        icstudio_pdk::PrimitiveDeviceKind::Pmos => Some(MosfetModel::pmos(0.4, 1e-3)),
         icstudio_pdk::PrimitiveDeviceKind::Resistor
         | icstudio_pdk::PrimitiveDeviceKind::Capacitor
         | icstudio_pdk::PrimitiveDeviceKind::Diode => None,
@@ -889,18 +916,74 @@ pub fn run_simulation_with_accuracy(
     // Node and source defaults are filled in before hashing, so an omitted
     // default and its explicit value are the same run.
     let analysis = request.analysis.resolve(&circuit)?;
+    run_bound(
+        root,
+        &circuit,
+        &canonical,
+        &request.schematic_name,
+        &request.model_package,
+        &analysis,
+        accuracy,
+        request.persist,
+    )
+}
 
+/// Runs an analysis on an already-parsed structural netlist, for example the
+/// PEX back-annotated netlist, reusing the manifest, run identity and summary
+/// of [`run_simulation`].
+///
+/// The netlist's top circuit must contain only primitive instances (flatten
+/// a hierarchical netlist first), exactly like
+/// [`from_netlist_with_model_package`](crate::from_netlist_with_model_package).
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+) -> Result<SimulationSummary, SimulationError> {
+    let canonical = SpiceWriter::canonical_text(netlist)?;
+    let circuit = crate::netlist::from_netlist_with_model_package(netlist, models)?;
+    let analysis = analysis.resolve(&circuit)?;
+    run_bound(
+        root,
+        &circuit,
+        &canonical,
+        schematic_name,
+        &models.name,
+        &analysis,
+        accuracy,
+        persist,
+    )
+}
+
+/// Shared tail of [`run_simulation_with_accuracy`] and
+/// [`run_netlist_simulation`]: identity, manifest, analysis and persistence.
+#[allow(clippy::too_many_arguments)]
+fn run_bound(
+    root: &Path,
+    circuit: &Circuit,
+    canonical: &str,
+    schematic_name: &str,
+    model_package_name: &str,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+) -> Result<SimulationSummary, SimulationError> {
     // The model package and accuracy mode change the electrical result and
     // the analysis parameters change the sampled data, so all are part of the
     // identity.
     let run_input = format!(
         "{canonical}model-package: {}\naccuracy: {}\n{}",
-        request.model_package,
+        model_package_name,
         accuracy.name(),
         analysis.identity_text()
     );
-    let (run_id, input_hash) = run_identity(&request.schematic_name, analysis.name(), &run_input);
-    let (project_id, project_revision) = project_identity(root, request.persist)?;
+    let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
+    let (project_id, project_revision) = project_identity(root, persist)?;
     let manifest = build_run_manifest(
         run_id.clone(),
         project_id,
@@ -947,7 +1030,7 @@ pub fn run_simulation_with_accuracy(
                 voltages.push((node.clone(), voltage));
             }
             summary.node_voltages = voltages.iter().take(MAX_SUMMARY_NODES).cloned().collect();
-            if request.persist {
+            if persist {
                 // One sample per node; the operating point has no sweep axis.
                 let signals: Vec<Signal> = voltages
                     .iter()
@@ -968,7 +1051,7 @@ pub fn run_simulation_with_accuracy(
             stop,
             step,
         } => {
-            let node = swept_node(&circuit, source).ok_or_else(|| {
+            let node = swept_node(circuit, source).ok_or_else(|| {
                 SimulationError::runtime(format!("unknown independent source '{source}'"))
             })?;
             let (sweeps, iterations) =
@@ -988,29 +1071,54 @@ pub fn run_simulation_with_accuracy(
             let minimum = values.iter().copied().fold(f64::INFINITY, f64::min);
             let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             let final_value = *values.last().expect("a DC sweep has at least one point");
+            // Every non-ground node over the swept axis, computed once and
+            // shared by the summary and the persisted result set.
+            let axis: Vec<f64> = sweeps.iter().map(|(value, _)| *value).collect();
+            let per_node: Vec<(String, Vec<f64>)> = circuit
+                .node_names()
+                .iter()
+                .skip(1)
+                .map(|name| {
+                    let values = sweeps
+                        .iter()
+                        .map(|(_, solution)| solution.voltage(name).unwrap_or(0.0))
+                        .collect();
+                    (name.clone(), values)
+                })
+                .collect();
+            let candidates: Vec<&(String, Vec<f64>)> =
+                per_node.iter().filter(|(name, _)| name != &node).collect();
+            // Complete or absent: a truncated list would make `--output-node`
+            // report a real node as unknown, so the caller's re-sweep
+            // fallback must be reachable instead.
+            let outputs = if candidates.len() <= MAX_SUMMARY_SIGNALS {
+                candidates
+                    .into_iter()
+                    .map(|(name, values)| signal_summary(name, "V", &axis, values))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             summary.dc = Some(DcSummary {
                 points: sweeps.len(),
                 source: source.clone(),
+                swept_node: node,
                 minimum,
                 maximum,
                 final_value,
+                outputs,
             });
-            if request.persist {
+            if persist {
                 // Every non-ground node becomes a signal over the swept axis.
-                let axis: Vec<f64> = sweeps.iter().map(|(value, _)| *value).collect();
-                let mut signals = Vec::new();
-                for node in circuit.node_names().iter().skip(1) {
-                    let values = sweeps
-                        .iter()
-                        .map(|(_, solution)| solution.voltage(node).unwrap_or(0.0))
-                        .collect();
-                    signals.push(Signal {
-                        name: node.clone(),
+                let signals: Vec<Signal> = per_node
+                    .into_iter()
+                    .map(|(name, values)| Signal {
+                        name,
                         unit: "V".to_string(),
                         axis: axis.clone(),
                         values,
-                    });
-                }
+                    })
+                    .collect();
                 stored = Some(ResultSet::new(manifest.clone(), signals)?);
             }
         }
@@ -1018,9 +1126,11 @@ pub fn run_simulation_with_accuracy(
             time_step,
             stop_time,
         } => {
-            let waveforms = circuit.transient(*time_step, *stop_time)?;
+            let (waveforms, iterations) =
+                circuit.transient_with_iterations(*time_step, *stop_time)?;
+            summary.iterations = iterations;
             summary.sweep = Some(transient_summary(&waveforms));
-            if request.persist {
+            if persist {
                 stored = Some(waveforms.result_set(manifest.clone())?);
             }
         }
@@ -1038,7 +1148,7 @@ pub fn run_simulation_with_accuracy(
             )?;
             summary.iterations = iterations;
             summary.sweep = Some(result_set_summary(&set));
-            if request.persist {
+            if persist {
                 stored = Some(set);
             }
         }
@@ -1058,7 +1168,7 @@ pub fn run_simulation_with_accuracy(
                 *stop_frequency,
                 *points,
             )?;
-            let unit = source_noise_unit(&circuit, input_source);
+            let unit = source_noise_unit(circuit, input_source);
             summary.sweep = Some(noise_summary(&noise, unit));
             summary.noise = Some(NoiseSummary {
                 output_node: output_node.to_string(),
@@ -1066,7 +1176,7 @@ pub fn run_simulation_with_accuracy(
                 integrated_output_variance: noise.integrated_output_variance,
                 integrated_input_variance: noise.integrated_input_variance,
             });
-            if request.persist {
+            if persist {
                 let signals = vec![
                     Signal {
                         name: "outputDensity".to_string(),
@@ -1086,7 +1196,7 @@ pub fn run_simulation_with_accuracy(
         }
     }
 
-    if request.persist {
+    if persist {
         let stored = stored.ok_or_else(|| {
             SimulationError::runtime("simulation produced no result set to persist")
         })?;
@@ -1309,6 +1419,20 @@ mod tests {
         // Non-MOSFET devices and unknown names have no MOSFET model.
         assert!(mosfet_model(&package, "res").is_none());
         assert!(mosfet_model(&package, "nope").is_none());
+    }
+
+    #[test]
+    fn demo_mosfet_cards_order_nmos_stronger_than_pmos() {
+        // Issue #21: the demo cards had PMOS kp twice NMOS kp.
+        let package = DevicePackage::sky130_style();
+        let nmos = mosfet_model(&package, "nmos").unwrap();
+        let pmos = mosfet_model(&package, "pmos").unwrap();
+        assert!(
+            nmos.kp > pmos.kp,
+            "nmos kp {} must exceed pmos kp {}",
+            nmos.kp,
+            pmos.kp
+        );
     }
 
     #[test]

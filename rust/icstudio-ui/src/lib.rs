@@ -9,6 +9,7 @@ pub mod draw_list;
 pub mod layout_edit;
 pub mod layout_scene;
 pub mod markers;
+pub mod placement;
 pub mod project;
 pub mod review;
 pub mod schematic_scene;

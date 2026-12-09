@@ -370,3 +370,186 @@ fn report_json_round_trips_through_the_public_reader() {
     let error = icstudio_drc::DrcReport::from_json("not json").unwrap_err();
     assert!(error.0.contains("invalid DRC report JSON"), "{error}");
 }
+
+#[test]
+fn overlapping_same_layer_pieces_are_one_wire() {
+    // Issue #17: an L-bend drawn as two overlapping rectangles used to be
+    // reported as a spacing violation against itself.
+    let layout = layout(
+        "LBEND",
+        "TOP",
+        vec![cell(
+            "TOP",
+            vec![
+                rect_shape(1, 0, 0, 0, 1000, 200),
+                rect_shape(1, 0, 800, 0, 1000, 1000),
+            ],
+            vec![],
+        )],
+    );
+    let deck = RuleDeck::compile(&format!(
+        "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t100\nrule\tS\tmin_spacing\tM1\tM1\t100\n",
+        header()
+    ))
+    .unwrap();
+    let report = run(&layout, &deck).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+}
+
+#[test]
+fn abutting_same_layer_pieces_merge_before_width_and_spacing() {
+    // Issue #17: two abutting 60-DBU rectangles form one 120-DBU wire.
+    let layout = layout(
+        "ABUT",
+        "TOP",
+        vec![cell(
+            "TOP",
+            vec![
+                rect_shape(1, 0, 0, 0, 60, 1000),
+                rect_shape(1, 0, 60, 0, 120, 1000),
+            ],
+            vec![],
+        )],
+    );
+    let deck = RuleDeck::compile(&format!(
+        "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t100\nrule\tS\tmin_spacing\tM1\tM1\t100\n",
+        header()
+    ))
+    .unwrap();
+    let report = run(&layout, &deck).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+}
+
+#[test]
+fn a_via_enclosed_by_two_abutting_metal_pieces_is_enclosed() {
+    // Issue #17: neither metal rectangle encloses the via alone, the union does.
+    let layout = layout(
+        "ENC-UNION",
+        "TOP",
+        vec![cell(
+            "TOP",
+            vec![
+                rect_shape(1, 0, 0, 0, 50, 100),
+                rect_shape(1, 0, 50, 0, 100, 100),
+                rect_shape(2, 0, 20, 20, 80, 80),
+            ],
+            vec![],
+        )],
+    );
+    let deck = RuleDeck::compile(&format!(
+        "{}layer\tM1\t1\t0\nlayer\tVIA\t2\t0\nrule\tE\tenclosure\tM1\tVIA\t10\n",
+        header()
+    ))
+    .unwrap();
+    let report = run(&layout, &deck).unwrap();
+    assert!(report.violations.is_empty(), "{:?}", report.violations);
+}
+
+#[test]
+fn separate_pieces_are_still_checked_for_spacing() {
+    // The merge must not hide a real spacing rule between distinct polygons.
+    let layout = layout(
+        "SPACE",
+        "TOP",
+        vec![cell(
+            "TOP",
+            vec![
+                rect_shape(1, 0, 0, 0, 100, 100),
+                rect_shape(1, 0, 150, 0, 250, 100),
+            ],
+            vec![],
+        )],
+    );
+    let deck = RuleDeck::compile(&format!(
+        "{}layer\tM1\t1\t0\nrule\tS\tmin_spacing\tM1\tM1\t100\n",
+        header()
+    ))
+    .unwrap();
+    let report = run(&layout, &deck).unwrap();
+    assert_eq!(report.violations.len(), 1, "{:?}", report.violations);
+    assert_eq!(report.violations[0].kind, RuleKind::MinSpacing);
+}
+
+#[test]
+fn degenerate_rectangles_report_zero_width_without_panicking() {
+    // A zero-width or zero-height shape used to panic the union sweep with
+    // "a union boundary has at least one edge" (issue #17 review).
+    for rect in [
+        Rect::new(10, 0, 10, 100).unwrap(),
+        Rect::new(0, 10, 100, 10).unwrap(),
+        Rect::new(5, 5, 5, 5).unwrap(),
+    ] {
+        let layout = layout(
+            "DEGENERATE",
+            "TOP",
+            vec![cell(
+                "TOP",
+                vec![LayoutShape {
+                    layer: 1,
+                    datatype: 0,
+                    geometry: Geometry::Rectangle(rect),
+                }],
+                vec![],
+            )],
+        );
+        let deck = RuleDeck::compile(&format!(
+            "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t100\n",
+            header()
+        ))
+        .unwrap();
+        let report = run(&layout, &deck).expect("degenerate geometry is handled");
+        assert_eq!(report.violations.len(), 1, "{rect:?}");
+        assert_eq!(report.violations[0].kind, RuleKind::MinWidth);
+        // A zero-value rule cannot be violated by a zero-width shape.
+        let zero = RuleDeck::compile(&format!(
+            "{}layer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t0\n",
+            header()
+        ))
+        .unwrap();
+        assert!(run(&layout, &zero).unwrap().violations.is_empty());
+    }
+}
+
+#[test]
+fn enclosure_of_a_degenerate_via_is_not_vacuously_true() {
+    // A zero-area via outside the metal must not pass just because there is
+    // no area to sweep (issue #17 review).
+    let deck = RuleDeck::compile(&format!(
+        "{}layer\tM1\t1\t0\nlayer\tVIA\t2\t0\nrule\tE\tenclosure\tM1\tVIA\t10\n",
+        header()
+    ))
+    .unwrap();
+    let covered = layout(
+        "VIA-COVERED",
+        "TOP",
+        vec![cell(
+            "TOP",
+            vec![
+                rect_shape(1, 0, 0, 0, 100, 100),
+                rect_shape(2, 0, 50, 50, 50, 60),
+            ],
+            vec![],
+        )],
+    );
+    assert!(
+        run(&covered, &deck).unwrap().violations.is_empty(),
+        "a via segment inside the metal is enclosed"
+    );
+    let outside = layout(
+        "VIA-OUTSIDE",
+        "TOP",
+        vec![cell(
+            "TOP",
+            vec![
+                rect_shape(1, 0, 0, 0, 100, 100),
+                rect_shape(2, 0, 150, 50, 150, 60),
+            ],
+            vec![],
+        )],
+    );
+    assert_eq!(
+        run(&outside, &deck).unwrap().violations.len(),
+        1,
+        "a via segment outside the metal must be reported"
+    );
+}

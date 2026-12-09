@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::layout_scene::{LayoutScene, SceneGeometry};
-use crate::schematic_scene::{PIN_RADIUS, SchematicScene};
+use crate::schematic_scene::{PIN_RADIUS, SchematicScene, SymbolShape};
 
 /// Deterministic palette cycled by `(layer, datatype)`.
 ///
@@ -39,6 +39,8 @@ pub const SCHEMATIC_WIRE_COLOR: u32 = 0x71717a;
 pub const SCHEMATIC_PIN_COLOR: u32 = 0x2563eb;
 /// Colour of plain text.
 pub const TEXT_COLOR: u32 = 0x1a1a1a;
+/// Stroke of a device symbol drawn inside an instance box.
+pub const SCHEMATIC_SYMBOL_COLOR: u32 = 0x3f3f46;
 
 /// One primitive of a draw list, in canvas coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -280,6 +282,42 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
                     color: TEXT_COLOR,
                 });
             }
+        }
+        for (index, shape) in instance.symbol_shapes().into_iter().enumerate() {
+            let (points, label) = match shape {
+                SymbolShape::Line { from, to } => (
+                    vec![(from.x, from.y), (to.x, to.y)],
+                    format!("{} symbol {index} line", instance.name()),
+                ),
+                SymbolShape::Rect { rect } => (
+                    vec![
+                        (rect.x, rect.y),
+                        (rect.right(), rect.y),
+                        (rect.right(), rect.bottom()),
+                        (rect.x, rect.bottom()),
+                        (rect.x, rect.y),
+                    ],
+                    format!("{} symbol {index} rect", instance.name()),
+                ),
+                SymbolShape::Circle { center, radius } => {
+                    let points = (0..=16)
+                        .map(|step| {
+                            let angle = step as f32 / 16.0 * std::f32::consts::TAU;
+                            (
+                                center.x + radius * angle.cos(),
+                                center.y + radius * angle.sin(),
+                            )
+                        })
+                        .collect();
+                    (points, format!("{} symbol {index} circle", instance.name()))
+                }
+            };
+            list.push(DrawPrimitive::Polyline {
+                points,
+                width: 1.0,
+                color: SCHEMATIC_SYMBOL_COLOR,
+                label,
+            });
         }
     }
     list

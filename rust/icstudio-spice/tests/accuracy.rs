@@ -253,3 +253,37 @@ fn summaries_expose_the_accuracy_block() {
     assert_ne!(liberal.run_id(), default.run_id());
     assert_ne!(liberal.run_id(), conservative.run_id());
 }
+
+#[test]
+fn dc_summary_names_the_swept_node_and_summarizes_the_circuit_output() {
+    // Issue #14: the old summary only echoed the stimulus. The swept node is
+    // now named, and every other node is summarized so a transfer curve is
+    // readable from a DC sweep.
+    let root = divider_project();
+    let summary = run_simulation(
+        &root,
+        &SimulationRequest::dc("divider", "V_V1", 0.0, 2.0, 0.5),
+    )
+    .unwrap();
+    let dc = summary.dc().expect("a DC summary");
+    assert_eq!(dc.source, "V_V1");
+    assert_eq!(dc.swept_node, "in");
+    // The legacy fields still describe the stimulus, now explicitly.
+    assert!((dc.maximum - 2.0).abs() < 1e-9);
+    assert!((dc.final_value - 2.0).abs() < 1e-9);
+    // The divider output is half the stimulus at every point.
+    let out = dc
+        .outputs
+        .iter()
+        .find(|signal| signal.name == "out")
+        .expect("the output node is summarized");
+    assert!((out.first - 0.0).abs() < 1e-9, "out first = {}", out.first);
+    assert!((out.last - 1.0).abs() < 1e-6, "out last = {}", out.last);
+    assert!(
+        !dc.outputs.iter().any(|signal| signal.name == "in"),
+        "the swept node is not repeated as an output"
+    );
+    let json = summary.to_json();
+    assert!(json.contains("\"sweptNode\":\"in\""), "{json}");
+    assert!(json.contains("\"name\":\"out\""), "{json}");
+}

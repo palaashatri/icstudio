@@ -300,11 +300,8 @@ pub(crate) fn match_graphs(
                     Some(parameter) => mismatches.push(Mismatch::new(
                         MismatchKind::ParameterMismatch,
                         format!(
-                            "device '{}' matches '{}' but {} is outside the {:.0}% tolerance",
-                            device.id,
-                            expected_device.name,
-                            parameter,
-                            PARAMETER_TOLERANCE * 100.0
+                            "device '{}' matches '{}' but {parameter}",
+                            device.id, expected_device.name
                         ),
                         Some(device.to_json(e_nets)),
                         Some(expected_device.to_json()),
@@ -534,26 +531,56 @@ fn parameter_mismatch(
     extracted: &ExtractedDevice,
     expected: &ExpectedDevice,
     dbu_in_meters: f64,
-) -> Option<&'static str> {
-    let width = match (extracted_width(extracted, dbu_in_meters), expected.width) {
-        (Some(actual), Some(wanted)) => close(actual, wanted),
-        _ => true,
+) -> Option<String> {
+    let width = compare(
+        extracted_width(extracted, dbu_in_meters),
+        expected.width,
+        expected.width_unparseable,
+        "W",
+    );
+    let length = compare(
+        extracted_length(extracted, dbu_in_meters),
+        expected.length,
+        expected.length_unparseable,
+        "L",
+    );
+    let is_two_terminal = matches!(expected.kind, DeviceKind::Resistor | DeviceKind::Capacitor);
+    let value = compare(extracted.value, expected.value, is_two_terminal, "value");
+    let problems: Vec<String> = [width, length, value].into_iter().flatten().collect();
+    (!problems.is_empty()).then(|| problems.join("; "))
+}
+
+/// Compares one parameter pair.
+///
+/// A parameter the netlist declares but the extraction cannot produce is a
+/// mismatch, and so is an unparseable netlist value (`require_expected`). A
+/// parameter the netlist simply omits is not compared: the reference
+/// schematic may legitimately not carry W/L, and the report has no warnings
+/// channel to record it.
+fn compare(
+    extracted: Option<f64>,
+    expected: Option<f64>,
+    require_expected: bool,
+    name: &str,
+) -> Option<String> {
+    let label = if name == "W" || name == "L" {
+        format!("W/L {name}")
+    } else {
+        name.to_string()
     };
-    let length = match (extracted_length(extracted, dbu_in_meters), expected.length) {
-        (Some(actual), Some(wanted)) => close(actual, wanted),
-        _ => true,
-    };
-    if !width || !length {
-        return Some("W/L");
+    match (extracted, expected) {
+        (Some(actual), Some(wanted)) => (!close(actual, wanted)).then(|| {
+            format!(
+                "{label} {actual:e} vs {wanted:e} is outside the {:.0}% tolerance",
+                PARAMETER_TOLERANCE * 100.0
+            )
+        }),
+        (None, Some(_)) => Some(format!("{label} could not be extracted")),
+        (Some(_), None) if require_expected => {
+            Some(format!("{label} is unparseable in the netlist"))
+        }
+        _ => None,
     }
-    let value = match (extracted.value, expected.value) {
-        (Some(actual), Some(wanted)) => close(actual, wanted),
-        _ => true,
-    };
-    if !value {
-        return Some("value");
-    }
-    None
 }
 
 fn extracted_width(device: &ExtractedDevice, dbu_in_meters: f64) -> Option<f64> {

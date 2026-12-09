@@ -6,12 +6,9 @@
 //! post-layout response is compared with the ideal one: the added load
 //! capacitance must halve the -3 dB bandwidth while leaving the DC gain at 1.
 //!
-//! Bounded: [`icstudio_pex::NetParasitic`] reports capacitance in
-//! **femtofarads**, while a SPICE capacitor value is unitless (the simulator
-//! reads a bare number as farads). [`back_annotate`] copies the number
-//! verbatim, so the raw annotated netlist is only physically scaled if the
-//! caller converts fF to F. The test records the raw value and applies that
-//! documented conversion at the [`PexResult`] boundary before simulating.
+//! [`icstudio_pex::NetParasitic`] reports capacitance in **femtofarads**;
+//! [`back_annotate`] writes them as SPICE farads (the `f` suffix), so the
+//! annotated netlist is physical as-is (issue #20).
 //! The series parasitic resistor is inserted between a net and its devices, so
 //! in this self-contained netlist it carries no current; the bandwidth loss
 //! comes from the extracted capacitance, which is the physically dominant term.
@@ -19,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use icstudio_netlist::{Netlist, SpiceParser};
-use icstudio_pex::{PexResult, PexRuleDeck, back_annotate, extract};
+use icstudio_pex::{PexRuleDeck, back_annotate, extract};
 use icstudio_project::{Geometry, Layout, LayoutCell, LayoutShape, Rect};
 use icstudio_spice::{Circuit, Complex, Element, from_netlist};
 
@@ -141,22 +138,15 @@ fn extracted_parasitics_lower_the_bandwidth_of_the_ideal_rc() {
         assert!(net.coupling.is_empty(), "{}", net.net);
     }
 
-    // Raw back-annotation carries the femtofarad numbers verbatim.
-    let raw = back_annotate(&netlist, &parasitics).expect("raw annotation");
-    let raw_top = &raw.circuits()[raw.top()];
-    assert_eq!(raw_top.instances()["Rpar_out"].model_or_value, "1000");
-    assert_eq!(raw_top.instances()["Cgnd_out"].model_or_value, "1000");
-
-    // Documented unit conversion at the PEX boundary: fF -> F.
-    let mut physical: PexResult = parasitics.clone();
-    for net in &mut physical.nets {
-        net.ground_capacitance *= 1e-15;
-        for coupling in net.coupling.values_mut() {
-            *coupling *= 1e-15;
-        }
-    }
-    let annotated = back_annotate(&netlist, &physical).expect("physical annotation");
+    // Back-annotation writes the femtofarad values as SPICE farads, so the
+    // annotated netlist is physical without a caller-side conversion.
+    let annotated = back_annotate(&netlist, &parasitics).expect("annotated netlist");
     let annotated_top = &annotated.circuits()[annotated.top()];
+    assert_eq!(annotated_top.instances()["Rpar_out"].model_or_value, "1000");
+    assert_eq!(
+        annotated_top.instances()["Cgnd_out"].model_or_value,
+        "1000f"
+    );
     assert_eq!(
         icstudio_spice::parse_spice_value(&annotated_top.instances()["Cgnd_out"].model_or_value)
             .expect("capacitor value"),

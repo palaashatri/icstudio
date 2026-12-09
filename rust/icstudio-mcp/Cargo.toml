@@ -2,6 +2,7 @@
 name = "icstudio-mcp"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 license = "MIT"
 description = "ICStudio MCP stdio gateway over the shared project services (Rust port of icstudio-mcp, ADR-0002)"
 publish = false
