@@ -53,9 +53,9 @@ use crate::review::{
     Severity as ReviewSeverity,
 };
 use crate::schematic_scene::{
-    PIN_RADIUS, PinSide, Point as ScenePoint, SceneInstance, SceneLabel, ScenePin, SchematicScene,
-    SymbolShape as DeviceShape, WireSegment, canvas_position_to_ir, ir_position_to_canvas,
-    orthogonal_wire_points, voltage_text,
+    PIN_RADIUS, PinSide, Point as ScenePoint, SceneBusGlyph, SceneInstance, SceneLabel, ScenePin,
+    SchematicScene, SymbolShape as DeviceShape, WireSegment, canvas_position_to_ir,
+    ir_position_to_canvas, orthogonal_wire_points, voltage_text,
 };
 use crate::staged::{CommonField, FieldKind, StagedEdit, common_field, infer_kind};
 use crate::symbol_scene::{
@@ -225,6 +225,12 @@ struct SchematicCanvas {
     placements: BTreeMap<String, ScenePoint>,
     /// Index into the scene labels of the selected net label, if any.
     selected_label: Option<usize>,
+    /// Selected schematic pins as `(instance, pin index)`, in selection
+    /// order. Selecting a bus glyph fills this with all of the glyph's
+    /// bit pins; clicking one bit pin in Select mode replaces it with
+    /// that single pin. Instance and label selection clear it, and it
+    /// clears them, so at most one selection kind is active.
+    selected_pins: Vec<(String, usize)>,
 }
 
 impl SchematicCanvas {
@@ -246,6 +252,60 @@ impl SchematicCanvas {
     /// Adds or removes one instance from the selection (shift-click).
     fn toggle_selected(&mut self, name: &str) {
         self.selected.toggle(name);
+    }
+
+    /// Whether the pin `(instance, index)` is pin-selected.
+    fn pin_selected(&self, instance: &str, index: usize) -> bool {
+        self.selected_pins
+            .iter()
+            .any(|(name, pin)| name == instance && *pin == index)
+    }
+
+    /// Whether every bit pin of `glyph` is pin-selected (the state a
+    /// bus-glyph click produces).
+    fn bus_glyph_selected(&self, glyph: &SceneBusGlyph) -> bool {
+        !glyph.pin_indices().is_empty()
+            && glyph
+                .pin_indices()
+                .iter()
+                .all(|index| self.pin_selected(glyph.instance(), *index))
+    }
+
+    /// Inspector text for the pin selection: the bus glyph when the
+    /// selected pins are exactly one glyph's bit pins, the single pin
+    /// otherwise.
+    fn pin_selection_text(&self) -> Option<String> {
+        if self.selected_pins.is_empty() {
+            return None;
+        }
+        if let Some(glyph) = self.scene.bus_glyphs().iter().find(|glyph| {
+            glyph.pin_indices().len() == self.selected_pins.len()
+                && glyph
+                    .pin_indices()
+                    .iter()
+                    .zip(self.selected_pins.iter())
+                    .all(|(index, (name, pin))| name == glyph.instance() && pin == index)
+        }) {
+            return Some(format!(
+                "bus {} {} ({} pins)",
+                glyph.instance(),
+                glyph.label(),
+                glyph.pin_indices().len()
+            ));
+        }
+        if self.selected_pins.len() == 1 {
+            let (instance, index) = &self.selected_pins[0];
+            let terminal = self
+                .scene
+                .instance(instance)
+                .and_then(|placed| placed.pins().get(*index))
+                .map(|pin| pin.terminal().to_string());
+            return Some(match terminal {
+                Some(terminal) => format!("pin {instance}.{index} {terminal}"),
+                None => format!("pin {instance}.{index}"),
+            });
+        }
+        Some(format!("{} pins selected", self.selected_pins.len()))
     }
 }
 
@@ -1767,6 +1827,7 @@ impl Workbench {
             simulation: None,
             placements: BTreeMap::new(),
             selected_label: None,
+            selected_pins: Vec::new(),
         });
         self.needs_fit = true;
         self
@@ -1812,6 +1873,7 @@ impl Workbench {
             simulation: None,
             placements,
             selected_label: None,
+            selected_pins: Vec::new(),
         });
         self.needs_fit = true;
         self.last_error = placement_error.or(scene_warning);
@@ -3838,6 +3900,12 @@ impl Workbench {
             canvas
                 .selected
                 .retain(|name| canvas.scene.instance(name).is_some());
+            canvas.selected_pins.retain(|pin| {
+                canvas
+                    .scene
+                    .instance(&pin.0)
+                    .is_some_and(|instance| pin.1 < instance.pins().len())
+            });
             if let Some(session) = canvas.session.as_mut() {
                 session.revision = saved.revision();
                 session.schematic = saved;
@@ -4098,6 +4166,7 @@ impl Workbench {
         self.last_error = None;
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.selected_label = None;
+            canvas.selected_pins.clear();
             if shift {
                 canvas.toggle_selected(name);
             } else {
@@ -4105,6 +4174,56 @@ impl Workbench {
             }
         }
         self.probe_schematic_instance(name);
+    }
+
+    /// Select-mode click on one pin: pin-selects exactly that pin,
+    /// clearing any instance or label selection. Wire and Probe mode
+    /// pin clicks keep their existing meanings (see `pin_dot`); this is
+    /// the Select-mode counterpart of `select_label`.
+    fn select_pin(&mut self, instance: &str, index: usize) {
+        self.last_error = None;
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_pins = vec![(instance.to_string(), index)];
+            canvas.selected.clear();
+            canvas.selected_label = None;
+        }
+    }
+
+    /// Select-mode click on a bus glyph: pin-selects every bit pin of
+    /// the glyph (in terminal order), clearing instance/label selection.
+    fn select_bus_glyph(&mut self, index: usize) {
+        let Some(glyph) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.scene.bus_glyphs().get(index).cloned())
+        else {
+            return;
+        };
+        self.last_error = None;
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_pins = glyph
+                .pin_indices()
+                .iter()
+                .map(|pin| (glyph.instance().to_string(), *pin))
+                .collect();
+            canvas.selected.clear();
+            canvas.selected_label = None;
+        }
+    }
+
+    /// Probe-mode click on a bus glyph: cross-probes every bit net of
+    /// the glyph. No highlight group is assigned — a group names one
+    /// net, so click a single bit pin or wire to pin one net instead.
+    fn probe_bus_glyph(&mut self, index: usize) {
+        let Some(glyph) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.scene.bus_glyphs().get(index).cloned())
+        else {
+            return;
+        };
+        let labels: BTreeSet<String> = glyph.terminals().iter().cloned().collect();
+        self.set_cross_probe(ProbeSource::Schematic, labels);
     }
 
     /// Click on a pin: the first sets the pending wire end, the second
@@ -4475,6 +4594,12 @@ impl Workbench {
         };
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.scene = SchematicScene::layout_with_positions(&source, &canvas.placements);
+            canvas.selected_pins.retain(|pin| {
+                canvas
+                    .scene
+                    .instance(&pin.0)
+                    .is_some_and(|instance| pin.1 < instance.pins().len())
+            });
         }
     }
 
@@ -4845,6 +4970,7 @@ impl Workbench {
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.selected_label = Some(index);
             canvas.selected.clear();
+            canvas.selected_pins.clear();
         }
     }
 
@@ -5256,6 +5382,14 @@ impl Workbench {
                     self.marquee = None;
                 } else if self.selected_label_index().is_some() {
                     self.clear_selected_label();
+                } else if self
+                    .schematic
+                    .as_ref()
+                    .is_some_and(|canvas| !canvas.selected_pins.is_empty())
+                {
+                    if let Some(canvas) = self.schematic.as_mut() {
+                        canvas.selected_pins.clear();
+                    }
                 } else if self.mode() != CanvasMode::Select {
                     self.set_mode(CanvasMode::Select);
                 } else if let Some(canvas) = self.schematic.as_mut() {
@@ -9449,6 +9583,10 @@ fn dock_content(
                                 .and_then(|index| canvas.scene.labels().get(index))
                         })
                         .map(|label| label.net().to_string()),
+                    pin_selection: workbench
+                        .schematic
+                        .as_ref()
+                        .and_then(|canvas| canvas.pin_selection_text()),
                 },
                 cx,
             ));
@@ -10137,6 +10275,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                         let scene = this.canvas_to_scene(event.position);
                         let empty = this.schematic.as_ref().is_some_and(|canvas| {
                             canvas.scene.hit_test(scene.0, scene.1).is_none()
+                                && canvas.scene.bus_glyph_at(scene.0, scene.1).is_none()
                                 && this.pin_at_scene(scene).is_none()
                                 && !canvas.scene.labels().iter().any(|label| {
                                     let anchor = label.position();
@@ -10598,6 +10737,7 @@ fn engineering_grid(viewport: CanvasViewport, cx: &mut Context<Workbench>) -> im
                                 })
                                 .map(|instance| instance.name().to_string())
                                 .collect();
+                            canvas.selected_pins.clear();
                             if event.modifiers.shift {
                                 canvas.selected.extend(names);
                             } else {
@@ -10726,6 +10866,26 @@ fn schematic_content(
             probed,
             viewport,
             pending_pin,
+            &schematic.selected_pins,
+            highlights,
+            cx,
+        ));
+    }
+    // Bus glyphs paint over the instance edges they bundle (their bars
+    // sit just outside the boxes), below the net labels.
+    for (index, glyph) in schematic.scene.bus_glyphs().iter().enumerate() {
+        let probed = probe.is_some_and(|probe| {
+            glyph
+                .terminals()
+                .iter()
+                .any(|terminal| probe.labels.contains(terminal))
+        });
+        area = area.child(bus_glyph_element(
+            glyph,
+            index,
+            schematic.bus_glyph_selected(glyph),
+            probed,
+            viewport,
             highlights,
             cx,
         ));
@@ -10813,6 +10973,122 @@ fn net_label(
     }
     if dimmed {
         element = element.opacity(ds::opacity::DIM);
+    }
+    element
+}
+
+/// One bus glyph: the thick bar spanning a run of bit pins at its
+/// instance edge, with its `base[hi:lo]` label just outside the bar.
+///
+/// Colouring follows the wires: highlight-group colour when a group
+/// names any of the glyph's bit nets, cross-probe amber when a probed
+/// label matches one, and the design-system pin token (the same source
+/// as the draw-list bus colour) otherwise. In Select mode clicking the
+/// bar pin-selects all of its bit pins; in Probe mode it cross-probes
+/// all of its bit nets (see `probe_bus_glyph`); in Move mode pressing
+/// the bar starts dragging its instance. The individual pin dots keep
+/// their own clicks (Wire arms a pin, Probe highlights its one net,
+/// Select pin-selects just that pin).
+fn bus_glyph_element(
+    glyph: &SceneBusGlyph,
+    index: usize,
+    selected: bool,
+    cross_probed: bool,
+    viewport: CanvasViewport,
+    highlights: &HighlightGroups,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let rect = glyph.rect();
+    let (x, y) = viewport.map(rect.x, rect.y);
+    let group = glyph
+        .terminals()
+        .iter()
+        .find_map(|terminal| highlights.group_of(terminal));
+    let dimmed = !highlights.is_empty() && group.is_none();
+    let color = match group {
+        Some(group) => highlights.color(group),
+        None if selected => palette.selection_border,
+        None if cross_probed => palette.probe,
+        None => palette.pin,
+    };
+    let label_position = glyph.label_position();
+    let label_left = viewport.map_len(label_position.x - rect.x);
+    let label_top = viewport.map_len(label_position.y - rect.y);
+    let click_index = index;
+    let drag_instance = glyph.instance().to_string();
+    let mut element = div()
+        .id(format!("schematic-bus-glyph-{index}"))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("bus {} on {}", glyph.label(), glyph.instance()))
+        .aria_selected(selected)
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(
+                move |this: &mut Workbench,
+                      event: &MouseDownEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.focus_shell(window, cx);
+                    if this.mode() == CanvasMode::Move {
+                        this.begin_drag_move(&drag_instance, event.position);
+                        cx.notify();
+                    }
+                },
+            ),
+        )
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.focus_shell(window, cx);
+                match this.mode() {
+                    CanvasMode::Select => this.select_bus_glyph(click_index),
+                    CanvasMode::Probe => this.probe_bus_glyph(click_index),
+                    _ => {}
+                }
+                cx.notify();
+            },
+        ))
+        .absolute()
+        .left(gpui_kit::px(x))
+        .top(gpui_kit::px(y))
+        .w(gpui_kit::px(
+            viewport.map_len(rect.width).max(space.hairline),
+        ))
+        .h(gpui_kit::px(
+            viewport.map_len(rect.height).max(space.hairline),
+        ))
+        .bg(ink(color))
+        .child(
+            div()
+                .id(format!("schematic-bus-glyph-{index}-label-box"))
+                .absolute()
+                .left(gpui_kit::px(label_left))
+                .top(gpui_kit::px(label_top))
+                .bg(ink(palette.panel_raised))
+                .child(
+                    Label::new(glyph.label().to_string())
+                        .id(format!("schematic-bus-glyph-{index}-label"))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(if group.is_some() || selected || cross_probed {
+                            color
+                        } else {
+                            palette.text
+                        })),
+                ),
+        );
+    if selected || cross_probed || group.is_some() {
+        element = element
+            .border(gpui_kit::px(space.hairline * metrics.stroke_strong))
+            .border_color(ink(color));
+    }
+    if let Some(group) = group {
+        element = element.aria_description(format!("highlight group {group}"));
+    } else if dimmed {
+        element = element.aria_description("dimmed").opacity(ds::opacity::DIM);
     }
     element
 }
@@ -11934,12 +12210,14 @@ fn wire_segment(
 }
 
 /// One absolutely positioned, clickable instance box with pin dots.
+#[allow(clippy::too_many_arguments)]
 fn instance_box(
     instance: &SceneInstance,
     selected: bool,
     cross_probed: bool,
     viewport: CanvasViewport,
     pending_pin: Option<&(String, usize)>,
+    selected_pins: &[(String, usize)],
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
@@ -12057,9 +12335,13 @@ fn instance_box(
         );
 
     for pin in instance.pins() {
+        let pin_selected = selected_pins
+            .iter()
+            .any(|(name, index)| name == instance.name() && *index == pin.index());
         card = card.child(pin_dot(
             instance,
             pin,
+            pin_selected,
             viewport,
             pending_pin,
             highlights,
@@ -12083,10 +12365,13 @@ fn instance_box(
 /// A terminal pin dot, positioned inside its instance box.
 ///
 /// In Wire mode clicking a pin arms it and a second pin connects both
-/// terminals; in Probe mode clicking a pin highlights its whole net.
+/// terminals; in Probe mode clicking a pin highlights its whole net; in
+/// Select mode clicking a pin pin-selects just that pin (and stops the
+/// click reaching the instance box, which would select the instance).
 fn pin_dot(
     instance: &SceneInstance,
     pin: &ScenePin,
+    selected: bool,
     viewport: CanvasViewport,
     pending_pin: Option<&(String, usize)>,
     highlights: &HighlightGroups,
@@ -12119,6 +12404,8 @@ fn pin_dot(
     let group = highlights.group_of(pin.terminal());
     let fill = if pending {
         palette.warning
+    } else if selected {
+        palette.selection_border
     } else {
         group
             .map(|group| highlights.color(group))
@@ -12139,6 +12426,7 @@ fn pin_dot(
         .test_support()
         .role(Role::Button)
         .aria_label(format!("{} terminal {}", pin.terminal(), index))
+        .aria_selected(selected)
         .on_click(cx.listener(
             move |this: &mut Workbench,
                   _: &ClickEvent,
@@ -12148,6 +12436,10 @@ fn pin_dot(
                 match this.mode() {
                     CanvasMode::Wire => this.pin_clicked(&instance_name, index),
                     CanvasMode::Probe => this.probe_net(&terminal),
+                    CanvasMode::Select => {
+                        this.select_pin(&instance_name, index);
+                        cx.stop_propagation();
+                    }
                     _ => {}
                 }
                 cx.notify();
@@ -12163,6 +12455,8 @@ fn pin_dot(
         .border(gpui_kit::px(space.hairline))
         .border_color(ink(if pending {
             palette.panel_raised
+        } else if selected {
+            palette.selection_border
         } else {
             palette.pin
         }))
@@ -12227,6 +12521,9 @@ struct InspectorPanels<'a> {
     highlights: &'a HighlightGroups,
     /// Net name of the selected schematic label, if any.
     selected_label: Option<String>,
+    /// Pin-selection text of the schematic canvas (a bus glyph or a
+    /// single pin), if any pin is selected.
+    pin_selection: Option<String>,
 }
 
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -12253,6 +12550,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         pending_merge,
         highlights,
         selected_label,
+        pin_selection,
     } = panels;
 
     let mut panel = div()
@@ -12718,7 +13016,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     // --- Cross-probe ---
-    if cross_probe.is_some() || pending_pin.is_some() || selected_label.is_some() {
+    if cross_probe.is_some()
+        || pending_pin.is_some()
+        || selected_label.is_some()
+        || pin_selection.is_some()
+    {
         let mut probe = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
         if let Some(cross_probe) = cross_probe {
             probe = probe.child(info_row("inspector-cross-probe", cross_probe.describe()));
@@ -12727,6 +13029,12 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             probe = probe.child(info_row(
                 "inspector-selected-label",
                 format!("label: {net} (Delete removes it)"),
+            ));
+        }
+        if let Some(selection) = pin_selection {
+            probe = probe.child(info_row(
+                "inspector-selected-pins",
+                format!("selected: {selection}"),
             ));
         }
         if let Some((instance, index)) = pending_pin {
@@ -16889,6 +17197,72 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             stored.instances()["R1"].terminals()[0],
             stored.instances()["M1"].terminals()[0]
         );
+    }
+
+    #[gpui_kit::test]
+    fn bus_glyph_click_selects_all_bit_pins_and_pin_click_selects_one(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let x1 = Instance::subcircuit(
+            "X1",
+            "buscell",
+            vec![
+                "data[3]".to_string(),
+                "data[2]".to_string(),
+                "data[1]".to_string(),
+                "data[0]".to_string(),
+            ],
+        )
+        .expect("X1");
+        let schematic = Schematic::new("busselect")
+            .expect("schematic")
+            .with_port("data[3:0]")
+            .expect("port")
+            .with_instance(x1)
+            .expect("add X1");
+        let workbench = Workbench::new(None, None).with_schematic(schematic);
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let glyph = window.find("schematic-bus-glyph-0");
+            assert!(glyph.visible());
+            assert_eq!(glyph.selected(), Some(false));
+            assert_eq!(
+                window.find("schematic-bus-glyph-0-label").value(),
+                Some("data[3:0]")
+            );
+
+            // Clicking the glyph pin-selects all four bit pins (and not
+            // the instance itself).
+            window.click("schematic-bus-glyph-0", cx);
+            assert_eq!(window.find("schematic-bus-glyph-0").selected(), Some(true));
+            for (index, pin_id) in [
+                (0, "schematic-pin-X1-0"),
+                (1, "schematic-pin-X1-1"),
+                (2, "schematic-pin-X1-2"),
+                (3, "schematic-pin-X1-3"),
+            ] {
+                assert_eq!(window.find(pin_id).selected(), Some(true), "pin {index}");
+            }
+            assert_eq!(window.find("schematic-instance-X1").selected(), Some(false));
+            assert_eq!(
+                window.find("inspector-selected-pins").value(),
+                Some("selected: bus X1 data[3:0] (4 pins)")
+            );
+
+            // Clicking one bit pin pin-selects just that pin.
+            window.click("schematic-pin-X1-2", cx);
+            assert_eq!(window.find("schematic-bus-glyph-0").selected(), Some(false));
+            assert_eq!(window.find("schematic-pin-X1-2").selected(), Some(true));
+            assert_eq!(window.find("schematic-pin-X1-0").selected(), Some(false));
+            assert_eq!(
+                window.find("inspector-selected-pins").value(),
+                Some("selected: pin X1.2 data[1]")
+            );
+        })
+        .unwrap();
     }
 
     /// Two resistors whose second/first terminals are empty (wire-only),

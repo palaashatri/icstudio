@@ -37,6 +37,9 @@ pub const SCHEMATIC_BOX_COLOR: u32 = 0xffffff;
 pub const SCHEMATIC_WIRE_COLOR: u32 = 0x71717a;
 /// Fill of a schematic terminal pin.
 pub const SCHEMATIC_PIN_COLOR: u32 = 0x2563eb;
+/// Fill of a schematic bus glyph bar: the design-system pin token, so the
+/// golden snapshot and the canvas share one colour source for buses.
+pub const SCHEMATIC_BUS_COLOR: u32 = crate::design_system::LIGHT_PALETTE.pin;
 /// Colour of plain text.
 pub const TEXT_COLOR: u32 = 0x1a1a1a;
 /// Stroke of a device symbol drawn inside an instance box.
@@ -216,7 +219,8 @@ impl DrawList {
 }
 
 /// Draw list of a laid-out schematic: wires (routed net segments and
-/// graphical wire segments alike), instance boxes, pins, labels, and text.
+/// graphical wire segments alike), instance boxes, pins, bus glyphs,
+/// labels, and text.
 ///
 /// Graphical wire segments are ordinary entries of [`SchematicScene::wires`],
 /// so they paint here as polylines between consecutive segment endpoints;
@@ -326,6 +330,27 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
                 label,
             });
         }
+    }
+    // Bus glyphs paint after the instance boxes (their bars sit just
+    // outside the box edges) and before the net labels, like the canvas.
+    // A scene without buses gains no primitives here.
+    for glyph in scene.bus_glyphs() {
+        let rect = glyph.rect();
+        list.push(DrawPrimitive::Rect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            color: SCHEMATIC_BUS_COLOR,
+            label: glyph.label().to_string(),
+        });
+        let label_position = glyph.label_position();
+        list.push(DrawPrimitive::Text {
+            x: label_position.x,
+            y: label_position.y,
+            text: glyph.label().to_string(),
+            color: TEXT_COLOR,
+        });
     }
     for label in scene.labels() {
         list.push(DrawPrimitive::Text {
@@ -666,6 +691,72 @@ mod tests {
 
     fn label_position_y() -> f32 {
         crate::schematic_scene::MARGIN + 100.0
+    }
+
+    #[test]
+    fn bus_glyph_appears_in_the_draw_list() {
+        let x1 = Instance::subcircuit(
+            "X1",
+            "buscell",
+            vec![
+                "data[3]".to_string(),
+                "data[2]".to_string(),
+                "data[1]".to_string(),
+                "data[0]".to_string(),
+            ],
+        )
+        .expect("X1");
+        let schematic = Schematic::new("busdraw")
+            .expect("schematic")
+            .with_instance(x1)
+            .expect("add X1");
+        let scene = SchematicScene::layout(&schematic);
+        let glyph = scene.bus_glyphs().first().expect("one bus glyph");
+        let list = schematic_draw_list(&scene);
+
+        let bars: Vec<&DrawPrimitive> = list
+            .primitives()
+            .iter()
+            .filter(|primitive| {
+                matches!(primitive, DrawPrimitive::Rect { label, .. } if label == "data[3:0]")
+            })
+            .collect();
+        assert_eq!(bars.len(), 1, "{bars:?}");
+        let rect = glyph.rect();
+        assert!(matches!(
+            bars[0],
+            DrawPrimitive::Rect { x, y, width, height, color, .. }
+                if *x == rect.x
+                    && *y == rect.y
+                    && *width == rect.width
+                    && *height == rect.height
+                    && *color == SCHEMATIC_BUS_COLOR
+        ));
+        assert_eq!(
+            SCHEMATIC_BUS_COLOR,
+            crate::design_system::LIGHT_PALETTE.pin,
+            "bus bars take the design-system pin token"
+        );
+
+        let labels: Vec<&DrawPrimitive> = list
+            .primitives()
+            .iter()
+            .filter(|primitive| {
+                matches!(primitive, DrawPrimitive::Text { text, .. } if text == "data[3:0]")
+            })
+            .collect();
+        assert_eq!(labels.len(), 1, "{labels:?}");
+        let position = glyph.label_position();
+        assert!(matches!(
+            labels[0],
+            DrawPrimitive::Text { x, y, color, .. }
+                if *x == position.x && *y == position.y && *color == TEXT_COLOR
+        ));
+
+        let json = list.to_json();
+        assert!(json.contains("\"kind\":\"rect\""), "{json}");
+        assert!(json.contains("\"label\":\"data[3:0]\""), "{json}");
+        assert!(json.contains("\"text\":\"data[3:0]\""), "{json}");
     }
 
     #[test]

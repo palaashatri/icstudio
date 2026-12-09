@@ -24,6 +24,16 @@
 //! and labels only take the cross-probe/highlight colouring the workbench
 //! derives from their net name.
 //!
+//! Consecutive pins whose terminals parse (via
+//! [`NetRef`](icstudio_schematic::NetRef)) to bit-selects or bus ranges
+//! sharing one base, spanning a width of at least two, form one bus glyph
+//! per run (see [`SceneBusGlyph`]): a thick bar just outside the instance
+//! edge the run bundles onto, spanning the bit-pin anchors, labelled
+//! `base[hi:lo]` with the indices normalized descending. The individual
+//! bit pins stay the electrical anchors — wires still attach at their
+//! positions exactly as for scalar pins — and instances without such a
+//! run lay out and bound exactly as a purely scalar instance.
+//!
 //! Routing is obstacle-avoiding: when the stub/midpoint route (or a routed
 //! net's bus-lane route) would cross an instance box inflated by
 //! [`ROUTE_CLEARANCE`], the wire is rerouted with a deterministic grid A*
@@ -39,7 +49,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use icstudio_schematic::{PinRef, SCHEMATIC_GRID, Schematic, Wire};
+use icstudio_schematic::{NetRef, PinRef, SCHEMATIC_GRID, Schematic, Wire};
 
 /// Width of one instance box in canvas units.
 pub const INSTANCE_WIDTH: f32 = 160.0;
@@ -53,6 +63,15 @@ pub const MARGIN: f32 = 24.0;
 pub const COLUMNS: usize = 3;
 /// Radius of a terminal pin dot.
 pub const PIN_RADIUS: f32 = 4.0;
+/// Thickness of a bus glyph bar, extending outward from the instance edge
+/// it bundles its bit pins on. Wider than the 1px wire stroke so a bus
+/// reads as a bundle, narrower than a pin spacing so neighbouring glyphs
+/// stay distinct.
+pub const BUS_GLYPH_THICKNESS: f32 = 8.0;
+/// Gap between a bus glyph bar and its label.
+pub const BUS_GLYPH_LABEL_GAP: f32 = 4.0;
+/// Height of a bus glyph label, matching the net-label hit height.
+pub const BUS_GLYPH_LABEL_HEIGHT: f32 = 18.0;
 /// Decimal places kept by a canvas voltage annotation.
 pub const ANNOTATION_DECIMALS: usize = 3;
 /// Clearance kept between a bus lane and an instance box edge.
@@ -489,6 +508,15 @@ impl SceneInstance {
     pub fn symbol_shapes(&self) -> Vec<SymbolShape> {
         symbol_shapes(self.symbol, self.rect)
     }
+
+    /// Bus glyphs formed by this instance's pins (see [`SceneBusGlyph`]),
+    /// in pin order; empty for a purely scalar instance. These are the
+    /// same glyphs the scene-level
+    /// [`bus_glyphs`](SchematicScene::bus_glyphs) returns for this
+    /// instance.
+    pub fn bus_glyphs(&self) -> Vec<SceneBusGlyph> {
+        bus_glyphs_for_instance(self)
+    }
 }
 
 /// One orthogonal wire segment of a routed net.
@@ -589,6 +617,133 @@ impl SceneLabel {
     }
 }
 
+/// Estimated label width of a bus glyph, in canvas units.
+///
+/// Matches the per-character estimate the workbench uses for a net label
+/// (`7` units per character plus padding, at least 16), so the scene
+/// bounds, the draw list, and the canvas agree on where the label sits.
+fn bus_label_width(label: &str) -> f32 {
+    (label.chars().count() as f32 * 7.0 + 8.0).max(16.0)
+}
+
+/// One bus glyph: a maximal run of consecutive pins of one instance whose
+/// terminals parse to bit-selects or bus ranges sharing a base and
+/// spanning a width of at least two (see the module docs).
+///
+/// The glyph is presentation only. Its bit pins remain ordinary
+/// [`ScenePin`]s and stay the electrical anchors for routed nets and
+/// graphical wires; the glyph just groups them visually under one label.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneBusGlyph {
+    instance: String,
+    base: String,
+    high: u16,
+    low: u16,
+    label: String,
+    side: PinSide,
+    rect: Rect,
+    pin_indices: Vec<usize>,
+    anchors: Vec<Point>,
+    terminals: Vec<String>,
+}
+
+impl SceneBusGlyph {
+    /// Name of the instance the bit pins belong to.
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// Bus base name shared by the grouped pins.
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+
+    /// Highest bit index in the run.
+    pub fn high(&self) -> u16 {
+        self.high
+    }
+
+    /// Lowest bit index in the run.
+    pub fn low(&self) -> u16 {
+        self.low
+    }
+
+    /// Span width, `high - low + 1` (at least two for an emitted glyph).
+    pub fn width(&self) -> usize {
+        usize::from(self.high - self.low) + 1
+    }
+
+    /// Glyph label, `base[hi:lo]` with the indices normalized descending,
+    /// whatever order the pins or a bus-range terminal were written in.
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    /// Label text (the same normalized `base[hi:lo]` spelling).
+    pub fn text(&self) -> &str {
+        &self.label
+    }
+
+    /// Box edge the glyph bar sits just outside of.
+    pub fn side(&self) -> PinSide {
+        self.side
+    }
+
+    /// Thick bar rectangle: [`BUS_GLYPH_THICKNESS`] wide, flush with the
+    /// instance edge, spanning every grouped pin anchor (plus one pin
+    /// radius at each end).
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
+    /// Terminal indices of the grouped bit pins, in terminal order.
+    pub fn pin_indices(&self) -> &[usize] {
+        &self.pin_indices
+    }
+
+    /// Canvas anchors of the grouped bit pins, parallel to
+    /// [`pin_indices`](SceneBusGlyph::pin_indices); these are the points
+    /// wires attach at.
+    pub fn anchors(&self) -> &[Point] {
+        &self.anchors
+    }
+
+    /// Terminal strings of the grouped pins, as stored in the IR and
+    /// parallel to [`pin_indices`](SceneBusGlyph::pin_indices) (for a
+    /// bus-range terminal this is the stored range spelling).
+    pub fn terminals(&self) -> &[String] {
+        &self.terminals
+    }
+
+    /// Anchor (top-left) of the glyph label: just outside the bar,
+    /// vertically centred on it.
+    pub fn label_position(&self) -> Point {
+        let y = self.rect.y + (self.rect.height - BUS_GLYPH_LABEL_HEIGHT) / 2.0;
+        let x = match self.side {
+            PinSide::Left => self.rect.x - bus_label_width(&self.label) - BUS_GLYPH_LABEL_GAP,
+            PinSide::Right => self.rect.right() + BUS_GLYPH_LABEL_GAP,
+        };
+        Point::new(x, y)
+    }
+
+    /// Rectangle covered by the glyph label text.
+    pub fn label_rect(&self) -> Rect {
+        let position = self.label_position();
+        Rect::new(
+            position.x,
+            position.y,
+            bus_label_width(&self.label),
+            BUS_GLYPH_LABEL_HEIGHT,
+        )
+    }
+
+    /// Whether the point lies inside the glyph bar (the label area is not
+    /// part of the hit region).
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        self.rect.contains(x, y)
+    }
+}
+
 /// A fully laid-out schematic canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchematicScene {
@@ -597,6 +752,7 @@ pub struct SchematicScene {
     wires: Vec<WireSegment>,
     graphical_wires: Vec<SceneWire>,
     labels: Vec<SceneLabel>,
+    bus_glyphs: Vec<SceneBusGlyph>,
     warnings: Vec<String>,
     bounds: Rect,
 }
@@ -663,13 +819,16 @@ impl SchematicScene {
                 position: ir_position_to_canvas(label.position),
             })
             .collect();
-        let bounds = scene_bounds(&instances, &wires, &labels);
+        let bus_glyphs: Vec<SceneBusGlyph> =
+            instances.iter().flat_map(bus_glyphs_for_instance).collect();
+        let bounds = scene_bounds(&instances, &wires, &labels, &bus_glyphs);
         SchematicScene {
             name: schematic.name().to_string(),
             instances,
             wires,
             graphical_wires,
             labels,
+            bus_glyphs,
             warnings,
             bounds,
         }
@@ -713,6 +872,13 @@ impl SchematicScene {
         &self.labels
     }
 
+    /// Bus glyphs grouped from the instance pins, in instance-name order
+    /// and then pin order. Empty when no instance carries a bus run of
+    /// width two or more.
+    pub fn bus_glyphs(&self) -> &[SceneBusGlyph] {
+        &self.bus_glyphs
+    }
+
     /// Non-fatal scene problems (for example dangling wire endpoints and
     /// routes that fell back to their stub), in net-name order for routed
     /// nets and then wire order for graphical wires. Empty for a
@@ -727,6 +893,18 @@ impl SchematicScene {
             .pins()
             .get(pin)
             .map(ScenePin::position)
+    }
+
+    /// The topmost bus glyph whose bar contains the point, if any.
+    ///
+    /// This is separate from [`hit_test`](SchematicScene::hit_test): the
+    /// bar sits just outside its instance box, so a point on the bar hits
+    /// the glyph here but no instance there.
+    pub fn bus_glyph_at(&self, x: f32, y: f32) -> Option<&SceneBusGlyph> {
+        self.bus_glyphs
+            .iter()
+            .rev()
+            .find(|glyph| glyph.contains(x, y))
     }
 
     /// The topmost instance containing the point, by name.
@@ -821,11 +999,36 @@ fn layout_instances(
         .collect()
 }
 
-/// Distributes pins on the left and right edges: even indices left, odd right,
-/// each side evenly spaced by the pin's order on that side.
+/// Distributes pins on the left and right edges: even indices left, odd
+/// right, each side evenly spaced by the pin's order on that side.
+///
+/// Pins of a qualifying bus run (see [`qualifying_bus_runs`]) are the one
+/// exception: the whole run bundles onto the edge its first pin would
+/// have taken, so a single bus glyph can span it instead of the bits
+/// alternating between the two edges. Every other pin keeps its parity
+/// side and its per-side order, so an instance without a bus run — in
+/// particular every purely scalar instance — positions its pins exactly
+/// as the alternating distribution always has.
 fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
-    let left_count = terminals.iter().step_by(2).count();
-    let right_count = terminals.len() - left_count;
+    let mut sides: Vec<PinSide> = terminals
+        .iter()
+        .enumerate()
+        .map(|(index, _)| {
+            if index % 2 == 0 {
+                PinSide::Left
+            } else {
+                PinSide::Right
+            }
+        })
+        .collect();
+    for run in qualifying_bus_runs(terminals) {
+        let side = sides[run.indices[0]];
+        for index in &run.indices {
+            sides[*index] = side;
+        }
+    }
+    let left_count = sides.iter().filter(|side| **side == PinSide::Left).count();
+    let right_count = sides.len() - left_count;
 
     let mut left_seen = 0;
     let mut right_seen = 0;
@@ -833,12 +1036,16 @@ fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
         .iter()
         .enumerate()
         .map(|(index, terminal)| {
-            let (side, slot, count) = if index % 2 == 0 {
-                left_seen += 1;
-                (PinSide::Left, left_seen, left_count)
-            } else {
-                right_seen += 1;
-                (PinSide::Right, right_seen, right_count)
+            let side = sides[index];
+            let (slot, count) = match side {
+                PinSide::Left => {
+                    left_seen += 1;
+                    (left_seen, left_count)
+                }
+                PinSide::Right => {
+                    right_seen += 1;
+                    (right_seen, right_count)
+                }
             };
             let x = match side {
                 PinSide::Left => rect.x,
@@ -851,6 +1058,124 @@ fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
                 side,
                 position: Point::new(x, y),
                 annotation: None,
+            }
+        })
+        .collect()
+}
+
+/// One maximal run of consecutive terminals sharing a bus base, with the
+/// span of bit indices it covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BusRun {
+    /// Bus base name shared by every terminal in the run.
+    base: String,
+    /// Lowest bit index covered.
+    low: u16,
+    /// Highest bit index covered.
+    high: u16,
+    /// Terminal positions in the run, in order.
+    indices: Vec<usize>,
+}
+
+impl BusRun {
+    /// Span width, `high - low + 1`.
+    fn width(&self) -> usize {
+        usize::from(self.high - self.low) + 1
+    }
+}
+
+/// The `(base, low, high)` span of one bus-like terminal, or `None` for a
+/// scalar (including a bracketed scalar such as `foo[bar]`, which
+/// [`NetRef::parse`] keeps scalar) and for an empty wire-only terminal.
+fn bus_terminal_span(terminal: &str) -> Option<(String, u16, u16)> {
+    match NetRef::parse(terminal).ok()? {
+        NetRef::Scalar(_) => None,
+        NetRef::Bit { base, index } => Some((base, index, index)),
+        NetRef::Bus { base, high, low } => Some((base, low, high)),
+    }
+}
+
+/// Maximal `[base, low, high]` runs of consecutive bus-like terminals,
+/// keeping only runs that span a width of at least two.
+///
+/// A run is broken by any scalar or empty terminal and by a change of
+/// base; a single bus-range terminal (`data[3:0]`, in either written
+/// direction) is a run of one pin with width four. Bit indices are
+/// pooled across the run, so ascending, descending, and mixed
+/// bit-selects (and a bus range beside bit-selects of the same base)
+/// normalize to the same `[low, high]` span.
+fn qualifying_bus_runs(terminals: &[String]) -> Vec<BusRun> {
+    let mut runs: Vec<BusRun> = Vec::new();
+    for (index, terminal) in terminals.iter().enumerate() {
+        let Some((base, low, high)) = bus_terminal_span(terminal) else {
+            continue;
+        };
+        let extends = index > 0
+            && runs.last().is_some_and(|run| {
+                run.base == base && run.indices.last().copied() == Some(index - 1)
+            });
+        if extends {
+            let run = runs.last_mut().expect("run present");
+            run.low = run.low.min(low);
+            run.high = run.high.max(high);
+            run.indices.push(index);
+        } else {
+            runs.push(BusRun {
+                base,
+                low,
+                high,
+                indices: vec![index],
+            });
+        }
+    }
+    runs.into_iter().filter(|run| run.width() >= 2).collect()
+}
+
+/// Bus glyphs of one laid-out instance, in pin order.
+///
+/// [`layout_pins`] has already bundled every qualifying run onto one box
+/// edge, so all of a run's anchors share the side and edge coordinate
+/// the bar is placed at.
+fn bus_glyphs_for_instance(instance: &SceneInstance) -> Vec<SceneBusGlyph> {
+    let terminals: Vec<String> = instance
+        .pins
+        .iter()
+        .map(|pin| pin.terminal.clone())
+        .collect();
+    qualifying_bus_runs(&terminals)
+        .into_iter()
+        .map(|run| {
+            let pins: Vec<&ScenePin> = run
+                .indices
+                .iter()
+                .map(|index| &instance.pins[*index])
+                .collect();
+            let side = pins[0].side;
+            let edge_x = pins[0].position.x;
+            let min_y = pins
+                .iter()
+                .map(|pin| pin.position.y)
+                .fold(f32::INFINITY, f32::min);
+            let max_y = pins
+                .iter()
+                .map(|pin| pin.position.y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let y = min_y - PIN_RADIUS;
+            let x = match side {
+                PinSide::Left => edge_x - BUS_GLYPH_THICKNESS,
+                PinSide::Right => edge_x,
+            };
+            SceneBusGlyph {
+                instance: instance.name.clone(),
+                label: format!("{}[{}:{}]", run.base, run.high, run.low),
+                base: run.base,
+                high: run.high,
+                low: run.low,
+                side,
+                rect: Rect::new(x, y, BUS_GLYPH_THICKNESS, max_y + PIN_RADIUS - y),
+                pin_indices: run.indices,
+                anchors: pins.iter().map(|pin| pin.position).collect(),
+                terminals: pins.iter().map(|pin| pin.terminal.clone()).collect(),
             }
         })
         .collect()
@@ -1519,7 +1844,12 @@ fn resolve_graphical_wires(
     (resolved, warnings)
 }
 
-fn scene_bounds(instances: &[SceneInstance], wires: &[WireSegment], labels: &[SceneLabel]) -> Rect {
+fn scene_bounds(
+    instances: &[SceneInstance],
+    wires: &[WireSegment],
+    labels: &[SceneLabel],
+    bus_glyphs: &[SceneBusGlyph],
+) -> Rect {
     let mut bounds: Option<Rect> = None;
     for instance in instances {
         bounds = Some(match bounds {
@@ -1545,6 +1875,14 @@ fn scene_bounds(instances: &[SceneInstance], wires: &[WireSegment], labels: &[Sc
             Some(current) => current.union(&rect),
             None => rect,
         });
+    }
+    for glyph in bus_glyphs {
+        for rect in [glyph.rect, glyph.label_rect()] {
+            bounds = Some(match bounds {
+                Some(current) => current.union(&rect),
+                None => rect,
+            });
+        }
     }
     bounds.unwrap_or(Rect::ZERO)
 }
@@ -2241,6 +2579,285 @@ mod tests {
         assert_eq!(points.first(), Some(&from));
         assert_eq!(points.last(), Some(&to));
         assert_route_avoids(&points, &obstacles);
+    }
+
+    fn subcircuit(name: &str, terminals: &[&str]) -> Instance {
+        Instance::subcircuit(
+            name,
+            "buscell",
+            terminals
+                .iter()
+                .map(|terminal| terminal.to_string())
+                .collect(),
+        )
+        .expect("subcircuit instance")
+    }
+
+    fn bus_schematic(name: &str, instances: Vec<Instance>) -> Schematic {
+        let mut schematic = Schematic::new(name).expect("schematic");
+        for instance in instances {
+            schematic = schematic.with_instance(instance).expect("add instance");
+        }
+        schematic
+    }
+
+    #[test]
+    fn four_bit_terminal_set_forms_one_glyph_spanning_its_pins() {
+        let schematic = bus_schematic(
+            "bus4",
+            vec![subcircuit(
+                "X1",
+                &["data[3]", "data[2]", "data[1]", "data[0]"],
+            )],
+        );
+        let scene = SchematicScene::layout(&schematic);
+        // Deterministic, glyphs included.
+        assert_eq!(scene, SchematicScene::layout(&schematic));
+
+        let glyphs = scene.bus_glyphs();
+        assert_eq!(glyphs.len(), 1, "{glyphs:?}");
+        let glyph = &glyphs[0];
+        assert_eq!(glyph.instance(), "X1");
+        assert_eq!(glyph.base(), "data");
+        assert_eq!(glyph.high(), 3);
+        assert_eq!(glyph.low(), 0);
+        assert_eq!(glyph.width(), 4);
+        assert_eq!(glyph.label(), "data[3:0]");
+        assert_eq!(glyph.text(), "data[3:0]");
+        assert_eq!(glyph.pin_indices(), [0, 1, 2, 3].as_slice());
+        assert_eq!(
+            glyph.terminals(),
+            [
+                "data[3]".to_string(),
+                "data[2]".to_string(),
+                "data[1]".to_string(),
+                "data[0]".to_string()
+            ]
+            .as_slice()
+        );
+
+        let instance = scene.instance("X1").expect("X1");
+        // The per-instance accessor returns the same glyph.
+        assert_eq!(instance.bus_glyphs().as_slice(), glyphs);
+        // The whole run bundles onto the first pin's (left) edge...
+        assert_eq!(glyph.side(), PinSide::Left);
+        for pin in instance.pins() {
+            assert_eq!(pin.side(), PinSide::Left);
+        }
+        // ...and the glyph anchors are exactly the bit-pin anchors.
+        let expected_anchors: Vec<Point> = instance.pins().iter().map(ScenePin::position).collect();
+        assert_eq!(glyph.anchors(), expected_anchors.as_slice());
+        for (index, anchor) in glyph.anchors().iter().enumerate() {
+            assert_eq!(*anchor, scene.pin_anchor("X1", index).expect("pin anchor"));
+        }
+        // The bar is flush outside the left edge and spans every anchor.
+        let rect = glyph.rect();
+        assert_eq!(rect.x, instance.rect().x - BUS_GLYPH_THICKNESS);
+        assert_eq!(rect.right(), instance.rect().x);
+        assert_eq!(rect.width, BUS_GLYPH_THICKNESS);
+        assert_eq!(rect.y, expected_anchors[0].y - PIN_RADIUS);
+        assert_eq!(rect.bottom(), expected_anchors[3].y + PIN_RADIUS);
+        assert!(glyph.contains(rect.x + 1.0, expected_anchors[1].y));
+        // Bounds cover the bar and its label.
+        let bounds = scene.bounds();
+        let label_rect = glyph.label_rect();
+        assert!(bounds.x <= label_rect.x && bounds.y <= glyph.rect().y);
+        assert!(bounds.right() >= glyph.rect().right() && bounds.bottom() >= rect.bottom());
+        // Voltage annotation keeps the glyphs untouched.
+        let annotated = scene.with_net_voltages(&BTreeMap::new());
+        assert_eq!(annotated.bus_glyphs(), glyphs);
+    }
+
+    #[test]
+    fn bit_wires_attach_at_the_bit_pin_anchors() {
+        // X1 writes the bus descending, X2 ascending; each bit net is
+        // shared, so each bit routes between its two pin anchors.
+        let schematic = bus_schematic(
+            "buswires",
+            vec![
+                subcircuit("X1", &["data[3]", "data[2]", "data[1]", "data[0]"]),
+                subcircuit("X2", &["data[0]", "data[1]", "data[2]", "data[3]"]),
+            ],
+        );
+        let scene = SchematicScene::layout(&schematic);
+        assert_eq!(scene.bus_glyphs().len(), 2);
+        assert!(
+            scene
+                .bus_glyphs()
+                .iter()
+                .all(|glyph| glyph.label() == "data[3:0]")
+        );
+        for bit in ["data[3]", "data[2]", "data[1]", "data[0]"] {
+            let segments: Vec<&WireSegment> = scene
+                .wires()
+                .iter()
+                .filter(|segment| segment.net() == bit)
+                .collect();
+            assert!(!segments.is_empty(), "bit {bit} has no wire");
+            let x1_terminal = scene
+                .instance("X1")
+                .expect("X1")
+                .pins()
+                .iter()
+                .position(|pin| pin.terminal() == bit)
+                .expect("X1 bit pin");
+            let x2_terminal = scene
+                .instance("X2")
+                .expect("X2")
+                .pins()
+                .iter()
+                .position(|pin| pin.terminal() == bit)
+                .expect("X2 bit pin");
+            let x1_anchor = scene.pin_anchor("X1", x1_terminal).expect("X1 anchor");
+            let x2_anchor = scene.pin_anchor("X2", x2_terminal).expect("X2 anchor");
+            assert!(
+                segments
+                    .iter()
+                    .any(|segment| segment.from() == x1_anchor || segment.to() == x1_anchor),
+                "bit {bit} wire does not start at the X1 anchor"
+            );
+            assert!(
+                segments
+                    .iter()
+                    .any(|segment| segment.from() == x2_anchor || segment.to() == x2_anchor),
+                "bit {bit} wire does not end at the X2 anchor"
+            );
+        }
+    }
+
+    #[test]
+    fn bus_labels_normalize_ascending_spellings_descending() {
+        // Ascending bit-selects pool to the descending range.
+        let ascending = bus_schematic(
+            "busasc",
+            vec![subcircuit(
+                "X1",
+                &["data[0]", "data[1]", "data[2]", "data[3]"],
+            )],
+        );
+        let scene = SchematicScene::layout(&ascending);
+        assert_eq!(scene.bus_glyphs().len(), 1);
+        let glyph = &scene.bus_glyphs()[0];
+        assert_eq!(glyph.label(), "data[3:0]");
+        assert_eq!((glyph.high(), glyph.low()), (3, 0));
+        assert_eq!(glyph.pin_indices(), [0, 1, 2, 3].as_slice());
+        // Stored spellings stay in pin order on the glyph.
+        assert_eq!(glyph.terminals()[0], "data[0]");
+        assert_eq!(glyph.terminals()[3], "data[3]");
+
+        // A single ascending bus-range terminal is a width-4 glyph on
+        // that one pin, labelled descending.
+        let ranged = bus_schematic("busrange", vec![subcircuit("X1", &["data[0:3]", "clk"])]);
+        let scene = SchematicScene::layout(&ranged);
+        assert_eq!(scene.bus_glyphs().len(), 1, "{:?}", scene.bus_glyphs());
+        let glyph = &scene.bus_glyphs()[0];
+        assert_eq!(glyph.label(), "data[3:0]");
+        assert_eq!(glyph.width(), 4);
+        assert_eq!(glyph.pin_indices(), [0].as_slice());
+        assert_eq!(glyph.terminals(), ["data[0:3]".to_string()].as_slice());
+        assert_eq!(
+            glyph.anchors(),
+            [scene.pin_anchor("X1", 0).expect("pin 0 anchor")].as_slice()
+        );
+    }
+
+    #[test]
+    fn scalar_and_single_bit_instances_have_no_bus_glyphs() {
+        // Purely scalar fixture: no glyphs at scene or instance level
+        // (the byte-identical draw-list golden is checked in draw_list).
+        let scene = SchematicScene::layout(&fixture());
+        assert!(scene.bus_glyphs().is_empty());
+        for instance in scene.instances() {
+            assert!(instance.bus_glyphs().is_empty(), "{}", instance.name());
+        }
+
+        // A lone bit-select (width 1) and a bracketed scalar never group.
+        let schematic = bus_schematic(
+            "singlebit",
+            vec![
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["data[1]".to_string(), "clk".to_string()],
+                    "1k",
+                )
+                .expect("R1"),
+                Instance::primitive(
+                    "R2",
+                    DeviceKind::Resistor,
+                    vec!["data[foo]".to_string(), "clk".to_string()],
+                    "1k",
+                )
+                .expect("R2"),
+            ],
+        );
+        let scene = SchematicScene::layout(&schematic);
+        assert!(scene.bus_glyphs().is_empty(), "{:?}", scene.bus_glyphs());
+    }
+
+    #[test]
+    fn mixed_scalar_and_bus_instance_groups_only_the_bus_run() {
+        let schematic = bus_schematic(
+            "mixed",
+            vec![
+                subcircuit(
+                    "X1",
+                    &["clk", "data[3]", "data[2]", "data[1]", "data[0]", "en"],
+                ),
+                // Same-base bits separated by a scalar never group.
+                subcircuit("X2", &["data[1]", "clk", "data[0]"]),
+            ],
+        );
+        let scene = SchematicScene::layout(&schematic);
+        let glyphs = scene.bus_glyphs();
+        assert_eq!(glyphs.len(), 1, "{glyphs:?}");
+        let glyph = &glyphs[0];
+        assert_eq!(glyph.instance(), "X1");
+        assert_eq!(glyph.label(), "data[3:0]");
+        assert_eq!(glyph.pin_indices(), [1, 2, 3, 4].as_slice());
+
+        let x1 = scene.instance("X1").expect("X1");
+        // The run bundles onto its first pin's (right) edge; the scalar
+        // pins keep their parity sides.
+        assert_eq!(glyph.side(), PinSide::Right);
+        assert_eq!(x1.pins()[0].side(), PinSide::Left);
+        assert_eq!(x1.pins()[5].side(), PinSide::Right);
+        for index in 1..=4 {
+            assert_eq!(x1.pins()[index].side(), PinSide::Right, "pin {index}");
+            assert_eq!(
+                glyph.anchors()[index - 1],
+                x1.pins()[index].position(),
+                "pin {index} anchor"
+            );
+        }
+        assert_eq!(glyph.rect().x, x1.rect().right());
+        assert!(scene.instance("X2").expect("X2").bus_glyphs().is_empty());
+    }
+
+    #[test]
+    fn bus_glyph_hit_test_finds_the_bar_only() {
+        let schematic = bus_schematic(
+            "bushit",
+            vec![subcircuit(
+                "X1",
+                &["data[3]", "data[2]", "data[1]", "data[0]"],
+            )],
+        );
+        let scene = SchematicScene::layout(&schematic);
+        let glyph = &scene.bus_glyphs()[0];
+        let center = glyph.rect().center();
+        assert!(glyph.contains(center.x, center.y));
+        assert_eq!(scene.bus_glyph_at(center.x, center.y), Some(glyph));
+        // Just past the bar's bottom end is outside the glyph...
+        assert_eq!(
+            scene.bus_glyph_at(center.x, glyph.rect().bottom() + 1.0),
+            None
+        );
+        // ...and the box interior hits the instance, not the glyph.
+        let box_center = scene.instance("X1").expect("X1").rect().center();
+        assert_eq!(scene.bus_glyph_at(box_center.x, box_center.y), None);
+        assert_eq!(scene.hit_test(box_center.x, box_center.y), Some("X1"));
+        assert_eq!(scene.bus_glyph_at(-100.0, -100.0), None);
     }
 
     #[test]
