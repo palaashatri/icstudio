@@ -3576,6 +3576,7 @@ version = "0.1.0"
 name = "icstudio-drc"
 version = "0.1.0"
 dependencies = [
+ "icstudio-geometry",
  "icstudio-pdk",
  "icstudio-platform",
  "icstudio-project",
@@ -3665,6 +3666,7 @@ dependencies = [
 name = "icstudio-pex"
 version = "0.1.0"
 dependencies = [
+ "icstudio-geometry",
  "icstudio-netlist",
  "icstudio-pdk",
  "icstudio-project",

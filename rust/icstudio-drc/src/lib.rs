@@ -10,10 +10,12 @@
 //! rule<TAB>M1.ENCLOSE<TAB>enclosure<TAB>M2<TAB>M1<TAB>10
 //! ```
 //!
-//! The engine flattens the hierarchy into absolute rectangles, applying every
+//! The engine flattens the hierarchy into absolute shapes, applying every
 //! instance transform, and checks minimum width, edge-to-edge spacing, and
-//! enclosure. Paths and polygons are checked by their bounding rectangles:
-//! this is a bounded reference implementation, not a foundry-grade DRC.
+//! enclosure. Rectangles and polygons are checked exactly (polygons through
+//! the exact integer polygon kernel of `icstudio-geometry`); paths are the one
+//! bounded case, checked by their width-extended bounding rectangle. This is a
+//! bounded reference implementation, not a foundry-grade DRC.
 //!
 //! No proprietary rule decks or foundry material are used; rules are generic
 //! geometric checks over public GDSII concepts.
@@ -51,5 +53,11 @@ impl std::error::Error for DrcError {}
 impl From<LayoutError> for DrcError {
     fn from(error: LayoutError) -> Self {
         DrcError(format!("invalid layout: {}", error.0))
+    }
+}
+
+impl From<icstudio_geometry::GeometryError> for DrcError {
+    fn from(error: icstudio_geometry::GeometryError) -> Self {
+        DrcError(format!("exact geometry: {error}"))
     }
 }

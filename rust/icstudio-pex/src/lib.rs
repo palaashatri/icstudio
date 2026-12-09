@@ -27,9 +27,10 @@
 //! # Extraction conventions
 //!
 //! The hierarchy is flattened from the top cell, applying every instance
-//! transform, exactly like DRC and LVS. Paths and polygons are reduced to
-//! their bounding rectangles: this is a bounded reference implementation over
-//! axis-aligned geometry, documented rather than silently approximate.
+//! transform, exactly like DRC and LVS. Rectangles and polygons keep their
+//! exact form (polygon vertices are transformed exactly); paths are represented
+//! by their width-extended bounding rectangles. This is a bounded reference
+//! implementation, documented rather than silently approximate.
 //!
 //! Net extraction is identical in spirit to LVS: a union-find merges shapes
 //! on the same layer/datatype when they touch or overlap, a contact merges
@@ -43,13 +44,20 @@
 //!
 //! - resistance `R = sheet * L / W` where `L` is the longer rectangle extent
 //!   and `W` the shorter one (one rectangle contributes along its longer
-//!   axis). The net resistance is the **sum** over its shapes: a bounded
-//!   series-chain convention, not a solved resistor network. A conductor
-//!   shape with `W = 0` is rejected because its resistance is undefined.
-//! - ground capacitance `C = area_cap * area`.
+//!   axis). A polygon uses its exact shoelace area and the longer
+//!   bounding-box extent as `L`, with `W = area / L` (the average width): exact
+//!   for a rectangle, a documented approximation otherwise. The net resistance
+//!   is the **sum** over its shapes: a bounded series-chain convention, not a
+//!   solved resistor network. A conductor shape with `W = 0` is rejected
+//!   because its resistance is undefined.
+//! - ground capacitance `C = area_cap * area`, with the exact shoelace area
+//!   for polygons.
 //! - coupling capacitance to another net `C = coupling * overlap_area` for
 //!   every pair of shapes on the declared conductor layer pair. The overlap is
-//!   the positive-area intersection of the two rectangles.
+//!   the exact positive-area intersection for rectangle pairs, exact
+//!   Sutherland-Hodgman clipping for rectangle-polygon pairs, and the
+//!   bounding-box overlap (a documented approximation) for polygon pairs
+//!   until a general polygon clipper exists.
 //!
 //! Coupling is mutual: a capacitance between nets A and B is listed under both
 //! A and B. [`PexResult::total_coupling`] counts every unordered pair once.
@@ -121,6 +129,7 @@ mod field_pex;
 mod linalg;
 mod mesh;
 mod mom;
+mod overlap;
 mod photonics;
 mod reduce;
 mod reliability;
@@ -188,6 +197,12 @@ impl std::error::Error for PexError {}
 impl From<LayoutError> for PexError {
     fn from(error: LayoutError) -> Self {
         PexError(format!("invalid layout: {}", error.0))
+    }
+}
+
+impl From<icstudio_geometry::GeometryError> for PexError {
+    fn from(error: icstudio_geometry::GeometryError) -> Self {
+        PexError(format!("exact geometry: {error}"))
     }
 }
 

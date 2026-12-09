@@ -1,32 +1,69 @@
 //! Flattening, net extraction, and parasitic calculation.
 //!
 //! The hierarchy is walked from the top cell carrying the chain of instance
-//! transforms, exactly like the DRC and LVS engines. Paths and polygons are
-//! reduced to their bounding rectangles: this is a bounded reference
-//! implementation over axis-aligned geometry, documented rather than silently
-//! approximate.
+//! transforms, exactly like the DRC and LVS engines. Rectangles and polygons
+//! keep their exact form (polygon vertices are transformed exactly); paths and
+//! the public rectangle-flattening view remain bounding rectangles, documented
+//! rather than silently approximate.
 //!
 //! Connectivity is a union-find over flattened shapes. Shapes on the same
-//! layer/datatype merge when they touch or overlap, and a contact merges every
-//! shape it touches, so it bridges the layers it is drawn across. Labels are
-//! not connectivity nodes; they name the net they touch.
+//! layer/datatype merge when they touch or overlap (exact closed-set
+//! intersection: rectangle-rectangle, rectangle-polygon, or polygon-polygon),
+//! and a contact merges every shape it touches, so it bridges the layers it is
+//! drawn across. Labels are not connectivity nodes; they name the net they
+//! touch.
 //!
 //! Parasitics are then aggregated per net: conductance-shape resistances are
 //! summed (a bounded series-chain convention), ground capacitances are summed,
 //! and coupling capacitances between shapes of different nets on declared
 //! conductor layer pairs are summed into a symmetric net-to-net map.
+//!
+//! Bounded conventions over polygons:
+//!
+//! - Area is exact: the shoelace area is half the absolute `signed_area2`.
+//! - Resistance uses the exact area and the longer bounding-box extent as
+//!   length; the width is `area / length` (the average width). This is exact
+//!   for a rectangle and an approximation for concave or non-rectangular
+//!   polygons.
+//! - Rectangle-polygon coupling overlap is exact: the polygon is clipped to
+//!   the rectangle by Sutherland-Hodgman with exact rational vertices, then
+//!   measured by the shoelace formula.
+//! - Polygon-polygon coupling overlap is an approximation: the positive-area
+//!   overlap of the two bounding boxes, until a general polygon clipper
+//!   exists.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use icstudio_geometry::{Polygon, Rect as ExactRect};
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
 use crate::deck::{PexRuleDeck, Role};
+use crate::overlap;
 use crate::{NetParasitic, PexError, PexResult};
+
+/// Exact absolute geometry of one flattened shape.
+#[derive(Debug, Clone)]
+enum ShapeGeometry {
+    /// Axis-aligned rectangle (also the bounded form of a stroked path).
+    Rect(Rect),
+    /// Exact filled polygon in absolute coordinates.
+    Polygon(Polygon),
+}
+
+impl ShapeGeometry {
+    /// Exact bounding rectangle.
+    fn bounds(&self) -> Rect {
+        match self {
+            ShapeGeometry::Rect(rect) => *rect,
+            ShapeGeometry::Polygon(polygon) => project_rect(polygon.bounds()),
+        }
+    }
+}
 
 /// One flattened shape with its deck binding.
 struct FlatShape {
     spec: usize,
-    rect: Rect,
+    geometry: ShapeGeometry,
     cell: String,
 }
 
@@ -61,9 +98,9 @@ pub struct FlatRect {
 /// Flattens every shape of `layout` from the top cell to its bounding
 /// rectangle in top-cell coordinates, without binding shapes to a deck.
 ///
-/// This is the same hierarchical walk (and the same bounding-rectangle
-/// convention for paths and polygons) as [`extract`], shared with the EM
-/// surface.
+/// This is the same hierarchical walk as [`extract`], deliberately reduced to
+/// bounding rectangles for the EM surface: paths and polygons are bounded
+/// here even though [`extract`] keeps polygons exact.
 pub fn flatten_rectangles(layout: &Layout) -> Result<Vec<FlatRect>, PexError> {
     layout.validate()?;
     let mut rectangles = Vec::new();
@@ -114,10 +151,9 @@ fn visit(
         let Some(spec) = deck.spec_index(shape.layer, shape.datatype) else {
             continue;
         };
-        let rect = map_rect(bounding_rect(&shape.geometry), chain)?;
         out.push(FlatShape {
             spec,
-            rect,
+            geometry: map_geometry(&shape.geometry, chain)?,
             cell: cell.name.clone(),
         });
     }
@@ -127,6 +163,33 @@ fn visit(
         chain.pop();
     }
     Ok(())
+}
+
+/// Maps drawn geometry to absolute coordinates, keeping its exact form.
+///
+/// Rectangles and polygons are mapped exactly. A path is a stroked polyline,
+/// which this bounded engine represents by its width-extended bounding
+/// rectangle.
+fn map_geometry(
+    geometry: &Geometry,
+    chain: &[(Transform, (i64, i64))],
+) -> Result<ShapeGeometry, PexError> {
+    match geometry {
+        Geometry::Rectangle(rect) => Ok(ShapeGeometry::Rect(map_rect(*rect, chain)?)),
+        Geometry::Path { .. } => Ok(ShapeGeometry::Rect(map_rect(
+            bounding_rect(geometry),
+            chain,
+        )?)),
+        Geometry::Polygon(points) => {
+            let mapped = points
+                .iter()
+                .map(|&point| map_point(point, chain))
+                .collect::<Result<Vec<_>, _>>()?;
+            let polygon = Polygon::new(mapped)
+                .map_err(|error| PexError(format!("invalid polygon: {error}")))?;
+            Ok(ShapeGeometry::Polygon(polygon))
+        }
+    }
 }
 
 /// Bounding rectangle of the drawn geometry in cell coordinates.
@@ -201,6 +264,17 @@ pub(crate) fn map_rect(rect: Rect, chain: &[(Transform, (i64, i64))]) -> Result<
     })
 }
 
+/// Maps one point through the instance chain.
+fn map_point(point: (i64, i64), chain: &[(Transform, (i64, i64))]) -> Result<(i64, i64), PexError> {
+    let (mut x, mut y) = (i128::from(point.0), i128::from(point.1));
+    for (transform, origin) in chain.iter().rev() {
+        (x, y) = apply_transform(*transform, x, y);
+        x += i128::from(origin.0);
+        y += i128::from(origin.1);
+    }
+    Ok((to_i64(x, "X")?, to_i64(y, "Y")?))
+}
+
 /// The GDS transform: reflect about the X axis (when mirrored), rotate
 /// counterclockwise, in exact quarter turns.
 fn apply_transform(transform: Transform, x: i128, y: i128) -> (i128, i128) {
@@ -224,9 +298,35 @@ fn to_i64(value: i128, axis: &str) -> Result<i64, PexError> {
     })
 }
 
+fn project_rect(rect: ExactRect) -> Rect {
+    Rect {
+        min_x: rect.min_x,
+        min_y: rect.min_y,
+        max_x: rect.max_x,
+        max_y: rect.max_y,
+    }
+}
+
+fn exact_rect(rect: Rect) -> ExactRect {
+    ExactRect::new(rect.min_x, rect.min_y, rect.max_x, rect.max_y)
+        .expect("validated layout rectangles are ordered")
+}
+
 /// Closed-rectangle intersection: edge contact counts as touching.
 pub(crate) fn touches(a: Rect, b: Rect) -> bool {
     a.min_x <= b.max_x && b.min_x <= a.max_x && a.min_y <= b.max_y && b.min_y <= a.max_y
+}
+
+/// Exact closed-set intersection of two flattened shapes.
+fn shapes_touch(a: &ShapeGeometry, b: &ShapeGeometry) -> Result<bool, PexError> {
+    match (a, b) {
+        (ShapeGeometry::Rect(a), ShapeGeometry::Rect(b)) => Ok(touches(*a, *b)),
+        (ShapeGeometry::Rect(rect), ShapeGeometry::Polygon(polygon))
+        | (ShapeGeometry::Polygon(polygon), ShapeGeometry::Rect(rect)) => {
+            Ok(polygon.intersects_rect(&exact_rect(*rect))?)
+        }
+        (ShapeGeometry::Polygon(a), ShapeGeometry::Polygon(b)) => Ok(a.intersects(b)?),
+    }
 }
 
 /// Positive-area intersection.
@@ -257,6 +357,20 @@ fn area_um2(rect: Rect, um_per_dbu: f64) -> f64 {
     (extent_x(rect) as f64) * (extent_y(rect) as f64) * um_per_dbu * um_per_dbu
 }
 
+/// Exact drawn area of a shape in square micrometres.
+///
+/// A rectangle is its extent product; a polygon is half its absolute shoelace
+/// sum (the kernel's `abs_area2` is twice the area).
+fn geometry_area_um2(geometry: &ShapeGeometry, um_per_dbu: f64) -> Result<f64, PexError> {
+    match geometry {
+        ShapeGeometry::Rect(rect) => Ok(area_um2(*rect, um_per_dbu)),
+        ShapeGeometry::Polygon(polygon) => {
+            let area2 = polygon.abs_area2()?;
+            Ok((area2 as f64 / 2.0) * um_per_dbu * um_per_dbu)
+        }
+    }
+}
+
 /// `sheet * length / width` with the longer extent as length.
 pub(crate) fn shape_resistance(sheet_ohms: f64, rect: Rect) -> Result<f64, PexError> {
     let (x, y) = (extent_x(rect), extent_y(rect));
@@ -270,11 +384,73 @@ pub(crate) fn shape_resistance(sheet_ohms: f64, rect: Rect) -> Result<f64, PexEr
     Ok(sheet_ohms * (length as f64) / (width as f64))
 }
 
+/// Resistance of one conductor shape.
+///
+/// Rectangles use their exact bounds. Polygons use the exact shoelace area and
+/// the longer bounding-box extent as length, so the width is `area / length`
+/// (the average width): exact for a rectangle, a documented approximation for
+/// concave or non-rectangular polygons.
+fn shape_resistance_geometry(sheet_ohms: f64, geometry: &ShapeGeometry) -> Result<f64, PexError> {
+    match geometry {
+        ShapeGeometry::Rect(rect) => shape_resistance(sheet_ohms, *rect),
+        ShapeGeometry::Polygon(polygon) => {
+            let bounds = project_rect(polygon.bounds());
+            let length = extent_x(bounds).max(extent_y(bounds));
+            let zero_width = || {
+                PexError(format!(
+                    "conductor shape {} has zero width; resistance is undefined",
+                    rect_text(bounds)
+                ))
+            };
+            if length == 0 {
+                return Err(zero_width());
+            }
+            let area = polygon.abs_area2()? as f64 / 2.0;
+            let width = area / length as f64;
+            if width == 0.0 {
+                return Err(zero_width());
+            }
+            Ok(sheet_ohms * length as f64 / width)
+        }
+    }
+}
+
 fn rect_text(rect: Rect) -> String {
     format!(
         "[{},{}..{},{}]",
         rect.min_x, rect.min_y, rect.max_x, rect.max_y
     )
+}
+
+/// Area of the intersection of two shapes in square micrometres, if it has
+/// positive area.
+///
+/// Rectangle-rectangle is the exact box intersection. Rectangle-polygon is
+/// exact (Sutherland-Hodgman clipping with rational vertices, then shoelace).
+/// Polygon-polygon is the documented approximation: the bounding-box overlap.
+fn overlap_area_um2(
+    a: &ShapeGeometry,
+    b: &ShapeGeometry,
+    um_per_dbu: f64,
+) -> Result<Option<f64>, PexError> {
+    match (a, b) {
+        (ShapeGeometry::Rect(a), ShapeGeometry::Rect(b)) => {
+            Ok(overlap(*a, *b).map(|region| area_um2(region, um_per_dbu)))
+        }
+        (ShapeGeometry::Rect(rect), ShapeGeometry::Polygon(polygon))
+        | (ShapeGeometry::Polygon(polygon), ShapeGeometry::Rect(rect)) => {
+            let area2 = overlap::clipped_area2(polygon, *rect)?;
+            if area2.is_zero() {
+                return Ok(None);
+            }
+            let area = area2.to_f64().abs() / 2.0;
+            Ok(Some(area * um_per_dbu * um_per_dbu))
+        }
+        (ShapeGeometry::Polygon(a), ShapeGeometry::Polygon(b)) => {
+            let region = overlap(project_rect(a.bounds()), project_rect(b.bounds()));
+            Ok(region.map(|region| area_um2(region, um_per_dbu)))
+        }
+    }
 }
 
 /// Disjoint-set forest with path compression and union by rank.
@@ -317,7 +493,7 @@ impl UnionFind {
 /// One connectivity node: one flattened conductor or contact shape.
 struct Node {
     spec: usize,
-    rect: Rect,
+    geometry: ShapeGeometry,
 }
 
 fn build(
@@ -340,7 +516,7 @@ fn build(
         }
         nodes.push(Node {
             spec: shape.spec,
-            rect: shape.rect,
+            geometry: shape.geometry.clone(),
         });
     }
 
@@ -349,7 +525,7 @@ fn build(
     for first in 0..nodes.len() {
         for second in first + 1..nodes.len() {
             if nodes[first].spec == nodes[second].spec
-                && touches(nodes[first].rect, nodes[second].rect)
+                && shapes_touch(&nodes[first].geometry, &nodes[second].geometry)?
             {
                 union_find.union(first, second);
             }
@@ -361,7 +537,7 @@ fn build(
             continue;
         }
         for second in 0..nodes.len() {
-            if first != second && touches(nodes[first].rect, nodes[second].rect) {
+            if first != second && shapes_touch(&nodes[first].geometry, &nodes[second].geometry)? {
                 union_find.union(first, second);
             }
         }
@@ -391,7 +567,7 @@ fn build(
         let label = &deck.layers()[shape.spec];
         let mut roots: BTreeSet<usize> = BTreeSet::new();
         for (node, entry) in nodes.iter().enumerate() {
-            if touches(shape.rect, entry.rect) {
+            if shapes_touch(&shape.geometry, &entry.geometry)? {
                 roots.insert(union_find.find(node));
             }
         }
@@ -399,7 +575,7 @@ fn build(
             conflicts.push(format!(
                 "label '{}' touches no extracted shape at {} in cell '{}'",
                 label.name,
-                rect_text(shape.rect),
+                rect_text(shape.geometry.bounds()),
                 shape.cell
             ));
             continue;
@@ -409,7 +585,7 @@ fn build(
                 "label '{}' spans {} disconnected nets at {} in cell '{}'",
                 label.name,
                 roots.len(),
-                rect_text(shape.rect),
+                rect_text(shape.geometry.bounds()),
                 shape.cell
             ));
         }
@@ -446,8 +622,9 @@ fn build(
             continue;
         };
         let net = net_of_node[index];
-        resistance[net] += shape_resistance(properties.sheet_ohms, node.rect)?;
-        ground[net] += properties.area_cap_ff_per_um2 * area_um2(node.rect, um_per_dbu);
+        resistance[net] += shape_resistance_geometry(properties.sheet_ohms, &node.geometry)?;
+        ground[net] +=
+            properties.area_cap_ff_per_um2 * geometry_area_um2(&node.geometry, um_per_dbu)?;
     }
 
     // Mutual coupling between shapes of different nets on declared pairs.
@@ -470,10 +647,10 @@ fn build(
                 if net_a == net_b {
                     continue;
                 }
-                let Some(region) = overlap(a.rect, b.rect) else {
+                let Some(area) = overlap_area_um2(&a.geometry, &b.geometry, um_per_dbu)? else {
                     continue;
                 };
-                let capacitance = rule.ff_per_um2 * area_um2(region, um_per_dbu);
+                let capacitance = rule.ff_per_um2 * area;
                 if capacitance == 0.0 {
                     continue;
                 }
