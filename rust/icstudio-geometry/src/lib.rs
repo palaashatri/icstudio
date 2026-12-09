@@ -1,10 +1,15 @@
-//! Exact axis-aligned rectangle geometry in signed 64-bit database units.
+//! Exact axis-aligned rectangle and integer polygon geometry in signed 64-bit
+//! database units.
 //!
 //! Rust port of `dev.icstudio.geometry` per ADR-0002, conformance-first against
 //! the recorded `oracle/geometry` baseline. Integer-only authoritative
 //! geometry: no floating point ever enters persisted coordinates. No `unsafe`.
 
 use icstudio_project::ObjectId;
+
+pub mod polygon;
+
+pub use polygon::{MAX_POLYGON_VERTICES, Polygon, SquaredDistance, edge_rect_min_squared_distance};
 
 /// Exact axis-aligned rectangle in signed 64-bit database units.
 ///
@@ -32,6 +37,17 @@ pub enum GeometryError {
     XTranslationOverflow,
     /// `rectangle Y translation overflow`.
     YTranslationOverflow,
+    /// `polygon has {count} vertices, fewer than the required 3`.
+    TooFewPolygonVertices { count: usize },
+    /// `polygon has {count} vertices, exceeding the maximum of {max}`.
+    TooManyPolygonVertices { count: usize, max: usize },
+    /// `polygon vertex {index} duplicates the following vertex ({x},{y})`;
+    /// the closing edge is implicit, so the last vertex is compared to the
+    /// first.
+    DuplicatePolygonVertex { index: usize, x: i64, y: i64 },
+    /// A 128-bit intermediate product or sum overflowed during an exact
+    /// polygon operation. The operation is rejected rather than wrapped.
+    PolygonCoordinateOverflow,
 }
 
 impl std::fmt::Display for GeometryError {
@@ -45,6 +61,25 @@ impl std::fmt::Display for GeometryError {
             } => write!(f, "invalid rectangle [{min_x},{min_y}]..[{max_x},{max_y}]"),
             GeometryError::XTranslationOverflow => write!(f, "rectangle X translation overflow"),
             GeometryError::YTranslationOverflow => write!(f, "rectangle Y translation overflow"),
+            GeometryError::TooFewPolygonVertices { count } => {
+                write!(f, "polygon has {count} vertices, fewer than the required 3")
+            }
+            GeometryError::TooManyPolygonVertices { count, max } => {
+                write!(
+                    f,
+                    "polygon has {count} vertices, exceeding the maximum of {max}"
+                )
+            }
+            GeometryError::DuplicatePolygonVertex { index, x, y } => write!(
+                f,
+                "polygon vertex {index} duplicates the following vertex ({x},{y})"
+            ),
+            GeometryError::PolygonCoordinateOverflow => {
+                write!(
+                    f,
+                    "polygon coordinate arithmetic overflowed 128-bit intermediates"
+                )
+            }
         }
     }
 }
