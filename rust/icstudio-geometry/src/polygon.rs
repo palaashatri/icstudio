@@ -264,7 +264,7 @@ impl SquaredDistance {
         }
     }
 
-    fn from_fraction(numerator: i128, denominator: i128) -> Self {
+    pub(crate) fn from_fraction(numerator: i128, denominator: i128) -> Self {
         debug_assert!(numerator >= 0 && denominator > 0);
         let divisor = gcd(numerator, denominator);
         SquaredDistance {
@@ -421,11 +421,32 @@ fn squared_norm(x: i128, y: i128) -> Result<i128, GeometryError> {
         .ok_or(GeometryError::PolygonCoordinateOverflow)
 }
 
+/// Exact squared distance between the closed segments `a`-`b` and `c`-`d`.
+///
+/// Zero when the segments intersect or touch. Otherwise the minimum is
+/// attained at an endpoint of one segment against the other, so it is the
+/// minimum of the four exact endpoint-to-segment distances.
+pub fn segment_segment_squared_distance(
+    a: (i64, i64),
+    b: (i64, i64),
+    c: (i64, i64),
+    d: (i64, i64),
+) -> Result<SquaredDistance, GeometryError> {
+    if segments_intersect(a, b, c, d)? {
+        return Ok(SquaredDistance::ZERO);
+    }
+    let mut best = point_segment_squared_distance(a, c, d)?;
+    best = best.min(point_segment_squared_distance(b, c, d)?);
+    best = best.min(point_segment_squared_distance(c, a, b)?);
+    best = best.min(point_segment_squared_distance(d, a, b)?);
+    Ok(best)
+}
+
 /// Exact squared distance from a point to the segment `a`-`b`.
 ///
 /// Integer when the nearest point is an endpoint; the exact fraction
 /// `cross^2 / |b-a|^2` when the projection falls strictly inside the segment.
-fn point_segment_squared_distance(
+pub fn point_segment_squared_distance(
     point: (i64, i64),
     a: (i64, i64),
     b: (i64, i64),

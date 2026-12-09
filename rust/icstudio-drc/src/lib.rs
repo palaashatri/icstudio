@@ -12,10 +12,11 @@
 //!
 //! The engine flattens the hierarchy into absolute shapes, applying every
 //! instance transform, and checks minimum width, edge-to-edge spacing, and
-//! enclosure. Rectangles and polygons are checked exactly (polygons through
-//! the exact integer polygon kernel of `icstudio-geometry`); paths are the one
-//! bounded case, checked by their width-extended bounding rectangle. This is a
-//! bounded reference implementation, not a foundry-grade DRC.
+//! enclosure. Rectangles, polygons and paths are checked exactly: polygons
+//! through the exact integer polygon kernel of `icstudio-geometry`, paths
+//! through their exact stroked footprint (segment quads plus square caps), not
+//! their bounding box. This is a bounded reference implementation, not a
+//! foundry-grade DRC; the documented bounds live in the `engine` module.
 //!
 //! No proprietary rule decks or foundry material are used; rules are generic
 //! geometric checks over public GDSII concepts.

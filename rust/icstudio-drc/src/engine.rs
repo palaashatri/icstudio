@@ -4,11 +4,11 @@
 //! transforms, and a leaf shape is mapped to absolute coordinates by applying
 //! the chain from the innermost instance outwards.
 //!
-//! Shape geometry keeps its drawn form: rectangles stay rectangles and
-//! polygons stay exact [`Polygon`]s (every vertex is transformed, which is
-//! exact for the GDS quarter-turn/mirror transforms). Paths are the one bounded
-//! case: a stroked polyline is reduced to its width-extended bounding
-//! rectangle.
+//! Shape geometry keeps its drawn form: rectangles stay rectangles, polygons
+//! stay exact [`Polygon`]s and paths stay exact [`PathGeometry`] footprints
+//! (every vertex is transformed, which is exact for the GDS quarter-turn/mirror
+//! transforms). A path is the union of its per-segment half-width offset quads
+//! and its square vertex caps; nothing is reduced to a bounding box.
 //!
 //! The checks are exact over those shapes:
 //!
@@ -16,24 +16,33 @@
 //!   is the minimum exact Euclidean distance between boundary elements that do
 //!   not share a vertex: every pair of non-adjacent edges plus every vertex
 //!   against a non-incident edge (the latter catches sharp spikes that a purely
-//!   edge-pair measure misses).
+//!   edge-pair measure misses). A path is exactly `width` wide along every
+//!   segment and cap by construction; it is narrower only where non-adjacent
+//!   segments pinch, measured exactly as the centerline distance minus the
+//!   width.
 //! - `min_spacing`: the exact closed-set Euclidean distance between any pair of
-//!   shapes on the rule's layers (rectangle-rectangle, rectangle-polygon via
-//!   the polygon kernel, polygon-polygon over all edge pairs). A pair violates
-//!   when the distance is strictly below the rule value, so touching shapes
-//!   violate a positive spacing rule.
+//!   shapes on the rule's layers (rectangle-rectangle, rectangle-polygon and
+//!   polygon-polygon via the polygon kernel, and any pair involving a path via
+//!   its exact footprint distance: the centerline distance minus the half
+//!   widths, clamped at zero, with square caps measured exactly). A pair
+//!   violates when the distance is strictly below the rule value, so touching
+//!   shapes violate a positive spacing rule.
 //! - `enclosure`: the enclosed shape must be contained in the enclosing shape
 //!   with at least the rule margin between their boundaries. Rectangle pairs
 //!   keep the exact per-side margin test; other pairs use exact point
 //!   containment, exact edge-crossing tests, and the exact boundary distance.
+//!   A path as the enclosed shape is checked through every centerline vertex
+//!   and the exact footprint boundary distance; a path as the enclosing shape
+//!   is checked at the enclosed shape's vertices against the half-width
+//!   clearance (a bounded check, documented at [`encloses_shape`]).
 //!
-//! Violation markers are the exact offending geometry's bounding box: the
-//! report model carries a marker rectangle, so the polygon itself is checked
-//! exactly but not serialized. The polygon kernel computes with checked 128-bit
-//! intermediates; overflow is reported as a [`DrcError`], never wrapped.
+//! Violation markers are the offending geometry's bounding box: the exact
+//! integer footprint bounds for a path. The polygon and path kernels compute
+//! with checked 128-bit intermediates; overflow is reported as a [`DrcError`],
+//! never wrapped.
 
 use icstudio_geometry::{
-    Polygon, Rect as ExactRect, SquaredDistance, edge_rect_min_squared_distance,
+    PathGeometry, Polygon, Rect as ExactRect, SquaredDistance, edge_rect_min_squared_distance,
 };
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
@@ -46,34 +55,46 @@ type Edge = ((i64, i64), (i64, i64));
 /// Exact absolute geometry of one flattened shape.
 #[derive(Debug, Clone)]
 enum ShapeGeometry {
-    /// Axis-aligned rectangle (also the bounded form of a stroked path).
+    /// Axis-aligned rectangle.
     Rect(Rect),
     /// Exact filled polygon in absolute coordinates.
     Polygon(Polygon),
+    /// Exact stroked-path footprint in absolute coordinates.
+    Path(PathGeometry),
 }
 
 impl ShapeGeometry {
-    /// Exact bounding rectangle.
-    fn bounds(&self) -> Rect {
+    /// Exact bounding rectangle (the tightest integer enclosure for a path).
+    fn bounds(&self) -> Result<Rect, DrcError> {
         match self {
-            ShapeGeometry::Rect(rect) => *rect,
-            ShapeGeometry::Polygon(polygon) => project_rect(polygon.bounds()),
+            ShapeGeometry::Rect(rect) => Ok(*rect),
+            ShapeGeometry::Polygon(polygon) => Ok(project_rect(polygon.bounds())),
+            ShapeGeometry::Path(path) => Ok(project_rect(path.bounds()?)),
         }
     }
 
-    /// Boundary vertices (rectangle corners or polygon vertices).
+    /// Boundary vertices: rectangle corners, polygon vertices, or the
+    /// centerline vertices of a path (the footprint boundary of a diagonal
+    /// path is irrational; predicates use the path kernel instead).
     fn vertices(&self) -> Vec<(i64, i64)> {
         match self {
             ShapeGeometry::Rect(rect) => rect_corners(*rect).to_vec(),
             ShapeGeometry::Polygon(polygon) => polygon.points().to_vec(),
+            ShapeGeometry::Path(path) => path.points().to_vec(),
         }
     }
 
-    /// Boundary edges, including the implicit closing edge.
+    /// Boundary edges, including the implicit closing edge. For a path these
+    /// are the centerline edges; the footprint is `width` around them.
     fn edges(&self) -> Vec<Edge> {
         match self {
             ShapeGeometry::Rect(rect) => rect_edges(*rect).to_vec(),
             ShapeGeometry::Polygon(polygon) => polygon.edges().collect(),
+            ShapeGeometry::Path(path) => path
+                .segments()
+                .into_iter()
+                .map(|segment| (segment.start(), segment.end()))
+                .collect(),
         }
     }
 
@@ -82,6 +103,7 @@ impl ShapeGeometry {
         match self {
             ShapeGeometry::Rect(rect) => Ok(rect_contains(*rect, point)),
             ShapeGeometry::Polygon(polygon) => Ok(polygon.contains_point(point)?),
+            ShapeGeometry::Path(path) => Ok(path.contains_point(point)?),
         }
     }
 }
@@ -154,20 +176,21 @@ fn visit(
 }
 
 /// Maps drawn geometry to absolute coordinates, keeping its exact form.
-///
-/// Rectangles and polygons are mapped exactly. A path is a stroked polyline,
-/// which this bounded engine represents by its width-extended bounding
-/// rectangle.
 fn map_geometry(
     geometry: &Geometry,
     chain: &[(Transform, (i64, i64))],
 ) -> Result<ShapeGeometry, DrcError> {
     match geometry {
         Geometry::Rectangle(rect) => Ok(ShapeGeometry::Rect(map_rect(*rect, chain)?)),
-        Geometry::Path { .. } => Ok(ShapeGeometry::Rect(map_rect(
-            bounding_rect(geometry),
-            chain,
-        )?)),
+        Geometry::Path { points, width } => {
+            let mapped = points
+                .iter()
+                .map(|&point| map_point(point, chain))
+                .collect::<Result<Vec<_>, _>>()?;
+            let path = PathGeometry::new(mapped, *width)
+                .map_err(|error| DrcError(format!("invalid path: {error}")))?;
+            Ok(ShapeGeometry::Path(path))
+        }
         Geometry::Polygon(points) => {
             let mapped = points
                 .iter()
@@ -178,48 +201,6 @@ fn map_geometry(
             Ok(ShapeGeometry::Polygon(polygon))
         }
     }
-}
-
-/// Bounding rectangle of the drawn geometry in cell coordinates.
-fn bounding_rect(geometry: &Geometry) -> Rect {
-    match geometry {
-        Geometry::Rectangle(rect) => *rect,
-        Geometry::Path { points, width } => {
-            let (min_x, min_y, max_x, max_y) = bounds(points);
-            let low = width / 2;
-            let high = width - low;
-            Rect {
-                min_x: min_x.saturating_sub(low),
-                min_y: min_y.saturating_sub(low),
-                max_x: max_x.saturating_add(high),
-                max_y: max_y.saturating_add(high),
-            }
-        }
-        Geometry::Polygon(points) => {
-            let (min_x, min_y, max_x, max_y) = bounds(points);
-            Rect {
-                min_x,
-                min_y,
-                max_x,
-                max_y,
-            }
-        }
-    }
-}
-
-fn bounds(points: &[(i64, i64)]) -> (i64, i64, i64, i64) {
-    let mut iter = points.iter();
-    let Some(&(x, y)) = iter.next() else {
-        return (0, 0, 0, 0);
-    };
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (x, x, y, y);
-    for &(x, y) in iter {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    (min_x, min_y, max_x, max_y)
 }
 
 /// Maps a cell-coordinate rectangle through the instance chain.
@@ -335,21 +316,25 @@ enum PairDistance {
     AxisGaps { dx: i128, dy: i128 },
     /// Exact rational squared distance from the polygon kernel.
     Rational(SquaredDistance),
+    /// Exact footprint distance from the path kernel (centerline distance
+    /// minus half widths, with square caps measured exactly).
+    Path(icstudio_geometry::PathDistance),
 }
 
 /// Whether the pair distance is strictly below `value`.
-fn closer_than(distance: &PairDistance, value: i64) -> bool {
+fn closer_than(distance: &PairDistance, value: i64) -> Result<bool, DrcError> {
     let limit = i128::from(value) * i128::from(value);
     match distance {
         PairDistance::AxisGaps { dx, dy } => {
             // A gap at or beyond the rule value already proves the pair is not
             // closer; this also keeps the squares inside `i128`.
             if *dx > i128::from(value) || *dy > i128::from(value) {
-                return false;
+                return Ok(false);
             }
-            dx * dx + dy * dy < limit
+            Ok(dx * dx + dy * dy < limit)
         }
-        PairDistance::Rational(distance) => below_square(*distance, value),
+        PairDistance::Rational(distance) => Ok(below_square(*distance, value)),
+        PairDistance::Path(distance) => Ok(distance.closer_than(value)?),
     }
 }
 
@@ -378,6 +363,17 @@ fn pair_distance(a: &ShapeGeometry, b: &ShapeGeometry) -> Result<PairDistance, D
         (ShapeGeometry::Polygon(first), ShapeGeometry::Polygon(second)) => Ok(
             PairDistance::Rational(polygon_polygon_squared_distance(first, second)?),
         ),
+        (ShapeGeometry::Path(path), ShapeGeometry::Rect(rect))
+        | (ShapeGeometry::Rect(rect), ShapeGeometry::Path(path)) => Ok(PairDistance::Path(
+            path.min_distance_to_rect(&exact_rect(*rect))?,
+        )),
+        (ShapeGeometry::Path(path), ShapeGeometry::Polygon(polygon))
+        | (ShapeGeometry::Polygon(polygon), ShapeGeometry::Path(path)) => {
+            Ok(PairDistance::Path(path.min_distance_to_polygon(polygon)?))
+        }
+        (ShapeGeometry::Path(first), ShapeGeometry::Path(second)) => {
+            Ok(PairDistance::Path(first.min_distance_to_path(second)?))
+        }
     }
 }
 
@@ -558,7 +554,7 @@ fn check_min_width(
 ) -> Result<(), DrcError> {
     let spec = &rule.layers[0];
     for shape in shapes.iter().filter(|shape| on(shape, spec)) {
-        let marker = shape.geometry.bounds();
+        let marker = shape.geometry.bounds()?;
         match &shape.geometry {
             ShapeGeometry::Rect(rect) => {
                 let width = i128::from(rect.max_x) - i128::from(rect.min_x);
@@ -597,6 +593,24 @@ fn check_min_width(
                     });
                 }
             }
+            ShapeGeometry::Path(path) => {
+                if path.narrower_than(rule.value)? {
+                    out.push(Violation {
+                        rule: rule.name.clone(),
+                        kind: rule.kind,
+                        layers: vec![spec.clone()],
+                        marker,
+                        cell: shape.cell.clone(),
+                        message: format!(
+                            "min_width: path of width {} DBU over {} segment(s) is narrower \
+                             than {} DBU",
+                            path.width(),
+                            path.segments().len(),
+                            rule.value
+                        ),
+                    });
+                }
+            }
         }
     }
     Ok(())
@@ -616,12 +630,13 @@ fn check_min_spacing(
                 continue;
             }
             let distance = pair_distance(&a.geometry, &b.geometry)?;
-            if closer_than(&distance, rule.value) {
+            if closer_than(&distance, rule.value)? {
+                let marker = spacing_marker(a.geometry.bounds()?, b.geometry.bounds()?, rule.value);
                 out.push(Violation {
                     rule: rule.name.clone(),
                     kind: rule.kind,
                     layers: vec![first.clone(), second.clone()],
-                    marker: spacing_marker(a.geometry.bounds(), b.geometry.bounds(), rule.value),
+                    marker,
                     cell: a.cell.clone(),
                     message: format!(
                         "min_spacing: shapes on {} and {} are closer than {} DBU",
@@ -675,7 +690,7 @@ fn check_enclosure(
                 rule: rule.name.clone(),
                 kind: rule.kind,
                 layers: vec![enclosing_spec.clone(), enclosed_spec.clone()],
-                marker: shape.geometry.bounds(),
+                marker: shape.geometry.bounds()?,
                 cell: shape.cell.clone(),
                 message: format!(
                     "enclosure: {} is not inside {} by {} DBU on all sides",
@@ -689,19 +704,99 @@ fn check_enclosure(
 
 /// Whether `inner` is contained in `outer` with at least `margin` between
 /// their boundaries.
+///
+/// Bounded: when `outer` is a path, the check is the half-width clearance at
+/// every vertex of `inner` (an inner edge that leaves and re-enters the
+/// footprint between two covered vertices is not detected). The other path
+/// cases are exact over the centerline vertices, exact edge-crossing tests,
+/// and the exact footprint boundary distance.
 fn encloses_shape(
     outer: &ShapeGeometry,
     inner: &ShapeGeometry,
     margin: i64,
 ) -> Result<bool, DrcError> {
-    if let (ShapeGeometry::Rect(outer), ShapeGeometry::Rect(inner)) = (outer, inner) {
-        return Ok(encloses(*outer, *inner, margin));
+    match (outer, inner) {
+        (ShapeGeometry::Rect(outer), ShapeGeometry::Rect(inner)) => {
+            return Ok(encloses(*outer, *inner, margin));
+        }
+        (ShapeGeometry::Path(path), _) => return path_encloses(path, inner, margin),
+        (_, ShapeGeometry::Path(path)) => return encloses_path(outer, path, margin),
+        _ => {}
     }
     if !contains_shape(outer, inner)? {
         return Ok(false);
     }
     let distance = boundary_squared_distance(outer, inner)?;
     Ok(!below_square(distance, margin))
+}
+
+/// Exact enclosure of a path footprint inside `outer`: every centerline
+/// vertex is inside `outer`, no centerline edge properly crosses an outer
+/// boundary edge, and the footprint boundary is at least `margin` away from
+/// the outer boundary.
+fn encloses_path(
+    outer: &ShapeGeometry,
+    path: &PathGeometry,
+    margin: i64,
+) -> Result<bool, DrcError> {
+    for &point in path.points() {
+        if !outer.contains_point(point)? {
+            return Ok(false);
+        }
+    }
+    let outer_edges = outer.edges();
+    for segment in path.segments() {
+        for &(c, d) in &outer_edges {
+            if properly_crosses(segment.start(), segment.end(), c, d)? {
+                return Ok(false);
+            }
+        }
+    }
+    let boundary = match outer {
+        ShapeGeometry::Rect(rect) => path.min_distance_to_rect_boundary(&exact_rect(*rect))?,
+        ShapeGeometry::Polygon(polygon) => path.min_distance_to_polygon_boundary(polygon)?,
+        ShapeGeometry::Path(other) => path.min_distance_to_path(other)?,
+    };
+    Ok(!boundary.closer_than(margin)?)
+}
+
+/// Enclosure of `inner` inside a path footprint.
+///
+/// Every vertex of `inner` must lie in the footprint with at least `margin`
+/// to spare, so it must be inside the half-width disk around the centerline:
+/// `centerline_distance <= half_width - margin`. This is a bounded check:
+/// the footprint is wider than that disk only at the square caps and joints,
+/// which the check treats conservatively, and an inner edge leaving the
+/// footprint between two covered vertices is not detected.
+fn path_encloses(
+    path: &PathGeometry,
+    inner: &ShapeGeometry,
+    margin: i64,
+) -> Result<bool, DrcError> {
+    let half_width = i128::from(path.width()) - 2 * i128::from(margin);
+    if half_width < 0 {
+        return Ok(false);
+    }
+    for vertex in inner.vertices() {
+        if !path.contains_point(vertex)? {
+            return Ok(false);
+        }
+        let squared = path.min_squared_distance_to_point(vertex)?;
+        // sqrt(S) <= half_width - margin  <=>  4S <= (width - 2*margin)^2
+        let limit = (half_width as u128) * (half_width as u128);
+        let left = squared
+            .numerator()
+            .checked_mul(4)
+            .ok_or_else(geometry_overflow)?;
+        let right = squared
+            .denominator()
+            .checked_mul(limit as i128)
+            .ok_or_else(geometry_overflow)?;
+        if left > right {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `inner` fits inside `outer` shrunk by `margin` on every side.

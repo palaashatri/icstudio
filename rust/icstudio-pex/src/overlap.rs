@@ -32,14 +32,14 @@ impl Fraction {
         denominator: 1,
     };
 
-    fn from_i64(value: i64) -> Self {
+    pub(crate) fn from_i64(value: i64) -> Self {
         Fraction {
             numerator: i128::from(value),
             denominator: 1,
         }
     }
 
-    fn new(numerator: i128, denominator: i128) -> Result<Self, PexError> {
+    pub(crate) fn new(numerator: i128, denominator: i128) -> Result<Self, PexError> {
         if denominator == 0 {
             return Err(PexError("overlap clipping divided by zero".to_string()));
         }
@@ -67,7 +67,7 @@ impl Fraction {
         self.numerator as f64 / self.denominator as f64
     }
 
-    fn add(self, other: Self) -> Result<Self, PexError> {
+    pub(crate) fn add(self, other: Self) -> Result<Self, PexError> {
         let numerator = self
             .numerator
             .checked_mul(other.denominator)
@@ -261,6 +261,124 @@ fn shoelace(points: &[Point]) -> Result<Fraction, PexError> {
         sum = sum.add(term)?;
     }
     Ok(sum)
+}
+
+/// One exact rational vertex.
+pub(crate) type RationalPoint = (Fraction, Fraction);
+
+/// Exact twice-area of the intersection of a polygon and a convex polygon.
+///
+/// `subject` is clipped against every edge half-plane of `clip` with
+/// Sutherland-Hodgman (all vertices stay exact reduced fractions) and the
+/// result is measured by the shoelace formula. The subject may be any simple
+/// polygon; `clip` must be convex (the path kernel emits convex quads and
+/// squares). A self-intersecting subject follows its vertex sequence, exactly
+/// like [`clipped_area2`].
+pub(crate) fn convex_intersection_area2(
+    subject: &[RationalPoint],
+    clip: &[RationalPoint],
+) -> Result<Fraction, PexError> {
+    if subject.len() < 3 || clip.len() < 3 {
+        return Ok(Fraction::ZERO);
+    }
+    // Orient the clip polygon counter-clockwise so "inside" is the left
+    // half-plane of every directed edge.
+    let mut clip_points = clip.to_vec();
+    let mut signed = Fraction::ZERO;
+    for index in 0..clip_points.len() {
+        let a = clip_points[index];
+        let b = clip_points[(index + 1) % clip_points.len()];
+        signed = signed.add(a.0.mul(b.1)?.sub(b.0.mul(a.1)?)?)?;
+    }
+    if signed.cmp(Fraction::ZERO)? == Ordering::Less {
+        clip_points.reverse();
+    }
+    let mut points = subject.to_vec();
+    for index in 0..clip_points.len() {
+        if points.is_empty() {
+            break;
+        }
+        let a = clip_points[index];
+        let b = clip_points[(index + 1) % clip_points.len()];
+        points = clip_left(points, a, b)?;
+    }
+    let mut sum = Fraction::ZERO;
+    for index in 0..points.len() {
+        let a = points[index];
+        let b = points[(index + 1) % points.len()];
+        sum = sum.add(a.0.mul(b.1)?.sub(b.0.mul(a.1)?)?)?;
+    }
+    Ok(sum)
+}
+
+/// Exact absolute value.
+pub(crate) fn abs(value: Fraction) -> Result<Fraction, PexError> {
+    if value.cmp(Fraction::ZERO)? == Ordering::Less {
+        Fraction::ZERO.sub(value)
+    } else {
+        Ok(value)
+    }
+}
+
+/// Twice the signed area of the triangle `origin, a, b`.
+fn cross(origin: RationalPoint, a: RationalPoint, b: RationalPoint) -> Result<Fraction, PexError> {
+    a.0.sub(origin.0)?
+        .mul(b.1.sub(origin.1)?)?
+        .sub(a.1.sub(origin.1)?.mul(b.0.sub(origin.0)?)?)
+}
+
+/// One Sutherland-Hodgman pass keeping the left half-plane of `a -> b`.
+fn clip_left(
+    points: Vec<RationalPoint>,
+    a: RationalPoint,
+    b: RationalPoint,
+) -> Result<Vec<RationalPoint>, PexError> {
+    let mut out = Vec::with_capacity(points.len() + 1);
+    let mut previous = *points.last().expect("non-empty");
+    let mut previous_side = cross(a, b, previous)?;
+    let mut previous_inside = previous_side.cmp(Fraction::ZERO)? != Ordering::Less;
+    for &current in &points {
+        let current_side = cross(a, b, current)?;
+        let current_inside = current_side.cmp(Fraction::ZERO)? != Ordering::Less;
+        if current_inside {
+            if !previous_inside {
+                out.push(line_intersection(
+                    previous,
+                    current,
+                    previous_side,
+                    current_side,
+                )?);
+            }
+            out.push(current);
+        } else if previous_inside {
+            out.push(line_intersection(
+                previous,
+                current,
+                previous_side,
+                current_side,
+            )?);
+        }
+        previous = current;
+        previous_side = current_side;
+        previous_inside = current_inside;
+    }
+    Ok(out)
+}
+
+/// Intersection of the segment `u`-`v` with a line, given the signed cross
+/// products `side_u`, `side_v` of the endpoints against that line.
+fn line_intersection(
+    u: RationalPoint,
+    v: RationalPoint,
+    side_u: Fraction,
+    side_v: Fraction,
+) -> Result<RationalPoint, PexError> {
+    // The side is affine along the segment: t = side_u / (side_u - side_v).
+    let t = side_u.div(side_u.sub(side_v)?)?;
+    Ok((
+        u.0.add(v.0.sub(u.0)?.mul(t)?)?,
+        u.1.add(v.1.sub(u.1)?.mul(t)?)?,
+    ))
 }
 
 #[cfg(test)]

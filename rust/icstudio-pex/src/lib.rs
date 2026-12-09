@@ -28,9 +28,9 @@
 //!
 //! The hierarchy is flattened from the top cell, applying every instance
 //! transform, exactly like DRC and LVS. Rectangles and polygons keep their
-//! exact form (polygon vertices are transformed exactly); paths are represented
-//! by their width-extended bounding rectangles. This is a bounded reference
-//! implementation, documented rather than silently approximate.
+//! exact form (polygon vertices are transformed exactly) and paths keep their
+//! exact stroked footprint. This is a bounded reference implementation,
+//! documented rather than silently approximate.
 //!
 //! Net extraction is identical in spirit to LVS: a union-find merges shapes
 //! on the same layer/datatype when they touch or overlap, a contact merges
@@ -46,18 +46,22 @@
 //!   and `W` the shorter one (one rectangle contributes along its longer
 //!   axis). A polygon uses its exact shoelace area and the longer
 //!   bounding-box extent as `L`, with `W = area / L` (the average width): exact
-//!   for a rectangle, a documented approximation otherwise. The net resistance
-//!   is the **sum** over its shapes: a bounded series-chain convention, not a
-//!   solved resistor network. A conductor shape with `W = 0` is rejected
-//!   because its resistance is undefined.
+//!   for a rectangle, a documented approximation otherwise. A path uses its
+//!   exact centerline length and its width, `R = sheet * length / width`. The
+//!   net resistance is the **sum** over its shapes: a bounded series-chain
+//!   convention, not a solved resistor network. A conductor shape with `W = 0`
+//!   is rejected because its resistance is undefined.
 //! - ground capacitance `C = area_cap * area`, with the exact shoelace area
-//!   for polygons.
+//!   for polygons and the exact footprint area for paths.
 //! - coupling capacitance to another net `C = coupling * overlap_area` for
 //!   every pair of shapes on the declared conductor layer pair. The overlap is
 //!   the exact positive-area intersection: the box overlap for rectangle
-//!   pairs, exact Sutherland-Hodgman clipping for rectangle-polygon pairs, and
-//!   the exact filled intersection area (even-odd fill rule) for polygon
-//!   pairs, computed with exact rational arithmetic.
+//!   pairs, exact Sutherland-Hodgman clipping for rectangle-polygon pairs, the
+//!   exact filled intersection area (even-odd fill rule) for polygon pairs,
+//!   and the exact sum over the path's convex pieces for path pairs, computed
+//!   with exact rational arithmetic. Joint overlaps of the pieces are summed
+//!   (documented, like the series convention) and a segment with an irrational
+//!   length has irrational vertices and is not counted.
 //!
 //! Coupling is mutual: a capacitance between nets A and B is listed under both
 //! A and B. [`PexResult::total_coupling`] counts every unordered pair once.

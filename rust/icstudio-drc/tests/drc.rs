@@ -293,7 +293,7 @@ fn hierarchy_flattening_applies_rotations_and_mirrors() {
 }
 
 #[test]
-fn paths_are_checked_by_their_width_extended_bounding_box() {
+fn paths_are_checked_by_their_exact_footprint() {
     let path = LayoutShape {
         layer: 1,
         datatype: 0,
@@ -310,6 +310,8 @@ fn paths_are_checked_by_their_width_extended_bounding_box() {
     .unwrap();
     let report = run(&layout, &deck).unwrap();
     assert_eq!(report.violations.len(), 1);
+    // The 4-DBU stroke violates a 10-DBU width; the marker is the exact
+    // integer footprint bounds of the vertical path.
     assert_eq!(
         report.violations[0].marker,
         Rect::new(-2, -2, 2, 102).unwrap()

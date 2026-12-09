@@ -1,17 +1,31 @@
-//! Exact axis-aligned rectangle and integer polygon geometry in signed 64-bit
-//! database units.
+//! Exact axis-aligned rectangle, integer polygon, and stroked-path geometry in
+//! signed 64-bit database units.
 //!
 //! Rust port of `dev.icstudio.geometry` per ADR-0002, conformance-first against
 //! the recorded `oracle/geometry` baseline. Integer-only authoritative
 //! geometry: no floating point ever enters persisted coordinates. No `unsafe`.
+//!
+//! - [`Rect`] is the exact axis-aligned rectangle.
+//! - [`polygon`] is the exact integer polygon kernel (even-odd fill rule,
+//!   checked 128-bit intermediates).
+//! - [`path`] is the exact stroked-path footprint: half-width segment quads
+//!   plus square vertex caps, with exact integer predicates for every segment
+//!   and exact rational measures whenever the offset is rational.
 
 use icstudio_project::ObjectId;
 
 pub mod intersection;
+pub mod path;
 pub mod polygon;
 
 pub use intersection::{ExactArea, intersection_area};
-pub use polygon::{MAX_POLYGON_VERTICES, Polygon, SquaredDistance, edge_rect_min_squared_distance};
+pub use path::{
+    Fraction, PathCap, PathDistance, PathGeometry, PathPiece, PathSegment, Surd, SurdSum,
+};
+pub use polygon::{
+    MAX_POLYGON_VERTICES, Polygon, SquaredDistance, edge_rect_min_squared_distance,
+    point_segment_squared_distance, segment_segment_squared_distance,
+};
 
 /// Exact axis-aligned rectangle in signed 64-bit database units.
 ///
@@ -50,6 +64,14 @@ pub enum GeometryError {
     /// A 128-bit intermediate product or sum overflowed during an exact
     /// polygon operation. The operation is rejected rather than wrapped.
     PolygonCoordinateOverflow,
+    /// A rational value was constructed with a zero denominator.
+    ZeroDenominator,
+    /// `path has {count} points, fewer than the required 2`.
+    TooFewPathPoints { count: usize },
+    /// `path width must be non-negative, found {width}`.
+    NegativePathWidth { width: i64 },
+    /// A path segment with identical start and end points.
+    DegeneratePathSegment,
 }
 
 impl std::fmt::Display for GeometryError {
@@ -81,6 +103,16 @@ impl std::fmt::Display for GeometryError {
                     f,
                     "polygon coordinate arithmetic overflowed 128-bit intermediates"
                 )
+            }
+            GeometryError::ZeroDenominator => write!(f, "rational denominator must be non-zero"),
+            GeometryError::TooFewPathPoints { count } => {
+                write!(f, "path has {count} points, fewer than the required 2")
+            }
+            GeometryError::NegativePathWidth { width } => {
+                write!(f, "path width must be non-negative, found {width}")
+            }
+            GeometryError::DegeneratePathSegment => {
+                write!(f, "path segment endpoints must differ")
             }
         }
     }

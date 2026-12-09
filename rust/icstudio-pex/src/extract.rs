@@ -2,14 +2,16 @@
 //!
 //! The hierarchy is walked from the top cell carrying the chain of instance
 //! transforms, exactly like the DRC and LVS engines. Rectangles and polygons
-//! keep their exact form (polygon vertices are transformed exactly); paths and
-//! the public rectangle-flattening view remain bounding rectangles, documented
-//! rather than silently approximate.
+//! keep their exact form (polygon vertices are transformed exactly) and paths
+//! keep their exact [`PathGeometry`] footprint; the public rectangle-flattening
+//! view remains bounding rectangles, documented rather than silently
+//! approximate.
 //!
 //! Connectivity is a union-find over flattened shapes. Shapes on the same
 //! layer/datatype merge when they touch or overlap (exact closed-set
-//! intersection: rectangle-rectangle, rectangle-polygon, or polygon-polygon),
-//! and a contact merges every shape it touches, so it bridges the layers it is
+//! intersection: rectangle-rectangle, rectangle-polygon, polygon-polygon, and
+//! any pair involving a path through its exact footprint distance), and a
+//! contact merges every shape it touches, so it bridges the layers it is
 //! drawn across. Labels are not connectivity nodes; they name the net they
 //! touch.
 //!
@@ -18,23 +20,33 @@
 //! and coupling capacitances between shapes of different nets on declared
 //! conductor layer pairs are summed into a symmetric net-to-net map.
 //!
-//! Bounded conventions over polygons:
+//! Bounded conventions over polygons and paths:
 //!
-//! - Area is exact: the shoelace area is half the absolute `signed_area2`.
+//! - Area is exact: the shoelace area is half the absolute `signed_area2` for
+//!   polygons, and the exact footprint area of a path (`PathGeometry::area`:
+//!   an exact rational union sweep when every segment has an integer length,
+//!   otherwise an exact surd sum documented at that method).
 //! - Resistance uses the exact area and the longer bounding-box extent as
 //!   length; the width is `area / length` (the average width). This is exact
 //!   for a rectangle and an approximation for concave or non-rectangular
-//!   polygons.
+//!   polygons. A path uses its exact centerline length and its width:
+//!   `sheet * length / width`.
 //! - Rectangle-polygon coupling overlap is exact: the polygon is clipped to
 //!   the rectangle by Sutherland-Hodgman with exact rational vertices, then
 //!   measured by the shoelace formula.
 //! - Polygon-polygon coupling overlap is exact: the filled intersection area
 //!   under the even-odd fill rule is computed with an exact rational y-sweep
 //!   trapezoidal decomposition ([`icstudio_geometry::intersection_area`]).
+//! - Path coupling overlap is the exact sum over the path's convex pieces:
+//!   every piece with a rational offset (every cap and every segment whose
+//!   length is an integer) is clipped exactly against the other shape. A
+//!   segment whose length is irrational has irrational vertices; its overlap
+//!   is not representable in rational arithmetic and is not counted (a
+//!   documented bound -- Manhattan paths, the common case, are fully exact).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use icstudio_geometry::{Polygon, Rect as ExactRect, intersection_area};
+use icstudio_geometry::{PathGeometry, Polygon, Rect as ExactRect, intersection_area};
 use icstudio_project::{Geometry, Layout, Rect, Transform};
 
 use crate::deck::{PexRuleDeck, Role};
@@ -44,18 +56,21 @@ use crate::{NetParasitic, PexError, PexResult};
 /// Exact absolute geometry of one flattened shape.
 #[derive(Debug, Clone)]
 enum ShapeGeometry {
-    /// Axis-aligned rectangle (also the bounded form of a stroked path).
+    /// Axis-aligned rectangle.
     Rect(Rect),
     /// Exact filled polygon in absolute coordinates.
     Polygon(Polygon),
+    /// Exact stroked-path footprint in absolute coordinates.
+    Path(PathGeometry),
 }
 
 impl ShapeGeometry {
-    /// Exact bounding rectangle.
-    fn bounds(&self) -> Rect {
+    /// Exact bounding rectangle (the tightest integer enclosure for a path).
+    fn bounds(&self) -> Result<Rect, PexError> {
         match self {
-            ShapeGeometry::Rect(rect) => *rect,
-            ShapeGeometry::Polygon(polygon) => project_rect(polygon.bounds()),
+            ShapeGeometry::Rect(rect) => Ok(*rect),
+            ShapeGeometry::Polygon(polygon) => Ok(project_rect(polygon.bounds())),
+            ShapeGeometry::Path(path) => Ok(project_rect(path.bounds()?)),
         }
     }
 }
@@ -100,7 +115,7 @@ pub struct FlatRect {
 ///
 /// This is the same hierarchical walk as [`extract`], deliberately reduced to
 /// bounding rectangles for the EM surface: paths and polygons are bounded
-/// here even though [`extract`] keeps polygons exact.
+/// here even though [`extract`] keeps polygons and paths exact.
 pub fn flatten_rectangles(layout: &Layout) -> Result<Vec<FlatRect>, PexError> {
     layout.validate()?;
     let mut rectangles = Vec::new();
@@ -166,20 +181,21 @@ fn visit(
 }
 
 /// Maps drawn geometry to absolute coordinates, keeping its exact form.
-///
-/// Rectangles and polygons are mapped exactly. A path is a stroked polyline,
-/// which this bounded engine represents by its width-extended bounding
-/// rectangle.
 fn map_geometry(
     geometry: &Geometry,
     chain: &[(Transform, (i64, i64))],
 ) -> Result<ShapeGeometry, PexError> {
     match geometry {
         Geometry::Rectangle(rect) => Ok(ShapeGeometry::Rect(map_rect(*rect, chain)?)),
-        Geometry::Path { .. } => Ok(ShapeGeometry::Rect(map_rect(
-            bounding_rect(geometry),
-            chain,
-        )?)),
+        Geometry::Path { points, width } => {
+            let mapped = points
+                .iter()
+                .map(|&point| map_point(point, chain))
+                .collect::<Result<Vec<_>, _>>()?;
+            let path = PathGeometry::new(mapped, *width)
+                .map_err(|error| PexError(format!("invalid path: {error}")))?;
+            Ok(ShapeGeometry::Path(path))
+        }
         Geometry::Polygon(points) => {
             let mapped = points
                 .iter()
@@ -326,6 +342,15 @@ fn shapes_touch(a: &ShapeGeometry, b: &ShapeGeometry) -> Result<bool, PexError> 
             Ok(polygon.intersects_rect(&exact_rect(*rect))?)
         }
         (ShapeGeometry::Polygon(a), ShapeGeometry::Polygon(b)) => Ok(a.intersects(b)?),
+        (ShapeGeometry::Path(path), ShapeGeometry::Rect(rect))
+        | (ShapeGeometry::Rect(rect), ShapeGeometry::Path(path)) => {
+            Ok(path.intersects_rect(&exact_rect(*rect))?)
+        }
+        (ShapeGeometry::Path(path), ShapeGeometry::Polygon(polygon))
+        | (ShapeGeometry::Polygon(polygon), ShapeGeometry::Path(path)) => {
+            Ok(path.intersects_polygon(polygon)?)
+        }
+        (ShapeGeometry::Path(a), ShapeGeometry::Path(b)) => Ok(a.intersects_path(b)?),
     }
 }
 
@@ -360,7 +385,8 @@ fn area_um2(rect: Rect, um_per_dbu: f64) -> f64 {
 /// Exact drawn area of a shape in square micrometres.
 ///
 /// A rectangle is its extent product; a polygon is half its absolute shoelace
-/// sum (the kernel's `abs_area2` is twice the area).
+/// sum (the kernel's `abs_area2` is twice the area); a path is its exact
+/// footprint area.
 fn geometry_area_um2(geometry: &ShapeGeometry, um_per_dbu: f64) -> Result<f64, PexError> {
     match geometry {
         ShapeGeometry::Rect(rect) => Ok(area_um2(*rect, um_per_dbu)),
@@ -368,6 +394,7 @@ fn geometry_area_um2(geometry: &ShapeGeometry, um_per_dbu: f64) -> Result<f64, P
             let area2 = polygon.abs_area2()?;
             Ok((area2 as f64 / 2.0) * um_per_dbu * um_per_dbu)
         }
+        ShapeGeometry::Path(path) => Ok(path.area()?.to_f64() * um_per_dbu * um_per_dbu),
     }
 }
 
@@ -389,7 +416,8 @@ pub(crate) fn shape_resistance(sheet_ohms: f64, rect: Rect) -> Result<f64, PexEr
 /// Rectangles use their exact bounds. Polygons use the exact shoelace area and
 /// the longer bounding-box extent as length, so the width is `area / length`
 /// (the average width): exact for a rectangle, a documented approximation for
-/// concave or non-rectangular polygons.
+/// concave or non-rectangular polygons. A path uses its exact centerline
+/// length and its width: `sheet * length / width`.
 fn shape_resistance_geometry(sheet_ohms: f64, geometry: &ShapeGeometry) -> Result<f64, PexError> {
     match geometry {
         ShapeGeometry::Rect(rect) => shape_resistance(sheet_ohms, *rect),
@@ -412,6 +440,16 @@ fn shape_resistance_geometry(sheet_ohms: f64, geometry: &ShapeGeometry) -> Resul
             }
             Ok(sheet_ohms * length as f64 / width)
         }
+        ShapeGeometry::Path(path) => {
+            if path.width() == 0 {
+                return Err(PexError(format!(
+                    "conductor path {} has zero width; resistance is undefined",
+                    rect_text(project_rect(path.bounds()?))
+                )));
+            }
+            let length = path.centerline_length()?.to_f64();
+            Ok(sheet_ohms * length / path.width() as f64)
+        }
     }
 }
 
@@ -428,7 +466,8 @@ fn rect_text(rect: Rect) -> String {
 /// Rectangle-rectangle is the exact box intersection. Rectangle-polygon is
 /// exact (Sutherland-Hodgman clipping with rational vertices, then shoelace).
 /// Polygon-polygon is the exact filled intersection area under the even-odd
-/// fill rule ([`intersection_area`]).
+/// fill rule ([`intersection_area`]). A path is handled through its exact
+/// convex pieces (see [`path_overlap_area_um2`]).
 fn overlap_area_um2(
     a: &ShapeGeometry,
     b: &ShapeGeometry,
@@ -454,7 +493,95 @@ fn overlap_area_um2(
             }
             Ok(Some(area.to_f64() * um_per_dbu * um_per_dbu))
         }
+        (ShapeGeometry::Path(path), other) | (other, ShapeGeometry::Path(path)) => {
+            path_overlap_area_um2(path, other, um_per_dbu)
+        }
     }
+}
+
+/// Exact overlap of a path footprint with another shape, in square
+/// micrometres, summed over the path's convex pieces.
+///
+/// Every cap and every segment with an integer length is a convex rational
+/// polygon and is clipped exactly against the other shape. The pieces overlap
+/// at joints, so the sum double-counts those overlaps -- documented, like the
+/// per-shape series convention. A segment whose length is irrational has
+/// irrational vertices and contributes nothing (documented in the module
+/// docs); Manhattan paths, the common case, are fully exact.
+fn path_overlap_area_um2(
+    path: &PathGeometry,
+    other: &ShapeGeometry,
+    um_per_dbu: f64,
+) -> Result<Option<f64>, PexError> {
+    let mut total = overlap::Fraction::ZERO;
+    for piece in path.pieces() {
+        let Some(vertices) = piece.rational_vertices() else {
+            continue;
+        };
+        let vertices: Vec<overlap::RationalPoint> = vertices
+            .into_iter()
+            .map(|(x, y)| (to_overlap_fraction(x), to_overlap_fraction(y)))
+            .collect();
+        let area2 = match other {
+            ShapeGeometry::Rect(rect) => {
+                overlap::convex_intersection_area2(&rect_rational_points(*rect), &vertices)?
+            }
+            ShapeGeometry::Polygon(polygon) => {
+                overlap::convex_intersection_area2(&polygon_rational_points(polygon), &vertices)?
+            }
+            ShapeGeometry::Path(other_path) => {
+                let mut sum = overlap::Fraction::ZERO;
+                for other_piece in other_path.pieces() {
+                    let Some(other_vertices) = other_piece.rational_vertices() else {
+                        continue;
+                    };
+                    let other_vertices: Vec<overlap::RationalPoint> = other_vertices
+                        .into_iter()
+                        .map(|(x, y)| (to_overlap_fraction(x), to_overlap_fraction(y)))
+                        .collect();
+                    sum = sum.add(overlap::convex_intersection_area2(
+                        &other_vertices,
+                        &vertices,
+                    )?)?;
+                }
+                sum
+            }
+        };
+        total = total.add(area2)?;
+    }
+    let area2 = overlap::abs(total)?;
+    if area2.is_zero() {
+        return Ok(None);
+    }
+    Ok(Some(area2.to_f64() / 2.0 * um_per_dbu * um_per_dbu))
+}
+
+fn to_overlap_fraction(value: icstudio_geometry::Fraction) -> overlap::Fraction {
+    overlap::Fraction::new(value.numerator(), value.denominator())
+        .expect("a reduced fraction has a non-zero denominator")
+}
+
+fn rect_rational_points(rect: Rect) -> Vec<overlap::RationalPoint> {
+    let x = |value: i64| overlap::Fraction::from_i64(value);
+    vec![
+        (x(rect.min_x), x(rect.min_y)),
+        (x(rect.max_x), x(rect.min_y)),
+        (x(rect.max_x), x(rect.max_y)),
+        (x(rect.min_x), x(rect.max_y)),
+    ]
+}
+
+fn polygon_rational_points(polygon: &Polygon) -> Vec<overlap::RationalPoint> {
+    polygon
+        .points()
+        .iter()
+        .map(|&(x, y)| {
+            (
+                overlap::Fraction::from_i64(x),
+                overlap::Fraction::from_i64(y),
+            )
+        })
+        .collect()
 }
 
 /// Disjoint-set forest with path compression and union by rank.
@@ -579,7 +706,7 @@ fn build(
             conflicts.push(format!(
                 "label '{}' touches no extracted shape at {} in cell '{}'",
                 label.name,
-                rect_text(shape.geometry.bounds()),
+                rect_text(shape.geometry.bounds()?),
                 shape.cell
             ));
             continue;
@@ -589,7 +716,7 @@ fn build(
                 "label '{}' spans {} disconnected nets at {} in cell '{}'",
                 label.name,
                 roots.len(),
-                rect_text(shape.geometry.bounds()),
+                rect_text(shape.geometry.bounds()?),
                 shape.cell
             ));
         }
