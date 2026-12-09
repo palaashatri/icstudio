@@ -23,3 +23,10 @@ members = [
     "icstudio-waveform",
     "icstudio-worker",
 ]
+
+[workspace.package]
+rust-version = "1.100"
+# Note: `edition` is not centralised here. Every member crate declares
+# `edition = "2024"` directly and none use `edition.workspace = true`
+# inheritance, so a `[workspace.package] edition` entry would be inert
+# until the member manifests are migrated (out of scope here).

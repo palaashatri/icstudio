@@ -48,6 +48,9 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          # Must match `channel` in rust/rust-toolchain.toml (1.100.1).
+          # dtolnay/rust-toolchain has no toolchain-file input for that
+          # path, so this value is kept in sync with the pin file by hand.
           toolchain: 1.100.1
           components: rustfmt, clippy
 
@@ -144,6 +147,9 @@ jobs:
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          # Must match `channel` in rust/rust-toolchain.toml (1.100.1).
+          # dtolnay/rust-toolchain has no toolchain-file input for that
+          # path, so this value is kept in sync with the pin file by hand.
           toolchain: 1.100.1
 
       - name: Cache Cargo

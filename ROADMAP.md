@@ -26,7 +26,7 @@ Recorded evidence behind that state includes 32/32 parity checks across 11 engin
 
 **1.0 has not been declared.** [`.project/validation/m8-release-gates.toml`](.project/validation/m8-release-gates.toml) records `release_ready = false` and `version_declared = false`.
 
-> Note: `README.md`'s "Current implementation state" section still says live truth is 0/100 with M0/M1 migration-required. That text is stale relative to `.project/truth.json`; treat the truth record as authoritative.
+> Note: `README.md`'s "Current implementation state" section now agrees with `.project/truth.json` (82/100, M0-M6 accepted); the truth record remains authoritative.
 
 ## 2. What 1.0 means
 
