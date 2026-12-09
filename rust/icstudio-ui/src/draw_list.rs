@@ -215,7 +215,14 @@ impl DrawList {
     }
 }
 
-/// Draw list of a laid-out schematic: wires, instance boxes, pins, and text.
+/// Draw list of a laid-out schematic: wires (routed net segments and
+/// graphical wire segments alike), instance boxes, pins, labels, and text.
+///
+/// Graphical wire segments are ordinary entries of [`SchematicScene::wires`],
+/// so they paint here as polylines between consecutive segment endpoints;
+/// net labels paint last, as text at their anchor positions, so they stay
+/// readable over boxes and wires. A scene without graphical data produces
+/// exactly the pre-graphical draw list.
 pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
     let bounds = scene.bounds();
     let mut list = DrawList::new(bounds.right(), bounds.bottom());
@@ -319,6 +326,14 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
                 label,
             });
         }
+    }
+    for label in scene.labels() {
+        list.push(DrawPrimitive::Text {
+            x: label.position().x,
+            y: label.position().y,
+            text: label.net().to_string(),
+            color: TEXT_COLOR,
+        });
     }
     list
 }
@@ -569,6 +584,88 @@ mod tests {
     fn layout_draw_list_matches_golden() {
         let json = layout_draw_list(&layout_fixture()).to_json();
         check_golden("layout_scene.json", &json).expect("layout golden");
+    }
+
+    #[test]
+    fn graphical_wire_and_label_appear_in_the_draw_list() {
+        use icstudio_schematic::{NetLabel, PinRef, Wire};
+        let pin = |instance: &str, index: usize| PinRef {
+            instance: instance.to_string(),
+            pin: index,
+        };
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["in".into(), "".into()],
+            "1k",
+        )
+        .expect("R1");
+        let r2 = Instance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["".into(), "out".into()],
+            "2k",
+        )
+        .expect("R2");
+        let schematic = Schematic::new("wired")
+            .expect("schematic")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 100))
+            .expect("position R2")
+            .with_wire(Wire {
+                from: pin("R1", 1),
+                to: pin("R2", 0),
+            })
+            .expect("wire")
+            .with_label(NetLabel {
+                net: "out".to_string(),
+                position: (150, 100),
+            })
+            .expect("label");
+        let scene = SchematicScene::layout(&schematic);
+        let list = schematic_draw_list(&scene);
+
+        // The graphical wire paints as segment polylines labelled wire_0.
+        let wire_polylines: Vec<&DrawPrimitive> = list
+            .primitives()
+            .iter()
+            .filter(|primitive| {
+                matches!(primitive, DrawPrimitive::Polyline { label, .. } if label == "wire_0")
+            })
+            .collect();
+        assert_eq!(wire_polylines.len(), 3, "{wire_polylines:?}");
+        // The label paints as text carrying the net name at its anchor.
+        let label_texts: Vec<&DrawPrimitive> = list
+            .primitives()
+            .iter()
+            .filter(
+                |primitive| matches!(primitive, DrawPrimitive::Text { text, .. } if text == "out"),
+            )
+            .collect();
+        assert_eq!(label_texts.len(), 1, "{label_texts:?}");
+        assert!(matches!(
+            label_texts[0],
+            DrawPrimitive::Text { x, y, .. }
+                if *x == label_position_x() && *y == label_position_y()
+        ));
+        let json = list.to_json();
+        assert!(json.contains("\"label\":\"wire_0\""), "{json}");
+        assert!(json.contains("\"text\":\"out\""), "{json}");
+    }
+
+    fn label_position_x() -> f32 {
+        crate::schematic_scene::MARGIN + 150.0
+    }
+
+    fn label_position_y() -> f32 {
+        crate::schematic_scene::MARGIN + 100.0
     }
 
     #[test]

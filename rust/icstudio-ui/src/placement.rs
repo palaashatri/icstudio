@@ -1,10 +1,15 @@
-//! UI-only schematic placement annotations.
+//! UI-only schematic placement annotations (the fallback placement tier).
 //!
-//! The schematic IR stores connectivity, not coordinates, so the workbench
-//! keeps user placement in `.icstudio/ui/schematic-placement/<name>.placement.json`
-//! beside the workspace layout: UI session state, never authoritative design
-//! data. Deleting the file restores the deterministic auto-layout. This is the
-//! feasible persistence point until the IR gains x/y/orientation fields.
+//! The schematic IR now carries graphical positions, and those take
+//! precedence in the scene: IR position first, then this sidecar, then the
+//! deterministic default grid. The sidecar keeps user placement in
+//! `.icstudio/ui/schematic-placement/<name>.placement.json` beside the
+//! workspace layout: UI session state, never authoritative design data.
+//! Deleting the file restores the deterministic auto-layout for instances
+//! the IR has not placed. It remains the persistence path for ephemeral
+//! (unsaved) schematics, which have no store revision to save an IR
+//! position against; store-backed schematics persist moves into the IR
+//! instead (see `Workbench::move_selected_instance`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

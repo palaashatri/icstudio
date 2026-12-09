@@ -31,9 +31,9 @@ use icstudio_project::{
 };
 use icstudio_results::{ResultSet, ResultStore, float_signals_to_vcd_trace, read_vcd, write_vcd};
 use icstudio_schematic::{
-    DeviceKind, Instance, Master, PatchOp, PinBinding, PinDirection, PinShape, Schematic,
-    SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch,
-    SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore,
+    DeviceKind, Instance, Master, PatchOp, PinBinding, PinDirection, PinRef, PinShape,
+    SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError,
+    SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire,
 };
 use icstudio_spice::{SimulationRequest, SimulationSummary};
 
@@ -53,8 +53,8 @@ use crate::review::{
     Severity as ReviewSeverity,
 };
 use crate::schematic_scene::{
-    PIN_RADIUS, PinSide, Point as ScenePoint, SceneInstance, ScenePin, SchematicScene,
-    SymbolShape as DeviceShape, WireSegment, voltage_text,
+    PIN_RADIUS, PinSide, Point as ScenePoint, SceneInstance, SceneLabel, ScenePin, SchematicScene,
+    SymbolShape as DeviceShape, WireSegment, canvas_position_to_ir, voltage_text,
 };
 use crate::staged::{CommonField, FieldKind, StagedEdit, common_field, infer_kind};
 use crate::symbol_scene::{
@@ -212,9 +212,15 @@ struct SchematicCanvas {
     selected: SelectionSet,
     /// Editable store binding; `None` for a read-only schematic.
     session: Option<SchematicSession>,
+    /// The schematic itself when it did not come from a store. Move-mode
+    /// nudges for these ephemeral schematics keep the legacy placement
+    /// sidecar path (there is no store revision to save an IR position
+    /// against); the scene still applies IR > sidecar > grid precedence.
+    ephemeral: Option<Schematic>,
     /// Last simulation summary, kept for the inspector and pin annotations.
     simulation: Option<SimulationSummary>,
-    /// Explicit canvas positions, persisted as UI session state.
+    /// Explicit canvas positions from the UI placement sidecar, persisted
+    /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
 }
 
@@ -1094,7 +1100,8 @@ enum CanvasMode {
     Select,
     /// Placement: arrows nudge the selected object where it has geometry.
     Move,
-    /// Connectivity: click a pin, then another pin, to merge their nets.
+    /// Connectivity: click a pin, then another pin. Two empty terminals
+    /// gain a graphical wire; otherwise their nets merge.
     Wire,
     /// Ruler: two clicks read out the distance between them.
     Measure,
@@ -1670,12 +1677,21 @@ impl Workbench {
     }
 
     /// Attaches a schematic to the centre canvas, laid out deterministically.
+    ///
+    /// This is the ephemeral (unsaved) path: no store binding is created,
+    /// the schematic is retained in memory, and Move-mode nudges persist
+    /// through the placement sidecar instead of the IR. IR positions,
+    /// wires, and labels still render, with IR positions taking precedence
+    /// over any sidecar entry.
     pub fn with_schematic(mut self, schematic: Schematic) -> Self {
+        let scene = SchematicScene::layout(&schematic);
+        self.last_error = scene.warnings().first().cloned();
         self.schematic = Some(SchematicCanvas {
-            scene: SchematicScene::layout(&schematic),
+            scene,
             mode: CanvasMode::Select,
             selected: SelectionSet::default(),
             session: None,
+            ephemeral: Some(schematic),
             simulation: None,
             placements: BTreeMap::new(),
         });
@@ -1697,12 +1713,16 @@ impl Workbench {
     fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
         // Placement is UI session state; a corrupt sidecar keeps the
         // auto-layout and surfaces the error instead of failing the open.
+        // The scene applies IR > sidecar > grid precedence, so sidecar
+        // entries for IR-placed instances are shadowed, not removed.
         let (placements, placement_error) = match crate::placement::load(root, name) {
             Ok(placements) => (placements, None),
             Err(error) => (BTreeMap::new(), Some(error)),
         };
+        let scene = SchematicScene::layout_with_positions(&schematic, &placements);
+        let scene_warning = scene.warnings().first().cloned();
         self.schematic = Some(SchematicCanvas {
-            scene: SchematicScene::layout_with_positions(&schematic, &placements),
+            scene,
             mode: CanvasMode::Select,
             selected: SelectionSet::default(),
             session: Some(SchematicSession {
@@ -1712,11 +1732,12 @@ impl Workbench {
                 schematic,
                 form: None,
             }),
+            ephemeral: None,
             simulation: None,
             placements,
         });
         self.needs_fit = true;
-        self.last_error = placement_error;
+        self.last_error = placement_error.or(scene_warning);
     }
 
     /// Opens a durable layout from a project root for editing.
@@ -3725,8 +3746,14 @@ impl Workbench {
 
     /// Adopts a schematic the store accepted: memory, scene, and selection.
     fn adopt_schematic_state(&mut self, saved: Schematic) {
+        let mut warning = None;
         if let Some(canvas) = self.schematic.as_mut() {
-            canvas.scene = SchematicScene::layout(&saved);
+            // IR > sidecar > grid: sidecar placements survive a save for
+            // instances the IR has not placed, and IR positions (for
+            // example a Move-mode nudge) are never shadowed by a stale
+            // sidecar entry.
+            canvas.scene = SchematicScene::layout_with_positions(&saved, &canvas.placements);
+            warning = canvas.scene.warnings().first().cloned();
             // A removed or renamed instance must not stay selected.
             canvas
                 .selected
@@ -3736,7 +3763,7 @@ impl Workbench {
                 session.schematic = saved;
             }
         }
-        self.last_error = None;
+        self.last_error = warning;
     }
 
     fn schematic_in_session(&self) -> Option<&Schematic> {
@@ -4000,7 +4027,7 @@ impl Workbench {
     }
 
     /// Click on a pin: the first sets the pending wire end, the second
-    /// connects the two terminals into one net.
+    /// connects the two terminals.
     fn pin_clicked(&mut self, instance: &str, index: usize) {
         match self.pending_pin.take() {
             None => self.pending_pin = Some((instance.to_string(), index)),
@@ -4009,13 +4036,87 @@ impl Workbench {
         }
     }
 
-    /// Merges two pins onto one net through one atomic patch.
+    /// Whether both pins exist in the open schematic (store session or
+    /// ephemeral copy) and carry empty (wire-only) terminals.
+    fn both_terminals_empty(&self, from: &(String, usize), to: &(String, usize)) -> bool {
+        let Some(canvas) = self.schematic.as_ref() else {
+            return false;
+        };
+        let schematic = match canvas.session.as_ref() {
+            Some(session) => &session.schematic,
+            None => match canvas.ephemeral.as_ref() {
+                Some(ephemeral) => ephemeral,
+                None => return false,
+            },
+        };
+        matches!(pin_net(schematic, from), Ok(net) if net.is_empty())
+            && matches!(pin_net(schematic, to), Ok(net) if net.is_empty())
+    }
+
+    /// Creates a graphical IR wire between two empty terminals through
+    /// one patch. No terminal is renamed; a duplicate wire fails the
+    /// whole patch and is recorded. Store-backed schematics commit
+    /// through the revision-checked save; ephemeral schematics apply the
+    /// patch to their in-memory copy (there is no revision to check).
+    fn add_wire_between(&mut self, from: &(String, usize), to: &(String, usize)) {
+        let operation = (|| -> Result<PatchOp, SchematicError> {
+            let from_ref = PinRef::new(from.0.clone(), from.1)?;
+            let to_ref = PinRef::new(to.0.clone(), to.1)?;
+            PatchOp::add_wire(Wire::new(from_ref, to_ref)?)
+        })();
+        let operation = match operation {
+            Ok(operation) => operation,
+            Err(error) => {
+                self.last_error = Some(error.to_string());
+                return;
+            }
+        };
+        if self.schematic_in_session().is_some() {
+            if let Err(error) = self.apply_patch(vec![operation]) {
+                self.last_error = Some(error.to_string());
+            }
+            return;
+        }
+        let Some(source) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.ephemeral.clone())
+        else {
+            self.last_error = Some(no_schematic().to_string());
+            return;
+        };
+        match SchematicPatch::new(vec![operation]).apply(&source) {
+            Ok(next) => {
+                let scene = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
+                    self.last_error = scene.warnings().first().cloned();
+                    canvas.scene = scene;
+                    canvas.ephemeral = Some(next);
+                }
+            }
+            Err(error) => self.last_error = Some(error.to_string()),
+        }
+    }
+
+    /// Connects two pins, in one of two ways.
     ///
-    /// Unlike a pin move, every terminal on the target pin's net is renamed to
-    /// the source pin's net, so a shared net is never split. A merge that
-    /// shorts a supply to ground, ties a signal to a supply, or joins two
-    /// driven nets is held for confirmation instead of applied.
+    /// When both terminals are empty they carry no net name to merge, so
+    /// the gesture creates a graphical IR `Wire` through one revision-
+    /// checked patch, leaving both terminals untouched (a duplicate wire
+    /// is rejected by the patch and recorded as an error). In every other
+    /// case the existing merge behaviour applies unchanged: every
+    /// terminal on the target pin's net is renamed to the source pin's
+    /// net, so a shared net is never split, and a merge that shorts a
+    /// supply to ground, ties a signal to a supply, or joins two driven
+    /// nets is held for confirmation instead of applied.
     fn connect_pins(&mut self, from: (String, usize), to: (String, usize)) {
+        if self.both_terminals_empty(&from, &to) {
+            self.add_wire_between(&from, &to);
+            return;
+        }
         match self.merge_plan(&from, &to) {
             Ok(plan) => {
                 if let Some(warning) = plan.warning.clone() {
@@ -4126,8 +4227,10 @@ impl Workbench {
     ///
     /// A selected layout shape has real geometry, so it moves through the
     /// revision-checked `MoveShape` operation. A selected schematic instance
-    /// moves its UI placement sidecar by one grid step. Otherwise the arrows
-    /// pan the canvas.
+    /// moves by one grid step: into the schematic IR (one
+    /// [`SCHEMATIC_GRID`] step, revision-checked) when the schematic came
+    /// from a store, or through the placement sidecar for an ephemeral
+    /// schematic. Otherwise the arrows pan the canvas.
     fn nudge(&mut self, dx: i64, dy: i64) {
         if self
             .layout
@@ -4156,48 +4259,109 @@ impl Workbench {
         self.pan_by(dx as f32 * ds::zoom::PAN, dy as f32 * ds::zoom::PAN);
     }
 
-    /// Moves the selected schematic instance by one grid step in the UI scene
-    /// and persists the placement sidecar.
+    /// Moves the selected schematic instance by one grid step.
     ///
-    /// The schematic IR has no coordinates, so this is UI placement, not a
-    /// design edit: it never advances the schematic revision.
+    /// Placement precedence is IR positions > sidecar > default grid.
+    ///
+    /// * Store-backed schematic (`session` present): the move is a design
+    ///   edit. The next IR position (current IR position, or the current
+    ///   canvas origin snapped to [`SCHEMATIC_GRID`], stepped by one grid
+    ///   unit and clamped so the canvas origin stays non-negative) is
+    ///   committed through a `set_position` patch and the revision-checked
+    ///   store save in [`apply_patch`](Workbench::apply_patch); the
+    ///   revision only advances when the store accepts the save. A stale
+    ///   sidecar entry for the instance is dropped afterwards, since the
+    ///   IR position now shadows it. A clamped no-op move (already at the
+    ///   origin) commits nothing.
+    /// * Ephemeral schematic (no session): there is no store revision to
+    ///   save against, so the legacy sidecar path applies — the in-memory
+    ///   placements map moves by the design-system grid step and is also
+    ///   written to the sidecar file when a project root is bound. An IR
+    ///   position on an ephemeral schematic still shadows the sidecar in
+    ///   the scene, so the visible move only takes effect for instances
+    ///   the IR has not placed.
     fn move_selected_instance(&mut self, dx: i64, dy: i64) {
         let Some(name) = self.selected_instance_name() else {
             return;
         };
-        let Some(canvas) = self.schematic.as_mut() else {
+        // Snapshot everything the two paths need, releasing the borrow
+        // before either path commits or writes files.
+        let Some(canvas) = self.schematic.as_ref() else {
             return;
         };
-        let Some(session) = canvas.session.as_ref() else {
-            return;
-        };
-        let root = session.root.clone();
-        let schematic_name = session.name.clone();
-        let schematic = session.schematic.clone();
-        let current = canvas
-            .placements
-            .get(&name)
-            .copied()
-            .or_else(|| {
-                canvas.scene.instance(&name).map(|instance| {
-                    let rect = instance.rect();
-                    ScenePoint::new(rect.x, rect.y)
-                })
+        let from_store = canvas.session.is_some();
+        let ir_position = canvas
+            .session
+            .as_ref()
+            .map(|session| session.schematic.position(&name))
+            .unwrap_or_else(|| canvas.ephemeral.as_ref().and_then(|s| s.position(&name)));
+        let canvas_origin = canvas
+            .scene
+            .instance(&name)
+            .map(|instance| {
+                let rect = instance.rect();
+                ScenePoint::new(rect.x, rect.y)
             })
+            .or_else(|| canvas.placements.get(&name).copied())
             .unwrap_or(ScenePoint::new(
                 crate::schematic_scene::MARGIN,
                 crate::schematic_scene::MARGIN,
             ));
+        let ephemeral = canvas.ephemeral.clone();
+        let project_root = self.project_root.clone();
+
+        if from_store {
+            let base = ir_position.unwrap_or_else(|| canvas_position_to_ir(canvas_origin));
+            let next = (
+                (base.0 + dx * SCHEMATIC_GRID).max(0),
+                (base.1 + dy * SCHEMATIC_GRID).max(0),
+            );
+            if next == base {
+                self.last_error = None;
+                return;
+            }
+            let operation = match PatchOp::set_position(&name, next) {
+                Ok(operation) => operation,
+                Err(error) => {
+                    self.last_error = Some(error.to_string());
+                    return;
+                }
+            };
+            if self.apply_patch(vec![operation]).is_ok()
+                && let Some(canvas) = self.schematic.as_mut()
+            {
+                canvas.placements.remove(&name);
+            }
+            return;
+        }
+
+        let Some(source) = ephemeral else {
+            return;
+        };
+        let current = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.placements.get(&name).copied())
+            .unwrap_or(canvas_origin);
         let next = ScenePoint::new(
             (current.x + dx as f32 * metrics.grid_step).max(0.0),
             (current.y + dy as f32 * metrics.grid_step).max(0.0),
         );
-        canvas.placements.insert(name, next);
-        canvas.scene = SchematicScene::layout_with_positions(&schematic, &canvas.placements);
-        let placements = canvas.placements.clone();
-        match crate::placement::save(&root, &schematic_name, &placements) {
-            Ok(()) => self.last_error = None,
-            Err(error) => self.last_error = Some(error),
+        let schematic_name = source.name().to_string();
+        let placements = {
+            let Some(canvas) = self.schematic.as_mut() else {
+                return;
+            };
+            canvas.placements.insert(name, next);
+            canvas.scene = SchematicScene::layout_with_positions(&source, &canvas.placements);
+            canvas.placements.clone()
+        };
+        match project_root {
+            Some(root) => match crate::placement::save(&root, &schematic_name, &placements) {
+                Ok(()) => self.last_error = None,
+                Err(error) => self.last_error = Some(error),
+            },
+            None => self.last_error = None,
         }
     }
 
@@ -9765,7 +9929,46 @@ fn schematic_content(
             cx,
         ));
     }
+    // Labels paint last so their text stays readable over boxes and wires.
+    // Like wire segments they take cross-probe/highlight colouring from
+    // their net name; there is no label selection state to highlight.
+    for (index, label) in schematic.scene.labels().iter().enumerate() {
+        let probed = probe.is_some_and(|probe| probe.labels.contains(label.net()));
+        area = area.child(net_label(label, index, probed, viewport, highlights));
+    }
     area
+}
+
+/// One net label at its IR anchor position: the net name as text, coloured
+/// by highlight group or cross-probe exactly like a wire segment of the
+/// same net, and dimmed while an unrelated highlight group is active.
+fn net_label(
+    label: &SceneLabel,
+    index: usize,
+    cross_probed: bool,
+    viewport: CanvasViewport,
+    highlights: &HighlightGroups,
+) -> impl IntoElement {
+    let position = label.position();
+    let (x, y) = viewport.map(position.x, position.y);
+    let group = highlights.group_of(label.net());
+    let dimmed = !highlights.is_empty() && group.is_none();
+    let color = match group {
+        Some(group) => highlights.color(group),
+        None if cross_probed => palette.probe,
+        None => palette.text,
+    };
+    let mut element = Label::new(label.net().to_string())
+        .id(format!("schematic-label-{index}"))
+        .absolute()
+        .left(gpui_kit::px(x))
+        .top(gpui_kit::px(y))
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(color));
+    if dimmed {
+        element = element.opacity(ds::opacity::DIM);
+    }
+    element
 }
 
 /// In-canvas symbol palette: one entry per stored symbol. Placing an entry
@@ -15562,20 +15765,92 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         })
         .unwrap();
 
+        // Store-backed moves persist into the IR through a set_position
+        // patch: the stored schematic advances one revision and carries
+        // the position one SCHEMATIC_GRID step right of the origin slot,
+        // and no sidecar entry is left behind for M1.
+        let stored = stored(root.path(), 2);
+        assert_eq!(stored.position("M1"), Some((SCHEMATIC_GRID, 0)));
         let placements = crate::placement::load(root.path(), "amp").expect("placement sidecar");
-        assert_eq!(
-            placements.get("M1").copied(),
-            Some(ScenePoint::new(
-                crate::schematic_scene::MARGIN + metrics.grid_step,
-                crate::schematic_scene::MARGIN
-            ))
-        );
-        // A fresh open applies the stored placement to the scene.
+        assert_eq!(placements.get("M1"), None);
+        // A fresh open applies the stored IR position to the scene.
         let reopened = Workbench::open_schematic(root.path(), "amp").expect("reopen");
         let scene = &reopened.schematic.as_ref().expect("canvas").scene;
         assert_eq!(
             scene.instance("M1").expect("M1").rect().x,
-            placements["M1"].x
+            crate::schematic_scene::MARGIN + SCHEMATIC_GRID as f32
+        );
+    }
+
+    #[test]
+    fn move_mode_uses_the_sidecar_for_ephemeral_schematics() {
+        // No store session: the legacy sidecar path moves the in-memory
+        // placement by one design-system grid step and leaves the
+        // schematic itself (and its empty IR positions) untouched.
+        let mut workbench = Workbench::new(None, None).with_schematic(stored_fixture());
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            canvas.mode = CanvasMode::Move;
+            canvas.select_only("M1");
+        }
+        workbench.nudge(1, 0);
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert!(canvas.session.is_none());
+        let expected = ScenePoint::new(
+            crate::schematic_scene::MARGIN + metrics.grid_step,
+            crate::schematic_scene::MARGIN,
+        );
+        assert_eq!(canvas.placements.get("M1").copied(), Some(expected));
+        assert_eq!(
+            canvas.scene.instance("M1").expect("M1").rect().x,
+            expected.x
+        );
+        assert_eq!(
+            canvas.ephemeral.as_ref().expect("ephemeral").position("M1"),
+            None
+        );
+        assert_eq!(workbench.last_error, None);
+    }
+
+    #[test]
+    fn wire_gesture_creates_a_wire_on_ephemeral_schematics() {
+        // No store session: the both-empty gesture applies the add_wire
+        // patch to the in-memory schematic, without renaming terminals.
+        let mut workbench = Workbench::new(None, None).with_schematic(wire_fixture());
+        workbench.connect_pins(("R1".to_string(), 1), ("R2".to_string(), 0));
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(
+            ephemeral.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 1,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+            }]
+        );
+        assert_eq!(ephemeral.instances()["R1"].terminals()[1], "");
+        assert_eq!(canvas.scene.graphical_wires().len(), 1);
+        assert_eq!(workbench.last_error, None);
+
+        // Repeating the gesture is a duplicate wire: recorded, not applied.
+        workbench.connect_pins(("R1".to_string(), 1), ("R2".to_string(), 0));
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert_eq!(
+            canvas.ephemeral.as_ref().expect("ephemeral").wires().len(),
+            1
+        );
+        assert!(
+            workbench
+                .last_error
+                .as_deref()
+                .is_some_and(|error| error.contains("duplicate wire")),
+            "{:?}",
+            workbench.last_error
         );
     }
 
@@ -15725,6 +16000,87 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             stored.instances()["R1"].terminals()[0],
             stored.instances()["M1"].terminals()[0]
         );
+    }
+
+    /// Two resistors whose second/first terminals are empty (wire-only),
+    /// with a label on `out` and no wire yet.
+    fn wire_fixture() -> Schematic {
+        Schematic::new("wired")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["in".into(), "".into()],
+                    "1k",
+                )
+                .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive(
+                    "R2",
+                    DeviceKind::Resistor,
+                    vec!["".into(), "out".into()],
+                    "2k",
+                )
+                .expect("R2"),
+            )
+            .expect("add R2")
+            .with_label(icstudio_schematic::NetLabel {
+                net: "out".to_string(),
+                position: (200, 50),
+            })
+            .expect("label out")
+    }
+
+    #[gpui_kit::test]
+    fn wire_mode_creates_a_wire_between_empty_terminals(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, wire_fixture());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The label renders as text carrying its net name.
+            let label = window.find("schematic-label-0");
+            assert!(label.visible());
+            assert_eq!(label.value(), Some("out"));
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Wire mode: the empty-terminal pair creates a graphical wire
+            // through the patch path, with no net rename and no merge.
+            window.click("mode-wire", cx);
+            window.click("schematic-pin-R1-1", cx);
+            assert!(window.find("inspector-pending-pin").visible());
+            window.click("schematic-pin-R2-0", cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2, "one revision-checked save");
+        assert_eq!(
+            stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 1,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+            }]
+        );
+        // No net rename: both terminals stay empty wire-only connectors.
+        assert_eq!(stored.instances()["R1"].terminals()[1], "");
+        assert_eq!(stored.instances()["R2"].terminals()[0], "");
+        assert_eq!(stored.labels().len(), 1);
     }
 
     #[gpui_kit::test]

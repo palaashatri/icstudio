@@ -4,15 +4,29 @@
 //! This module deliberately contains no gpui types, so the whole canvas model
 //! is unit-testable; the workbench only paints what the scene describes.
 //!
-//! Layout is a fixed grid in instance-name order (three boxes per row). Every
-//! net shared by two or more terminals is routed as an orthogonal polyline:
-//! a pin stub to a vertical bus lane, the lane itself, and a stub back to each
-//! other pin. Lane positions are derived from the net's sorted position, so
-//! the same schematic always produces the same scene.
+//! Placement precedence is IR positions, then the UI placement sidecar,
+//! then the deterministic default grid (fixed slots in instance-name order,
+//! three boxes per row). IR database units map 1:1 to canvas units,
+//! translated by [`MARGIN`] so IR `(0, 0)` lands on the first default grid
+//! slot (see [`ir_position_to_canvas`]).
+//!
+//! Every net shared by two or more named terminals is routed as an
+//! orthogonal polyline: a pin stub to a vertical bus lane, the lane itself,
+//! and a stub back to each other pin. Lane positions are derived from the
+//! net's sorted position, so the same schematic always produces the same
+//! scene. Graphical IR wires resolve between their pin anchor points as
+//! orthogonal polylines (see [`orthogonal_wire_points`]); a wire whose
+//! endpoint names an unknown instance or an out-of-range pin is skipped
+//! and reported in [`SchematicScene::warnings`] instead of panicking.
+//! Empty terminals are wire-only connectors, so they never take part in
+//! net routing. Net labels render at their IR anchor positions, mapped
+//! like instance positions. There is no wire/label selection model: wires
+//! and labels only take the cross-probe/highlight colouring the workbench
+//! derives from their net name.
 
 use std::collections::BTreeMap;
 
-use icstudio_schematic::Schematic;
+use icstudio_schematic::{PinRef, SCHEMATIC_GRID, Schematic, Wire};
 
 /// Width of one instance box in canvas units.
 pub const INSTANCE_WIDTH: f32 = 160.0;
@@ -42,6 +56,36 @@ pub fn voltage_text(voltage: f64) -> String {
         voltage
     };
     format!("{bounded:.*}", ANNOTATION_DECIMALS)
+}
+
+/// Maps an IR graphical position (database units on [`SCHEMATIC_GRID`])
+/// to canvas coordinates: 1:1 with a [`MARGIN`] translation, so IR `(0, 0)`
+/// is the first default grid slot at `(MARGIN, MARGIN)`.
+pub fn ir_position_to_canvas(position: (i64, i64)) -> Point {
+    Point::new(MARGIN + position.0 as f32, MARGIN + position.1 as f32)
+}
+
+/// Maps a canvas point back to IR database units, snapped to the nearest
+/// [`SCHEMATIC_GRID`] multiple (the inverse of [`ir_position_to_canvas`]
+/// for on-grid points).
+pub fn canvas_position_to_ir(position: Point) -> (i64, i64) {
+    let snap = |canvas: f32| -> i64 {
+        (((canvas - MARGIN) / SCHEMATIC_GRID as f32).round() * SCHEMATIC_GRID as f32) as i64
+    };
+    (snap(position.x), snap(position.y))
+}
+
+/// Orthogonal polyline points between two pin anchors: a direct segment
+/// when the anchors share an axis, otherwise a horizontal stub from `from`
+/// to the anchors' midpoint x, a vertical run, and a horizontal stub into
+/// `to`. Always at least the two endpoints; consecutive points form the
+/// segments of a [`SceneWire`].
+pub fn orthogonal_wire_points(from: Point, to: Point) -> Vec<Point> {
+    if from.x == to.x || from.y == to.y {
+        return vec![from, to];
+    }
+    let mid_x = (from.x + to.x) / 2.0;
+    vec![from, Point::new(mid_x, from.y), Point::new(mid_x, to.y), to]
 }
 
 /// A point in canvas coordinates (origin at the canvas top-left).
@@ -454,37 +498,128 @@ impl WireSegment {
     }
 }
 
+/// One graphical IR wire resolved between its two pin anchors.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneWire {
+    from: PinRef,
+    to: PinRef,
+    points: Vec<Point>,
+    net: String,
+}
+
+impl SceneWire {
+    /// First joined pin, as stored in the IR.
+    pub fn from_pin(&self) -> &PinRef {
+        &self.from
+    }
+
+    /// Second joined pin, as stored in the IR.
+    pub fn to_pin(&self) -> &PinRef {
+        &self.to
+    }
+
+    /// Orthogonal polyline points from the first anchor to the second.
+    pub fn points(&self) -> &[Point] {
+        &self.points
+    }
+
+    /// Net name shown for this wire: a non-empty endpoint terminal (the
+    /// first pin's when both are named), or the synthetic `wire_<n>` name
+    /// the netlister assigns an unnamed wire component when both
+    /// terminals are empty.
+    pub fn net(&self) -> &str {
+        &self.net
+    }
+}
+
+/// One net label placed at its IR anchor position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SceneLabel {
+    net: String,
+    position: Point,
+}
+
+impl SceneLabel {
+    /// Net reference the label names.
+    pub fn net(&self) -> &str {
+        &self.net
+    }
+
+    /// Label text: the net name itself.
+    pub fn text(&self) -> &str {
+        &self.net
+    }
+
+    /// Anchor position in canvas coordinates.
+    pub fn position(&self) -> Point {
+        self.position
+    }
+}
+
 /// A fully laid-out schematic canvas.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SchematicScene {
     name: String,
     instances: Vec<SceneInstance>,
     wires: Vec<WireSegment>,
+    graphical_wires: Vec<SceneWire>,
+    labels: Vec<SceneLabel>,
+    warnings: Vec<String>,
     bounds: Rect,
 }
 
 impl SchematicScene {
     /// Lays out a schematic deterministically.
+    ///
+    /// IR positions, wires, and labels are consumed; instances the IR did
+    /// not place keep their deterministic grid slot.
     pub fn layout(schematic: &Schematic) -> Self {
         Self::layout_with_positions(schematic, &BTreeMap::new())
     }
 
-    /// Lays out a schematic, overriding grid slots with explicit positions.
+    /// Lays out a schematic with the placement precedence IR positions,
+    /// then the UI placement sidecar, then the default grid.
     ///
-    /// Positions are canvas-space top-left corners keyed by instance name;
-    /// missing entries keep their deterministic grid slot. The schematic IR
-    /// has no coordinates, so these come from the UI placement sidecar.
+    /// `positions` are canvas-space top-left corners keyed by instance name
+    /// from the UI placement sidecar; an entry is shadowed whenever the
+    /// schematic IR carries a position for that instance. Graphical wires
+    /// resolve between pin anchors and their segments are appended after
+    /// the routed net segments in [`wires`](SchematicScene::wires);
+    /// dangling endpoints are skipped and collected in
+    /// [`warnings`](SchematicScene::warnings). Labels render at their IR
+    /// anchor positions (see [`SceneLabel`]).
     pub fn layout_with_positions(
         schematic: &Schematic,
         positions: &BTreeMap<String, Point>,
     ) -> Self {
         let instances = layout_instances(schematic, positions);
-        let wires = route_nets(&instances);
-        let bounds = scene_bounds(&instances, &wires);
+        let mut wires = route_nets(&instances);
+        let (graphical_wires, warnings) = resolve_graphical_wires(&instances, schematic.wires());
+        for wire in &graphical_wires {
+            for pair in wire.points.windows(2) {
+                wires.push(WireSegment {
+                    net: wire.net.clone(),
+                    from: pair[0],
+                    to: pair[1],
+                });
+            }
+        }
+        let labels: Vec<SceneLabel> = schematic
+            .labels()
+            .iter()
+            .map(|label| SceneLabel {
+                net: label.net.clone(),
+                position: ir_position_to_canvas(label.position),
+            })
+            .collect();
+        let bounds = scene_bounds(&instances, &wires, &labels);
         SchematicScene {
             name: schematic.name().to_string(),
             instances,
             wires,
+            graphical_wires,
+            labels,
+            warnings,
             bounds,
         }
     }
@@ -509,9 +644,36 @@ impl SchematicScene {
         &self.instances
     }
 
-    /// Routed wire segments, grouped by net in net-name order.
+    /// Routed wire segments, grouped by net in net-name order, followed
+    /// by the segments of the graphical IR wires.
     pub fn wires(&self) -> &[WireSegment] {
         &self.wires
+    }
+
+    /// Graphical IR wires resolved between their pin anchors, in
+    /// canonical endpoint order. Dangling wires are not present here;
+    /// see [`warnings`](SchematicScene::warnings).
+    pub fn graphical_wires(&self) -> &[SceneWire] {
+        &self.graphical_wires
+    }
+
+    /// Net labels at their IR anchor positions, in IR order.
+    pub fn labels(&self) -> &[SceneLabel] {
+        &self.labels
+    }
+
+    /// Non-fatal scene problems (for example dangling wire endpoints),
+    /// in wire order. Empty for a well-formed graphical schematic.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Canvas position of one pin by instance name and pin index.
+    pub fn pin_anchor(&self, instance: &str, pin: usize) -> Option<Point> {
+        self.instance(instance)?
+            .pins()
+            .get(pin)
+            .map(ScenePin::position)
     }
 
     /// The topmost instance containing the point, by name.
@@ -574,10 +736,19 @@ fn layout_instances(
                 INSTANCE_WIDTH,
                 INSTANCE_HEIGHT,
             );
-            let rect = positions
-                .get(instance.name())
-                .map(|position| Rect::new(position.x, position.y, INSTANCE_WIDTH, INSTANCE_HEIGHT))
-                .unwrap_or(grid);
+            // Precedence: IR position, then the sidecar, then the grid slot.
+            let rect = match schematic.position(instance.name()) {
+                Some(position) => {
+                    let origin = ir_position_to_canvas(position);
+                    Rect::new(origin.x, origin.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+                }
+                None => positions
+                    .get(instance.name())
+                    .map(|position| {
+                        Rect::new(position.x, position.y, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+                    })
+                    .unwrap_or(grid),
+            };
             let master = instance.master().text();
             SceneInstance {
                 name: instance.name().to_string(),
@@ -632,7 +803,11 @@ fn route_nets(instances: &[SceneInstance]) -> Vec<WireSegment> {
     let mut pins_by_net: BTreeMap<&str, Vec<&ScenePin>> = BTreeMap::new();
     for instance in instances {
         for pin in &instance.pins {
-            pins_by_net.entry(&pin.terminal).or_default().push(pin);
+            // An empty terminal is connected only through graphical
+            // wires; grouping empties would invent a shared "" net.
+            if !pin.terminal.is_empty() {
+                pins_by_net.entry(&pin.terminal).or_default().push(pin);
+            }
         }
     }
 
@@ -732,7 +907,93 @@ fn snap_to_channel(instances: &[SceneInstance], x: f32) -> f32 {
     best
 }
 
-fn scene_bounds(instances: &[SceneInstance], wires: &[WireSegment]) -> Rect {
+/// Resolves graphical IR wires between pin anchors.
+///
+/// A wire whose endpoint names an unknown instance or an out-of-range pin
+/// is skipped and reported as a warning; it never panics. Resolved wires
+/// are sorted by canonical endpoint order so the scene does not depend on
+/// insertion order. The display net name is a non-empty endpoint terminal
+/// (first endpoint preferred), or the synthetic `wire_<index>` name for a
+/// wire joining two empty terminals, in resolved order.
+fn resolve_graphical_wires(
+    instances: &[SceneInstance],
+    wires: &[Wire],
+) -> (Vec<SceneWire>, Vec<String>) {
+    let anchor = |pin_ref: &PinRef| -> Result<(Point, String), String> {
+        let instance = instances
+            .iter()
+            .find(|instance| instance.name == pin_ref.instance)
+            .ok_or_else(|| format!("unknown instance '{}'", pin_ref.instance))?;
+        let pin = instance.pins.get(pin_ref.pin).ok_or_else(|| {
+            format!(
+                "pin {} on '{}' does not exist",
+                pin_ref.pin, pin_ref.instance
+            )
+        })?;
+        Ok((pin.position, pin.terminal.clone()))
+    };
+
+    let mut resolved: Vec<SceneWire> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for wire in wires {
+        let from = anchor(&wire.from);
+        let to = anchor(&wire.to);
+        match (from, to) {
+            (Ok((from_point, from_terminal)), Ok((to_point, to_terminal))) => {
+                let net = if !from_terminal.is_empty() {
+                    from_terminal
+                } else if !to_terminal.is_empty() {
+                    to_terminal
+                } else {
+                    // Filled in after sorting: the index in resolved order.
+                    String::new()
+                };
+                resolved.push(SceneWire {
+                    from: wire.from.clone(),
+                    to: wire.to.clone(),
+                    points: orthogonal_wire_points(from_point, to_point),
+                    net,
+                });
+            }
+            (from, to) => {
+                let describe =
+                    |pin_ref: &PinRef| format!("'{}' pin {}", pin_ref.instance, pin_ref.pin);
+                let mut problems = Vec::new();
+                if let Err(reason) = &from {
+                    problems.push(format!("{} ({reason})", describe(&wire.from)));
+                }
+                if let Err(reason) = &to {
+                    problems.push(format!("{} ({reason})", describe(&wire.to)));
+                }
+                warnings.push(format!(
+                    "wire {} to {} skipped: dangling endpoint {}",
+                    describe(&wire.from),
+                    describe(&wire.to),
+                    problems.join("; ")
+                ));
+            }
+        }
+    }
+    resolved.sort_by(|a, b| {
+        let key = |wire: &SceneWire| {
+            let (first, second) = if wire.from <= wire.to {
+                (&wire.from, &wire.to)
+            } else {
+                (&wire.to, &wire.from)
+            };
+            (first.clone(), second.clone())
+        };
+        key(a).cmp(&key(b))
+    });
+    for (index, wire) in resolved.iter_mut().enumerate() {
+        if wire.net.is_empty() {
+            wire.net = format!("wire_{index}");
+        }
+    }
+    (resolved, warnings)
+}
+
+fn scene_bounds(instances: &[SceneInstance], wires: &[WireSegment], labels: &[SceneLabel]) -> Rect {
     let mut bounds: Option<Rect> = None;
     for instance in instances {
         bounds = Some(match bounds {
@@ -747,6 +1008,13 @@ fn scene_bounds(instances: &[SceneInstance], wires: &[WireSegment]) -> Rect {
             (wire.from.x - wire.to.x).abs(),
             (wire.from.y - wire.to.y).abs(),
         );
+        bounds = Some(match bounds {
+            Some(current) => current.union(&rect),
+            None => rect,
+        });
+    }
+    for label in labels {
+        let rect = Rect::new(label.position.x, label.position.y, 0.0, 0.0);
         bounds = Some(match bounds {
             Some(current) => current.union(&rect),
             None => rect,
@@ -979,6 +1247,233 @@ mod tests {
             SchematicScene::layout(&schematic),
             SchematicScene::layout_with_positions(&schematic, &BTreeMap::new())
         );
+    }
+
+    fn resistor(name: &str, terminals: &[&str]) -> Instance {
+        Instance::primitive(
+            name,
+            DeviceKind::Resistor,
+            terminals
+                .iter()
+                .map(|terminal| terminal.to_string())
+                .collect(),
+            "1k",
+        )
+        .expect("resistor instance")
+    }
+
+    fn pin_ref(instance: &str, pin: usize) -> PinRef {
+        PinRef {
+            instance: instance.to_string(),
+            pin,
+        }
+    }
+
+    /// Two resistors joined only by a wire between empty terminals, with
+    /// IR positions and a label on `out`.
+    fn graphical_fixture() -> Schematic {
+        Schematic::new("wired")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(resistor("R1", &["in", ""]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["", "out"]))
+            .expect("add R2")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 100))
+            .expect("position R2")
+            .with_wire(Wire {
+                from: pin_ref("R1", 1),
+                to: pin_ref("R2", 0),
+            })
+            .expect("wire")
+            .with_label(icstudio_schematic::NetLabel {
+                net: "out".to_string(),
+                position: (150, 100),
+            })
+            .expect("label out")
+    }
+
+    #[test]
+    fn ir_positions_override_sidecar_and_grid() {
+        let mut schematic = many_fixture();
+        schematic = schematic
+            .clone()
+            .with_position("R2", (100, 50))
+            .expect("IR position for R2");
+        let mut sidecar = BTreeMap::new();
+        sidecar.insert("R2".to_string(), Point::new(5.0, 7.0));
+        sidecar.insert("R4".to_string(), Point::new(9.0, 11.0));
+        let scene = SchematicScene::layout_with_positions(&schematic, &sidecar);
+
+        // IR (100, 50) wins over the sidecar point for R2.
+        assert_eq!(
+            scene.instance("R2").expect("R2").rect(),
+            Rect::new(
+                MARGIN + 100.0,
+                MARGIN + 50.0,
+                INSTANCE_WIDTH,
+                INSTANCE_HEIGHT
+            )
+        );
+        // The sidecar still applies where the IR has no position.
+        assert_eq!(
+            scene.instance("R4").expect("R4").rect(),
+            Rect::new(9.0, 11.0, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+        );
+        // Unpositioned instances keep their deterministic grid slots.
+        assert_eq!(scene.instance("R1").expect("R1").rect().x, MARGIN);
+        // `layout` alone consumes IR positions too.
+        let plain = SchematicScene::layout(&schematic);
+        assert_eq!(
+            plain.instance("R2").expect("R2").rect(),
+            scene.instance("R2").expect("R2").rect()
+        );
+        assert_eq!(
+            plain.instance("R4").expect("R4").rect(),
+            Rect::new(
+                MARGIN,
+                MARGIN + INSTANCE_HEIGHT + INSTANCE_GAP,
+                INSTANCE_WIDTH,
+                INSTANCE_HEIGHT
+            )
+        );
+        // Conversion round-trips on-grid points and snaps off-grid ones.
+        assert_eq!(
+            ir_position_to_canvas((100, 50)),
+            Point::new(MARGIN + 100.0, MARGIN + 50.0)
+        );
+        assert_eq!(
+            canvas_position_to_ir(Point::new(MARGIN + 100.0, MARGIN + 50.0)),
+            (100, 50)
+        );
+        assert_eq!(
+            canvas_position_to_ir(Point::new(MARGIN + 26.0, MARGIN + 26.0)),
+            (50, 50)
+        );
+    }
+
+    #[test]
+    fn graphical_wire_segments_connect_pin_anchors_orthogonally() {
+        let scene = SchematicScene::layout(&graphical_fixture());
+        assert!(scene.warnings().is_empty(), "{:?}", scene.warnings());
+
+        let wire = scene.graphical_wires().first().expect("one graphical wire");
+        assert_eq!(wire.from_pin(), &pin_ref("R1", 1));
+        assert_eq!(wire.to_pin(), &pin_ref("R2", 0));
+        assert_eq!(wire.net(), "wire_0");
+
+        let from = scene.pin_anchor("R1", 1).expect("R1 pin 1 anchor");
+        let to = scene.pin_anchor("R2", 0).expect("R2 pin 0 anchor");
+        assert_eq!(from, Point::new(MARGIN + 160.0, MARGIN + 36.0));
+        assert_eq!(to, Point::new(MARGIN + 400.0, MARGIN + 100.0 + 36.0));
+        let mid_x = (from.x + to.x) / 2.0;
+        assert_eq!(
+            wire.points(),
+            [from, Point::new(mid_x, from.y), Point::new(mid_x, to.y), to,]
+        );
+        // The polyline endpoints are the pin anchors, every leg is
+        // orthogonal, and the same segments appear in the flat wire list.
+        assert_eq!(wire.points().first(), Some(&from));
+        assert_eq!(wire.points().last(), Some(&to));
+        for pair in wire.points().windows(2) {
+            assert!(pair[0].x == pair[1].x || pair[0].y == pair[1].y);
+        }
+        let segments: Vec<(Point, Point)> = scene
+            .wires()
+            .iter()
+            .filter(|segment| segment.net() == "wire_0")
+            .map(|segment| (segment.from(), segment.to()))
+            .collect();
+        assert_eq!(
+            segments,
+            vec![
+                (from, Point::new(mid_x, from.y)),
+                (Point::new(mid_x, from.y), Point::new(mid_x, to.y)),
+                (Point::new(mid_x, to.y), to),
+            ]
+        );
+        // Empty terminals never form a routed "" net.
+        assert!(!scene.wires().iter().any(|segment| segment.net().is_empty()));
+
+        // Same-row and same-column anchors route as one straight segment.
+        let straight = orthogonal_wire_points(Point::new(0.0, 10.0), Point::new(50.0, 10.0));
+        assert_eq!(straight.len(), 2);
+        let vertical = orthogonal_wire_points(Point::new(10.0, 0.0), Point::new(10.0, 50.0));
+        assert_eq!(vertical.len(), 2);
+    }
+
+    #[test]
+    fn dangling_graphical_wires_are_reported_not_panicked() {
+        let schematic = Schematic::new("dangling")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["in", "out"]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["out", "gnd"]))
+            .expect("add R2")
+            .with_wire(Wire {
+                from: pin_ref("R1", 1),
+                to: pin_ref("R2", 0),
+            })
+            .expect("valid wire")
+            .with_wire(Wire {
+                from: pin_ref("NOPE", 0),
+                to: pin_ref("R2", 1),
+            })
+            .expect("wire to unknown instance")
+            .with_wire(Wire {
+                from: pin_ref("R1", 9),
+                to: pin_ref("R2", 1),
+            })
+            .expect("wire to out-of-range pin");
+
+        let scene = SchematicScene::layout(&schematic);
+        // The valid wire resolves; both dangling wires are reported.
+        assert_eq!(scene.graphical_wires().len(), 1);
+        assert_eq!(scene.graphical_wires()[0].net(), "out");
+        assert_eq!(scene.warnings().len(), 2, "{:?}", scene.warnings());
+        assert!(
+            scene.warnings()[0].contains("NOPE"),
+            "{:?}",
+            scene.warnings()
+        );
+        assert!(
+            scene.warnings()[1].contains("pin 9"),
+            "{:?}",
+            scene.warnings()
+        );
+        assert!(
+            scene
+                .wires()
+                .iter()
+                .any(|segment| segment.net() == "out" && segment.length() > 0.0)
+        );
+    }
+
+    #[test]
+    fn labels_carry_their_net_at_their_position() {
+        let scene = SchematicScene::layout(&graphical_fixture());
+        let labels = scene.labels();
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels[0].net(), "out");
+        assert_eq!(labels[0].text(), "out");
+        assert_eq!(
+            labels[0].position(),
+            Point::new(MARGIN + 150.0, MARGIN + 100.0)
+        );
+        // Bounds cover the label anchor as well as boxes and wires.
+        let bounds = scene.bounds();
+        assert!(labels[0].position().x >= bounds.x && labels[0].position().x <= bounds.right());
+        assert!(labels[0].position().y >= bounds.y && labels[0].position().y <= bounds.bottom());
+        // A schematic without graphical data has no labels or warnings.
+        let plain = SchematicScene::layout(&fixture());
+        assert!(plain.labels().is_empty());
+        assert!(plain.graphical_wires().is_empty());
+        assert!(plain.warnings().is_empty());
     }
 
     #[test]
