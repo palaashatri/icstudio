@@ -26,12 +26,18 @@ pub use review::{REVIEWS_DIRECTORY, ReviewManifest, ReviewPackage, ReviewPackage
 
 pub mod gds;
 pub mod layout;
+pub mod lefdef;
 pub mod oasis;
 pub mod router;
 pub mod tapeout;
 pub use layout::{
     Geometry, Instance, Layout, LayoutCell, LayoutError, LayoutShape, Rect, Transform, read_gds,
     write_gds,
+};
+pub use lefdef::{
+    DEFAULT_DBU_PER_MICRON, DEFAULT_ROUTE_WIDTH_DBU, DefComponent, DefConnection, DefDesign,
+    DefError, DefNet, DefRoutePoint, LefDefError, LefError, LefLayer, LefLayerType, LefLibrary,
+    LefMacro, LefObsRect, LefVia, LefViaRect, Technology, TechnologyLayer, parse_def, parse_lef,
 };
 pub use oasis::{read_oasis, write_oasis};
 pub use router::{

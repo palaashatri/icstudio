@@ -1,0 +1,2636 @@
+//! Bounded LEF/DEF import subset (issue #39 interoperability slice).
+//!
+//! Clean-room implementation from the public LEF/DEF language-reference
+//! concepts: text statements, `#` comments, quoted header strings, and the
+//! statements listed below. This module reads text into the native layout
+//! model; it has no writer.
+//!
+//! # LEF subset accepted
+//!
+//! - Header: `VERSION x`, `BUSBITCHARS "[]"`, `DIVIDERCHAR "/"` (a missing
+//!   `;` after these single-value statements is tolerated).
+//! - `UNITS DATABASE MICRONS n ; ... END UNITS`. Other unit categories inside
+//!   `UNITS` (for example `CAPACITANCE`, `TIME`) are skipped to their `;`.
+//! - `LAYER name TYPE ROUTING|CUT|MASTERSLICE ; WIDTH|SPACING|PITCH|
+//!   DIRECTION|RESISTANCE RPERSQ|CAPACITANCE CPERSQDIST x ; END name`.
+//!   Extra tokens on a known statement (for example a second `PITCH` value or
+//!   spacing modifiers such as `ENDOFLINE ...`) are skipped to the `;`.
+//!   `WIDTH`/`SPACING`/`PITCH` are stored in micrometres exactly as written.
+//! - `VIA name ... LAYER a ; RECT x1 y1 x2 y2 ; ... END name` plus an
+//!   optional `RESISTANCE x ;`. Rect coordinates are micrometres. `END VIA`
+//!   is also accepted as a terminator (a lenient alias for `END name`).
+//! - `MACRO name CLASS ... SIZE w BY h ; ORIGIN x y ; SITE name ; OBS ...
+//!   END END name`: a bare `END` closes `OBS`, then `END name` closes the
+//!   macro. `END MACRO` is also accepted as a terminator alias. `SYMMETRY ... ;`
+//!   inside a macro is skipped: it constrains placement flipping, not the
+//!   extracted OBS geometry.
+//! - Layer references in `VIA` rects and macro `OBS` rects are validated
+//!   after the whole file is read, so forward references are accepted;
+//!   unknown layers are line-numbered errors naming the layer and section.
+//!
+//! # DEF subset accepted
+//!
+//! - Header: `VERSION`, `DIVIDERCHAR`, `BUSBITCHARS` (parsed and discarded;
+//!   [`DefDesign`] has no fields for them), `DESIGN name ;`,
+//!   `UNITS DISTANCE MICRONS n ;`.
+//! - `DIEAREA ( x y ) ( x y ) ;`. More than two points are accepted and the
+//!   bounding box is stored (die areas are rectangular in this subset).
+//! - `COMPONENTS n ; - name macro + PLACED|FIXED|COVER ( x y ) orient ;
+//!   ... END COMPONENTS`. `UNPLACED` components get origin `(0, 0)` and
+//!   orientation `N`. Other `+` attributes (`SOURCE`, `WEIGHT`, ...) are
+//!   skipped to the next `+` or `;` and are not retained.
+//! - `NETS n ; - name ( comp pin ) ... + ROUTED layer ( x y ) ... ;
+//!   ... END NETS`. Other `+` attributes are skipped the same way.
+//!   Routing tokens are classified by the segment state machine documented on
+//!   [`parse_def`]: segment-initial identifiers are layers, identifiers after
+//!   a point are vias, and an identifier after a via point is the next layer.
+//!   `NEW` segment separators are tolerated; `TAPER`, `STYLE`, `RECT`,
+//!   `VIRTUAL`, `PROPERTY` and `*` routing points are rejected by name.
+//! - Declared `COMPONENTS`/`NETS` counts are checked against the number of
+//!   entries actually read.
+//! - `END DESIGN` terminates the design; a missing `END DESIGN` is an error.
+//!   Names are single whitespace-delimited tokens (hierarchical `/` and bus
+//!   `[...]` characters included); backslash-escaped names are not supported.
+//!
+//! # Rejected, with named line-numbered errors
+//!
+//! Policy: unknown statements *inside* the required sections (`LAYER`,
+//! `VIA`, macro `OBS`, `COMPONENTS`, `NETS` routing) and unsupported
+//! top-level sections are errors naming the construct, never silent drops
+//! of geometry. Only the harmless statements named above (header singletons
+//! `MANUFACTURINGGRID`, `USEMINSPACING`, `CLEARANCEMEASURE`,
+//! `NAMESCASESENSITIVE`, `NOWIREEXTENSIONATPIN`, `DIELECTRIC`, `MINFEATURE`
+//! in LEF; `NAMESCASESENSITIVE` in DEF; non-`DATABASE` `UNITS` categories;
+//! macro `SYMMETRY`; and skipped `+` metadata attributes in DEF entries) are
+//! ignored.
+//!
+//! Rejected LEF constructs therefore include (among others): `SITE` and
+//! `VIARULE`/`GENERATE`/`NONDEFAULTRULE` top-level sections,
+//! `PROPERTYDEFINITIONS`, extension blocks, `PIN`/`POLYGON`/`VIA` inside a
+//! macro `OBS`, `PROPERTY` statements in `LAYER`/`VIA`/`MACRO`, layer types
+//! other than `ROUTING`/`CUT`/`MASTERSLICE`, and any other unknown statement
+//! in a `LAYER`/`VIA`/`MACRO` body.
+//!
+//! Rejected DEF constructs therefore include (among others): `TRACKS`,
+//! `GCELLGRID`, `ROWS`, `PINS`, `SPECIALNETS`, `VIAS`, `GROUPS`, `REGIONS`,
+//! `BLOCKAGES`, `FILLS`, `PROPERTYDEFINITIONS`, `NONDEFAULTRULES`, `STYLES`,
+//! extension blocks, and any other unsupported top-level statement.
+//!
+//! # Coordinate units and defaults
+//!
+//! LEF distances (`WIDTH`, macro `SIZE`/`ORIGIN`/`OBS` rects, via rects) are
+//! micrometres as written. DEF coordinates are integer database units (DBU).
+//! Conversion scales LEF micrometres by the DEF DBU-per-micron (falling back
+//! to the LEF value, then to [`DEFAULT_DBU_PER_MICRON`]) and rounds to the
+//! nearest DBU. When `UNITS` is absent both parsers default to 1000
+//! DBU/micron; `BUSBITCHARS` defaults to `"[]"` and `DIVIDERCHAR` to `"/"`.
+//!
+//! # Orientation mapping
+//!
+//! DEF orientation codes map to the eight [`Transform`] variants following
+//! the public LEF/DEF-to-OpenAccess table (`MX90`/`MY90` below are the
+//! `MXR90`/`MYR90` variants of this crate):
+//!
+//! | DEF | Transform |
+//! |-----|-----------|
+//! | N   | R0        |
+//! | W   | R90       |
+//! | S   | R180      |
+//! | E   | R270      |
+//! | FN  | MY        |
+//! | FS  | MX        |
+//! | FW  | MXR90     |
+//! | FE  | MYR90     |
+//!
+//! # Conversion
+//!
+//! [`LefLibrary::to_technology`] builds a local [`Technology`] view. The
+//! `icstudio-pdk` crate owns the canonical PDK `Technology` type, but it
+//! depends on this crate, so this crate cannot import it without a cycle;
+//! the local type mirrors its layer-purpose/GDS shape. Routing layers get
+//! purpose `"drawing"` and cut layers `"cut"`; `MASTERSLICE` layers are
+//! excluded. Included layers are numbered in LEF file order: the first
+//! included layer gets `gds_layer = 1`, the next `2`, and so on, with
+//! `gds_datatype` equal to the zero-based position in that order.
+//!
+//! [`DefDesign::to_layout`] creates one [`LayoutCell`] per LEF macro holding
+//! its OBS rectangles, a top cell named after the DEF design holding the
+//! component instances and the routed-net [`Geometry::Path`] shapes, and
+//! validates the result with [`Layout::validate`]. Route widths come from
+//! the LEF layer `WIDTH` scaled to DBU, or [`DEFAULT_ROUTE_WIDTH_DBU`] when
+//! the layer declares no width. Via names in routing are validated against
+//! the LEF vias but via geometry is not emitted as shapes in this bounded
+//! conversion. The die area is retained on [`DefDesign`] and is not emitted
+//! as a shape (the layout model has no die-boundary layer in this subset).
+//! Unknown macros, layers and vias are errors naming them.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::layout::{Geometry, Instance, Layout, LayoutCell, LayoutShape, Rect, Transform};
+
+/// DBU/micron assumed when a file declares no `UNITS` value.
+pub const DEFAULT_DBU_PER_MICRON: i64 = 1000;
+
+/// Route width in DBU used when a routed layer declares no LEF `WIDTH`.
+pub const DEFAULT_ROUTE_WIDTH_DBU: i64 = 1;
+
+/// LEF/DEF parse and conversion error. Parse errors carry a 1-based line
+/// number (`line {n}: ...`); conversion errors name the offending macro,
+/// layer, via, component or net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LefDefError(pub String);
+
+impl LefDefError {
+    fn new(message: impl Into<String>) -> Self {
+        LefDefError(message.into())
+    }
+}
+
+impl std::fmt::Display for LefDefError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LefDefError {}
+
+/// Alias for [`LefDefError`].
+pub type LefError = LefDefError;
+/// Alias for [`LefDefError`].
+pub type DefError = LefDefError;
+
+fn err_line(line: usize, message: impl Into<String>) -> LefDefError {
+    LefDefError(format!("line {line}: {}", message.into()))
+}
+
+/// Type of a LEF layer (`TYPE` statement in the bounded subset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LefLayerType {
+    /// `TYPE ROUTING`.
+    Routing,
+    /// `TYPE CUT`.
+    Cut,
+    /// `TYPE MASTERSLICE`.
+    Masterslice,
+}
+
+impl LefLayerType {
+    /// The LEF keyword for this layer type.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LefLayerType::Routing => "ROUTING",
+            LefLayerType::Cut => "CUT",
+            LefLayerType::Masterslice => "MASTERSLICE",
+        }
+    }
+}
+
+/// One LEF `LAYER` section. Distances are micrometres as written in the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefLayer {
+    pub name: String,
+    pub layer_type: LefLayerType,
+    /// `WIDTH` in micrometres.
+    pub width: Option<f64>,
+    /// `SPACING` in micrometres.
+    pub spacing: Option<f64>,
+    /// First `PITCH` value in micrometres.
+    pub pitch: Option<f64>,
+    /// `DIRECTION` value as written (for example `HORIZONTAL`).
+    pub direction: Option<String>,
+    /// `RESISTANCE RPERSQ` value.
+    pub resistance_rpersq: Option<f64>,
+    /// `CAPACITANCE CPERSQDIST` value.
+    pub capacitance_cpersqdist: Option<f64>,
+}
+
+/// One `RECT` inside a LEF `VIA`, in micrometres `(x1, y1, x2, y2)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefViaRect {
+    pub layer: String,
+    pub rect: (f64, f64, f64, f64),
+}
+
+/// One LEF `VIA` definition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefVia {
+    pub name: String,
+    pub rects: Vec<LefViaRect>,
+    /// `RESISTANCE` value when declared.
+    pub resistance: Option<f64>,
+}
+
+/// One `RECT` inside a macro `OBS` section, in micrometres `(x1, y1, x2, y2)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefObsRect {
+    pub layer: String,
+    pub rect: (f64, f64, f64, f64),
+}
+
+/// One LEF `MACRO` definition. `SIZE`/`ORIGIN` are micrometres.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefMacro {
+    pub name: String,
+    /// First `CLASS` value (for example `CORE` or `BLOCK`).
+    pub class: Option<String>,
+    /// `SIZE w BY h` in micrometres.
+    pub size: Option<(f64, f64)>,
+    /// `ORIGIN x y` in micrometres; `(0, 0)` when undeclared.
+    pub origin: (f64, f64),
+    /// `SITE` name when declared.
+    pub site: Option<String>,
+    /// `OBS` rectangles.
+    pub obs: Vec<LefObsRect>,
+}
+
+/// A parsed LEF library (bounded subset; see module documentation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LefLibrary {
+    /// `VERSION` value, when declared.
+    pub version: Option<String>,
+    /// `BUSBITCHARS` value; defaults to `"[]"` when undeclared.
+    pub busbitchars: String,
+    /// `DIVIDERCHAR` value; defaults to `"/"` when undeclared.
+    pub dividerchar: String,
+    /// `UNITS DATABASE MICRONS` value; [`DEFAULT_DBU_PER_MICRON`] when absent.
+    pub dbu_per_micron: i64,
+    pub layers: Vec<LefLayer>,
+    pub vias: Vec<LefVia>,
+    pub macros: Vec<LefMacro>,
+}
+
+/// One layer of the local [`Technology`] view produced from a [`LefLibrary`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TechnologyLayer {
+    pub name: String,
+    /// `"drawing"` for routing layers, `"cut"` for cut layers.
+    pub purpose: String,
+    pub gds_layer: u16,
+    pub gds_datatype: u16,
+    pub layer_type: LefLayerType,
+}
+
+/// Local technology view of a [`LefLibrary`]; see the module documentation
+/// for why this is not `icstudio_pdk::Technology`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Technology {
+    pub name: String,
+    pub dbu_per_micron: i64,
+    pub layers: Vec<TechnologyLayer>,
+}
+
+impl Technology {
+    /// Look up a layer by name.
+    pub fn layer(&self, name: &str) -> Option<&TechnologyLayer> {
+        self.layers.iter().find(|layer| layer.name == name)
+    }
+}
+
+/// One DEF component placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefComponent {
+    pub name: String,
+    pub macro_name: String,
+    /// Placement origin in DEF database units.
+    pub origin: (i64, i64),
+    /// Placement orientation (see the module-level mapping table).
+    pub orientation: Transform,
+}
+
+/// One `( component pin )` connection of a DEF net.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefConnection {
+    pub component: String,
+    pub pin: String,
+}
+
+/// One routing point of a DEF net: a point on `layer`, reached through
+/// `via` when that point carries a via name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefRoutePoint {
+    pub layer: String,
+    pub point: (i64, i64),
+    pub via: Option<String>,
+}
+
+/// One DEF net: its connections and (possibly empty) routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefNet {
+    pub name: String,
+    pub connections: Vec<DefConnection>,
+    pub routing: Vec<DefRoutePoint>,
+}
+
+/// A parsed DEF design (bounded subset; see module documentation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefDesign {
+    pub design: String,
+    /// `UNITS DISTANCE MICRONS` value; [`DEFAULT_DBU_PER_MICRON`] when absent.
+    pub dbu_per_micron: i64,
+    /// Die area bounding box in DEF database units; `(0,0)-(0,0)` when absent.
+    pub die_area: Rect,
+    pub components: Vec<DefComponent>,
+    pub nets: Vec<DefNet>,
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Token {
+    text: String,
+    line: usize,
+    quoted: bool,
+}
+
+fn lex(input: &str) -> Result<Vec<Token>, LefDefError> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut tokens = Vec::new();
+    let mut index = 0usize;
+    let mut line = 1usize;
+    while index < chars.len() {
+        let c = chars[index];
+        match c {
+            '\n' => {
+                line += 1;
+                index += 1;
+            }
+            c if c.is_whitespace() => {
+                index += 1;
+            }
+            '#' => {
+                while index < chars.len() && chars[index] != '\n' {
+                    index += 1;
+                }
+            }
+            '"' => {
+                let start_line = line;
+                index += 1;
+                let mut text = String::new();
+                loop {
+                    if index >= chars.len() {
+                        return Err(err_line(start_line, "unterminated quoted string"));
+                    }
+                    let ch = chars[index];
+                    if ch == '"' {
+                        index += 1;
+                        break;
+                    }
+                    if ch == '\n' {
+                        return Err(err_line(start_line, "unterminated quoted string"));
+                    }
+                    text.push(ch);
+                    index += 1;
+                }
+                tokens.push(Token {
+                    text,
+                    line: start_line,
+                    quoted: true,
+                });
+            }
+            '(' | ')' | ';' | ',' => {
+                tokens.push(Token {
+                    text: c.to_string(),
+                    line,
+                    quoted: false,
+                });
+                index += 1;
+            }
+            '+' if !(index + 1 < chars.len() && chars[index + 1].is_ascii_digit()) => {
+                tokens.push(Token {
+                    text: "+".to_string(),
+                    line,
+                    quoted: false,
+                });
+                index += 1;
+            }
+            '-' if !(index + 1 < chars.len() && chars[index + 1].is_ascii_digit()) => {
+                tokens.push(Token {
+                    text: "-".to_string(),
+                    line,
+                    quoted: false,
+                });
+                index += 1;
+            }
+            _ => {
+                let start_line = line;
+                let mut text = String::new();
+                while index < chars.len() {
+                    let ch = chars[index];
+                    if ch.is_whitespace()
+                        || ch == '#'
+                        || ch == '"'
+                        || matches!(ch, '(' | ')' | ';' | ',')
+                    {
+                        break;
+                    }
+                    text.push(ch);
+                    index += 1;
+                }
+                tokens.push(Token {
+                    text,
+                    line: start_line,
+                    quoted: false,
+                });
+            }
+        }
+    }
+    Ok(tokens)
+}
+
+fn is_kw(token: &Token, keyword: &str) -> bool {
+    !token.quoted && token.text.eq_ignore_ascii_case(keyword)
+}
+
+// ---------------------------------------------------------------------------
+// Token cursor and value helpers
+// ---------------------------------------------------------------------------
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Parser { tokens, pos: 0 }
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next_token(&mut self) -> Option<Token> {
+        let token = self.tokens.get(self.pos).cloned()?;
+        self.pos += 1;
+        Some(token)
+    }
+
+    fn last_line(&self) -> usize {
+        self.tokens.last().map_or(1, |token| token.line)
+    }
+
+    fn peek_is(&self, text: &str) -> bool {
+        self.peek()
+            .is_some_and(|token| !token.quoted && token.text == text)
+    }
+
+    fn peek_is_kw(&self, keyword: &str) -> bool {
+        self.peek().is_some_and(|token| is_kw(token, keyword))
+    }
+
+    fn bump_if(&mut self, text: &str) -> bool {
+        if self.peek_is(text) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn consume_optional_semicolon(&mut self) {
+        self.bump_if(";");
+    }
+
+    fn value_token(&mut self, context: &str) -> Result<Token, LefDefError> {
+        self.next_token()
+            .ok_or_else(|| err_line(self.last_line(), format!("missing value in {context}")))
+    }
+
+    fn expect_kw(&mut self, keyword: &str, context: &str) -> Result<Token, LefDefError> {
+        let token = self.value_token(context)?;
+        if is_kw(&token, keyword) {
+            Ok(token)
+        } else {
+            Err(err_line(
+                token.line,
+                format!("expected {keyword} in {context}, found '{}'", token.text),
+            ))
+        }
+    }
+
+    fn value_i64(&mut self, context: &str) -> Result<(i64, Token), LefDefError> {
+        let token = self.value_token(context)?;
+        let value = token.text.parse::<i64>().map_err(|_| {
+            err_line(
+                token.line,
+                format!("invalid integer '{}' in {context}", token.text),
+            )
+        })?;
+        Ok((value, token))
+    }
+
+    fn value_f64(&mut self, context: &str) -> Result<(f64, Token), LefDefError> {
+        let token = self.value_token(context)?;
+        let value = token.text.parse::<f64>().map_err(|_| {
+            err_line(
+                token.line,
+                format!("invalid number '{}' in {context}", token.text),
+            )
+        })?;
+        if !value.is_finite() {
+            return Err(err_line(
+                token.line,
+                format!("invalid number '{}' in {context}: not finite", token.text),
+            ));
+        }
+        Ok((value, token))
+    }
+
+    fn value_nonnegative_f64(
+        &mut self,
+        context: &str,
+        field: &str,
+    ) -> Result<(f64, Token), LefDefError> {
+        let (value, token) = self.value_f64(context)?;
+        if value < 0.0 {
+            return Err(err_line(
+                token.line,
+                format!(
+                    "{field} in {context} must be non-negative, found '{}'",
+                    token.text
+                ),
+            ));
+        }
+        Ok((value, token))
+    }
+
+    /// Skip the rest of a statement: consume tokens up to and including the
+    /// terminating `;`, stopping (without consuming) at `END` or at any of
+    /// `stop_keywords`. At end of input, returns and lets the enclosing
+    /// section report its own unterminated error.
+    fn skip_to_statement_end(&mut self, stop_keywords: &[&str]) {
+        while let Some(token) = self.peek() {
+            if token.text == ";" && !token.quoted {
+                self.pos += 1;
+                return;
+            }
+            if !token.quoted
+                && (token.text.eq_ignore_ascii_case("END")
+                    || stop_keywords
+                        .iter()
+                        .any(|keyword| token.text.eq_ignore_ascii_case(keyword)))
+            {
+                return;
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// Skip tokens until the next `+` or `;` (neither is consumed).
+    fn skip_until_plus_or_semicolon(&mut self) {
+        while self
+            .peek()
+            .is_some_and(|token| !token.quoted && token.text != "+" && token.text != ";")
+        {
+            self.pos += 1;
+        }
+    }
+
+    /// Skip tokens up to and including the next `;` (used for the harmless
+    /// top-level singleton statements that are ignored).
+    fn skip_until_semicolon(&mut self) {
+        while let Some(token) = self.next_token() {
+            if token.text == ";" {
+                return;
+            }
+        }
+    }
+}
+
+fn parse_point(parser: &mut Parser, context: &str) -> Result<((i64, i64), usize), LefDefError> {
+    let open = parser.value_token(context)?;
+    if open.text != "(" || open.quoted {
+        return Err(err_line(
+            open.line,
+            format!("expected '(' in {context}, found '{}'", open.text),
+        ));
+    }
+    let (x, _) = parser.value_i64(context)?;
+    let (y, _) = parser.value_i64(context)?;
+    let close = parser.value_token(context)?;
+    if close.text != ")" || close.quoted {
+        return Err(err_line(
+            close.line,
+            format!("expected ')' in {context}, found '{}'", close.text),
+        ));
+    }
+    Ok(((x, y), open.line))
+}
+
+fn parse_rect4(parser: &mut Parser, context: &str) -> Result<(f64, f64, f64, f64), LefDefError> {
+    let (x1, _) = parser.value_f64(context)?;
+    let (y1, _) = parser.value_f64(context)?;
+    let (x2, _) = parser.value_f64(context)?;
+    let (y2, _) = parser.value_f64(context)?;
+    Ok((x1, y1, x2, y2))
+}
+
+fn orientation_from_token(token: &Token, context: &str) -> Result<Transform, LefDefError> {
+    if token.quoted {
+        return Err(err_line(
+            token.line,
+            format!("bad orientation '{}' in {context}", token.text),
+        ));
+    }
+    match token.text.to_ascii_uppercase().as_str() {
+        "N" => Ok(Transform::R0),
+        "W" => Ok(Transform::R90),
+        "S" => Ok(Transform::R180),
+        "E" => Ok(Transform::R270),
+        "FN" => Ok(Transform::MY),
+        "FS" => Ok(Transform::MX),
+        "FW" => Ok(Transform::MXR90),
+        "FE" => Ok(Transform::MYR90),
+        _ => Err(err_line(
+            token.line,
+            format!("bad orientation '{}' in {context}", token.text),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LEF parser
+// ---------------------------------------------------------------------------
+
+struct LayerRef {
+    layer: String,
+    line: usize,
+    context: String,
+}
+
+const LAYER_STOPS: &[&str] = &[
+    "TYPE",
+    "WIDTH",
+    "SPACING",
+    "PITCH",
+    "DIRECTION",
+    "RESISTANCE",
+    "CAPACITANCE",
+    "END",
+];
+const VIA_STOPS: &[&str] = &["LAYER", "RECT", "RESISTANCE", "END"];
+const MACRO_STOPS: &[&str] = &["CLASS", "SIZE", "ORIGIN", "SITE", "OBS", "SYMMETRY", "END"];
+const OBS_STOPS: &[&str] = &["LAYER", "RECT", "END"];
+
+/// Header statements that carry no geometry this subset needs; skipped to
+/// their `;` at LEF top level (documented in the module docs).
+const LEF_IGNORED_SINGLETONS: &[&str] = &[
+    "MANUFACTURINGGRID",
+    "USEMINSPACING",
+    "CLEARANCEMEASURE",
+    "NAMESCASESENSITIVE",
+    "NOWIREEXTENSIONATPIN",
+    "DIELECTRIC",
+    "MINFEATURE",
+];
+
+fn ensure_not_duplicate<T>(slot: &Option<T>, token: &Token, what: &str) -> Result<(), LefDefError> {
+    if slot.is_some() {
+        return Err(err_line(token.line, format!("duplicate {what} statement")));
+    }
+    Ok(())
+}
+
+fn parse_lef_layer(
+    parser: &mut Parser,
+    start_line: usize,
+    existing: &[LefLayer],
+) -> Result<LefLayer, LefDefError> {
+    let name_token = parser.value_token(&format!("LAYER statement at line {start_line}"))?;
+    if name_token.text == ";" || is_kw(&name_token, "END") {
+        return Err(err_line(
+            name_token.line,
+            format!("expected layer name after LAYER at line {start_line}"),
+        ));
+    }
+    let name = name_token.text.clone();
+    if existing.iter().any(|layer| layer.name == name) {
+        return Err(err_line(
+            start_line,
+            format!("duplicate LEF layer '{name}'"),
+        ));
+    }
+    let mut layer_type: Option<LefLayerType> = None;
+    let mut width: Option<f64> = None;
+    let mut spacing: Option<f64> = None;
+    let mut pitch: Option<f64> = None;
+    let mut direction: Option<String> = None;
+    let mut resistance: Option<f64> = None;
+    let mut capacitance: Option<f64> = None;
+    loop {
+        let Some(token) = parser.next_token() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated LAYER '{name}' started at line {start_line}: missing END {name}"
+                ),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            continue;
+        }
+        if is_kw(&token, "END") {
+            let end_token = parser.value_token(&format!("END of LAYER '{name}'"))?;
+            if end_token.text != name {
+                return Err(err_line(
+                    end_token.line,
+                    format!(
+                        "mismatched END '{}' for LAYER '{name}' started at line {start_line}: expected END {name}",
+                        end_token.text
+                    ),
+                ));
+            }
+            parser.consume_optional_semicolon();
+            let layer_type = layer_type.ok_or_else(|| {
+                err_line(end_token.line, format!("LAYER '{name}' is missing TYPE"))
+            })?;
+            return Ok(LefLayer {
+                name,
+                layer_type,
+                width,
+                spacing,
+                pitch,
+                direction,
+                resistance_rpersq: resistance,
+                capacitance_cpersqdist: capacitance,
+            });
+        }
+        let context = format!("LAYER '{name}'");
+        match token.text.to_ascii_uppercase().as_str() {
+            "TYPE" if !token.quoted => {
+                ensure_not_duplicate(&layer_type, &token, "TYPE")?;
+                let value = parser.value_token(&format!("TYPE in {context}"))?;
+                layer_type = Some(match value.text.to_ascii_uppercase().as_str() {
+                    "ROUTING" => LefLayerType::Routing,
+                    "CUT" => LefLayerType::Cut,
+                    "MASTERSLICE" => LefLayerType::Masterslice,
+                    other => {
+                        return Err(err_line(
+                            value.line,
+                            format!(
+                                "unsupported LAYER TYPE '{other}' in {context}: only ROUTING, CUT and MASTERSLICE are supported"
+                            ),
+                        ));
+                    }
+                });
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "WIDTH" if !token.quoted => {
+                ensure_not_duplicate(&width, &token, "WIDTH")?;
+                let (value, _) =
+                    parser.value_nonnegative_f64(&format!("WIDTH in {context}"), "WIDTH")?;
+                width = Some(value);
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "SPACING" if !token.quoted => {
+                ensure_not_duplicate(&spacing, &token, "SPACING")?;
+                let (value, _) =
+                    parser.value_nonnegative_f64(&format!("SPACING in {context}"), "SPACING")?;
+                spacing = Some(value);
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "PITCH" if !token.quoted => {
+                ensure_not_duplicate(&pitch, &token, "PITCH")?;
+                let (value, _) =
+                    parser.value_nonnegative_f64(&format!("PITCH in {context}"), "PITCH")?;
+                pitch = Some(value);
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "DIRECTION" if !token.quoted => {
+                ensure_not_duplicate(&direction, &token, "DIRECTION")?;
+                let value = parser.value_token(&format!("DIRECTION in {context}"))?;
+                direction = Some(value.text.clone());
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "RESISTANCE" if !token.quoted => {
+                ensure_not_duplicate(&resistance, &token, "RESISTANCE")?;
+                if parser.peek_is_kw("RPERSQ") {
+                    parser.next_token();
+                }
+                let (value, _) = parser
+                    .value_nonnegative_f64(&format!("RESISTANCE in {context}"), "RESISTANCE")?;
+                resistance = Some(value);
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            "CAPACITANCE" if !token.quoted => {
+                ensure_not_duplicate(&capacitance, &token, "CAPACITANCE")?;
+                if parser.peek_is_kw("CPERSQDIST") {
+                    parser.next_token();
+                }
+                let (value, _) = parser
+                    .value_nonnegative_f64(&format!("CAPACITANCE in {context}"), "CAPACITANCE")?;
+                capacitance = Some(value);
+                parser.skip_to_statement_end(LAYER_STOPS);
+            }
+            _ => {
+                return Err(err_line(
+                    token.line,
+                    format!("unsupported LEF statement '{}' in {context}", token.text),
+                ));
+            }
+        }
+    }
+}
+
+fn parse_lef_via(
+    parser: &mut Parser,
+    start_line: usize,
+    existing: &[LefVia],
+    refs: &mut Vec<LayerRef>,
+) -> Result<LefVia, LefDefError> {
+    let name_token = parser.value_token(&format!("VIA statement at line {start_line}"))?;
+    if name_token.text == ";" || is_kw(&name_token, "END") {
+        return Err(err_line(
+            name_token.line,
+            format!("expected via name after VIA at line {start_line}"),
+        ));
+    }
+    let name = name_token.text.clone();
+    if existing.iter().any(|via| via.name == name) {
+        return Err(err_line(start_line, format!("duplicate LEF via '{name}'")));
+    }
+    let mut rects: Vec<LefViaRect> = Vec::new();
+    let mut resistance: Option<f64> = None;
+    let mut current_layer: Option<String> = None;
+    loop {
+        let Some(token) = parser.next_token() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated VIA '{name}' started at line {start_line}: missing END {name}"
+                ),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            continue;
+        }
+        if is_kw(&token, "END") {
+            let end_token = parser.value_token(&format!("END of VIA '{name}'"))?;
+            if end_token.text != name && !end_token.text.eq_ignore_ascii_case("VIA") {
+                return Err(err_line(
+                    end_token.line,
+                    format!(
+                        "mismatched END '{}' for VIA '{name}' started at line {start_line}: expected END {name}",
+                        end_token.text
+                    ),
+                ));
+            }
+            parser.consume_optional_semicolon();
+            return Ok(LefVia {
+                name,
+                rects,
+                resistance,
+            });
+        }
+        let context = format!("VIA '{name}'");
+        match token.text.to_ascii_uppercase().as_str() {
+            "LAYER" if !token.quoted => {
+                let layer_token = parser.value_token(&format!("LAYER in {context}"))?;
+                if layer_token.text == ";" {
+                    return Err(err_line(
+                        layer_token.line,
+                        format!("expected layer name after LAYER in {context}"),
+                    ));
+                }
+                refs.push(LayerRef {
+                    layer: layer_token.text.clone(),
+                    line: token.line,
+                    context: context.clone(),
+                });
+                current_layer = Some(layer_token.text.clone());
+                parser.skip_to_statement_end(VIA_STOPS);
+            }
+            "RECT" if !token.quoted => {
+                let Some(layer) = current_layer.clone() else {
+                    return Err(err_line(
+                        token.line,
+                        format!("RECT in {context} appears before any LAYER statement"),
+                    ));
+                };
+                let rect = parse_rect4(parser, &format!("RECT in {context}"))?;
+                rects.push(LefViaRect { layer, rect });
+                parser.skip_to_statement_end(VIA_STOPS);
+            }
+            "RESISTANCE" if !token.quoted => {
+                ensure_not_duplicate(&resistance, &token, "RESISTANCE")?;
+                let (value, _) = parser
+                    .value_nonnegative_f64(&format!("RESISTANCE in {context}"), "RESISTANCE")?;
+                resistance = Some(value);
+                parser.skip_to_statement_end(VIA_STOPS);
+            }
+            _ => {
+                return Err(err_line(
+                    token.line,
+                    format!("unsupported LEF statement '{}' in {context}", token.text),
+                ));
+            }
+        }
+    }
+}
+
+fn parse_lef_macro(
+    parser: &mut Parser,
+    start_line: usize,
+    existing: &[LefMacro],
+    refs: &mut Vec<LayerRef>,
+) -> Result<LefMacro, LefDefError> {
+    let name_token = parser.value_token(&format!("MACRO statement at line {start_line}"))?;
+    if name_token.text == ";" || is_kw(&name_token, "END") {
+        return Err(err_line(
+            name_token.line,
+            format!("expected macro name after MACRO at line {start_line}"),
+        ));
+    }
+    let name = name_token.text.clone();
+    if existing.iter().any(|mac| mac.name == name) {
+        return Err(err_line(
+            start_line,
+            format!("duplicate LEF macro '{name}'"),
+        ));
+    }
+    let mut class: Option<String> = None;
+    let mut size: Option<(f64, f64)> = None;
+    let mut origin: (f64, f64) = (0.0, 0.0);
+    let mut origin_seen = false;
+    let mut site: Option<String> = None;
+    let mut obs: Vec<LefObsRect> = Vec::new();
+    loop {
+        let Some(token) = parser.next_token() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated MACRO '{name}' started at line {start_line}: missing END {name}"
+                ),
+            ));
+        };
+        if token.text == ";" && !token.quoted {
+            continue;
+        }
+        if is_kw(&token, "END") {
+            let end_token = parser.value_token(&format!("END of MACRO '{name}'"))?;
+            if end_token.text != name && !end_token.text.eq_ignore_ascii_case("MACRO") {
+                return Err(err_line(
+                    end_token.line,
+                    format!(
+                        "mismatched END '{}' for MACRO '{name}' started at line {start_line}: expected END {name}",
+                        end_token.text
+                    ),
+                ));
+            }
+            parser.consume_optional_semicolon();
+            return Ok(LefMacro {
+                name,
+                class,
+                size,
+                origin,
+                site,
+                obs,
+            });
+        }
+        let context = format!("MACRO '{name}'");
+        match token.text.to_ascii_uppercase().as_str() {
+            "CLASS" if !token.quoted => {
+                ensure_not_duplicate(&class, &token, "CLASS")?;
+                let value = parser.value_token(&format!("CLASS in {context}"))?;
+                class = Some(value.text.clone());
+                parser.skip_to_statement_end(MACRO_STOPS);
+            }
+            "SIZE" if !token.quoted => {
+                ensure_not_duplicate(&size, &token, "SIZE")?;
+                let (w, _) = parser.value_f64(&format!("SIZE in {context}"))?;
+                parser.expect_kw("BY", &format!("SIZE in {context}"))?;
+                let (h, _) = parser.value_f64(&format!("SIZE in {context}"))?;
+                size = Some((w, h));
+                parser.skip_to_statement_end(MACRO_STOPS);
+            }
+            "ORIGIN" if !token.quoted => {
+                if origin_seen {
+                    return Err(err_line(
+                        token.line,
+                        format!("duplicate ORIGIN statement in {context}"),
+                    ));
+                }
+                origin_seen = true;
+                let (x, _) = parser.value_f64(&format!("ORIGIN in {context}"))?;
+                let (y, _) = parser.value_f64(&format!("ORIGIN in {context}"))?;
+                origin = (x, y);
+                parser.skip_to_statement_end(MACRO_STOPS);
+            }
+            "SITE" if !token.quoted => {
+                ensure_not_duplicate(&site, &token, "SITE")?;
+                let value = parser.value_token(&format!("SITE in {context}"))?;
+                if value.text == ";" {
+                    return Err(err_line(
+                        value.line,
+                        format!("expected site name after SITE in {context}"),
+                    ));
+                }
+                site = Some(value.text.clone());
+                parser.skip_to_statement_end(MACRO_STOPS);
+            }
+            "SYMMETRY" if !token.quoted => {
+                // Documented as ignored: placement symmetry, not geometry.
+                parser.skip_to_statement_end(MACRO_STOPS);
+            }
+            "OBS" if !token.quoted => {
+                let obs_start = token.line;
+                let mut current_layer: Option<String> = None;
+                loop {
+                    let Some(obs_token) = parser.next_token() else {
+                        return Err(err_line(
+                            obs_start,
+                            format!(
+                                "unterminated OBS in MACRO '{name}' started at line {obs_start}: missing END"
+                            ),
+                        ));
+                    };
+                    if obs_token.text == ";" && !obs_token.quoted {
+                        continue;
+                    }
+                    if is_kw(&obs_token, "END") {
+                        break;
+                    }
+                    let obs_context = format!("OBS of MACRO '{name}'");
+                    match obs_token.text.to_ascii_uppercase().as_str() {
+                        "LAYER" if !obs_token.quoted => {
+                            let layer_token =
+                                parser.value_token(&format!("LAYER in {obs_context}"))?;
+                            if layer_token.text == ";" {
+                                return Err(err_line(
+                                    layer_token.line,
+                                    format!("expected layer name after LAYER in {obs_context}"),
+                                ));
+                            }
+                            refs.push(LayerRef {
+                                layer: layer_token.text.clone(),
+                                line: obs_token.line,
+                                context: obs_context.clone(),
+                            });
+                            current_layer = Some(layer_token.text.clone());
+                            parser.skip_to_statement_end(OBS_STOPS);
+                        }
+                        "RECT" if !obs_token.quoted => {
+                            let Some(layer) = current_layer.clone() else {
+                                return Err(err_line(
+                                    obs_token.line,
+                                    format!(
+                                        "RECT in {obs_context} appears before any LAYER statement"
+                                    ),
+                                ));
+                            };
+                            let rect = parse_rect4(parser, &format!("RECT in {obs_context}"))?;
+                            obs.push(LefObsRect { layer, rect });
+                            parser.skip_to_statement_end(OBS_STOPS);
+                        }
+                        _ => {
+                            return Err(err_line(
+                                obs_token.line,
+                                format!(
+                                    "unsupported statement '{}' in {obs_context}",
+                                    obs_token.text
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {
+                return Err(err_line(
+                    token.line,
+                    format!("unsupported LEF statement '{}' in {context}", token.text),
+                ));
+            }
+        }
+    }
+}
+
+/// Parse LEF text in the bounded subset documented at the module level.
+pub fn parse_lef(text: &str) -> Result<LefLibrary, LefDefError> {
+    LefLibrary::parse(text)
+}
+
+impl std::str::FromStr for LefLibrary {
+    type Err = LefDefError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        LefLibrary::parse(text)
+    }
+}
+
+impl LefLibrary {
+    /// Parse LEF text in the bounded subset documented at the module level.
+    pub fn parse(text: &str) -> Result<LefLibrary, LefDefError> {
+        let mut parser = Parser::new(lex(text)?);
+        let mut library = LefLibrary {
+            version: None,
+            busbitchars: "[]".to_string(),
+            dividerchar: "/".to_string(),
+            dbu_per_micron: DEFAULT_DBU_PER_MICRON,
+            layers: Vec::new(),
+            vias: Vec::new(),
+            macros: Vec::new(),
+        };
+        let mut refs: Vec<LayerRef> = Vec::new();
+        'top: while let Some(token) = parser.next_token() {
+            if token.text == ";" && !token.quoted {
+                continue;
+            }
+            let upper = token.text.to_ascii_uppercase();
+            match upper.as_str() {
+                "VERSION" if !token.quoted => {
+                    let value = parser.value_token("VERSION statement")?;
+                    library.version = Some(value.text.clone());
+                    parser.consume_optional_semicolon();
+                }
+                "BUSBITCHARS" if !token.quoted => {
+                    let value = parser.value_token("BUSBITCHARS statement")?;
+                    library.busbitchars = value.text.clone();
+                    parser.consume_optional_semicolon();
+                }
+                "DIVIDERCHAR" if !token.quoted => {
+                    let value = parser.value_token("DIVIDERCHAR statement")?;
+                    library.dividerchar = value.text.clone();
+                    parser.consume_optional_semicolon();
+                }
+                "UNITS" if !token.quoted => {
+                    let start_line = token.line;
+                    loop {
+                        let Some(inner) = parser.next_token() else {
+                            return Err(err_line(
+                                start_line,
+                                format!(
+                                    "unterminated UNITS started at line {start_line}: missing END UNITS"
+                                ),
+                            ));
+                        };
+                        if inner.text == ";" && !inner.quoted {
+                            continue;
+                        }
+                        if is_kw(&inner, "END") {
+                            parser
+                                .expect_kw("UNITS", &format!("END UNITS at line {start_line}"))?;
+                            parser.consume_optional_semicolon();
+                            break;
+                        }
+                        if is_kw(&inner, "DATABASE") {
+                            parser.expect_kw(
+                                "MICRONS",
+                                &format!("DATABASE statement in UNITS at line {start_line}"),
+                            )?;
+                            let (value, value_token) = parser.value_i64(&format!(
+                                "DATABASE MICRONS in UNITS at line {start_line}"
+                            ))?;
+                            if value <= 0 {
+                                return Err(err_line(
+                                    value_token.line,
+                                    format!(
+                                        "DATABASE MICRONS in UNITS must be positive, found '{value}'"
+                                    ),
+                                ));
+                            }
+                            library.dbu_per_micron = value;
+                            parser.skip_to_statement_end(&["DATABASE", "END"]);
+                        } else {
+                            // Other unit categories are documented as ignored.
+                            parser.skip_to_statement_end(&["DATABASE", "END"]);
+                        }
+                    }
+                }
+                "LAYER" if !token.quoted => {
+                    let layer = parse_lef_layer(&mut parser, token.line, &library.layers)?;
+                    library.layers.push(layer);
+                }
+                "VIA" if !token.quoted => {
+                    let via = parse_lef_via(&mut parser, token.line, &library.vias, &mut refs)?;
+                    library.vias.push(via);
+                }
+                "MACRO" if !token.quoted => {
+                    let mac = parse_lef_macro(&mut parser, token.line, &library.macros, &mut refs)?;
+                    library.macros.push(mac);
+                }
+                "END" if !token.quoted => {
+                    let end_token = parser.value_token("END LIBRARY statement")?;
+                    if end_token.text.eq_ignore_ascii_case("LIBRARY") {
+                        break 'top;
+                    }
+                    return Err(err_line(
+                        end_token.line,
+                        format!("unsupported LEF statement 'END {}'", end_token.text),
+                    ));
+                }
+                other if !token.quoted && LEF_IGNORED_SINGLETONS.contains(&other) => {
+                    parser.skip_until_semicolon();
+                }
+                _ => {
+                    return Err(err_line(
+                        token.line,
+                        format!("unsupported LEF statement/section '{}'", token.text),
+                    ));
+                }
+            }
+        }
+        let layer_names: BTreeSet<&str> = library
+            .layers
+            .iter()
+            .map(|layer| layer.name.as_str())
+            .collect();
+        for reference in &refs {
+            if !layer_names.contains(reference.layer.as_str()) {
+                return Err(err_line(
+                    reference.line,
+                    format!(
+                        "unknown layer '{}' in {}",
+                        reference.layer, reference.context
+                    ),
+                ));
+            }
+        }
+        Ok(library)
+    }
+
+    /// Build the local [`Technology`] view: routing/cut layers only, in LEF
+    /// file order, `gds_layer` starting at 1 and `gds_datatype` equal to the
+    /// zero-based position among included layers. A non-positive
+    /// `dbu_per_micron` is reported as [`DEFAULT_DBU_PER_MICRON`].
+    pub fn to_technology(&self, name: impl Into<String>) -> Technology {
+        let dbu_per_micron = if self.dbu_per_micron > 0 {
+            self.dbu_per_micron
+        } else {
+            DEFAULT_DBU_PER_MICRON
+        };
+        let mut layers = Vec::new();
+        for layer in &self.layers {
+            let purpose = match layer.layer_type {
+                LefLayerType::Routing => "drawing",
+                LefLayerType::Cut => "cut",
+                LefLayerType::Masterslice => continue,
+            };
+            let index = layers.len();
+            layers.push(TechnologyLayer {
+                name: layer.name.clone(),
+                purpose: purpose.to_string(),
+                gds_layer: u16::try_from(index + 1).unwrap_or(u16::MAX),
+                gds_datatype: u16::try_from(index).unwrap_or(u16::MAX),
+                layer_type: layer.layer_type,
+            });
+        }
+        Technology {
+            name: name.into(),
+            dbu_per_micron,
+            layers,
+        }
+    }
+
+    fn layer_by_name(&self, name: &str) -> Option<&LefLayer> {
+        self.layers.iter().find(|layer| layer.name == name)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DEF parser
+// ---------------------------------------------------------------------------
+
+fn parse_def_section_count(
+    parser: &mut Parser,
+    section: &str,
+    start_line: usize,
+) -> Result<Option<i64>, LefDefError> {
+    if parser.peek_is(";") {
+        parser.consume_optional_semicolon();
+        return Ok(None);
+    }
+    let (value, value_token) =
+        parser.value_i64(&format!("{section} header at line {start_line}"))?;
+    if value < 0 {
+        return Err(err_line(
+            value_token.line,
+            format!("{section} count must be non-negative, found {value}"),
+        ));
+    }
+    parser.consume_optional_semicolon();
+    Ok(Some(value))
+}
+
+fn parse_def_components(
+    parser: &mut Parser,
+    start_line: usize,
+) -> Result<Vec<DefComponent>, LefDefError> {
+    let declared = parse_def_section_count(parser, "COMPONENTS", start_line)?;
+    let mut components: Vec<DefComponent> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let Some(token) = parser.peek().cloned() else {
+            return Err(err_line(
+                start_line,
+                format!(
+                    "unterminated COMPONENTS section started at line {start_line}: missing END COMPONENTS"
+                ),
+            ));
+        };
+        if is_kw(&token, "END") {
+            parser.next_token();
+            let end_token = parser.expect_kw(
+                "COMPONENTS",
+                &format!("END COMPONENTS at line {start_line}"),
+            )?;
+            parser.consume_optional_semicolon();
+            if let Some(expected) = declared
+                && expected != components.len() as i64
+            {
+                return Err(err_line(
+                    end_token.line,
+                    format!(
+                        "COMPONENTS count mismatch: declared {expected} but found {}",
+                        components.len()
+                    ),
+                ));
+            }
+            return Ok(components);
+        }
+        if token.text != "-" || token.quoted {
+            return Err(err_line(
+                token.line,
+                format!(
+                    "expected '-' or END COMPONENTS in COMPONENTS section started at line {start_line}, found '{}'",
+                    token.text
+                ),
+            ));
+        }
+        parser.next_token();
+        let component_line = token.line;
+        let name_token = parser.value_token(&format!(
+            "component entry in COMPONENTS at line {start_line}"
+        ))?;
+        if name_token.text == ";" || name_token.text == "+" {
+            return Err(err_line(
+                name_token.line,
+                format!("expected component name after '-' in COMPONENTS at line {start_line}"),
+            ));
+        }
+        let macro_token =
+            parser.value_token(&format!("macro name for component '{}'", name_token.text))?;
+        if macro_token.text == ";" || macro_token.text == "+" {
+            return Err(err_line(
+                macro_token.line,
+                format!(
+                    "expected macro name for component '{}' in COMPONENTS",
+                    name_token.text
+                ),
+            ));
+        }
+        let mut component = DefComponent {
+            name: name_token.text.clone(),
+            macro_name: macro_token.text.clone(),
+            origin: (0, 0),
+            orientation: Transform::R0,
+        };
+        loop {
+            let Some(attr) = parser.peek().cloned() else {
+                return Err(err_line(
+                    start_line,
+                    format!(
+                        "unterminated COMPONENTS section started at line {start_line}: missing END COMPONENTS (in component '{}')",
+                        component.name
+                    ),
+                ));
+            };
+            if attr.text == ";" && !attr.quoted {
+                parser.next_token();
+                break;
+            }
+            if attr.text != "+" || attr.quoted {
+                return Err(err_line(
+                    attr.line,
+                    format!(
+                        "unexpected token '{}' in COMPONENTS entry for '{}': expected '+' attribute or ';'",
+                        attr.text, component.name
+                    ),
+                ));
+            }
+            parser.next_token();
+            let attr_token =
+                parser.value_token(&format!("attribute of component '{}'", component.name))?;
+            let upper = attr_token.text.to_ascii_uppercase();
+            match upper.as_str() {
+                "PLACED" | "FIXED" | "COVER" if !attr_token.quoted => {
+                    let context = format!("placement of component '{}'", component.name);
+                    let (point, _) = parse_point(parser, &context)?;
+                    let orient_token = parser
+                        .value_token(&format!("orientation of component '{}'", component.name))?;
+                    component.orientation = orientation_from_token(
+                        &orient_token,
+                        &format!("component '{}'", component.name),
+                    )?;
+                    component.origin = point;
+                }
+                "UNPLACED" if !attr_token.quoted => {
+                    component.origin = (0, 0);
+                    component.orientation = Transform::R0;
+                }
+                _ => {
+                    // Documented as ignored: skip to the next '+' or ';'.
+                    parser.skip_until_plus_or_semicolon();
+                }
+            }
+        }
+        if !seen.insert(component.name.clone()) {
+            return Err(err_line(
+                component_line,
+                format!("duplicate DEF component '{}'", component.name),
+            ));
+        }
+        components.push(component);
+    }
+}
+
+fn parse_def_routing(
+    parser: &mut Parser,
+    net_name: &str,
+    routing: &mut Vec<DefRoutePoint>,
+) -> Result<(), LefDefError> {
+    let mut current_layer: Option<String> = None;
+    let mut pending_via: Option<(String, usize)> = None;
+    let mut expect_layer = true;
+    let mut prev_was_via_ident = false;
+    while let Some(token) = parser.peek().cloned() {
+        if !token.quoted && (token.text == "+" || token.text == ";") {
+            break;
+        }
+        if !token.quoted && token.text == "(" {
+            let context = format!("routing of net '{net_name}'");
+            let (point, point_line) = parse_point(parser, &context)?;
+            let Some(layer) = current_layer.clone() else {
+                return Err(err_line(
+                    point_line,
+                    format!("routing point in net '{net_name}' appears before a routing layer"),
+                ));
+            };
+            let via = pending_via.take();
+            if via.is_some() {
+                expect_layer = true;
+            }
+            prev_was_via_ident = false;
+            routing.push(DefRoutePoint {
+                layer,
+                point,
+                via: via.map(|(name, _)| name),
+            });
+            continue;
+        }
+        parser.next_token();
+        if token.quoted {
+            return Err(err_line(
+                token.line,
+                format!(
+                    "unsupported routing token '{}' in net '{net_name}'",
+                    token.text
+                ),
+            ));
+        }
+        if token.text == "," {
+            continue;
+        }
+        let upper = token.text.to_ascii_uppercase();
+        match upper.as_str() {
+            "NEW" => {
+                expect_layer = true;
+                prev_was_via_ident = false;
+            }
+            "TAPER" | "STYLE" | "RECT" | "VIRTUAL" | "PROPERTY" => {
+                return Err(err_line(
+                    token.line,
+                    format!(
+                        "unsupported routing token '{}' in net '{net_name}'",
+                        token.text
+                    ),
+                ));
+            }
+            "*" => {
+                return Err(err_line(
+                    token.line,
+                    format!("unsupported '*' routing point in net '{net_name}'"),
+                ));
+            }
+            _ => {
+                if expect_layer || prev_was_via_ident {
+                    current_layer = Some(token.text.clone());
+                    expect_layer = false;
+                    prev_was_via_ident = false;
+                } else {
+                    if pending_via.is_some() {
+                        return Err(err_line(
+                            token.line,
+                            format!(
+                                "duplicate via name '{}' before a routing point in net '{net_name}'",
+                                token.text
+                            ),
+                        ));
+                    }
+                    pending_via = Some((token.text.clone(), token.line));
+                    prev_was_via_ident = true;
+                }
+            }
+        }
+    }
+    if let Some((via_name, via_line)) = pending_via {
+        match routing.last_mut() {
+            Some(last) if last.via.is_none() => {
+                last.via = Some(via_name);
+            }
+            Some(_) => {
+                return Err(err_line(
+                    via_line,
+                    format!("duplicate via '{via_name}' at end of routing in net '{net_name}'"),
+                ));
+            }
+            None => {
+                return Err(err_line(
+                    via_line,
+                    format!(
+                        "via '{via_name}' in net '{net_name}' has no routing point to attach to"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_def_nets(parser: &mut Parser, start_line: usize) -> Result<Vec<DefNet>, LefDefError> {
+    let declared = parse_def_section_count(parser, "NETS", start_line)?;
+    let mut nets: Vec<DefNet> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let Some(token) = parser.peek().cloned() else {
+            return Err(err_line(
+                start_line,
+                format!("unterminated NETS section started at line {start_line}: missing END NETS"),
+            ));
+        };
+        if is_kw(&token, "END") {
+            parser.next_token();
+            let end_token = parser.expect_kw("NETS", &format!("END NETS at line {start_line}"))?;
+            parser.consume_optional_semicolon();
+            if let Some(expected) = declared
+                && expected != nets.len() as i64
+            {
+                return Err(err_line(
+                    end_token.line,
+                    format!(
+                        "NETS count mismatch: declared {expected} but found {}",
+                        nets.len()
+                    ),
+                ));
+            }
+            return Ok(nets);
+        }
+        if token.text != "-" || token.quoted {
+            return Err(err_line(
+                token.line,
+                format!(
+                    "expected '-' or END NETS in NETS section started at line {start_line}, found '{}'",
+                    token.text
+                ),
+            ));
+        }
+        parser.next_token();
+        let net_line = token.line;
+        let name_token = parser.value_token(&format!("net entry in NETS at line {start_line}"))?;
+        if name_token.text == ";" || name_token.text == "+" || name_token.text == "(" {
+            return Err(err_line(
+                name_token.line,
+                format!("expected net name after '-' in NETS at line {start_line}"),
+            ));
+        }
+        let mut net = DefNet {
+            name: name_token.text.clone(),
+            connections: Vec::new(),
+            routing: Vec::new(),
+        };
+        loop {
+            let Some(item) = parser.peek().cloned() else {
+                return Err(err_line(
+                    start_line,
+                    format!(
+                        "unterminated NETS section started at line {start_line}: missing END NETS (in net '{}')",
+                        net.name
+                    ),
+                ));
+            };
+            if item.text == ";" && !item.quoted {
+                parser.next_token();
+                break;
+            }
+            if !item.quoted && item.text == "(" {
+                parser.next_token();
+                let context = format!("connection of net '{}'", net.name);
+                let comp_token = parser.value_token(&context)?;
+                if comp_token.text == ")" || comp_token.text == "(" {
+                    return Err(err_line(
+                        comp_token.line,
+                        format!("expected component name in {context}"),
+                    ));
+                }
+                let pin_token = parser.value_token(&context)?;
+                if pin_token.text == ")" || pin_token.text == "(" {
+                    return Err(err_line(
+                        pin_token.line,
+                        format!("expected pin name in {context}"),
+                    ));
+                }
+                // Tolerate extra tokens inside the connection parentheses.
+                loop {
+                    let Some(extra) = parser.next_token() else {
+                        return Err(err_line(
+                            item.line,
+                            format!("unterminated connection in {context}"),
+                        ));
+                    };
+                    if extra.text == ")" && !extra.quoted {
+                        break;
+                    }
+                }
+                net.connections.push(DefConnection {
+                    component: comp_token.text.clone(),
+                    pin: pin_token.text.clone(),
+                });
+                continue;
+            }
+            if item.text == "+" && !item.quoted {
+                parser.next_token();
+                let attr_token = parser.value_token(&format!("attribute of net '{}'", net.name))?;
+                if attr_token.text.eq_ignore_ascii_case("ROUTED") && !attr_token.quoted {
+                    parse_def_routing(parser, &net.name, &mut net.routing)?;
+                } else {
+                    // Documented as ignored: skip to the next '+' or ';'.
+                    parser.skip_until_plus_or_semicolon();
+                }
+                continue;
+            }
+            return Err(err_line(
+                item.line,
+                format!(
+                    "unexpected token '{}' in NETS entry for '{}': expected connection, '+' attribute or ';'",
+                    item.text, net.name
+                ),
+            ));
+        }
+        if !seen.insert(net.name.clone()) {
+            return Err(err_line(
+                net_line,
+                format!("duplicate DEF net '{}'", net.name),
+            ));
+        }
+        nets.push(net);
+    }
+}
+
+/// Parse DEF text in the bounded subset documented at the module level.
+///
+/// Routing classification (`+ ROUTED ...`): the first identifier starts a
+/// layer segment; each `( x y )` point belongs to the current layer. An
+/// identifier appearing after a point and before the next point is a via
+/// name attached to that next point; an identifier after a via point is the
+/// next segment's layer. A trailing via name after the last point attaches
+/// to the last point. `NEW` resets to expecting a layer.
+pub fn parse_def(text: &str) -> Result<DefDesign, LefDefError> {
+    DefDesign::parse(text)
+}
+
+impl std::str::FromStr for DefDesign {
+    type Err = LefDefError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        DefDesign::parse(text)
+    }
+}
+
+impl DefDesign {
+    /// Parse DEF text in the bounded subset documented at the module level.
+    pub fn parse(text: &str) -> Result<DefDesign, LefDefError> {
+        let mut parser = Parser::new(lex(text)?);
+        let mut design = DefDesign {
+            design: String::new(),
+            dbu_per_micron: DEFAULT_DBU_PER_MICRON,
+            die_area: Rect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 0,
+                max_y: 0,
+            },
+            components: Vec::new(),
+            nets: Vec::new(),
+        };
+        let mut ended = false;
+        while let Some(token) = parser.next_token() {
+            if token.text == ";" && !token.quoted {
+                continue;
+            }
+            let upper = token.text.to_ascii_uppercase();
+            match upper.as_str() {
+                "VERSION" if !token.quoted => {
+                    // Parsed and discarded: DefDesign has no version field.
+                    if !parser.peek_is(";") && parser.peek().is_some() {
+                        parser.next_token();
+                    }
+                    parser.consume_optional_semicolon();
+                }
+                "DIVIDERCHAR" | "BUSBITCHARS" if !token.quoted => {
+                    if !parser.peek_is(";") && parser.peek().is_some() {
+                        parser.next_token();
+                    }
+                    parser.consume_optional_semicolon();
+                }
+                "DESIGN" if !token.quoted => {
+                    let value = parser.value_token("DESIGN statement")?;
+                    if value.text == ";" {
+                        return Err(err_line(value.line, "expected design name after DESIGN"));
+                    }
+                    if !design.design.is_empty() {
+                        return Err(err_line(
+                            value.line,
+                            format!(
+                                "duplicate DESIGN statement '{}' after '{}'",
+                                value.text, design.design
+                            ),
+                        ));
+                    }
+                    design.design = value.text.clone();
+                    parser.consume_optional_semicolon();
+                }
+                "UNITS" if !token.quoted => {
+                    let start_line = token.line;
+                    loop {
+                        let Some(inner) = parser.peek().cloned() else {
+                            return Err(err_line(
+                                start_line,
+                                format!(
+                                    "unterminated UNITS started at line {start_line}: missing ';'"
+                                ),
+                            ));
+                        };
+                        if inner.text == ";" && !inner.quoted {
+                            parser.next_token();
+                            break;
+                        }
+                        if is_kw(&inner, "DISTANCE") {
+                            parser.next_token();
+                            parser.expect_kw(
+                                "MICRONS",
+                                &format!("DISTANCE statement in UNITS at line {start_line}"),
+                            )?;
+                            let (value, value_token) = parser.value_i64(&format!(
+                                "DISTANCE MICRONS in UNITS at line {start_line}"
+                            ))?;
+                            if value <= 0 {
+                                return Err(err_line(
+                                    value_token.line,
+                                    format!(
+                                        "DISTANCE MICRONS in UNITS must be positive, found '{value}'"
+                                    ),
+                                ));
+                            }
+                            design.dbu_per_micron = value;
+                        } else {
+                            parser.next_token();
+                        }
+                    }
+                }
+                "DIEAREA" if !token.quoted => {
+                    let start_line = token.line;
+                    let mut points: Vec<(i64, i64)> = Vec::new();
+                    while parser.peek_is("(") {
+                        let (point, _) =
+                            parse_point(&mut parser, &format!("DIEAREA at line {start_line}"))?;
+                        points.push(point);
+                    }
+                    if points.len() < 2 {
+                        return Err(err_line(
+                            start_line,
+                            "DIEAREA requires at least two points ( x y ) ( x y )",
+                        ));
+                    }
+                    let min_x = points.iter().map(|point| point.0).min().expect("non-empty");
+                    let max_x = points.iter().map(|point| point.0).max().expect("non-empty");
+                    let min_y = points.iter().map(|point| point.1).min().expect("non-empty");
+                    let max_y = points.iter().map(|point| point.1).max().expect("non-empty");
+                    design.die_area = Rect::new(min_x, min_y, max_x, max_y).map_err(|error| {
+                        err_line(start_line, format!("invalid DIEAREA: {error}"))
+                    })?;
+                    parser.consume_optional_semicolon();
+                }
+                "COMPONENTS" if !token.quoted => {
+                    design.components = parse_def_components(&mut parser, token.line)?;
+                }
+                "NETS" if !token.quoted => {
+                    design.nets = parse_def_nets(&mut parser, token.line)?;
+                }
+                "END" if !token.quoted => {
+                    parser.expect_kw("DESIGN", &format!("END DESIGN at line {}", token.line))?;
+                    ended = true;
+                    break;
+                }
+                "NAMESCASESENSITIVE" if !token.quoted => {
+                    parser.skip_until_semicolon();
+                }
+                _ => {
+                    return Err(err_line(
+                        token.line,
+                        format!("unsupported DEF statement/section '{}'", token.text),
+                    ));
+                }
+            }
+        }
+        if design.design.is_empty() {
+            return Err(err_line(1, "DEF is missing a DESIGN statement"));
+        }
+        if !ended {
+            return Err(err_line(
+                parser.last_line(),
+                format!(
+                    "unterminated DEF design '{}': missing END DESIGN",
+                    design.design
+                ),
+            ));
+        }
+        Ok(design)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Conversion
+// ---------------------------------------------------------------------------
+
+fn scale_microns(value: f64, dbu_per_micron: i64, context: &str) -> Result<i64, LefDefError> {
+    let scaled = value * dbu_per_micron as f64;
+    if !scaled.is_finite() || scaled.abs() > i64::MAX as f64 {
+        return Err(LefDefError::new(format!(
+            "scaled value for {context} is out of range: {value} microns at {dbu_per_micron} DBU/micron"
+        )));
+    }
+    Ok(scaled.round() as i64)
+}
+
+fn microns_rect_to_dbu(
+    rect: (f64, f64, f64, f64),
+    dbu_per_micron: i64,
+    context: &str,
+) -> Result<Rect, LefDefError> {
+    let x1 = scale_microns(rect.0, dbu_per_micron, context)?;
+    let y1 = scale_microns(rect.1, dbu_per_micron, context)?;
+    let x2 = scale_microns(rect.2, dbu_per_micron, context)?;
+    let y2 = scale_microns(rect.3, dbu_per_micron, context)?;
+    Rect::new(x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2))
+        .map_err(|error| LefDefError::new(format!("invalid rectangle for {context}: {error}")))
+}
+
+impl DefDesign {
+    /// Convert this DEF design against a LEF library into a validated
+    /// [`Layout`]; see the module documentation for the exact rules.
+    /// Unknown macros, layers and vias are errors naming them.
+    pub fn to_layout(&self, lef: &LefLibrary) -> Result<Layout, LefDefError> {
+        if self.design.is_empty() {
+            return Err(LefDefError::new("DEF design name must not be empty"));
+        }
+        self.die_area.validate().map_err(|error| {
+            LefDefError::new(format!(
+                "invalid DEF die area of '{}': {error}",
+                self.design
+            ))
+        })?;
+        let dbu_per_micron = if self.dbu_per_micron > 0 {
+            self.dbu_per_micron
+        } else if lef.dbu_per_micron > 0 {
+            lef.dbu_per_micron
+        } else {
+            DEFAULT_DBU_PER_MICRON
+        };
+        let technology = lef.to_technology(self.design.clone());
+        let mut tech_by_layer: BTreeMap<&str, &TechnologyLayer> = BTreeMap::new();
+        for layer in &technology.layers {
+            tech_by_layer.insert(layer.name.as_str(), layer);
+        }
+
+        let tech_for = |layer_name: &str, context: &str| -> Result<&TechnologyLayer, LefDefError> {
+            if let Some(layer) = tech_by_layer.get(layer_name) {
+                return Ok(layer);
+            }
+            if lef.layer_by_name(layer_name).is_some() {
+                Err(LefDefError::new(format!(
+                    "layer '{layer_name}' in {context} is not a routing or cut layer"
+                )))
+            } else {
+                Err(LefDefError::new(format!(
+                    "unknown layer '{layer_name}' in {context}"
+                )))
+            }
+        };
+
+        // One cell per LEF macro, holding its OBS rectangles.
+        let mut cells: BTreeMap<String, LayoutCell> = BTreeMap::new();
+        for mac in &lef.macros {
+            if mac.name == self.design {
+                return Err(LefDefError::new(format!(
+                    "DEF design name '{}' collides with LEF macro of the same name",
+                    self.design
+                )));
+            }
+            if cells.contains_key(&mac.name) {
+                return Err(LefDefError::new(format!(
+                    "duplicate LEF macro '{name}' in library",
+                    name = mac.name
+                )));
+            }
+            let mut shapes = Vec::new();
+            for obs in &mac.obs {
+                let context = format!("OBS of MACRO '{}'", mac.name);
+                let tech = tech_for(&obs.layer, &context)?;
+                let rect = microns_rect_to_dbu(
+                    obs.rect,
+                    dbu_per_micron,
+                    &format!(
+                        "OBS rectangle on layer '{}' of MACRO '{}'",
+                        obs.layer, mac.name
+                    ),
+                )?;
+                shapes.push(LayoutShape {
+                    layer: tech.gds_layer,
+                    datatype: tech.gds_datatype,
+                    geometry: Geometry::Rectangle(rect),
+                });
+            }
+            cells.insert(
+                mac.name.clone(),
+                LayoutCell {
+                    name: mac.name.clone(),
+                    shapes,
+                    instances: Vec::new(),
+                },
+            );
+        }
+
+        // Routed nets become Path shapes in the top cell.
+        let via_names: BTreeSet<&str> = lef.vias.iter().map(|via| via.name.as_str()).collect();
+        let mut top_shapes: Vec<LayoutShape> = Vec::new();
+        for net in &self.nets {
+            for point in &net.routing {
+                let context = format!("routed net '{}'", net.name);
+                tech_for(&point.layer, &context)?;
+                if let Some(via) = &point.via
+                    && !via_names.contains(via.as_str())
+                {
+                    return Err(LefDefError::new(format!(
+                        "unknown via '{via}' in routed net '{}'",
+                        net.name
+                    )));
+                }
+            }
+            let mut index = 0usize;
+            while index < net.routing.len() {
+                let layer_name = net.routing[index].layer.clone();
+                let tech = tech_for(&layer_name, &format!("routed net '{}'", net.name))?;
+                let mut points: Vec<(i64, i64)> = Vec::new();
+                while index < net.routing.len() && net.routing[index].layer == layer_name {
+                    let point = net.routing[index].point;
+                    if points.last() != Some(&point) {
+                        points.push(point);
+                    }
+                    index += 1;
+                }
+                if points.len() < 2 {
+                    continue;
+                }
+                let lef_layer = lef
+                    .layer_by_name(&layer_name)
+                    .expect("routing layer was validated above");
+                let width = match lef_layer.width {
+                    Some(width_microns) => {
+                        let width_dbu = scale_microns(
+                            width_microns,
+                            dbu_per_micron,
+                            &format!(
+                                "WIDTH of layer '{layer_name}' used by routed net '{}'",
+                                net.name
+                            ),
+                        )?;
+                        if width_dbu < 0 {
+                            return Err(LefDefError::new(format!(
+                                "WIDTH of layer '{layer_name}' used by routed net '{}' must be non-negative, found {width_dbu}",
+                                net.name
+                            )));
+                        }
+                        width_dbu
+                    }
+                    None => DEFAULT_ROUTE_WIDTH_DBU,
+                };
+                top_shapes.push(LayoutShape {
+                    layer: tech.gds_layer,
+                    datatype: tech.gds_datatype,
+                    geometry: Geometry::Path { points, width },
+                });
+            }
+        }
+
+        // Components become instances of their macro cells in the top cell.
+        let macro_names: BTreeSet<&str> = lef.macros.iter().map(|mac| mac.name.as_str()).collect();
+        let mut top_instances: Vec<Instance> = Vec::new();
+        let mut seen_components: BTreeSet<&str> = BTreeSet::new();
+        for component in &self.components {
+            if !seen_components.insert(component.name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "duplicate DEF component '{}'",
+                    component.name
+                )));
+            }
+            if !macro_names.contains(component.macro_name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "unknown macro '{}' referenced by component '{}'",
+                    component.macro_name, component.name
+                )));
+            }
+            top_instances.push(Instance {
+                name: component.name.clone(),
+                cell: component.macro_name.clone(),
+                origin: component.origin,
+                transform: component.orientation,
+            });
+        }
+
+        cells.insert(
+            self.design.clone(),
+            LayoutCell {
+                name: self.design.clone(),
+                shapes: top_shapes,
+                instances: top_instances,
+            },
+        );
+        let layout = Layout {
+            name: self.design.clone(),
+            dbu_in_meters: 1e-6 / dbu_per_micron as f64,
+            top: self.design.clone(),
+            cells,
+        };
+        layout
+            .validate()
+            .map_err(|error| LefDefError::new(format!("converted layout is invalid: {error}")))?;
+        Ok(layout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEF_SAMPLE: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+MANUFACTURINGGRID 0.005 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  DIRECTION HORIZONTAL ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+  PITCH 0.40 ;
+  RESISTANCE RPERSQ 0.10 ;
+  CAPACITANCE CPERSQDIST 0.20 ;
+END metal1
+LAYER metal2
+  TYPE ROUTING ;
+  DIRECTION VERTICAL ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+  PITCH 0.40 ;
+END metal2
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+  SPACING 0.20 ;
+END via1
+LAYER OVERLAP
+  TYPE MASTERSLICE ;
+END OVERLAP
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+MACRO INVX1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  ORIGIN 0 0 ;
+  SITE core ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+    LAYER metal2 ;
+    RECT 0.10 1.10 0.90 1.30 ;
+  END
+END INVX1
+MACRO BUFX2
+  CLASS CORE ;
+  SIZE 2.0 BY 2.0 ;
+  SITE core ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.0 0.0 2.0 0.20 ;
+  END
+END BUFX2
+END LIBRARY
+"#;
+
+    const DEF_SAMPLE: &str = r#"VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+COMPONENTS 3 ;
+  - U1 INVX1 + PLACED ( 1000 2000 ) N ;
+  - U2 BUFX2 + PLACED ( 3000 2000 ) FS ;
+  - U3 INVX1 + FIXED ( 5000 4000 ) FE ;
+END COMPONENTS
+NETS 2 ;
+  - n1 ( U1 A ) ( U2 Y ) + ROUTED metal1 ( 1000 2000 ) ( 3000 2000 ) VIA12 ( 3000 2000 ) metal2 ( 3000 2000 ) ( 3000 4000 ) ;
+  - n2 ( U2 A ) ( U3 Y ) + ROUTED metal1 ( 3000 2100 ) ( 5000 2100 ) ;
+END NETS
+END DESIGN
+"#;
+
+    fn assert_approx(actual: Option<f64>, expected: f64) {
+        let value = actual.expect("expected a value");
+        assert!(
+            (value - expected).abs() < 1e-12,
+            "expected {expected}, found {value}"
+        );
+    }
+
+    #[test]
+    fn lef_fields_layers_via_and_macros() {
+        let lef = parse_lef(LEF_SAMPLE).unwrap();
+        assert_eq!(lef.version.as_deref(), Some("5.8"));
+        assert_eq!(lef.busbitchars, "[]");
+        assert_eq!(lef.dividerchar, "/");
+        assert_eq!(lef.dbu_per_micron, 1000);
+        assert_eq!(lef.layers.len(), 4);
+
+        let metal1 = &lef.layers[0];
+        assert_eq!(metal1.name, "metal1");
+        assert_eq!(metal1.layer_type, LefLayerType::Routing);
+        assert_approx(metal1.width, 0.20);
+        assert_approx(metal1.spacing, 0.20);
+        assert_approx(metal1.pitch, 0.40);
+        assert_eq!(metal1.direction.as_deref(), Some("HORIZONTAL"));
+        assert_approx(metal1.resistance_rpersq, 0.10);
+        assert_approx(metal1.capacitance_cpersqdist, 0.20);
+
+        assert_eq!(lef.layers[1].name, "metal2");
+        assert_eq!(lef.layers[1].layer_type, LefLayerType::Routing);
+        assert_eq!(lef.layers[2].name, "via1");
+        assert_eq!(lef.layers[2].layer_type, LefLayerType::Cut);
+        assert_eq!(lef.layers[3].name, "OVERLAP");
+        assert_eq!(lef.layers[3].layer_type, LefLayerType::Masterslice);
+
+        assert_eq!(lef.vias.len(), 1);
+        let via = &lef.vias[0];
+        assert_eq!(via.name, "VIA12");
+        assert_eq!(via.rects.len(), 3);
+        assert_eq!(via.rects[0].layer, "metal1");
+        assert_eq!(via.rects[1].layer, "via1");
+        assert_eq!(via.rects[2].layer, "metal2");
+        assert!((via.rects[0].rect.0 + 0.10).abs() < 1e-12);
+        assert!((via.rects[0].rect.2 - 0.10).abs() < 1e-12);
+
+        assert_eq!(lef.macros.len(), 2);
+        let inv = &lef.macros[0];
+        assert_eq!(inv.name, "INVX1");
+        assert_eq!(inv.class.as_deref(), Some("CORE"));
+        let (w, h) = inv.size.expect("size");
+        assert!((w - 1.0).abs() < 1e-12 && (h - 2.0).abs() < 1e-12);
+        assert_eq!(inv.origin, (0.0, 0.0));
+        assert_eq!(inv.site.as_deref(), Some("core"));
+        assert_eq!(inv.obs.len(), 2);
+        assert_eq!(inv.obs[0].layer, "metal1");
+        assert!((inv.obs[0].rect.2 - 0.90).abs() < 1e-12);
+        assert_eq!(inv.obs[1].layer, "metal2");
+        assert_eq!(lef.macros[1].name, "BUFX2");
+        assert_eq!(lef.macros[1].obs.len(), 1);
+    }
+
+    #[test]
+    fn lef_to_technology_excludes_masterslice_and_numbers_in_order() {
+        let lef = parse_lef(LEF_SAMPLE).unwrap();
+        let technology = lef.to_technology("demo");
+        assert_eq!(technology.name, "demo");
+        assert_eq!(technology.dbu_per_micron, 1000);
+        assert_eq!(technology.layers.len(), 3);
+        assert!(technology.layer("OVERLAP").is_none());
+
+        let metal1 = technology.layer("metal1").unwrap();
+        assert_eq!(metal1.purpose, "drawing");
+        assert_eq!(metal1.gds_layer, 1);
+        assert_eq!(metal1.gds_datatype, 0);
+        let metal2 = technology.layer("metal2").unwrap();
+        assert_eq!(metal2.gds_layer, 2);
+        assert_eq!(metal2.gds_datatype, 1);
+        let via1 = technology.layer("via1").unwrap();
+        assert_eq!(via1.purpose, "cut");
+        assert_eq!(via1.gds_layer, 3);
+        assert_eq!(via1.gds_datatype, 2);
+    }
+
+    #[test]
+    fn lef_defaults_when_units_absent() {
+        let lef = parse_lef("LAYER m\n TYPE ROUTING ;\n WIDTH 0.1 ;\nEND m\n").unwrap();
+        assert_eq!(lef.version, None);
+        assert_eq!(lef.busbitchars, "[]");
+        assert_eq!(lef.dividerchar, "/");
+        assert_eq!(lef.dbu_per_micron, DEFAULT_DBU_PER_MICRON);
+    }
+
+    #[test]
+    fn def_fields_components_nets_and_diearea() {
+        let def = parse_def(DEF_SAMPLE).unwrap();
+        assert_eq!(def.design, "top");
+        assert_eq!(def.dbu_per_micron, 1000);
+        assert_eq!(
+            def.die_area,
+            Rect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 10000,
+                max_y: 10000
+            }
+        );
+        assert_eq!(def.components.len(), 3);
+        assert_eq!(def.components[0].name, "U1");
+        assert_eq!(def.components[0].macro_name, "INVX1");
+        assert_eq!(def.components[0].origin, (1000, 2000));
+        assert_eq!(def.components[0].orientation, Transform::R0);
+        assert_eq!(def.components[1].orientation, Transform::MX);
+        assert_eq!(def.components[2].orientation, Transform::MYR90);
+
+        assert_eq!(def.nets.len(), 2);
+        let n1 = &def.nets[0];
+        assert_eq!(n1.name, "n1");
+        assert_eq!(n1.connections.len(), 2);
+        assert_eq!(n1.connections[0].component, "U1");
+        assert_eq!(n1.connections[0].pin, "A");
+        assert_eq!(n1.connections[1].pin, "Y");
+        assert_eq!(n1.routing.len(), 5);
+        assert_eq!(n1.routing[0].layer, "metal1");
+        assert_eq!(n1.routing[0].point, (1000, 2000));
+        assert_eq!(n1.routing[0].via, None);
+        assert_eq!(n1.routing[2].via.as_deref(), Some("VIA12"));
+        assert_eq!(n1.routing[2].point, (3000, 2000));
+        assert_eq!(n1.routing[3].layer, "metal2");
+        assert_eq!(n1.routing[4].point, (3000, 4000));
+        assert_eq!(def.nets[1].routing.len(), 2);
+    }
+
+    #[test]
+    fn def_to_layout_instances_obs_shapes_and_paths() {
+        let lef = parse_lef(LEF_SAMPLE).unwrap();
+        let def = parse_def(DEF_SAMPLE).unwrap();
+        let layout = def.to_layout(&lef).unwrap();
+        layout.validate().unwrap();
+        assert_eq!(layout.name, "top");
+        assert_eq!(layout.top, "top");
+        assert!((layout.dbu_in_meters - 1e-9).abs() < 1e-18);
+
+        // Macro cells carry OBS rectangles scaled from microns to DBU.
+        let inv = &layout.cells["INVX1"];
+        assert_eq!(inv.shapes.len(), 2);
+        assert_eq!(inv.shapes[0].layer, 1);
+        assert_eq!(inv.shapes[0].datatype, 0);
+        assert_eq!(
+            inv.shapes[0].geometry,
+            Geometry::Rectangle(Rect::new(100, 100, 900, 300).unwrap())
+        );
+        assert_eq!(inv.shapes[1].layer, 2);
+        assert_eq!(inv.shapes[1].datatype, 1);
+        assert_eq!(
+            inv.shapes[1].geometry,
+            Geometry::Rectangle(Rect::new(100, 1100, 900, 1300).unwrap())
+        );
+
+        let top = &layout.cells["top"];
+        assert_eq!(top.instances.len(), 3);
+        assert_eq!(top.instances[0].name, "U1");
+        assert_eq!(top.instances[0].cell, "INVX1");
+        assert_eq!(top.instances[0].origin, (1000, 2000));
+        assert_eq!(top.instances[0].transform, Transform::R0);
+        assert_eq!(top.instances[1].transform, Transform::MX);
+        assert_eq!(top.instances[2].transform, Transform::MYR90);
+
+        // n1 has a metal1 run and a metal2 run; n2 one metal1 run.
+        assert_eq!(top.shapes.len(), 3);
+        assert_eq!(
+            top.shapes[0].geometry,
+            Geometry::Path {
+                points: vec![(1000, 2000), (3000, 2000)],
+                width: 200
+            }
+        );
+        assert_eq!(top.shapes[0].layer, 1);
+        assert_eq!(top.shapes[0].datatype, 0);
+        assert_eq!(
+            top.shapes[1].geometry,
+            Geometry::Path {
+                points: vec![(3000, 2000), (3000, 4000)],
+                width: 200
+            }
+        );
+        assert_eq!(top.shapes[1].layer, 2);
+        assert_eq!(top.shapes[1].datatype, 1);
+        assert_eq!(
+            top.shapes[2].geometry,
+            Geometry::Path {
+                points: vec![(3000, 2100), (5000, 2100)],
+                width: 200
+            }
+        );
+    }
+
+    #[test]
+    fn orientation_mapping_covers_all_eight() {
+        let cases: [(&str, Transform); 8] = [
+            ("N", Transform::R0),
+            ("W", Transform::R90),
+            ("S", Transform::R180),
+            ("E", Transform::R270),
+            ("FN", Transform::MY),
+            ("FS", Transform::MX),
+            ("FW", Transform::MXR90),
+            ("FE", Transform::MYR90),
+        ];
+        let mut text =
+            String::from("DESIGN orienttop ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 8 ;\n");
+        for (index, (code, _)) in cases.iter().enumerate() {
+            text.push_str(&format!(
+                " - U{index} INVX1 + PLACED ( {} 0 ) {code} ;\n",
+                index * 1000
+            ));
+        }
+        text.push_str("END COMPONENTS\nEND DESIGN\n");
+        let def = parse_def(&text).unwrap();
+        assert_eq!(def.components.len(), 8);
+        for (component, (_, expected)) in def.components.iter().zip(cases.iter()) {
+            assert_eq!(
+                component.orientation, *expected,
+                "component {}",
+                component.name
+            );
+        }
+    }
+
+    #[test]
+    fn parsed_structs_and_conversions_are_deterministic() {
+        let lef_first = parse_lef(LEF_SAMPLE).unwrap();
+        let lef_second = LefLibrary::parse(LEF_SAMPLE).unwrap();
+        assert_eq!(lef_first, lef_second);
+        let def_first = parse_def(DEF_SAMPLE).unwrap();
+        let def_second = DefDesign::parse(DEF_SAMPLE).unwrap();
+        assert_eq!(def_first, def_second);
+        assert_eq!(LEF_SAMPLE.parse::<LefLibrary>().unwrap(), lef_first);
+        assert_eq!(DEF_SAMPLE.parse::<DefDesign>().unwrap(), def_first);
+        assert_eq!(
+            lef_first.to_technology("demo"),
+            lef_second.to_technology("demo")
+        );
+        assert_eq!(
+            def_first.to_layout(&lef_first).unwrap(),
+            def_second.to_layout(&lef_second).unwrap()
+        );
+    }
+
+    #[test]
+    fn default_route_width_used_when_layer_has_no_width() {
+        let lef = parse_lef(
+            "UNITS\n DATABASE MICRONS 1000 ;\nEND UNITS\nLAYER metal3\n TYPE ROUTING ;\n PITCH 0.5 ;\nEND metal3\n",
+        )
+        .unwrap();
+        let def = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nNETS 1 ;\n - n ( PIN a ) + ROUTED metal3 ( 0 0 ) ( 100 0 ) ;\nEND NETS\nEND DESIGN\n",
+        )
+        .unwrap();
+        let layout = def.to_layout(&lef).unwrap();
+        assert_eq!(
+            layout.cells["d"].shapes[0].geometry,
+            Geometry::Path {
+                points: vec![(0, 0), (100, 0)],
+                width: DEFAULT_ROUTE_WIDTH_DBU
+            }
+        );
+    }
+
+    #[test]
+    fn unterminated_layer_reports_start_line() {
+        let error = parse_lef("LAYER metal1\n TYPE ROUTING ;\n WIDTH 0.2 ;\n").unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("line 1"), "{message}");
+        assert!(message.contains("unterminated LAYER 'metal1'"), "{message}");
+        assert!(message.contains("missing END metal1"), "{message}");
+    }
+
+    #[test]
+    fn unterminated_macro_and_obs_report_lines() {
+        let macro_error = parse_lef(
+            "LAYER m\n TYPE ROUTING ;\nEND m\nMACRO BAD\n CLASS CORE ;\n SIZE 1 BY 1 ;\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(macro_error.contains("line 4"), "{macro_error}");
+        assert!(
+            macro_error.contains("unterminated MACRO 'BAD'"),
+            "{macro_error}"
+        );
+
+        let obs_error = parse_lef(
+            "LAYER m\n TYPE ROUTING ;\nEND m\nMACRO BAD\n OBS\n  LAYER m ;\n  RECT 0 0 1 1 ;\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(obs_error.contains("line 5"), "{obs_error}");
+        assert!(
+            obs_error.contains("unterminated OBS in MACRO 'BAD'"),
+            "{obs_error}"
+        );
+    }
+
+    #[test]
+    fn unterminated_components_reports_start_line() {
+        let error = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n - U1 INVX1 + PLACED ( 0 0 ) N ;\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("line 3"), "{error}");
+        assert!(error.contains("unterminated COMPONENTS"), "{error}");
+        assert!(error.contains("END COMPONENTS"), "{error}");
+    }
+
+    #[test]
+    fn bad_numbers_report_lines() {
+        let lef_error = parse_lef("LAYER metal1\n TYPE ROUTING ;\n WIDTH abc ;\nEND metal1\n")
+            .unwrap_err()
+            .to_string();
+        assert!(lef_error.contains("line 3"), "{lef_error}");
+        assert!(lef_error.contains("invalid number 'abc'"), "{lef_error}");
+        assert!(lef_error.contains("WIDTH in LAYER 'metal1'"), "{lef_error}");
+
+        let def_error = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( xx 10 ) ;\nEND DESIGN\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(def_error.contains("line 3"), "{def_error}");
+        assert!(def_error.contains("invalid integer 'xx'"), "{def_error}");
+    }
+
+    #[test]
+    fn unknown_layer_in_via_and_macro_obs_report_lines() {
+        let via_error = parse_lef(
+            "LAYER metal1\n TYPE ROUTING ;\nEND metal1\nVIA V1\n LAYER ghost ;\n RECT 0 0 1 1 ;\nEND V1\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(via_error.contains("line 5"), "{via_error}");
+        assert!(
+            via_error.contains("unknown layer 'ghost' in VIA 'V1'"),
+            "{via_error}"
+        );
+
+        let obs_error = parse_lef(
+            "LAYER metal1\n TYPE ROUTING ;\nEND metal1\nMACRO M1\n OBS\n  LAYER ghost ;\n  RECT 0 0 1 1 ;\n END\nEND M1\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(obs_error.contains("line 6"), "{obs_error}");
+        assert!(
+            obs_error.contains("unknown layer 'ghost' in OBS of MACRO 'M1'"),
+            "{obs_error}"
+        );
+    }
+
+    #[test]
+    fn unknown_macro_in_def_is_conversion_error() {
+        let lef = parse_lef(LEF_SAMPLE).unwrap();
+        let def = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n - U9 GHOST + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n",
+        )
+        .unwrap();
+        let error = def.to_layout(&lef).unwrap_err().to_string();
+        assert!(error.contains("unknown macro 'GHOST'"), "{error}");
+        assert!(error.contains("component 'U9'"), "{error}");
+    }
+
+    #[test]
+    fn unknown_layer_and_via_in_routing_are_conversion_errors() {
+        let lef = parse_lef(LEF_SAMPLE).unwrap();
+        let ghost_layer = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nNETS 1 ;\n - n1 ( PIN a ) + ROUTED ghost ( 0 0 ) ( 100 0 ) ;\nEND NETS\nEND DESIGN\n",
+        )
+        .unwrap();
+        let error = ghost_layer.to_layout(&lef).unwrap_err().to_string();
+        assert!(error.contains("unknown layer 'ghost'"), "{error}");
+        assert!(error.contains("routed net 'n1'"), "{error}");
+
+        let ghost_via = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nNETS 1 ;\n - n1 ( PIN a ) + ROUTED metal1 ( 0 0 ) ( 100 0 ) NOVIA ( 100 0 ) ;\nEND NETS\nEND DESIGN\n",
+        )
+        .unwrap();
+        let error = ghost_via.to_layout(&lef).unwrap_err().to_string();
+        assert!(error.contains("unknown via 'NOVIA'"), "{error}");
+        assert!(error.contains("routed net 'n1'"), "{error}");
+    }
+
+    #[test]
+    fn bad_orientation_reports_line() {
+        let error = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n - U1 INVX1 + PLACED ( 0 0 ) XX ;\nEND COMPONENTS\nEND DESIGN\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("line 4"), "{error}");
+        assert!(error.contains("bad orientation 'XX'"), "{error}");
+        assert!(error.contains("component 'U1'"), "{error}");
+    }
+
+    #[test]
+    fn mismatched_layer_end_and_count_mismatch_are_errors() {
+        let mismatch = parse_lef("LAYER metal1\n TYPE ROUTING ;\nEND metal2\n")
+            .unwrap_err()
+            .to_string();
+        assert!(mismatch.contains("line 3"), "{mismatch}");
+        assert!(
+            mismatch.contains("mismatched END 'metal2' for LAYER 'metal1'"),
+            "{mismatch}"
+        );
+
+        let count = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 2 ;\n - U1 INVX1 + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(count.contains("line 5"), "{count}");
+        assert!(
+            count.contains("COMPONENTS count mismatch: declared 2 but found 1"),
+            "{count}"
+        );
+    }
+
+    #[test]
+    fn unsupported_constructs_are_named_errors() {
+        let property =
+            parse_lef("LAYER metal1\n TYPE ROUTING ;\n PROPERTY foo \"bar\" ;\nEND metal1\n")
+                .unwrap_err()
+                .to_string();
+        assert!(property.contains("line 3"), "{property}");
+        assert!(
+            property.contains("unsupported LEF statement 'PROPERTY'"),
+            "{property}"
+        );
+
+        let tracks = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nTRACKS X 0 DO 10 STEP 100 LAYER metal1 ;\nEND DESIGN\n",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(tracks.contains("line 3"), "{tracks}");
+        assert!(
+            tracks.contains("unsupported DEF statement/section 'TRACKS'"),
+            "{tracks}"
+        );
+
+        let site = parse_lef("SITE core\n SIZE 1 BY 1 ;\nEND core\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            site.contains("unsupported LEF statement/section 'SITE'"),
+            "{site}"
+        );
+    }
+
+    #[test]
+    fn masterslice_obs_layer_is_rejected_at_conversion() {
+        let lef = parse_lef(
+            "LAYER OVERLAP\n TYPE MASTERSLICE ;\nEND OVERLAP\nMACRO M1\n SIZE 1 BY 1 ;\n OBS\n  LAYER OVERLAP ;\n  RECT 0 0 1 1 ;\n END\nEND M1\n",
+        )
+        .unwrap();
+        let def = parse_def(
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n - U1 M1 + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n",
+        )
+        .unwrap();
+        let error = def.to_layout(&lef).unwrap_err().to_string();
+        assert!(error.contains("layer 'OVERLAP'"), "{error}");
+        assert!(error.contains("not a routing or cut layer"), "{error}");
+    }
+}
