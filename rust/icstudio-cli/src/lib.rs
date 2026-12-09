@@ -53,7 +53,12 @@ Commands:\n\
 \x20 layout show --path PATH --name NAME\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
-\x20 results export --path PATH --run ID --output FILE [--threshold N]\n";
+\x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
+\x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
+\x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
+\x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
+\x20 schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
+\x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -105,6 +110,24 @@ impl From<icstudio_project::LayoutStoreError> for CliError {
 impl From<icstudio_results::ResultError> for CliError {
     fn from(error: icstudio_results::ResultError) -> Self {
         CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_drc::DrcError> for CliError {
+    fn from(error: icstudio_drc::DrcError) -> Self {
+        CliError::Failure(error.0)
+    }
+}
+
+impl From<icstudio_lvs::LvsError> for CliError {
+    fn from(error: icstudio_lvs::LvsError) -> Self {
+        CliError::Failure(error.0)
+    }
+}
+
+impl From<icstudio_pex::PexError> for CliError {
+    fn from(error: icstudio_pex::PexError) -> Self {
+        CliError::Failure(error.0)
     }
 }
 
@@ -186,6 +209,9 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         "license-check" => licence_check(&root, &mut args, out),
         "sbom" => sbom_command(&root, &mut args, out),
         "simulate" => simulate_command(&root, &mut args, out),
+        "drc" => drc_command(&root, &mut args, out),
+        "lvs" => lvs_command(&root, &mut args, out),
+        "pex" => pex_command(&root, &mut args, out),
         "schematic" => schematic_command(&root, &mut args, out),
         "layout" => layout_command(&root, &mut args, out),
         "results" => results_command(&root, &mut args, out),
@@ -961,6 +987,7 @@ fn schematic_command(
             writeln!(out, "{}", schematic_summary_json(&saved))?;
             Ok(())
         }
+        "patch" => schematic_patch_command(root, &path, args, out),
         other => Err(usage(format!("unknown schematic command '{other}'"))),
     }
 }
@@ -1057,6 +1084,7 @@ fn layout_command(
             writeln!(out, "{}", layout_summary_json(&layout, revision))?;
             Ok(())
         }
+        "patch" => layout_patch_command(root, &path, args, out),
         other => Err(usage(format!("unknown layout command '{other}'"))),
     }
 }
@@ -1083,6 +1111,961 @@ fn layout_summary_json(layout: &icstudio_project::Layout, revision: u64) -> Stri
         json_string(&layout.top),
         cells.join(",")
     )
+}
+
+/// Maximum violation entries in one bounded DRC summary (as in the MCP tool).
+const MAX_DRC_VIOLATIONS: usize = 32;
+
+/// `drc run --path PATH --layout NAME --rules FILE [--persist]`.
+fn drc_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("drc requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("drc requires --path"))?;
+    match subcommand.as_str() {
+        "run" => {
+            let layout_name =
+                take_option(args, "--layout")?.ok_or_else(|| usage("drc run requires --layout"))?;
+            let rules =
+                take_option(args, "--rules")?.ok_or_else(|| usage("drc run requires --rules"))?;
+            let persist = take_flag(args, "--persist");
+            require_empty(args)?;
+            let (layout, layout_bytes) = load_stored_layout(&path, &layout_name)?;
+            let deck_text = read_input_text(root, &path, &rules, "rules")?;
+            let deck = icstudio_drc::RuleDeck::compile(&deck_text).map_err(|error| {
+                CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
+            })?;
+            let report = icstudio_drc::run(&layout, &deck)?;
+            let mut body = drc_summary_json(&report);
+            if persist {
+                let run_id = drc_run_identity(&layout_name, &deck_text, &layout_bytes);
+                persist_report(&path, "drc", &run_id, &report.to_json())?;
+                body = append_json_member(&body, "persistedRun", &json_string(&run_id));
+            }
+            writeln!(out, "{body}")?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown drc command '{other}'"))),
+    }
+}
+
+/// Bounded DRC summary JSON, mirroring the MCP `drc.run` tool.
+fn drc_summary_json(report: &icstudio_drc::DrcReport) -> String {
+    let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for violation in &report.violations {
+        *counts.entry(violation.rule.as_str()).or_default() += 1;
+    }
+    let by_rule = counts
+        .iter()
+        .map(|(rule, count)| format!("{}:{count}", json_string(rule)))
+        .collect::<Vec<_>>()
+        .join(",");
+    let violations = report
+        .violations
+        .iter()
+        .take(MAX_DRC_VIOLATIONS)
+        .map(icstudio_drc::Violation::to_json)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"layout\":{},\"checkedRules\":{},\"checkedShapes\":{},\"violationCount\":{},\"byRule\":{{{by_rule}}},\"violations\":[{violations}]}}",
+        json_string(&report.layout),
+        report.checked_rules,
+        report.checked_shapes,
+        report.violations.len()
+    )
+}
+
+/// Deterministic DRC run id, as in the MCP gateway.
+fn drc_run_identity(layout: &str, deck: &str, layout_bytes: &[u8]) -> String {
+    let mut input = Vec::with_capacity(deck.len() + layout_bytes.len());
+    input.extend_from_slice(deck.as_bytes());
+    input.extend_from_slice(layout_bytes);
+    let digest = icstudio_platform::evidence::fnv1a64(&input);
+    format!("{layout}-drc-{}", &digest[..8])
+}
+
+/// `lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]`.
+fn lvs_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("lvs requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("lvs requires --path"))?;
+    match subcommand.as_str() {
+        "run" => {
+            let layout_name =
+                take_option(args, "--layout")?.ok_or_else(|| usage("lvs run requires --layout"))?;
+            let schematic_name = take_option(args, "--schematic")?
+                .ok_or_else(|| usage("lvs run requires --schematic"))?;
+            let rules =
+                take_option(args, "--rules")?.ok_or_else(|| usage("lvs run requires --rules"))?;
+            let persist = take_flag(args, "--persist");
+            require_empty(args)?;
+            let (layout, layout_bytes) = load_stored_layout(&path, &layout_name)?;
+            let schematic = open_stored_schematic(&path, &schematic_name)?;
+            let schematic_bytes = icstudio_schematic::SchematicCodec::serialize(&schematic)
+                .map_err(|error| CliError::Failure(error.0))?
+                .into_bytes();
+            let library = icstudio_spice::schematic_library(&path)?;
+            let netlist = icstudio_schematic::netlist(&schematic, &library)?;
+            let deck_text = read_input_text(root, &path, &rules, "rules")?;
+            let deck = icstudio_lvs::RuleDeck::compile(&deck_text).map_err(|error| {
+                CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
+            })?;
+            let report = icstudio_lvs::run(&layout, &netlist, &deck)?;
+            let mut body = report.summary_json_with(icstudio_lvs::MAX_SUMMARY_MISMATCHES);
+            if persist {
+                let run_id = lvs_run_identity(
+                    &layout_name,
+                    &schematic_name,
+                    &layout_bytes,
+                    &schematic_bytes,
+                    &deck_text,
+                );
+                persist_report(&path, "lvs", &run_id, &report.to_json())?;
+                body = append_json_member(&body, "persistedRun", &json_string(&run_id));
+            }
+            writeln!(out, "{body}")?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown lvs command '{other}'"))),
+    }
+}
+
+/// Deterministic LVS run id, as in the MCP gateway.
+fn lvs_run_identity(
+    layout: &str,
+    schematic: &str,
+    layout_bytes: &[u8],
+    schematic_bytes: &[u8],
+    deck: &str,
+) -> String {
+    let mut input = Vec::with_capacity(layout_bytes.len() + schematic_bytes.len() + deck.len());
+    input.extend_from_slice(layout_bytes);
+    input.extend_from_slice(schematic_bytes);
+    input.extend_from_slice(deck.as_bytes());
+    let digest = icstudio_platform::evidence::fnv1a64(&input);
+    format!("{layout}-{schematic}-lvs-{}", &digest[..8])
+}
+
+/// `pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]`.
+fn pex_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("pex requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("pex requires --path"))?;
+    match subcommand.as_str() {
+        "run" => {
+            let layout_name =
+                take_option(args, "--layout")?.ok_or_else(|| usage("pex run requires --layout"))?;
+            let rules =
+                take_option(args, "--rules")?.ok_or_else(|| usage("pex run requires --rules"))?;
+            let schematic_name = take_option(args, "--schematic")?;
+            let persist = take_flag(args, "--persist");
+            require_empty(args)?;
+            let (layout, layout_bytes) = load_stored_layout(&path, &layout_name)?;
+            let mut schematic_bytes = None;
+            let mut netlist = None;
+            if let Some(name) = &schematic_name {
+                let schematic = open_stored_schematic(&path, name)?;
+                let bytes = icstudio_schematic::SchematicCodec::serialize(&schematic)
+                    .map_err(|error| CliError::Failure(error.0))?
+                    .into_bytes();
+                let library = icstudio_spice::schematic_library(&path)?;
+                let flattened = icstudio_schematic::netlist(&schematic, &library)?;
+                schematic_bytes = Some(bytes);
+                netlist = Some(flattened);
+            }
+            let deck_text = read_input_text(root, &path, &rules, "rules")?;
+            let deck = icstudio_pex::PexRuleDeck::compile(&deck_text).map_err(|error| {
+                CliError::Failure(format!("invalid rules '{rules}': {}", error.0))
+            })?;
+            let result = icstudio_pex::extract(&layout, &deck)?;
+            let mut body = result.summary_json_with(icstudio_pex::MAX_SUMMARY_NETS);
+            if persist {
+                let run_id =
+                    pex_run_identity(&layout_bytes, &deck_text, schematic_bytes.as_deref());
+                persist_report(&path, "pex", &run_id, &result.to_json())?;
+                body = append_json_member(&body, "persistedRun", &json_string(&run_id));
+                if let Some(netlist) = &netlist {
+                    let annotated = icstudio_pex::back_annotate(netlist, &result)?;
+                    let text = icstudio_netlist::SpiceWriter::canonical_text(&annotated)
+                        .map_err(|error| CliError::Failure(error.0))?;
+                    let directory = pex_run_directory(&path, &run_id);
+                    std::fs::write(directory.join("backannotated.spice"), &text).map_err(
+                        |error| {
+                            CliError::Failure(format!(
+                                "cannot write back-annotated netlist in '{}': {error}",
+                                directory.display()
+                            ))
+                        },
+                    )?;
+                    let annotated_path = format!(".icstudio/pex/{run_id}/backannotated.spice");
+                    body = append_json_member(
+                        &body,
+                        "backannotatedNetlist",
+                        &json_string(&annotated_path),
+                    );
+                }
+            }
+            writeln!(out, "{body}")?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown pex command '{other}'"))),
+    }
+}
+
+/// Deterministic PEX run id, as in the MCP gateway.
+fn pex_run_identity(layout_bytes: &[u8], deck: &str, schematic_bytes: Option<&[u8]>) -> String {
+    let mut input = Vec::with_capacity(
+        layout_bytes.len() + deck.len() + schematic_bytes.map_or(0, <[u8]>::len),
+    );
+    input.extend_from_slice(layout_bytes);
+    input.extend_from_slice(deck.as_bytes());
+    if let Some(bytes) = schematic_bytes {
+        input.extend_from_slice(bytes);
+    }
+    icstudio_platform::evidence::fnv1a64(&input)
+}
+
+fn pex_run_directory(project: &Path, run_id: &str) -> PathBuf {
+    project.join(".icstudio").join("pex").join(run_id)
+}
+
+/// Writes a full signoff report to `.icstudio/<kind>/<runId>/report.json`.
+fn persist_report(project: &Path, kind: &str, run_id: &str, text: &str) -> Result<(), CliError> {
+    let directory = project.join(".icstudio").join(kind).join(run_id);
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        CliError::Failure(format!(
+            "cannot create {kind} run directory '{}': {error}",
+            directory.display()
+        ))
+    })?;
+    let destination = directory.join("report.json");
+    std::fs::write(&destination, text).map_err(|error| {
+        CliError::Failure(format!(
+            "cannot write {kind} report '{}': {error}",
+            destination.display()
+        ))
+    })
+}
+
+/// Appends one raw-JSON member to a compact JSON object body.
+fn append_json_member(body: &str, key: &str, raw_value: &str) -> String {
+    let mut text = body.to_string();
+    text.pop();
+    text.push_str(&format!(",\"{}\":{}", escape(key), raw_value));
+    text.push('}');
+    text
+}
+
+/// Loads a stored layout, naming the missing layout and listing what exists.
+fn load_stored_layout(
+    project: &Path,
+    name: &str,
+) -> Result<(icstudio_project::Layout, Vec<u8>), CliError> {
+    let available = icstudio_project::LayoutStore::list(project)?;
+    if !available.iter().any(|candidate| candidate == name) {
+        return Err(CliError::Failure(format!(
+            "unknown layout '{name}'; available: {}",
+            bounded_names(&available)
+        )));
+    }
+    Ok(icstudio_project::LayoutStore::read(project, name)?)
+}
+
+/// Opens a stored schematic, naming the missing one and listing what exists.
+fn open_stored_schematic(
+    project: &Path,
+    name: &str,
+) -> Result<icstudio_schematic::Schematic, CliError> {
+    let available = icstudio_schematic::SchematicStore::list(project)?;
+    if !available.iter().any(|candidate| candidate == name) {
+        return Err(CliError::Failure(format!(
+            "unknown schematic '{name}'; available: {}",
+            bounded_names(&available)
+        )));
+    }
+    Ok(icstudio_schematic::SchematicStore::open(project, name)?)
+}
+
+/// Resolves a user-supplied input file: absolute paths as given, a relative
+/// path under the project (`--path`) when it exists there, then under
+/// `--project-root`. When neither exists the project-relative resolution is
+/// returned so the error names the primary location.
+fn resolve_input_path(root: &Path, project: &Path, value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
+    if path.is_absolute() {
+        return path;
+    }
+    let in_project = project.join(&path);
+    if in_project.exists() {
+        return in_project;
+    }
+    let in_root = root.join(&path);
+    if in_root.exists() {
+        return in_root;
+    }
+    in_project
+}
+
+/// Reads a rules or operations file named as the user gave it.
+fn read_input_text(
+    root: &Path,
+    project: &Path,
+    display: &str,
+    label: &str,
+) -> Result<String, CliError> {
+    let file = resolve_input_path(root, project, display);
+    std::fs::read_to_string(&file)
+        .map_err(|error| CliError::Failure(format!("cannot read {label} '{display}': {error}")))
+}
+
+/// A required non-negative `--expected-revision` value.
+fn required_expected_revision(args: &mut Vec<String>, command: &str) -> Result<u64, CliError> {
+    let value = take_option(args, "--expected-revision")?
+        .ok_or_else(|| usage(format!("{command} requires --expected-revision")))?;
+    value.parse::<u64>().map_err(|_| {
+        usage(format!(
+            "--expected-revision requires a non-negative integer, found '{value}'"
+        ))
+    })
+}
+
+/// `schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]`.
+fn schematic_patch_command(
+    root: &Path,
+    path: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let name =
+        take_option(args, "--name")?.ok_or_else(|| usage("schematic patch requires --name"))?;
+    let expected_revision = required_expected_revision(args, "schematic patch")?;
+    let ops = take_option(args, "--ops")?.ok_or_else(|| usage("schematic patch requires --ops"))?;
+    let dry_run = take_flag(args, "--dry-run");
+    require_empty(args)?;
+    let text = read_input_text(root, path, &ops, "operations")?;
+    let patch = parse_schematic_patch(&text, &ops)?;
+    let schematic = open_stored_schematic(path, &name)?;
+    if !dry_run && expected_revision != schematic.revision() {
+        return Err(CliError::Failure(format!(
+            "revision conflict: expected {expected_revision}, current {}",
+            schematic.revision()
+        )));
+    }
+    let patched = patch.apply(&schematic).map_err(|error| {
+        CliError::Failure(format!(
+            "invalid operations '{ops}': invalid patch for schematic '{name}': {}",
+            error.0
+        ))
+    })?;
+    if dry_run {
+        let next = schematic
+            .revision()
+            .checked_add(1)
+            .ok_or_else(|| CliError::Failure("schematic revision overflow".to_string()))?;
+        let library = icstudio_spice::schematic_library(path)?;
+        let flattened = icstudio_schematic::netlist(&patched, &library)?;
+        writeln!(
+            out,
+            "{{\"dryRun\":true,\"describe\":{},\"revision\":{},\"nextRevision\":{next},\"netlist\":{}}}",
+            json_string(&patch.describe()),
+            schematic.revision(),
+            schematic_patch_netlist_summary(&flattened)
+        )?;
+        return Ok(());
+    }
+    let saved = icstudio_schematic::SchematicStore::save(path, expected_revision, &patched)?;
+    writeln!(
+        out,
+        "{{\"dryRun\":false,\"describe\":{},\"revision\":{}}}",
+        json_string(&patch.describe()),
+        saved.revision()
+    )?;
+    Ok(())
+}
+
+/// Bounded structural summary of a flattened netlist, as in the MCP dry run:
+/// at most 32 flattened instances.
+fn schematic_patch_netlist_summary(netlist: &icstudio_netlist::Netlist) -> String {
+    const MAX_SUMMARY_INSTANCES: usize = 32;
+
+    let mut remaining = MAX_SUMMARY_INSTANCES;
+    let mut truncated = false;
+    let mut circuits = Vec::new();
+    for circuit in netlist.circuits().values() {
+        let mut instances = Vec::new();
+        for instance in circuit.instances().values() {
+            if remaining == 0 {
+                truncated = true;
+                break;
+            }
+            remaining -= 1;
+            instances.push(format!(
+                "{{\"name\":{},\"kind\":{}}}",
+                json_string(&instance.name),
+                json_string(instance.kind.canonical_name())
+            ));
+        }
+        if instances.len() < circuit.instances().len() {
+            truncated = true;
+        }
+        let ports = circuit
+            .ports()
+            .iter()
+            .map(|port| json_string(port))
+            .collect::<Vec<_>>();
+        circuits.push(format!(
+            "{{\"name\":{},\"ports\":[{}],\"instances\":[{}]}}",
+            json_string(circuit.name()),
+            ports.join(","),
+            instances.join(",")
+        ));
+    }
+    format!(
+        "{{\"top\":{},\"truncated\":{truncated},\"circuits\":[{}]}}",
+        json_string(netlist.top()),
+        circuits.join(",")
+    )
+}
+
+/// Parses a schematic operations file: a JSON array of the operation objects
+/// the MCP `schematic.patch` tool accepts.
+fn parse_schematic_patch(
+    text: &str,
+    display: &str,
+) -> Result<icstudio_schematic::SchematicPatch, CliError> {
+    let value = icstudio_platform::json::parse(text).map_err(|error| {
+        CliError::Failure(format!("invalid operations '{display}': {}", error.0))
+    })?;
+    let items = value.as_array().ok_or_else(|| {
+        CliError::Failure(format!(
+            "invalid operations '{display}': JSON value is not an array"
+        ))
+    })?;
+    let mut operations = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        operations.push(schematic_patch_operation(item, index).map_err(|message| {
+            CliError::Failure(format!("invalid operations '{display}': {message}"))
+        })?);
+    }
+    Ok(icstudio_schematic::SchematicPatch::new(operations))
+}
+
+fn schematic_patch_operation(
+    json: &JsonValue,
+    index: usize,
+) -> Result<icstudio_schematic::PatchOp, String> {
+    use icstudio_schematic::{Master, PatchOp};
+
+    let context = format!("operation {index}");
+    let op = patch_required_string(json, "op")?;
+    let result = match op.as_str() {
+        "add_instance" => {
+            patch_reject_unknown_fields(
+                json,
+                &[
+                    "op",
+                    "name",
+                    "master",
+                    "terminals",
+                    "modelOrValue",
+                    "parameters",
+                ],
+                &context,
+            )?;
+            let name = patch_required_string(json, "name")?;
+            let master =
+                Master::parse(&patch_required_string(json, "master")?).map_err(|error| error.0)?;
+            let terminals = patch_string_array(json, "terminals")?;
+            let model_or_value = patch_optional_string(json, "modelOrValue")?;
+            let parameters = patch_optional_string_map(json, "parameters")?;
+            PatchOp::add_instance(name, master, terminals, model_or_value, parameters)
+                .map_err(|error| error.0)
+        }
+        "remove_instance" => {
+            patch_reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_instance(patch_required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "add_port" => {
+            patch_reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::add_port(patch_required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "remove_port" => {
+            patch_reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_port(patch_required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "set_parameter" => {
+            patch_reject_unknown_fields(json, &["op", "name", "value"], &context)?;
+            PatchOp::set_parameter(
+                patch_required_string(json, "name")?,
+                patch_required_string(json, "value")?,
+            )
+            .map_err(|error| error.0)
+        }
+        "remove_parameter" => {
+            patch_reject_unknown_fields(json, &["op", "name"], &context)?;
+            PatchOp::remove_parameter(patch_required_string(json, "name")?).map_err(|error| error.0)
+        }
+        "set_instance_parameter" => {
+            patch_reject_unknown_fields(json, &["op", "instance", "name", "value"], &context)?;
+            PatchOp::set_instance_parameter(
+                patch_required_string(json, "instance")?,
+                patch_required_string(json, "name")?,
+                patch_required_string(json, "value")?,
+            )
+            .map_err(|error| error.0)
+        }
+        other => return Err(format!("{context}: unknown operation '{other}'")),
+    };
+    result.map_err(|message| format!("{context}: {message}"))
+}
+
+/// One semantic layout edit, addressed by cell name (mirrors the MCP type).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LayoutPatchOp {
+    AddRectangle {
+        cell: String,
+        layer: u16,
+        datatype: u16,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+    },
+    RemoveShape {
+        cell: String,
+        index: usize,
+    },
+    MoveShape {
+        cell: String,
+        index: usize,
+        dx: i64,
+        dy: i64,
+    },
+}
+
+impl LayoutPatchOp {
+    fn kind(&self) -> &'static str {
+        match self {
+            LayoutPatchOp::AddRectangle { .. } => "add_rectangle",
+            LayoutPatchOp::RemoveShape { .. } => "remove_shape",
+            LayoutPatchOp::MoveShape { .. } => "move_shape",
+        }
+    }
+
+    fn apply(&self, layout: &mut icstudio_project::Layout) -> Result<(), String> {
+        use icstudio_project::{Geometry, LayoutShape, Rect};
+
+        match self {
+            LayoutPatchOp::AddRectangle {
+                cell,
+                layer,
+                datatype,
+                x,
+                y,
+                w,
+                h,
+            } => {
+                let max_x = x.checked_add(*w).ok_or("x + w overflows i64")?;
+                let max_y = y.checked_add(*h).ok_or("y + h overflows i64")?;
+                let shape = LayoutShape {
+                    layer: *layer,
+                    datatype: *datatype,
+                    geometry: Geometry::Rectangle(
+                        Rect::new(*x, *y, max_x, max_y).map_err(|error| error.0)?,
+                    ),
+                };
+                shape.validate().map_err(|error| error.0)?;
+                layout_cell_mut(layout, cell)?.shapes.push(shape);
+            }
+            LayoutPatchOp::RemoveShape { cell, index } => {
+                let target = layout_cell_mut(layout, cell)?;
+                if *index >= target.shapes.len() {
+                    return Err(format!(
+                        "shape index {index} does not exist in cell '{cell}' ({} shapes)",
+                        target.shapes.len()
+                    ));
+                }
+                target.shapes.remove(*index);
+            }
+            LayoutPatchOp::MoveShape {
+                cell,
+                index,
+                dx,
+                dy,
+            } => {
+                let target = layout_cell_mut(layout, cell)?;
+                let count = target.shapes.len();
+                let shape = target.shapes.get_mut(*index).ok_or_else(|| {
+                    format!("shape index {index} does not exist in cell '{cell}' ({count} shapes)")
+                })?;
+                shape.geometry = layout_translate(&shape.geometry, *dx, *dy)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An ordered, all-or-nothing list of [`LayoutPatchOp`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct LayoutPatch {
+    operations: Vec<LayoutPatchOp>,
+}
+
+impl LayoutPatch {
+    fn apply(&self, layout: &icstudio_project::Layout) -> Result<icstudio_project::Layout, String> {
+        let mut next = layout.clone();
+        for (index, operation) in self.operations.iter().enumerate() {
+            operation
+                .apply(&mut next)
+                .map_err(|message| format!("operation {index}: {message}"))?;
+        }
+        next.validate()
+            .map_err(|error| format!("patched layout is invalid: {}", error.0))?;
+        Ok(next)
+    }
+
+    fn describe(&self) -> String {
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for operation in &self.operations {
+            match counts
+                .iter_mut()
+                .find(|(kind, _)| *kind == operation.kind())
+            {
+                Some((_, count)) => *count += 1,
+                None => counts.push((operation.kind(), 1)),
+            }
+        }
+        let detail = counts
+            .iter()
+            .map(|(kind, count)| format!("{kind} x{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if detail.is_empty() {
+            "0 operations".to_string()
+        } else {
+            format!("{} operations: {detail}", self.operations.len())
+        }
+    }
+}
+
+/// Mutable cell by name, reporting a missing cell with the layout name.
+fn layout_cell_mut<'a>(
+    layout: &'a mut icstudio_project::Layout,
+    cell: &str,
+) -> Result<&'a mut icstudio_project::LayoutCell, String> {
+    if !layout.cells.contains_key(cell) {
+        return Err(format!(
+            "cell '{cell}' does not exist in layout '{}'",
+            layout.name
+        ));
+    }
+    Ok(layout.cells.get_mut(cell).expect("cell checked above"))
+}
+
+/// Translates geometry with checked coordinate arithmetic.
+fn layout_translate(
+    geometry: &icstudio_project::Geometry,
+    dx: i64,
+    dy: i64,
+) -> Result<icstudio_project::Geometry, String> {
+    use icstudio_project::{Geometry, Rect};
+
+    fn shift(value: i64, delta: i64, axis: &str) -> Result<i64, String> {
+        value
+            .checked_add(delta)
+            .ok_or_else(|| format!("coordinate overflow: {axis}={value} cannot move by {delta}"))
+    }
+    let point = |x: i64, y: i64| -> Result<(i64, i64), String> {
+        Ok((shift(x, dx, "x")?, shift(y, dy, "y")?))
+    };
+    Ok(match geometry {
+        Geometry::Rectangle(rect) => {
+            let (min_x, min_y) = point(rect.min_x, rect.min_y)?;
+            let (max_x, max_y) = point(rect.max_x, rect.max_y)?;
+            Geometry::Rectangle(Rect {
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            })
+        }
+        Geometry::Path { points, width } => Geometry::Path {
+            points: points
+                .iter()
+                .map(|(x, y)| point(*x, *y))
+                .collect::<Result<_, _>>()?,
+            width: *width,
+        },
+        Geometry::Polygon(points) => Geometry::Polygon(
+            points
+                .iter()
+                .map(|(x, y)| point(*x, *y))
+                .collect::<Result<_, _>>()?,
+        ),
+    })
+}
+
+/// `layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]`.
+fn layout_patch_command(
+    root: &Path,
+    path: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let name = take_option(args, "--name")?.ok_or_else(|| usage("layout patch requires --name"))?;
+    let expected_revision = required_expected_revision(args, "layout patch")?;
+    let ops = take_option(args, "--ops")?.ok_or_else(|| usage("layout patch requires --ops"))?;
+    let dry_run = take_flag(args, "--dry-run");
+    require_empty(args)?;
+    let text = read_input_text(root, path, &ops, "operations")?;
+    let patch = parse_layout_patch(&text, &ops)?;
+    let available = icstudio_project::LayoutStore::list(path)?;
+    if !available.iter().any(|candidate| candidate == &name) {
+        return Err(CliError::Failure(format!(
+            "unknown layout '{name}'; available: {}",
+            bounded_names(&available)
+        )));
+    }
+    let (layout, revision) = icstudio_project::LayoutStore::open(path, &name)?;
+    if !dry_run && expected_revision != revision {
+        return Err(CliError::Failure(format!(
+            "revision conflict: expected {expected_revision}, current {revision}"
+        )));
+    }
+    let patched = patch.apply(&layout).map_err(|message| {
+        CliError::Failure(format!(
+            "invalid operations '{ops}': invalid patch for layout '{name}': {message}"
+        ))
+    })?;
+    if dry_run {
+        let next = revision
+            .checked_add(1)
+            .ok_or_else(|| CliError::Failure("layout revision overflow".to_string()))?;
+        writeln!(
+            out,
+            "{{\"dryRun\":true,\"describe\":{},\"revision\":{revision},\"nextRevision\":{next},\"top\":{},\"cells\":{},\"layers\":{}}}",
+            json_string(&patch.describe()),
+            json_string(&patched.top),
+            layout_patch_cells_json(&patched),
+            layout_patch_layers_json(&patched)
+        )?;
+        return Ok(());
+    }
+    let saved = icstudio_project::LayoutStore::save_at(path, expected_revision, &patched)?;
+    writeln!(
+        out,
+        "{{\"dryRun\":false,\"describe\":{},\"revision\":{saved}}}",
+        json_string(&patch.describe())
+    )?;
+    Ok(())
+}
+
+fn layout_patch_cells_json(layout: &icstudio_project::Layout) -> String {
+    let cells = layout
+        .cells
+        .values()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|cell| {
+            format!(
+                "{{\"name\":{},\"shapes\":{},\"instances\":{}}}",
+                json_string(&cell.name),
+                cell.shapes.len(),
+                cell.instances.len()
+            )
+        })
+        .collect::<Vec<_>>();
+    format!("[{}]", cells.join(","))
+}
+
+fn layout_patch_layers_json(layout: &icstudio_project::Layout) -> String {
+    let layers: std::collections::BTreeSet<(u16, u16)> = layout
+        .cells
+        .values()
+        .flat_map(|cell| &cell.shapes)
+        .map(|shape| (shape.layer, shape.datatype))
+        .collect();
+    let entries = layers
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|(layer, datatype)| format!("{{\"layer\":{layer},\"datatype\":{datatype}}}"))
+        .collect::<Vec<_>>();
+    format!("[{}]", entries.join(","))
+}
+
+/// Parses a layout operations file: a JSON array of the operation objects
+/// the MCP `layout.patch` tool accepts.
+fn parse_layout_patch(text: &str, display: &str) -> Result<LayoutPatch, CliError> {
+    let value = icstudio_platform::json::parse(text).map_err(|error| {
+        CliError::Failure(format!("invalid operations '{display}': {}", error.0))
+    })?;
+    let items = value.as_array().ok_or_else(|| {
+        CliError::Failure(format!(
+            "invalid operations '{display}': JSON value is not an array"
+        ))
+    })?;
+    let mut operations = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        operations.push(layout_patch_operation(item, index).map_err(|message| {
+            CliError::Failure(format!("invalid operations '{display}': {message}"))
+        })?);
+    }
+    Ok(LayoutPatch { operations })
+}
+
+fn layout_patch_operation(json: &JsonValue, index: usize) -> Result<LayoutPatchOp, String> {
+    let context = format!("operation {index}");
+    let op = patch_required_string(json, "op")?;
+    let result: Result<LayoutPatchOp, String> = match op.as_str() {
+        "add_rectangle" => {
+            patch_reject_unknown_fields(
+                json,
+                &["op", "cell", "layer", "datatype", "x", "y", "w", "h"],
+                &context,
+            )?;
+            let cell = patch_required_string(json, "cell")?;
+            let layer = patch_required_u16(json, "layer")?;
+            let datatype = patch_required_u16(json, "datatype")?;
+            let x = patch_required_i64(json, "x")?;
+            let y = patch_required_i64(json, "y")?;
+            let w = patch_required_i64(json, "w")?;
+            let h = patch_required_i64(json, "h")?;
+            let max_x = x.checked_add(w).ok_or("x + w overflows i64")?;
+            let max_y = y.checked_add(h).ok_or("y + h overflows i64")?;
+            icstudio_project::Rect::new(x, y, max_x, max_y).map_err(|error| error.0)?;
+            Ok(LayoutPatchOp::AddRectangle {
+                cell,
+                layer,
+                datatype,
+                x,
+                y,
+                w,
+                h,
+            })
+        }
+        "remove_shape" => {
+            patch_reject_unknown_fields(json, &["op", "cell", "index"], &context)?;
+            Ok(LayoutPatchOp::RemoveShape {
+                cell: patch_required_string(json, "cell")?,
+                index: patch_required_index(json, "index")?,
+            })
+        }
+        "move_shape" => {
+            patch_reject_unknown_fields(json, &["op", "cell", "index", "dx", "dy"], &context)?;
+            Ok(LayoutPatchOp::MoveShape {
+                cell: patch_required_string(json, "cell")?,
+                index: patch_required_index(json, "index")?,
+                dx: patch_required_i64(json, "dx")?,
+                dy: patch_required_i64(json, "dy")?,
+            })
+        }
+        other => return Err(format!("{context}: unknown operation '{other}'")),
+    };
+    result.map_err(|message| format!("{context}: {message}"))
+}
+
+fn patch_required_string(object: &JsonValue, key: &str) -> Result<String, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "JSON value is not a string".to_string()),
+        None => Err(format!("missing JSON string field '{key}'")),
+    }
+}
+
+fn patch_optional_string(object: &JsonValue, key: &str) -> Result<Option<String>, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_str()
+            .map(|text| Some(text.to_string()))
+            .ok_or_else(|| "JSON value is not a string".to_string()),
+        None => Ok(None),
+    }
+}
+
+fn patch_string_array(object: &JsonValue, key: &str) -> Result<Vec<String>, String> {
+    let member = object
+        .get(key)
+        .ok_or_else(|| format!("missing JSON array field '{key}'"))?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "JSON value is not a string".to_string())
+        })
+        .collect()
+}
+
+fn patch_optional_string_map(
+    object: &JsonValue,
+    key: &str,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let Some(member) = object.get(key) else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let JsonValue::Object(members) = member else {
+        return Err("JSON value is not an object".to_string());
+    };
+    let mut map = std::collections::BTreeMap::new();
+    for (name, value) in members.iter() {
+        let value = value
+            .as_str()
+            .ok_or_else(|| "JSON value is not a string".to_string())?;
+        map.insert(name.to_string(), value.to_string());
+    }
+    Ok(map)
+}
+
+fn patch_reject_unknown_fields(
+    object: &JsonValue,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), String> {
+    let JsonValue::Object(members) = object else {
+        return Err(format!("{context} is not an object"));
+    };
+    for (key, _) in members.iter() {
+        if !allowed.contains(&key) {
+            return Err(format!("{context}: unsupported field '{key}'"));
+        }
+    }
+    Ok(())
+}
+
+fn patch_required_i64(object: &JsonValue, key: &str) -> Result<i64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_i64()
+            .ok_or_else(|| format!("field '{key}' must be a 64-bit integer")),
+        None => Err(format!("missing JSON integer field '{key}'")),
+    }
+}
+
+fn patch_required_u16(object: &JsonValue, key: &str) -> Result<u16, String> {
+    let value = patch_required_i64(object, key)?;
+    u16::try_from(value).map_err(|_| format!("field '{key}' must be in 0..=65535, found {value}"))
+}
+
+fn patch_required_index(object: &JsonValue, key: &str) -> Result<usize, String> {
+    let value = patch_required_i64(object, key)?;
+    usize::try_from(value)
+        .map_err(|_| format!("field '{key}' must be a non-negative index, found {value}"))
 }
 
 /// `results list|show|export --path PATH ...`.
@@ -1483,6 +2466,9 @@ mod tests {
             "sbom",
             "simulate",
             "tapeout",
+            "drc",
+            "lvs",
+            "pex",
             "schematic",
             "layout",
             "results",
@@ -1514,6 +2500,11 @@ mod tests {
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N]",
+            "drc run --path PATH --layout NAME --rules FILE [--persist]",
+            "lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]",
+            "pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]",
+            "schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
+            "layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -3236,6 +4227,1137 @@ mod tests {
         assert!(out.is_empty());
         assert!(err.contains("unknown result run 'missing'"), "{err}");
         assert!(!root.join("waves").join("nope.vcd").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// One rectangle shape for the signoff fixtures.
+    fn signoff_shape(
+        layer: u16,
+        datatype: u16,
+        min_x: i64,
+        min_y: i64,
+        max_x: i64,
+        max_y: i64,
+    ) -> icstudio_project::LayoutShape {
+        use icstudio_project::{Geometry, LayoutShape, Rect};
+
+        LayoutShape {
+            layer,
+            datatype,
+            geometry: Geometry::Rectangle(Rect::new(min_x, min_y, max_x, max_y).unwrap()),
+        }
+    }
+
+    fn signoff_layout(
+        name: &str,
+        dbu_in_meters: f64,
+        shapes: Vec<icstudio_project::LayoutShape>,
+    ) -> icstudio_project::Layout {
+        use icstudio_project::LayoutCell;
+
+        let mut cells = std::collections::BTreeMap::new();
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes,
+                instances: Vec::new(),
+            },
+        );
+        icstudio_project::Layout {
+            name: name.to_string(),
+            dbu_in_meters,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    fn write_text_file(root: &Path, name: &str, text: &str) -> String {
+        let file = root.join(name);
+        std::fs::write(&file, text).expect("write fixture file");
+        file.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn drc_run_summarizes_violations_and_persists_the_full_report() {
+        let root = new_commands_project("drcdemo");
+        let path = root.to_string_lossy().to_string();
+        let layout = signoff_layout(
+            "drc_demo",
+            1e-9,
+            vec![
+                signoff_shape(1, 0, 0, 0, 5, 100),
+                signoff_shape(1, 0, 100, 0, 110, 100),
+                signoff_shape(1, 0, 115, 0, 125, 100),
+                signoff_shape(2, 0, 0, 200, 100, 300),
+                signoff_shape(3, 0, 5, 210, 90, 290),
+            ],
+        );
+        icstudio_project::LayoutStore::save(&root, &layout).expect("save layout");
+        let deck = write_text_file(
+            &root,
+            "drc.deck",
+            "ICSTUDIO_DRC\t1\n\
+             layer\tM1\t1\t0\nlayer\tM2\t2\t0\nlayer\tM3\t3\t0\n\
+             rule\tM1.WIDTH\tmin_width\tM1\t10\n\
+             rule\tM1.SPACE\tmin_spacing\tM1\tM1\t20\n\
+             rule\tM2.ENCLOSE\tenclosure\tM2\tM3\t10\n",
+        );
+
+        let (status, out, err) = run_capture(&[
+            "drc", "run", "--path", &path, "--layout", "drc_demo", "--rules", &deck,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("layout").and_then(|value| value.as_str()),
+            Some("drc_demo")
+        );
+        assert_eq!(
+            parsed.get("checkedRules").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed.get("checkedShapes").and_then(|value| value.as_i64()),
+            Some(5)
+        );
+        assert_eq!(
+            parsed
+                .get("violationCount")
+                .and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let by_rule = parsed.get("byRule").expect("byRule");
+        assert_eq!(
+            by_rule.get("M1.WIDTH").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            by_rule.get("M1.SPACE").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            by_rule.get("M2.ENCLOSE").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            parsed
+                .get("violations")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(parsed.get("persistedRun").is_none());
+        assert!(!root.join(".icstudio/drc").exists());
+
+        let arguments = [
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "drc_demo",
+            "--rules",
+            &deck,
+            "--persist",
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        let run = persisted
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run")
+            .to_string();
+        assert!(run.starts_with("drc_demo-drc-"), "{run}");
+        assert_eq!(run.len(), "drc_demo-drc-".len() + 8, "{run}");
+        let report_path = root.join(".icstudio/drc").join(&run).join("report.json");
+        let full = summary(&std::fs::read_to_string(&report_path).expect("persisted report"));
+        assert_eq!(
+            full.get("violations")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(
+            full.get("checkedRules").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        // The run id is deterministic.
+        let (status, again, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&again)
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run.as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn drc_run_rejects_missing_and_malformed_inputs() {
+        let root = new_commands_project("drcerr");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
+        let deck = write_text_file(
+            &root,
+            "ok.deck",
+            "ICSTUDIO_DRC\t1\nlayer\tM1\t1\t0\nrule\tW\tmin_width\tM1\t10\n",
+        );
+
+        // Missing --layout is a usage error naming the option.
+        let (status, out, err) = run_capture(&["drc", "run", "--path", &path, "--rules", &deck]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--layout"), "{err}");
+
+        // A missing rules file names the file as given.
+        let (status, out, err) = run_capture(&[
+            "drc",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "alpha",
+            "--rules",
+            "missing.deck",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read rules 'missing.deck'"), "{err}");
+
+        // A malformed deck names the file and the deck line.
+        let bad = write_text_file(
+            &root,
+            "bad.deck",
+            "ICSTUDIO_DRC\t1\nrule\tR\tmin_width\tM9\t10\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "drc", "run", "--path", &path, "--layout", "alpha", "--rules", &bad,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains(&format!("invalid rules '{bad}'")), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("M9"), "{err}");
+
+        // An unknown layout lists what exists.
+        let (status, out, err) = run_capture(&[
+            "drc", "run", "--path", &path, "--layout", "missing", "--rules", &deck,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout 'missing'"), "{err}");
+        assert!(err.contains("alpha"), "{err}");
+        assert!(!root.join(".icstudio/drc").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Inverter layout/schematic fixture mirroring the MCP LVS tests.
+    fn lvs_inverter_project(label: &str) -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        const METAL: u16 = 10;
+        const VIA: u16 = 11;
+        const POLY: u16 = 12;
+        const DIFF: u16 = 13;
+        const LABEL_IN: u16 = 14;
+        const LABEL_OUT: u16 = 15;
+        const LABEL_VDD: u16 = 16;
+        const LABEL_VSS: u16 = 17;
+
+        let root = new_commands_project(label);
+        let shapes = vec![
+            signoff_shape(POLY, 0, 50, -20, 60, 330),
+            signoff_shape(DIFF, 0, 0, 0, 120, 100),
+            signoff_shape(DIFF, 0, 0, 200, 120, 300),
+            signoff_shape(VIA, 0, 10, 10, 20, 20),
+            signoff_shape(VIA, 0, 100, 10, 110, 20),
+            signoff_shape(VIA, 0, 10, 210, 20, 220),
+            signoff_shape(VIA, 0, 100, 210, 110, 220),
+            signoff_shape(VIA, 0, 50, 310, 60, 320),
+            signoff_shape(METAL, 0, 0, 0, 20, 220),
+            signoff_shape(METAL, 0, 95, 0, 115, 30),
+            signoff_shape(METAL, 0, 95, 200, 115, 230),
+            signoff_shape(METAL, 0, 45, 305, 65, 330),
+            signoff_shape(LABEL_OUT, 0, 5, 150, 15, 160),
+            signoff_shape(LABEL_VSS, 0, 100, 5, 110, 15),
+            signoff_shape(LABEL_VDD, 0, 100, 205, 110, 215),
+            signoff_shape(LABEL_IN, 0, 50, 310, 60, 320),
+        ];
+        icstudio_project::LayoutStore::save(&root, &signoff_layout("inv_layout", 1e-9, shapes))
+            .expect("save layout");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let inverter = Schematic::new("inv")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("vss")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MP",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vss", "vss"]),
+                    "nmos",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &inverter).expect("save schematic");
+        root
+    }
+
+    const LVS_DECK: &str = "ICSTUDIO_LVS\t1\n\
+        conductor\tMETAL\t10\t0\ncontact\tVIA\t11\t0\n\
+        gate\tPOLY\t12\t0\ndiff\tDIFF\t13\t0\n\
+        label\tin\t14\t0\nlabel\tout\t15\t0\n\
+        label\tvdd\t16\t0\nlabel\tvss\t17\t0\n";
+
+    #[test]
+    fn lvs_run_matches_the_inverter_and_persists_the_full_report() {
+        let root = lvs_inverter_project("lvsdemo");
+        let path = root.to_string_lossy().to_string();
+        let deck = write_text_file(&root, "lvs.deck", LVS_DECK);
+        let arguments = [
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules",
+            &deck,
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("layout").and_then(|value| value.as_str()),
+            Some("inv_layout")
+        );
+        assert_eq!(
+            parsed.get("schematic").and_then(|value| value.as_str()),
+            Some("inv")
+        );
+        assert_eq!(
+            parsed.get("matched"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true))
+        );
+        assert_eq!(
+            parsed
+                .get("extractedDevices")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            parsed
+                .get("matchedDevices")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            parsed.get("mismatchCount").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert!(parsed.get("persistedRun").is_none());
+        assert!(!root.join(".icstudio/lvs").exists());
+
+        let mut persist_args: Vec<&str> = arguments.to_vec();
+        persist_args.push("--persist");
+        let (status, out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        let run = persisted
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run")
+            .to_string();
+        assert!(run.starts_with("inv_layout-inv-lvs-"), "{run}");
+        let report_path = root.join(".icstudio/lvs").join(&run).join("report.json");
+        let full = summary(&std::fs::read_to_string(&report_path).expect("persisted report"));
+        assert_eq!(
+            full.get("matched"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true))
+        );
+        assert_eq!(
+            full.get("expectedDevices").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert!(full.get("netCorrespondence").is_some());
+        let (status, again, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&again)
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run.as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lvs_run_rejects_missing_and_malformed_inputs() {
+        let root = lvs_inverter_project("lvserr");
+        let path = root.to_string_lossy().to_string();
+        let deck = write_text_file(&root, "lvs.deck", LVS_DECK);
+
+        // Missing --schematic is a usage error naming the option.
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--rules",
+            &deck,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--schematic"), "{err}");
+
+        // A missing rules file names the file as given.
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules",
+            "missing.deck",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read rules 'missing.deck'"), "{err}");
+
+        // A malformed deck names the file and the deck line.
+        let bad = write_text_file(&root, "bad.deck", "ICSTUDIO_LVS\t1\nbogus\tM1\t1\t0\n");
+        let (status, out, err) = run_capture(&[
+            "lvs",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "inv_layout",
+            "--schematic",
+            "inv",
+            "--rules",
+            &bad,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains(&format!("invalid rules '{bad}'")), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("bogus"), "{err}");
+
+        // Unknown layout and schematic list what exists.
+        for (layout, schematic, missing, known) in [
+            ("missing", "inv", "unknown layout 'missing'", "inv_layout"),
+            (
+                "inv_layout",
+                "missing",
+                "unknown schematic 'missing'",
+                "inv",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&[
+                "lvs",
+                "run",
+                "--path",
+                &path,
+                "--layout",
+                layout,
+                "--schematic",
+                schematic,
+                "--rules",
+                &deck,
+            ]);
+            assert_eq!(status, 1);
+            assert!(out.is_empty());
+            assert!(err.contains(missing), "{err}");
+            assert!(err.contains(known), "{err}");
+        }
+        assert!(!root.join(".icstudio/lvs").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pex_run_extracts_persists_and_back_annotates() {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        let root = new_commands_project("pexdemo");
+        let path = root.to_string_lossy().to_string();
+        let wire = signoff_layout(
+            "wire_demo",
+            1e-6,
+            vec![
+                signoff_shape(1, 0, 0, 0, 10, 1),
+                signoff_shape(5, 0, 0, 0, 1, 1),
+            ],
+        );
+        icstudio_project::LayoutStore::save(&root, &wire).expect("save layout");
+        let schematic = Schematic::new("wire")
+            .unwrap()
+            .with_port("A")
+            .unwrap()
+            .with_port("B")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["A".to_string(), "B".to_string()],
+                    "1k",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &schematic).expect("save schematic");
+        let deck = write_text_file(
+            &root,
+            "pex.deck",
+            "ICSTUDIO_PEX\t1\nconductor\tM1\t1\t0\t0.1\t1\nlabel\tA\t5\t0\n",
+        );
+
+        // Without persist: the bounded MCP summary only, nothing on disk.
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "wire_demo",
+            "--rules",
+            &deck,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("layout").and_then(|value| value.as_str()),
+            Some("wire_demo")
+        );
+        assert_eq!(parsed.get("nets").and_then(|value| value.as_i64()), Some(1));
+        assert_eq!(
+            parsed
+                .get("totalResistance")
+                .and_then(|value| value.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
+            parsed
+                .get("totalGroundCapacitance")
+                .and_then(|value| value.as_f64()),
+            Some(10.0)
+        );
+        assert_eq!(
+            parsed.get("totalCoupling").and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        assert!(parsed.get("persistedRun").is_none());
+        assert!(!root.join(".icstudio/pex").exists());
+
+        // With a schematic and persist: full report plus back-annotated SPICE.
+        let arguments = [
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "wire_demo",
+            "--rules",
+            &deck,
+            "--schematic",
+            "wire",
+            "--persist",
+        ];
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        let run = persisted
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run")
+            .to_string();
+        assert_eq!(run.len(), 16, "{run}");
+        assert!(run.bytes().all(|byte| byte.is_ascii_hexdigit()), "{run}");
+        let directory = root.join(".icstudio/pex").join(&run);
+        let full =
+            summary(&std::fs::read_to_string(directory.join("report.json")).expect("report"));
+        assert_eq!(full.get("nets").and_then(|value| value.as_i64()), Some(1));
+        let full_net = &full.get("perNet").unwrap().as_array().unwrap()[0];
+        assert!(full_net.get("coupling").is_some());
+        assert_eq!(
+            full_net.get("shapes").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let annotated_path = persisted
+            .get("backannotatedNetlist")
+            .and_then(|value| value.as_str())
+            .expect("backtannotated netlist path")
+            .to_string();
+        assert_eq!(
+            annotated_path,
+            format!(".icstudio/pex/{run}/backannotated.spice")
+        );
+        let text = std::fs::read_to_string(directory.join("backannotated.spice"))
+            .expect("back-annotated netlist");
+        assert!(text.contains(".subckt wire A B"), "{text}");
+        assert!(text.contains("R1 A#par B 1k"), "{text}");
+        assert!(text.contains("Rpar_A A A#par 1"), "{text}");
+        assert!(text.contains("Cgnd_A A#par 0 10"), "{text}");
+
+        // The run id is deterministic for the same inputs.
+        let (status, again, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&again)
+                .get("persistedRun")
+                .and_then(|value| value.as_str()),
+            Some(run.as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pex_run_rejects_missing_and_malformed_inputs() {
+        let root = new_commands_project("pexerr");
+        let path = root.to_string_lossy().to_string();
+        let wire = signoff_layout(
+            "wire_demo",
+            1e-6,
+            vec![
+                signoff_shape(1, 0, 0, 0, 10, 1),
+                signoff_shape(5, 0, 0, 0, 1, 1),
+            ],
+        );
+        icstudio_project::LayoutStore::save(&root, &wire).expect("save layout");
+        let deck = write_text_file(
+            &root,
+            "pex.deck",
+            "ICSTUDIO_PEX\t1\nconductor\tM1\t1\t0\t0.1\t1\nlabel\tA\t5\t0\n",
+        );
+
+        // Missing --rules is a usage error naming the option.
+        let (status, out, err) =
+            run_capture(&["pex", "run", "--path", &path, "--layout", "wire_demo"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--rules"), "{err}");
+
+        // A missing rules file names the file as given.
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "wire_demo",
+            "--rules",
+            "missing.deck",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read rules 'missing.deck'"), "{err}");
+
+        // A malformed deck names the file and the deck line.
+        let bad = write_text_file(&root, "bad.deck", "ICSTUDIO_PEX\t1\nbogus\tM1\t1\t0\n");
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "wire_demo",
+            "--rules",
+            &bad,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains(&format!("invalid rules '{bad}'")), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+        assert!(err.contains("bogus"), "{err}");
+
+        // Unknown layout and schematic list what exists.
+        let (status, out, err) = run_capture(&[
+            "pex", "run", "--path", &path, "--layout", "missing", "--rules", &deck,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout 'missing'"), "{err}");
+        assert!(err.contains("wire_demo"), "{err}");
+
+        let (status, out, err) = run_capture(&[
+            "pex",
+            "run",
+            "--path",
+            &path,
+            "--layout",
+            "wire_demo",
+            "--rules",
+            &deck,
+            "--schematic",
+            "missing",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown schematic 'missing'"), "{err}");
+        assert!(!root.join(".icstudio/pex").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_patch_commit_dry_run_stale_and_bad_ops() {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        let root = new_commands_project("schempatch");
+        let path = root.to_string_lossy().to_string();
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let amp = Schematic::new("amp")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &amp).expect("save schematic");
+        let schematic_file = root.join(".icstudio/schematics/amp.icsch");
+
+        let ops = write_text_file(
+            &root,
+            "ops.json",
+            "[{\"op\":\"add_port\",\"name\":\"extra\"},\
+             {\"op\":\"set_instance_parameter\",\"instance\":\"R1\",\"name\":\"w\",\"value\":\"2u\"}]",
+        );
+
+        // Dry run: describes the patch and the next revision, writes nothing.
+        let before = std::fs::read(&schematic_file).expect("schematic bytes");
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "amp",
+            "--expected-revision",
+            "1",
+            "--ops",
+            &ops,
+            "--dry-run",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let dry = summary(&out);
+        assert_eq!(
+            dry.get("dryRun"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true))
+        );
+        assert_eq!(
+            dry.get("describe").and_then(|value| value.as_str()),
+            Some("2 operations: add_port x1, set_instance_parameter x1")
+        );
+        assert_eq!(
+            dry.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            dry.get("nextRevision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let netlist = dry.get("netlist").expect("dry-run netlist summary");
+        assert_eq!(
+            netlist.get("top").and_then(|value| value.as_str()),
+            Some("amp")
+        );
+        assert_eq!(
+            netlist.get("truncated"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false))
+        );
+        assert_eq!(std::fs::read(&schematic_file).unwrap(), before);
+        let stored = SchematicStore::open(&root, "amp").unwrap();
+        assert_eq!(stored.revision(), 1);
+        assert_eq!(stored.ports(), ["in", "out"]);
+
+        // Commit advances the revision and stores every operation.
+        let commit = [
+            "schematic",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "amp",
+            "--expected-revision",
+            "1",
+            "--ops",
+            &ops,
+        ];
+        let (status, out, err) = run_capture(&commit);
+        assert_eq!(status, 0, "{err}");
+        let committed = summary(&out);
+        assert_eq!(
+            committed.get("dryRun"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            committed.get("revision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let stored = SchematicStore::open(&root, "amp").unwrap();
+        assert_eq!(stored.revision(), 2);
+        assert!(stored.ports().contains(&"extra".to_string()));
+        assert_eq!(
+            stored.instances()["R1"]
+                .parameters()
+                .get("w")
+                .map(String::as_str),
+            Some("2u")
+        );
+
+        // A stale commit keeps the revision-conflict message and writes nothing.
+        let before = std::fs::read(&schematic_file).expect("schematic bytes");
+        let (status, out, err) = run_capture(&commit);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(err, "icstudio: revision conflict: expected 1, current 2\n");
+        assert_eq!(std::fs::read(&schematic_file).unwrap(), before);
+
+        // Malformed operations name the file and the offending field/operation.
+        for (label, text, needle) in [
+            ("notjson.json", "not json", "invalid operations"),
+            (
+                "unknownop.json",
+                "[{\"op\":\"rename_cell\"}]",
+                "unknown operation 'rename_cell'",
+            ),
+            (
+                "missingfield.json",
+                "[{\"op\":\"add_port\"}]",
+                "missing JSON string field 'name'",
+            ),
+            (
+                "partial.json",
+                "[{\"op\":\"add_port\",\"name\":\"later\"},\
+                 {\"op\":\"remove_instance\",\"name\":\"GHOST\"}]",
+                "GHOST",
+            ),
+        ] {
+            let bad_ops = write_text_file(&root, label, text);
+            let (status, out, err) = run_capture(&[
+                "schematic",
+                "patch",
+                "--path",
+                &path,
+                "--name",
+                "amp",
+                "--expected-revision",
+                "2",
+                "--ops",
+                &bad_ops,
+            ]);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(
+                err.contains(&format!("invalid operations '{bad_ops}'")),
+                "{label}: {err}"
+            );
+            assert!(err.contains(needle), "{label}: {err}");
+            assert_eq!(std::fs::read(&schematic_file).unwrap(), before, "{label}");
+            assert_eq!(SchematicStore::open(&root, "amp").unwrap().revision(), 2);
+        }
+
+        // A missing operations file names the path as given.
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "amp",
+            "--expected-revision",
+            "2",
+            "--ops",
+            "missing.json",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot read operations 'missing.json'"),
+            "{err}"
+        );
+
+        // An unknown schematic lists what exists.
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "missing",
+            "--expected-revision",
+            "0",
+            "--ops",
+            &ops,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown schematic 'missing'"), "{err}");
+        assert!(err.contains("amp"), "{err}");
+
+        // A missing expected revision is a usage error naming the option.
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "amp",
+            "--ops",
+            &ops,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--expected-revision"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_patch_commit_dry_run_stale_and_bad_ops() {
+        let root = new_commands_project("layoutpatch");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
+        let layout_file = icstudio_project::LayoutStore::path(&root, "alpha").expect("layout path");
+
+        let ops = write_text_file(
+            &root,
+            "ops.json",
+            "[{\"op\":\"add_rectangle\",\"cell\":\"TOP\",\"layer\":4,\"datatype\":1,\
+             \"x\":10,\"y\":20,\"w\":30,\"h\":40},\
+             {\"op\":\"move_shape\",\"cell\":\"TOP\",\"index\":0,\"dx\":5,\"dy\":6}]",
+        );
+
+        // Dry run previews the patched layout and writes nothing.
+        let before = std::fs::read(&layout_file).expect("layout bytes");
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--expected-revision",
+            "1",
+            "--ops",
+            &ops,
+            "--dry-run",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let dry = summary(&out);
+        assert_eq!(
+            dry.get("dryRun"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true))
+        );
+        assert_eq!(
+            dry.get("describe").and_then(|value| value.as_str()),
+            Some("2 operations: add_rectangle x1, move_shape x1")
+        );
+        assert_eq!(
+            dry.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            dry.get("nextRevision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(dry.get("top").and_then(|value| value.as_str()), Some("TOP"));
+        let top = dry
+            .get("cells")
+            .and_then(|value| value.as_array())
+            .unwrap()
+            .iter()
+            .find(|cell| cell.get("name").and_then(|value| value.as_str()) == Some("TOP"))
+            .expect("TOP cell")
+            .clone();
+        assert_eq!(top.get("shapes").and_then(|value| value.as_i64()), Some(2));
+        assert_eq!(std::fs::read(&layout_file).unwrap(), before);
+        let (stored, revision) =
+            icstudio_project::LayoutStore::open(&root, "alpha").expect("reopen layout");
+        assert_eq!(revision, 1);
+        assert_eq!(stored.cells["TOP"].shapes.len(), 1);
+
+        // Commit advances the revision and stores every operation.
+        let commit = [
+            "layout",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--expected-revision",
+            "1",
+            "--ops",
+            &ops,
+        ];
+        let (status, out, err) = run_capture(&commit);
+        assert_eq!(status, 0, "{err}");
+        let committed = summary(&out);
+        assert_eq!(
+            committed.get("dryRun"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            committed.get("revision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let (stored, revision) =
+            icstudio_project::LayoutStore::open(&root, "alpha").expect("reopen layout");
+        assert_eq!(revision, 2);
+        assert_eq!(stored.cells["TOP"].shapes.len(), 2);
+        assert_eq!(
+            stored.cells["TOP"].shapes[0].geometry,
+            icstudio_project::Geometry::Rectangle(
+                icstudio_project::Rect::new(5, 6, 15, 16).unwrap()
+            )
+        );
+        assert_eq!(
+            stored.cells["TOP"].shapes[1].geometry,
+            icstudio_project::Geometry::Rectangle(
+                icstudio_project::Rect::new(10, 20, 40, 60).unwrap()
+            )
+        );
+
+        // A stale commit keeps the revision-conflict message and writes nothing.
+        let before = std::fs::read(&layout_file).expect("layout bytes");
+        let (status, out, err) = run_capture(&commit);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(err, "icstudio: revision conflict: expected 1, current 2\n");
+        assert_eq!(std::fs::read(&layout_file).unwrap(), before);
+
+        // Malformed operations name the file and the offending field/operation,
+        // and a later failing operation discards the earlier ones.
+        for (label, text, needle) in [
+            ("notjson.json", "not json", "invalid operations"),
+            (
+                "unknownop.json",
+                "[{\"op\":\"rename_cell\"}]",
+                "unknown operation 'rename_cell'",
+            ),
+            (
+                "badindex.json",
+                "[{\"op\":\"remove_shape\",\"cell\":\"TOP\",\"index\":99}]",
+                "shape index 99 does not exist",
+            ),
+            (
+                "badcell.json",
+                "[{\"op\":\"move_shape\",\"cell\":\"GHOST\",\"index\":0,\"dx\":1,\"dy\":1}]",
+                "cell 'GHOST' does not exist",
+            ),
+            (
+                "partial.json",
+                "[{\"op\":\"add_rectangle\",\"cell\":\"TOP\",\"layer\":1,\"datatype\":0,\
+                 \"x\":0,\"y\":0,\"w\":1,\"h\":1},\
+                 {\"op\":\"remove_shape\",\"cell\":\"TOP\",\"index\":99}]",
+                "operation 1",
+            ),
+        ] {
+            let bad_ops = write_text_file(&root, label, text);
+            let (status, out, err) = run_capture(&[
+                "layout",
+                "patch",
+                "--path",
+                &path,
+                "--name",
+                "alpha",
+                "--expected-revision",
+                "2",
+                "--ops",
+                &bad_ops,
+            ]);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}");
+            assert!(
+                err.contains(&format!("invalid operations '{bad_ops}'")),
+                "{label}: {err}"
+            );
+            assert!(err.contains(needle), "{label}: {err}");
+            assert_eq!(std::fs::read(&layout_file).unwrap(), before, "{label}");
+            assert_eq!(
+                icstudio_project::LayoutStore::revision(&root, "alpha").unwrap(),
+                2,
+                "{label}"
+            );
+        }
+
+        // A missing operations file names the path as given.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--expected-revision",
+            "2",
+            "--ops",
+            "missing.json",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot read operations 'missing.json'"),
+            "{err}"
+        );
+
+        // An unknown layout lists what exists.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "patch",
+            "--path",
+            &path,
+            "--name",
+            "missing",
+            "--expected-revision",
+            "0",
+            "--ops",
+            &ops,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout 'missing'"), "{err}");
+        assert!(err.contains("alpha"), "{err}");
+
+        // A missing expected revision is a usage error naming the option.
+        let (status, out, err) = run_capture(&[
+            "layout", "patch", "--path", &path, "--name", "alpha", "--ops", &ops,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--expected-revision"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 }
