@@ -44,7 +44,7 @@ use icstudio_schematic::{
     SchematicStore, Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape,
     SymbolStore, Wire,
 };
-use icstudio_spice::{SimulationRequest, SimulationSummary, SolverKind};
+use icstudio_spice::{MAX_SUMMARY_NODES, SimulationRequest, SimulationSummary, SolverKind};
 
 use crate::design_system::{
     self as ds, LIGHT_PALETTE as palette, METRICS as metrics, RADII as radii, SPACING as space,
@@ -153,6 +153,51 @@ impl LayoutFileFormat {
         match self {
             LayoutFileFormat::Oasis => read_oasis(bytes),
             LayoutFileFormat::Gds => read_gds(bytes),
+        }
+    }
+}
+
+/// CDL/Spectre interchange format chosen by the Hierarchy "Schematic file"
+/// controls, mirroring CLI `schematic import` / MCP `schematic.import`
+/// (`cdl|spectre`, the CDL/Spectre subsets of `icstudio-netlist`). The GUI
+/// default is CDL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchematicImportFormat {
+    #[default]
+    Cdl,
+    Spectre,
+}
+
+impl SchematicImportFormat {
+    /// Formats offered by the import chips, CDL first (the default).
+    const ALL: [SchematicImportFormat; 2] =
+        [SchematicImportFormat::Cdl, SchematicImportFormat::Spectre];
+
+    /// Lowercase format name used in messages, as in the CLI/MCP.
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicImportFormat::Cdl => "cdl",
+            SchematicImportFormat::Spectre => "spectre",
+        }
+    }
+
+    /// Uppercase chip label.
+    fn label(self) -> &'static str {
+        match self {
+            SchematicImportFormat::Cdl => "CDL",
+            SchematicImportFormat::Spectre => "SPECTRE",
+        }
+    }
+
+    /// Parses netlist text through the `icstudio-netlist` CDL/Spectre subset
+    /// parser for the format.
+    fn parse_netlist(
+        self,
+        text: &str,
+    ) -> Result<icstudio_netlist::Netlist, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicImportFormat::Cdl => icstudio_netlist::cdl::parse(text),
+            SchematicImportFormat::Spectre => icstudio_netlist::spectre::parse(text),
         }
     }
 }
@@ -2482,6 +2527,18 @@ pub struct Workbench {
     /// `layout-import-error` label; cleared by the next successful import.
     /// Failed imports write nothing.
     layout_import_error: Option<String>,
+    /// Schematic-import path entry of the Hierarchy panel's "Schematic
+    /// file" controls, created on first render.
+    schematic_import_path: Option<Entity<InputState>>,
+    /// Format chosen by the Hierarchy schematic import chips (default CDL).
+    schematic_import_format: SchematicImportFormat,
+    /// Last successful schematic-import confirmation, rendered in the
+    /// `schematic-import-confirmation` label; cleared by the next failure.
+    schematic_import_confirmation: Option<String>,
+    /// Last schematic-import failure, rendered as `error: <message>` in
+    /// the `schematic-import-error` label; cleared by the next successful
+    /// import. Failed imports write nothing.
+    schematic_import_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -2885,6 +2942,10 @@ impl Workbench {
             layout_import_name: None,
             layout_import_format: LayoutFileFormat::default(),
             layout_import_error: None,
+            schematic_import_path: None,
+            schematic_import_format: SchematicImportFormat::default(),
+            schematic_import_confirmation: None,
+            schematic_import_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -10821,6 +10882,13 @@ impl Workbench {
         }
     }
 
+    /// Creates the schematic import input on first render.
+    fn ensure_schematic_import_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.schematic_import_path.is_none() {
+            self.schematic_import_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
     /// Resolves a typed layout import/export path against the project
     /// root: a relative path is joined to the open project root (as typed
     /// paths otherwise resolve), an absolute path is used as given, and
@@ -10856,6 +10924,14 @@ impl Workbench {
     /// Text currently in the imported-layout name field.
     fn layout_import_name_value(&self, cx: &Context<Self>) -> String {
         self.layout_import_name
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the schematic import path field.
+    fn schematic_import_path_value(&self, cx: &Context<Self>) -> String {
+        self.schematic_import_path
             .as_ref()
             .map(|state| state.read(cx).value().to_string())
             .unwrap_or_default()
@@ -11088,6 +11164,182 @@ impl Workbench {
             if let Some(state) = self.layout_import_name.clone() {
                 state.update(cx, |state, cx| state.set_value("", window, cx));
             }
+        }
+        cx.notify();
+    }
+
+    /// Imports the CDL/Spectre netlist at `path` in `format` as stored
+    /// schematics, mirroring CLI `schematic import` / MCP
+    /// `schematic.import` exactly.
+    ///
+    /// Semantics (validated before anything is written): the file is read
+    /// as text (`cannot read input '<path>': ...` on failure, e.g. a
+    /// missing file), parsed per `format` (`invalid <format> netlist
+    /// '<path>': ...`), and every circuit is converted (see
+    /// `circuit_to_schematic` for the structural-only bounds) and
+    /// validated; a conversion failure is `cannot import <format> circuit
+    /// '<name>' from '<path>': ...`. Every destination name is then
+    /// clash-checked against [`SchematicStore::list`] (`schematic
+    /// '<name>' already exists; available: ...`). Any of those failures
+    /// writes nothing. Each schematic is then saved with
+    /// [`SchematicStore::save`] at expected revision 0 so the store
+    /// assigns revision 1, as in CLI/MCP. Every pre-save failure is
+    /// recorded in `schematic_import_error` — rendered as
+    /// `error: <message>` in the `schematic-import-error` label —
+    /// clears the confirmation, is returned as `Err`, and writes
+    /// nothing.
+    ///
+    /// On success the error is cleared, the confirmation text
+    /// (`imported <format> schematics from '<path>': <names>`) is recorded
+    /// in `schematic_import_confirmation` — rendered in the
+    /// `schematic-import-confirmation` label — the stored listing is
+    /// refreshed so the imported schematics appear as
+    /// `hierarchy-schematic-<name>` rows, and one schematic is opened
+    /// through [`Workbench::open_stored_schematic`]: the netlist's top
+    /// circuit when it is among the imported circuits (the parsers
+    /// validate that it always is), otherwise the first imported circuit
+    /// in netlist circuit order. An open-editor failure after successful
+    /// saves still returns the imported names but records the failure in
+    /// `schematic_import_error`, mirroring [`Workbench::import_layout`].
+    /// Returns the imported schematic names in netlist circuit order.
+    pub fn import_schematic(
+        &mut self,
+        path: &Path,
+        format: SchematicImportFormat,
+    ) -> Result<Vec<String>, String> {
+        match self.import_schematic_inner(path, format) {
+            Ok((imported, opened)) => {
+                self.schematic_import_error = None;
+                self.schematic_import_confirmation = Some(format!(
+                    "imported {} schematics from '{}': {}",
+                    format.as_str(),
+                    path.display(),
+                    imported.join(", ")
+                ));
+                self.refresh_stored();
+                if let Err(error) = self.open_stored_schematic(&opened) {
+                    self.schematic_import_error = Some(format!(
+                        "imported schematics from '{}' but could not open '{opened}': {error}",
+                        path.display()
+                    ));
+                }
+                Ok(imported)
+            }
+            Err(message) => {
+                self.schematic_import_confirmation = None;
+                self.schematic_import_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Read, parse, convert and validate EVERY circuit, clash-check EVERY
+    /// destination name against the store, and the revision-0 saves of
+    /// [`Workbench::import_schematic`], in CLI order. Returns the imported
+    /// names in netlist circuit order and the name to open (the netlist
+    /// top circuit when imported, else the first imported circuit).
+    fn import_schematic_inner(
+        &mut self,
+        path: &Path,
+        format: SchematicImportFormat,
+    ) -> Result<(Vec<String>, String), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        if path.as_os_str().is_empty() {
+            return Err("schematic import path is empty".to_string());
+        }
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read input '{}': {error}", path.display()))?;
+        let netlist = format.parse_netlist(&text).map_err(|error| {
+            format!(
+                "invalid {} netlist '{}': {}",
+                format.as_str(),
+                path.display(),
+                error.0
+            )
+        })?;
+        let top = netlist.top().to_string();
+        // Convert and validate EVERY circuit, and check EVERY destination
+        // name against the store, before writing anything: a parse,
+        // conversion, validation, or name-clash failure therefore leaves
+        // the store untouched (atomicity for those failures; the saves
+        // below are the first writes).
+        let mut schematics = Vec::new();
+        for circuit in netlist.circuits().values() {
+            let schematic = circuit_to_schematic(circuit).map_err(|error| {
+                format!(
+                    "cannot import {} circuit '{}' from '{}': {}",
+                    format.as_str(),
+                    circuit.name(),
+                    path.display(),
+                    error.0
+                )
+            })?;
+            schematics.push(schematic);
+        }
+        if schematics.is_empty() {
+            return Err(format!(
+                "cannot import {} netlist '{}': no circuits",
+                format.as_str(),
+                path.display()
+            ));
+        }
+        let available = SchematicStore::list(&root).map_err(|error| error.to_string())?;
+        for schematic in &schematics {
+            if available
+                .iter()
+                .any(|candidate| candidate == schematic.name())
+            {
+                return Err(format!(
+                    "schematic '{}' already exists; available: {}",
+                    schematic.name(),
+                    bounded_store_names(&available)
+                ));
+            }
+        }
+        // Every imported schematic is stored at revision 1 (expected
+        // revision 0), as in CLI/MCP `schematic import`.
+        let mut imported = Vec::new();
+        for schematic in &schematics {
+            let saved =
+                SchematicStore::save(&root, 0, schematic).map_err(|error| error.to_string())?;
+            imported.push(saved.name().to_string());
+        }
+        // Open choice (documented in [`Workbench::import_schematic`]): the
+        // netlist top circuit when present among the imports, else the
+        // first imported circuit.
+        let opened = if imported.contains(&top) {
+            top
+        } else {
+            imported.first().expect("checked non-empty above").clone()
+        };
+        Ok((imported, opened))
+    }
+
+    /// Applies the path typed into the Hierarchy schematic import controls.
+    ///
+    /// The typed path is resolved against the project root when relative
+    /// (see [`Workbench::resolve_typed_layout_path`]). The input is
+    /// cleared only on success (so a second click cannot retry the same
+    /// import by accident); failures keep the typed text beside the
+    /// `error: <message>` label for correction.
+    fn apply_schematic_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path_text = self.schematic_import_path_value(cx);
+        if path_text.trim().is_empty() {
+            self.schematic_import_confirmation = None;
+            self.schematic_import_error = Some("enter a schematic file path".to_string());
+            cx.notify();
+            return;
+        }
+        let source = self.resolve_typed_layout_path(&path_text);
+        if self
+            .import_schematic(&source, self.schematic_import_format)
+            .is_ok()
+            && let Some(state) = self.schematic_import_path.clone()
+        {
+            state.update(cx, |state, cx| state.set_value("", window, cx));
         }
         cx.notify();
     }
@@ -11420,6 +11672,74 @@ fn parse_i64(field: &str, text: &str) -> Result<i64, String> {
         .map_err(|_| format!("{field} must be a 64-bit integer, found {text:?}"))
 }
 
+/// Converts one netlist circuit into a structural schematic, duplicating
+/// the CLI/MCP `circuit_to_schematic` conversion: the circuit name and
+/// ordered ports become the schematic name and ports, circuit parameters
+/// become schematic parameters, and every instance keeps its name,
+/// terminals, and parameters. A primitive device kind
+/// (resistor/capacitor/voltage_source/current_source/mosfet) becomes
+/// [`Master::Primitive`] with the netlist model-or-value; a subcircuit
+/// instance becomes [`Master::Subcircuit`] named by its model-or-value
+/// (the subcircuit name, which is then the master, not a stored
+/// model-or-value).
+///
+/// Bounds (as documented in CLI/MCP): subcircuit masters are referenced
+/// by name and may name a schematic that was not itself imported --
+/// resolving them against the schematic library is the netlister's job
+/// at netlist time (see `icstudio_schematic::netlist`), so import does
+/// not require the master circuit to be present. No graphical data
+/// (positions, orientations, wires, labels) is created: imported
+/// schematics are structural only, and the editor's auto-layout applies
+/// when one is opened. The netlist title and declared globals have no
+/// schematic fields and are not carried over (global nets still appear
+/// verbatim as terminals).
+fn circuit_to_schematic(circuit: &icstudio_netlist::Circuit) -> Result<Schematic, SchematicError> {
+    let mut schematic = Schematic::new(circuit.name())?;
+    for port in circuit.ports() {
+        schematic = schematic.with_port(port.clone())?;
+    }
+    for (name, value) in circuit.parameters() {
+        schematic = schematic.with_parameter(name.clone(), value.clone())?;
+    }
+    for instance in circuit.instances().values() {
+        let (master, model_or_value) = match instance.kind {
+            icstudio_netlist::DeviceKind::Subcircuit => (
+                Master::Subcircuit(instance.model_or_value.clone()),
+                String::new(),
+            ),
+            kind => (Master::Primitive(kind), instance.model_or_value.clone()),
+        };
+        let converted = Instance::from_parts(
+            instance.name.clone(),
+            master,
+            instance.terminals.clone(),
+            model_or_value,
+            instance.parameters.clone(),
+        )?;
+        schematic = schematic.with_instance(converted)?;
+    }
+    schematic.validate()?;
+    Ok(schematic)
+}
+
+/// Names kept from a store listing for a schematic-import clash message,
+/// bounded as in CLI `bounded_names` (at most [`MAX_SUMMARY_NODES`]
+/// entries, then `...`); an empty listing reads `none`.
+fn bounded_store_names(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    let mut shown: Vec<&str> = names
+        .iter()
+        .take(MAX_SUMMARY_NODES)
+        .map(String::as_str)
+        .collect();
+    if names.len() > shown.len() {
+        shown.push("...");
+    }
+    shown.join(", ")
+}
+
 fn record_error(slot: &mut Option<String>, error: SchematicError) -> SchematicError {
     *slot = Some(error.to_string());
     error
@@ -11435,6 +11755,7 @@ impl Render for Workbench {
         self.ensure_layout_create_name(window, cx);
         self.ensure_schematic_create_name(window, cx);
         self.ensure_layout_file_inputs(window, cx);
+        self.ensure_schematic_import_input(window, cx);
         self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
@@ -12837,6 +13158,9 @@ struct HierarchyPanels<'a> {
     schematic_create_error: Option<&'a str>,
     /// Layout export/import controls of the Stored designs section.
     layout_file: LayoutFileControls<'a>,
+    /// Schematic (CDL/Spectre) import controls of the Stored designs
+    /// section.
+    schematic_import: SchematicImportControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -12863,6 +13187,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         schematic_create_name,
         schematic_create_error,
         layout_file,
+        schematic_import,
         display_resources,
         display_error,
         probed_net,
@@ -12901,6 +13226,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_create_name,
                 schematic_create_error,
                 layout_file,
+                schematic_import,
                 cx,
             ));
 
@@ -12973,6 +13299,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_create_name,
                 schematic_create_error,
                 layout_file,
+                schematic_import,
                 cx,
             ));
             content = content.child(empty_state(
@@ -13064,6 +13391,19 @@ struct LayoutFileControls<'a> {
     import_error: Option<&'a str>,
 }
 
+/// Borrowed state the "Schematic file" CDL/Spectre import controls render.
+struct SchematicImportControls<'a> {
+    /// Schematic import path entry.
+    import_path: Option<&'a Entity<InputState>>,
+    /// Format chosen by the import chips (default CDL).
+    import_format: SchematicImportFormat,
+    /// Last import confirmation, shown in `schematic-import-confirmation`.
+    import_confirmation: Option<&'a str>,
+    /// Last import failure, shown as `error: <message>` in
+    /// `schematic-import-error`.
+    import_error: Option<&'a str>,
+}
+
 /// Stored design files beside the project DB: listed by name, opened on click.
 ///
 /// This Hierarchy section is the workbench's single surface that lists and
@@ -13072,7 +13412,9 @@ struct LayoutFileControls<'a> {
 /// renders even when no design is stored yet. The "New schematic" form
 /// sits beside it, under the same list, for the stored schematic rows, and
 /// the "Layout file" OASIS/GDS export/import controls sit beside those
-/// create forms under the same list.
+/// create forms under the same list. The "Schematic file" CDL/Spectre
+/// import controls sit beside the layout file controls.
+#[allow(clippy::too_many_arguments)]
 fn stored_designs_section(
     stored: &StoredDesigns,
     layout_create_name: Option<&Entity<InputState>>,
@@ -13080,6 +13422,7 @@ fn stored_designs_section(
     schematic_create_name: Option<&Entity<InputState>>,
     schematic_create_error: Option<&str>,
     layout_file: LayoutFileControls<'_>,
+    schematic_import: SchematicImportControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut section = div()
@@ -13127,6 +13470,7 @@ fn stored_designs_section(
             cx,
         ))
         .child(layout_file_controls(layout_file, cx))
+        .child(schematic_file_controls(schematic_import, cx))
 }
 
 /// Typed name plus Create button for a new empty layout, under the stored
@@ -13478,6 +13822,148 @@ fn layout_file_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("layout-import-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// One CDL/Spectre format chip of the "Schematic file" controls.
+///
+/// `schematic-import-format-cdl` / `schematic-import-format-spectre`
+/// choose the import format (CDL is the default). Clicking sets
+/// [`Workbench::schematic_import_format`]; the active chip carries the
+/// accent styling of the layout format chips.
+fn schematic_import_format_chip(
+    format: SchematicImportFormat,
+    active: bool,
+    id: &'static str,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let item = div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{} schematic import format", format.label()))
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.field_height))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.schematic_import_format = format;
+                cx.notify();
+            },
+        ))
+        .child(format.label());
+    if active {
+        item.bg(ink(palette.accent_soft))
+            .border_color(ink(palette.accent))
+            .text_color(ink(palette.accent))
+            .font_weight(type_.weight_semibold.into())
+    } else {
+        item.border_color(ink(palette.border))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
+/// Typed CDL/Spectre schematic import controls under the "Layout file"
+/// controls (see [`Workbench::import_schematic`] for the CLI/MCP-mirroring
+/// semantics).
+///
+/// Element ids: format chips `schematic-import-format-cdl` /
+/// `schematic-import-format-spectre` (CDL is the documented default),
+/// import path `schematic-import-path-input`, Import button
+/// `schematic-import-button`, success confirmation
+/// `schematic-import-confirmation`, import error
+/// `schematic-import-error`. Paths are typed only (no native dialog) and
+/// resolve against the project root when relative. Compactness: a single
+/// import row with no separate header row, so the panel growth beside the
+/// layout file controls is one field row -- a header row on top pushed
+/// the Hierarchy panel's fold-sensitive rows (the layout route-net
+/// button) below the default test window.
+fn schematic_file_controls(
+    controls_state: SchematicImportControls<'_>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let SchematicImportControls {
+        import_path,
+        import_format,
+        import_confirmation,
+        import_error,
+    } = controls_state;
+    let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+
+    // Import row: format chips, typed path, Import button.
+    let mut import_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    for candidate in SchematicImportFormat::ALL {
+        let id = match candidate {
+            SchematicImportFormat::Cdl => "schematic-import-format-cdl",
+            SchematicImportFormat::Spectre => "schematic-import-format-spectre",
+        };
+        import_row = import_row.child(schematic_import_format_chip(
+            candidate,
+            candidate == import_format,
+            id,
+            cx,
+        ));
+    }
+    if let Some(state) = import_path {
+        import_row = import_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("schematic-import-path-input")
+                        .aria_label("Schematic import path"),
+                ),
+        );
+    }
+    import_row = import_row.child(
+        Button::new("schematic-import-button")
+            .label("Import")
+            .compact()
+            .tooltip("Import the typed CDL/Spectre netlist as stored schematics")
+            .accessibility_label("Import schematic")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_schematic_import(window, cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(import_row);
+    if let Some(confirmation) = import_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("schematic-import-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = import_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("schematic-import-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -15651,6 +16137,12 @@ fn dock_content(
                             import_name: workbench.layout_import_name.as_ref(),
                             import_format: workbench.layout_import_format,
                             import_error: workbench.layout_import_error.as_deref(),
+                        },
+                        schematic_import: SchematicImportControls {
+                            import_path: workbench.schematic_import_path.as_ref(),
+                            import_format: workbench.schematic_import_format,
+                            import_confirmation: workbench.schematic_import_confirmation.as_deref(),
+                            import_error: workbench.schematic_import_error.as_deref(),
                         },
                         display_resources: workbench.display_resources.as_ref(),
                         display_error: workbench.display_error.as_deref(),
@@ -26909,6 +27401,414 @@ mod tests {
             "a malformed import must store nothing"
         );
         stored_layout(root.path(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_import_cdl_two_subckts_opens_top_at_revision_1(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // The netlist top is the first subckt (`top`); the alphabetical
+        // first imported circuit is `inv`, so opening `top` proves the
+        // documented open-the-netlist-top choice.
+        std::fs::write(
+            root.path().join("import.cdl"),
+            "* imported top over inv\n\
+             *.SUBCKT top a y vdd vss\n\
+             X1 a y vdd vss inv\n\
+             R2 y vss 2k\n\
+             *.ENDS top\n\
+             *.SUBCKT inv in out vdd vss\n\
+             *.PARAM w=1u l=0.15u\n\
+             M1 out in vdd vdd pmos w=2u l=0.15u\n\
+             R1 out vss 1k\n\
+             *.ENDS inv\n",
+        )
+        .expect("write incoming CDL");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the schematic import controls sit below the
+        // stored-designs list, both create forms, and the layout file
+        // controls in the Hierarchy panel, outside the default window's
+        // visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // CDL is the documented default import format.
+            assert_eq!(
+                window.find("schematic-import-format-cdl").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("schematic-import-format-spectre").selected(),
+                Some(false)
+            );
+            assert!(window.try_find("schematic-import-confirmation").is_none());
+            assert!(window.try_find("schematic-import-error").is_none());
+
+            type_into(window, cx, "schematic-import-path-input", "import.cdl");
+            window.click("schematic-import-button", cx);
+            window.render_frame(cx);
+
+            // No error, a confirmation names both imports, their rows are
+            // listed, and the netlist top opened in the editor.
+            assert!(window.try_find("schematic-import-error").is_none());
+            let confirmation = window
+                .find("schematic-import-confirmation")
+                .value()
+                .expect("schematic-import confirmation label")
+                .to_string();
+            assert!(
+                confirmation.starts_with("imported cdl schematics from '"),
+                "{confirmation}"
+            );
+            assert!(confirmation.contains("import.cdl"), "{confirmation}");
+            assert!(confirmation.ends_with(": inv, top"), "{confirmation}");
+            let inv_row = window.find("hierarchy-schematic-inv-label");
+            assert!(inv_row.visible());
+            assert_eq!(inv_row.value(), Some("schematic inv"));
+            let top_row = window.find("hierarchy-schematic-top-label");
+            assert!(top_row.visible());
+            assert_eq!(top_row.value(), Some("schematic top"));
+            assert_eq!(
+                window.find("inspector-schematic-name").value(),
+                Some("schematic: top")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-store").value(),
+                Some("store: top")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+
+            // The input is cleared on success: a second Import click is
+            // an empty-path error, not a duplicate-name retry.
+            window.click("schematic-import-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("schematic-import-error")
+                .value()
+                .expect("schematic-import error label")
+                .to_string();
+            assert_eq!(error, "error: enter a schematic file path");
+        })
+        .unwrap();
+
+        // On disk: both circuits at revision 1, ports/masters/params carried.
+        assert_eq!(
+            SchematicStore::list(root.path()).expect("list schematics"),
+            ["inv", "top"]
+        );
+        let inv = SchematicStore::open(root.path(), "inv").expect("reopen inv");
+        assert_eq!(inv.revision(), 1);
+        assert_eq!(inv.ports(), ["in", "out", "vdd", "vss"]);
+        assert_eq!(inv.parameters().get("w").unwrap(), "1u");
+        assert_eq!(inv.parameters().get("l").unwrap(), "0.15u");
+        assert!(inv.positions().is_empty());
+        let m1 = inv.instances().get("M1").unwrap();
+        assert_eq!(
+            m1.master(),
+            &icstudio_schematic::Master::Primitive(DeviceKind::Mosfet)
+        );
+        assert_eq!(m1.terminals(), ["out", "in", "vdd", "vdd"]);
+        assert_eq!(m1.model_or_value(), "pmos");
+        assert_eq!(m1.parameters().get("w").unwrap(), "2u");
+        assert_eq!(m1.parameters().get("l").unwrap(), "0.15u");
+        let r1 = inv.instances().get("R1").unwrap();
+        assert_eq!(
+            r1.master(),
+            &icstudio_schematic::Master::Primitive(DeviceKind::Resistor)
+        );
+        assert_eq!(r1.terminals(), ["out", "vss"]);
+        assert_eq!(r1.model_or_value(), "1k");
+
+        let top = SchematicStore::open(root.path(), "top").expect("reopen top");
+        assert_eq!(top.revision(), 1);
+        assert_eq!(top.ports(), ["a", "y", "vdd", "vss"]);
+        let x1 = top.instances().get("X1").unwrap();
+        assert_eq!(
+            x1.master(),
+            &icstudio_schematic::Master::Subcircuit("inv".to_string())
+        );
+        assert_eq!(x1.terminals(), ["a", "y", "vdd", "vss"]);
+        assert_eq!(x1.model_or_value(), "");
+        let r2 = top.instances().get("R2").unwrap();
+        assert_eq!(
+            r2.master(),
+            &icstudio_schematic::Master::Primitive(DeviceKind::Resistor)
+        );
+        assert_eq!(r2.terminals(), ["y", "vss"]);
+        assert_eq!(r2.model_or_value(), "2k");
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_import_spectre_two_subckts_opens_top_at_revision_1(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(
+            root.path().join("import.spectre"),
+            "simulator lang=spectre insensitive=yes\n\
+             subckt top (a y vdd vss)\n\
+             X1 (a y vdd vss) inv\n\
+             ends top\n\
+             subckt inv (in out vdd vss)\n\
+             parameters w=1u l=0.15u\n\
+             M1 (out in vdd vdd) pmos w=2u l=0.15u\n\
+             R1 (out vss) resistor r=1k\n\
+             ends inv\n",
+        )
+        .expect("write incoming Spectre");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the schematic import controls sit below the
+        // stored-designs list, both create forms, and the layout file
+        // controls in the Hierarchy panel, outside the default window's
+        // visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("schematic-import-format-spectre", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("schematic-import-format-spectre").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("schematic-import-format-cdl").selected(),
+                Some(false)
+            );
+            type_into(window, cx, "schematic-import-path-input", "import.spectre");
+            window.click("schematic-import-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("schematic-import-error").is_none());
+            let confirmation = window
+                .find("schematic-import-confirmation")
+                .value()
+                .expect("schematic-import confirmation label")
+                .to_string();
+            assert!(
+                confirmation.starts_with("imported spectre schematics from '"),
+                "{confirmation}"
+            );
+            assert!(confirmation.contains("import.spectre"), "{confirmation}");
+            assert!(confirmation.ends_with(": inv, top"), "{confirmation}");
+            assert!(window.find("hierarchy-schematic-inv-label").visible());
+            assert!(window.find("hierarchy-schematic-top-label").visible());
+            assert_eq!(
+                window.find("inspector-schematic-name").value(),
+                Some("schematic: top")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-store").value(),
+                Some("store: top")
+            );
+        })
+        .unwrap();
+
+        assert_eq!(
+            SchematicStore::list(root.path()).expect("list schematics"),
+            ["inv", "top"]
+        );
+        let inv = SchematicStore::open(root.path(), "inv").expect("reopen inv");
+        assert_eq!(inv.revision(), 1);
+        assert_eq!(inv.ports(), ["in", "out", "vdd", "vss"]);
+        assert_eq!(inv.parameters().get("w").unwrap(), "1u");
+        assert_eq!(inv.parameters().get("l").unwrap(), "0.15u");
+        assert!(inv.positions().is_empty());
+        let m1 = inv.instances().get("M1").unwrap();
+        assert_eq!(
+            m1.master(),
+            &icstudio_schematic::Master::Primitive(DeviceKind::Mosfet)
+        );
+        assert_eq!(m1.terminals(), ["out", "in", "vdd", "vdd"]);
+        assert_eq!(m1.model_or_value(), "pmos");
+        assert_eq!(m1.parameters().get("w").unwrap(), "2u");
+        let r1 = inv.instances().get("R1").unwrap();
+        assert_eq!(
+            r1.master(),
+            &icstudio_schematic::Master::Primitive(DeviceKind::Resistor)
+        );
+        assert_eq!(r1.terminals(), ["out", "vss"]);
+        assert_eq!(r1.model_or_value(), "resistor");
+        assert_eq!(r1.parameters().get("r").unwrap(), "1k");
+
+        let top = SchematicStore::open(root.path(), "top").expect("reopen top");
+        assert_eq!(top.revision(), 1);
+        assert_eq!(top.ports(), ["a", "y", "vdd", "vss"]);
+        let x1 = top.instances().get("X1").unwrap();
+        assert_eq!(
+            x1.master(),
+            &icstudio_schematic::Master::Subcircuit("inv".to_string())
+        );
+        assert_eq!(x1.terminals(), ["a", "y", "vdd", "vss"]);
+        assert_eq!(x1.model_or_value(), "");
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_import_duplicate_name_is_atomic_and_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = SchematicStore::save(root.path(), 0, &Schematic::new("top").expect("top"))
+            .expect("save pre-existing top");
+        assert_eq!(saved.revision(), 1);
+        std::fs::write(
+            root.path().join("import.cdl"),
+            "*.SUBCKT inv in out vdd vss\n\
+             M1 out in vdd vdd pmos w=2u\n\
+             *.ENDS inv\n\
+             *.SUBCKT top a y vdd vss\n\
+             X1 a y vdd vss inv\n\
+             *.ENDS top\n",
+        )
+        .expect("write incoming CDL");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the schematic import controls sit below the
+        // stored-designs list, both create forms, and the layout file
+        // controls in the Hierarchy panel, outside the default window's
+        // visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-schematic-top-label").visible());
+
+            type_into(window, cx, "schematic-import-path-input", "import.cdl");
+            window.click("schematic-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("schematic-import-error")
+                .value()
+                .expect("schematic-import error label")
+                .to_string();
+            assert_eq!(
+                error,
+                "error: schematic 'top' already exists; available: top"
+            );
+            assert!(window.try_find("schematic-import-confirmation").is_none());
+            assert!(window.try_find("hierarchy-schematic-inv-label").is_none());
+
+            // The input is kept on failure: a second click retries the
+            // same import and reports the same clash.
+            window.click("schematic-import-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("schematic-import-error")
+                .value()
+                .expect("schematic-import error label")
+                .to_string();
+            assert_eq!(
+                error,
+                "error: schematic 'top' already exists; available: top"
+            );
+        })
+        .unwrap();
+
+        // Atomicity: the clashing `top` is one of several circuits, yet
+        // nothing was written -- `inv` is absent and `top` is untouched.
+        assert_eq!(
+            SchematicStore::list(root.path()).expect("list schematics"),
+            ["top"]
+        );
+        let top = SchematicStore::open(root.path(), "top").expect("reopen top");
+        assert_eq!(top.revision(), 1);
+        assert!(top.instances().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_import_of_malformed_netlist_errors_and_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(
+            root.path().join("bad.cdl"),
+            "*.SUBCKT bad a b\nQ1 a b c model\n*.ENDS bad\n",
+        )
+        .expect("write bad CDL");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the schematic import controls sit below the
+        // stored-designs list, both create forms, and the layout file
+        // controls in the Hierarchy panel, outside the default window's
+        // visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "schematic-import-path-input", "bad.cdl");
+            window.click("schematic-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("schematic-import-error")
+                .value()
+                .expect("schematic-import error label")
+                .to_string();
+            assert!(error.starts_with("error: invalid cdl netlist '"), "{error}");
+            assert!(error.contains("bad.cdl"), "{error}");
+            assert!(window.try_find("schematic-import-confirmation").is_none());
+            assert!(window.try_find("hierarchy-schematic-bad-label").is_none());
+        })
+        .unwrap();
+
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty(),
+            "a malformed import must store nothing"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_import_of_missing_file_errors_and_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the schematic import controls sit below the
+        // stored-designs list, both create forms, and the layout file
+        // controls in the Hierarchy panel, outside the default window's
+        // visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "schematic-import-path-input", "no-such.cdl");
+            window.click("schematic-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("schematic-import-error")
+                .value()
+                .expect("schematic-import error label")
+                .to_string();
+            assert!(error.starts_with("error: cannot read input '"), "{error}");
+            assert!(error.contains("no-such.cdl"), "{error}");
+            assert!(window.try_find("schematic-import-confirmation").is_none());
+        })
+        .unwrap();
+
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty(),
+            "a missing-file import must store nothing"
+        );
     }
 
     #[gpui_kit::test]

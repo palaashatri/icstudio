@@ -17,6 +17,8 @@ icstudio-project = { path = "../icstudio-project" }
 icstudio-drc = { path = "../icstudio-drc" }
 # Authoritative schematic IR rendered by the canvas (M2).
 icstudio-schematic = { path = "../icstudio-schematic" }
+# CDL/Spectre netlist subsets parsed by the schematic file import (M2).
+icstudio-netlist = { path = "../icstudio-netlist" }
 # Exact waveform storage rendered by the results panel (M2).
 icstudio-results = { path = "../icstudio-results" }
 # Waveform calculator behind the cursor readouts and measurement templates (M2).

@@ -3724,6 +3724,7 @@ dependencies = [
  "icstudio-lvs",
  "icstudio-mcp",
  "icstudio-models",
+ "icstudio-netlist",
  "icstudio-pdk",
  "icstudio-platform",
  "icstudio-project",
