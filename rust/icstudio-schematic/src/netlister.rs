@@ -41,6 +41,11 @@
 //! wires or labels resolves every pin to its own terminal bits, so
 //! named-only designs flatten byte-identically to before.
 //!
+//! Graphical instance orientations are likewise presentational only:
+//! a pin is still terminal index `i` of its instance under every
+//! orientation, so flattening ignores orientations entirely and an
+//! oriented schematic netlists exactly as its `R0` twin does.
+//!
 //! # Net mangling
 //!
 //! A flattened net is named by its scope path plus the local net name:

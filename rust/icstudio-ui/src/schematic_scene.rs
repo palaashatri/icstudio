@@ -33,6 +33,19 @@
 //! units of the segment and a via point within
 //! [`VIA_POINT_HIT_TOLERANCE`] canvas units of its centre.
 //!
+//! Graphical instance orientations rotate each pin anchor around the
+//! instance centre (see [`orient_point`]): the quarter-turn cycles
+//! counter-clockwise on the canvas and the mirror bit flips the
+//! offset before rotating. The instance box itself stays the same
+//! axis-aligned rectangle at its placed origin, and the device
+//! symbol drawn inside it keeps its classification and shapes; only
+//! the anchors (and so routed/graphical wires and bus glyphs, which
+//! follow the anchors) move. Because the box does not rotate with
+//! its anchors, a rotated instance's anchors keep their original
+//! distance from the centre and can lie outside the box outline —
+//! on the top/bottom rays for a quarter turn of a side pin, for
+//! example — rather than being re-projected onto the box.
+//!
 //! Consecutive pins whose terminals parse (via
 //! [`NetRef`](icstudio_schematic::NetRef)) to bit-selects or bus ranges
 //! sharing one base, spanning a width of at least two, form one bus glyph
@@ -58,7 +71,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use icstudio_schematic::{NetRef, PinRef, SCHEMATIC_GRID, Schematic, Wire};
+use icstudio_schematic::{NetRef, Orientation, PinRef, SCHEMATIC_GRID, Schematic, Wire};
 
 /// Width of one instance box in canvas units.
 pub const INSTANCE_WIDTH: f32 = 160.0;
@@ -142,6 +155,53 @@ pub fn canvas_position_to_ir(position: Point) -> (i64, i64) {
         (((canvas - MARGIN) / SCHEMATIC_GRID as f32).round() * SCHEMATIC_GRID as f32) as i64
     };
     (snap(position.x), snap(position.y))
+}
+
+/// Rotates an offset `(dx, dy)` by an orientation: the mirror bit
+/// (when set) first flips `dx`, then the angle rotates
+/// counter-clockwise as seen on the canvas (y grows downwards, so a
+/// +90 degree turn maps east `(1, 0)` to north `(0, -1)`). This is
+/// the dihedral action of the eight [`Orientation`]s: `R90` is
+/// `(dy, -dx)`, `MX` is `(-dx, dy)`, `MXR90` is `(dy, dx)`, and so on.
+fn oriented_offset(dx: f32, dy: f32, orientation: Orientation) -> (f32, f32) {
+    match orientation {
+        Orientation::R0 => (dx, dy),
+        Orientation::R90 => (dy, -dx),
+        Orientation::R180 => (-dx, -dy),
+        Orientation::R270 => (-dy, dx),
+        Orientation::MX => (-dx, dy),
+        Orientation::MXR90 => (dy, dx),
+        Orientation::MY => (dx, -dy),
+        Orientation::MYR90 => (-dy, -dx),
+    }
+}
+
+/// The point `point` rotated around `center` by `orientation` (see
+/// [`oriented_offset`]): the offset's magnitude is preserved, so a
+/// pin anchor keeps its distance from the instance centre under
+/// every orientation.
+pub fn orient_point(center: Point, point: Point, orientation: Orientation) -> Point {
+    let (x, y) = oriented_offset(point.x - center.x, point.y - center.y, orientation);
+    Point::new(center.x + x, center.y + y)
+}
+
+/// The box side a pin on `side` ends up on under `orientation`: the
+/// side's direction from the centre is rotated exactly like a pin
+/// offset, so a quarter turn moves side pins onto the top/bottom
+/// rays.
+fn oriented_side(side: PinSide, orientation: Orientation) -> PinSide {
+    let (dx, dy) = match side {
+        PinSide::Left => (-1.0, 0.0),
+        PinSide::Right => (1.0, 0.0),
+        PinSide::Top => (0.0, -1.0),
+        PinSide::Bottom => (0.0, 1.0),
+    };
+    match oriented_offset(dx, dy, orientation) {
+        (-1.0, 0.0) => PinSide::Left,
+        (1.0, 0.0) => PinSide::Right,
+        (0.0, -1.0) => PinSide::Top,
+        _ => PinSide::Bottom,
+    }
 }
 
 /// Orthogonal polyline points between two pin anchors: a direct segment
@@ -291,13 +351,21 @@ impl Rect {
     }
 }
 
-/// Which box edge a terminal pin sits on.
+/// Which box edge a terminal pin sits on, after the instance's
+/// orientation is applied to its anchor (see the module docs): for
+/// an unrotated instance the anchor lies on this edge, while a
+/// rotated anchor keeps its offset from the centre and can lie off
+/// the (still axis-aligned) box outline along this side's ray.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinSide {
     /// Left edge of the instance box.
     Left,
     /// Right edge of the instance box.
     Right,
+    /// Top edge of the instance box (a quarter-turned side pin).
+    Top,
+    /// Bottom edge of the instance box (a quarter-turned side pin).
+    Bottom,
 }
 
 /// Device class drawn inside an instance box.
@@ -526,6 +594,7 @@ pub struct SceneInstance {
     pins: Vec<ScenePin>,
     parameters: BTreeMap<String, String>,
     symbol: SymbolKind,
+    orientation: Orientation,
 }
 
 impl SceneInstance {
@@ -567,6 +636,14 @@ impl SceneInstance {
     /// Device class drawn inside the box.
     pub fn symbol(&self) -> SymbolKind {
         self.symbol
+    }
+
+    /// Graphical orientation of the instance (`R0` when the schematic
+    /// carries no orientation record for it). The box and the device
+    /// symbol keep their axis-aligned shapes; the orientation is
+    /// reflected in the pin anchors (see the module docs).
+    pub fn orientation(&self) -> Orientation {
+        self.orientation
     }
 
     /// Paint primitives of the device symbol, in box coordinates.
@@ -833,9 +910,9 @@ impl SceneBusGlyph {
         self.side
     }
 
-    /// Thick bar rectangle: [`BUS_GLYPH_THICKNESS`] wide, flush with the
-    /// instance edge, spanning every grouped pin anchor (plus one pin
-    /// radius at each end).
+    /// Thick bar rectangle: [`BUS_GLYPH_THICKNESS`] across, just
+    /// outside the anchors' side, spanning every grouped pin anchor
+    /// (plus one pin radius at each end) along that side.
     pub fn rect(&self) -> Rect {
         self.rect
     }
@@ -860,14 +937,28 @@ impl SceneBusGlyph {
     }
 
     /// Anchor (top-left) of the glyph label: just outside the bar,
-    /// vertically centred on it.
+    /// centred on it along its long axis (vertically for a side bar,
+    /// horizontally for a top/bottom bar from a rotated instance).
     pub fn label_position(&self) -> Point {
-        let y = self.rect.y + (self.rect.height - BUS_GLYPH_LABEL_HEIGHT) / 2.0;
-        let x = match self.side {
-            PinSide::Left => self.rect.x - bus_label_width(&self.label) - BUS_GLYPH_LABEL_GAP,
-            PinSide::Right => self.rect.right() + BUS_GLYPH_LABEL_GAP,
-        };
-        Point::new(x, y)
+        let width = bus_label_width(&self.label);
+        match self.side {
+            PinSide::Left => Point::new(
+                self.rect.x - width - BUS_GLYPH_LABEL_GAP,
+                self.rect.y + (self.rect.height - BUS_GLYPH_LABEL_HEIGHT) / 2.0,
+            ),
+            PinSide::Right => Point::new(
+                self.rect.right() + BUS_GLYPH_LABEL_GAP,
+                self.rect.y + (self.rect.height - BUS_GLYPH_LABEL_HEIGHT) / 2.0,
+            ),
+            PinSide::Top => Point::new(
+                self.rect.center().x - width / 2.0,
+                self.rect.y - BUS_GLYPH_LABEL_HEIGHT - BUS_GLYPH_LABEL_GAP,
+            ),
+            PinSide::Bottom => Point::new(
+                self.rect.center().x - width / 2.0,
+                self.rect.bottom() + BUS_GLYPH_LABEL_GAP,
+            ),
+        }
     }
 
     /// Rectangle covered by the glyph label text.
@@ -1188,14 +1279,16 @@ fn layout_instances(
                 },
             };
             let master = instance.master().text();
+            let orientation = schematic.orientation(instance.name());
             SceneInstance {
                 name: instance.name().to_string(),
                 symbol: SymbolKind::of(&master),
                 master,
                 model: instance.model_or_value().to_string(),
                 rect,
-                pins: layout_pins(instance.terminals(), rect),
+                pins: layout_pins(instance.terminals(), rect, orientation),
                 parameters: instance.parameters().clone(),
+                orientation,
             }
         })
         .collect()
@@ -1211,7 +1304,12 @@ fn layout_instances(
 /// side and its per-side order, so an instance without a bus run — in
 /// particular every purely scalar instance — positions its pins exactly
 /// as the alternating distribution always has.
-fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
+///
+/// The instance `orientation` is then applied: each anchor rotates
+/// around the box centre (and its side with it, see
+/// [`orient_point`]). The default `R0` leaves every anchor exactly
+/// where the distribution put it.
+fn layout_pins(terminals: &[String], rect: Rect, orientation: Orientation) -> Vec<ScenePin> {
     let mut sides: Vec<PinSide> = terminals
         .iter()
         .enumerate()
@@ -1238,20 +1336,20 @@ fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
         .iter()
         .enumerate()
         .map(|(index, terminal)| {
+            // `sides` holds only Left/Right at this point (Top/Bottom
+            // appear only once the orientation below is applied).
             let side = sides[index];
-            let (slot, count) = match side {
-                PinSide::Left => {
-                    left_seen += 1;
-                    (left_seen, left_count)
-                }
-                PinSide::Right => {
-                    right_seen += 1;
-                    (right_seen, right_count)
-                }
+            let (slot, count) = if side == PinSide::Left {
+                left_seen += 1;
+                (left_seen, left_count)
+            } else {
+                right_seen += 1;
+                (right_seen, right_count)
             };
-            let x = match side {
-                PinSide::Left => rect.x,
-                PinSide::Right => rect.right(),
+            let x = if side == PinSide::Left {
+                rect.x
+            } else {
+                rect.right()
             };
             let y = rect.y + rect.height * slot as f32 / (count + 1) as f32;
             ScenePin {
@@ -1260,6 +1358,20 @@ fn layout_pins(terminals: &[String], rect: Rect) -> Vec<ScenePin> {
                 side,
                 position: Point::new(x, y),
                 annotation: None,
+            }
+        })
+        .collect::<Vec<ScenePin>>()
+        .into_iter()
+        .map(|pin| {
+            if orientation == Orientation::R0 {
+                pin
+            } else {
+                let center = rect.center();
+                ScenePin {
+                    side: oriented_side(pin.side, orientation),
+                    position: orient_point(center, pin.position, orientation),
+                    ..pin
+                }
             }
         })
         .collect()
@@ -1336,8 +1448,11 @@ fn qualifying_bus_runs(terminals: &[String]) -> Vec<BusRun> {
 /// Bus glyphs of one laid-out instance, in pin order.
 ///
 /// [`layout_pins`] has already bundled every qualifying run onto one box
-/// edge, so all of a run's anchors share the side and edge coordinate
-/// the bar is placed at.
+/// edge and then applied the instance orientation to the anchors, so
+/// all of a run's anchors share the (possibly rotated) side and the
+/// coordinate along that side's axis that the bar is placed at: a
+/// vertical bar for Left/Right runs, a horizontal bar for the
+/// Top/Bottom runs a quarter turn produces.
 fn bus_glyphs_for_instance(instance: &SceneInstance) -> Vec<SceneBusGlyph> {
     let terminals: Vec<String> = instance
         .pins
@@ -1353,7 +1468,14 @@ fn bus_glyphs_for_instance(instance: &SceneInstance) -> Vec<SceneBusGlyph> {
                 .map(|index| &instance.pins[*index])
                 .collect();
             let side = pins[0].side;
-            let edge_x = pins[0].position.x;
+            let min_x = pins
+                .iter()
+                .map(|pin| pin.position.x)
+                .fold(f32::INFINITY, f32::min);
+            let max_x = pins
+                .iter()
+                .map(|pin| pin.position.x)
+                .fold(f32::NEG_INFINITY, f32::max);
             let min_y = pins
                 .iter()
                 .map(|pin| pin.position.y)
@@ -1362,10 +1484,43 @@ fn bus_glyphs_for_instance(instance: &SceneInstance) -> Vec<SceneBusGlyph> {
                 .iter()
                 .map(|pin| pin.position.y)
                 .fold(f32::NEG_INFINITY, f32::max);
-            let y = min_y - PIN_RADIUS;
-            let x = match side {
-                PinSide::Left => edge_x - BUS_GLYPH_THICKNESS,
-                PinSide::Right => edge_x,
+            let rect = match side {
+                PinSide::Left => {
+                    let y = min_y - PIN_RADIUS;
+                    Rect::new(
+                        pins[0].position.x - BUS_GLYPH_THICKNESS,
+                        y,
+                        BUS_GLYPH_THICKNESS,
+                        max_y + PIN_RADIUS - y,
+                    )
+                }
+                PinSide::Right => {
+                    let y = min_y - PIN_RADIUS;
+                    Rect::new(
+                        pins[0].position.x,
+                        y,
+                        BUS_GLYPH_THICKNESS,
+                        max_y + PIN_RADIUS - y,
+                    )
+                }
+                PinSide::Top => {
+                    let x = min_x - PIN_RADIUS;
+                    Rect::new(
+                        x,
+                        pins[0].position.y - BUS_GLYPH_THICKNESS,
+                        max_x + PIN_RADIUS - x,
+                        BUS_GLYPH_THICKNESS,
+                    )
+                }
+                PinSide::Bottom => {
+                    let x = min_x - PIN_RADIUS;
+                    Rect::new(
+                        x,
+                        pins[0].position.y,
+                        max_x + PIN_RADIUS - x,
+                        BUS_GLYPH_THICKNESS,
+                    )
+                }
             };
             SceneBusGlyph {
                 instance: instance.name.clone(),
@@ -1374,7 +1529,7 @@ fn bus_glyphs_for_instance(instance: &SceneInstance) -> Vec<SceneBusGlyph> {
                 high: run.high,
                 low: run.low,
                 side,
-                rect: Rect::new(x, y, BUS_GLYPH_THICKNESS, max_y + PIN_RADIUS - y),
+                rect,
                 pin_indices: run.indices,
                 anchors: pins.iter().map(|pin| pin.position).collect(),
                 terminals: pins.iter().map(|pin| pin.terminal.clone()).collect(),
@@ -2080,6 +2235,16 @@ fn scene_bounds(
             Some(current) => current.union(&instance.rect),
             None => instance.rect,
         });
+        // Rotated pin anchors can lie outside the axis-aligned box
+        // (see the module docs); unrotated anchors lie on its edges,
+        // so this never widens an `R0` scene's bounds.
+        for pin in &instance.pins {
+            let rect = Rect::new(pin.position.x, pin.position.y, 0.0, 0.0);
+            bounds = Some(match bounds {
+                Some(current) => current.union(&rect),
+                None => rect,
+            });
+        }
     }
     for wire in wires {
         let rect = Rect::new(
@@ -2275,6 +2440,170 @@ mod tests {
         );
         assert_eq!(scene.pin_position("M1", "missing"), None);
         assert_eq!(scene.pin_position("missing", "out"), None);
+    }
+
+    /// One resistor placed at the IR origin: its box is the first
+    /// default grid slot, centre `(MARGIN + 80, MARGIN + 36)`.
+    fn oriented_resistor(orientation: Orientation) -> Schematic {
+        let schematic = Schematic::new("oriented")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["in", "out"]))
+            .expect("add R1")
+            .with_position("R1", (0, 0))
+            .expect("position R1");
+        if orientation == Orientation::R0 {
+            schematic
+        } else {
+            schematic
+                .with_orientation("R1", orientation)
+                .expect("orientation R1")
+        }
+    }
+
+    #[test]
+    fn orientation_rotates_pin_anchors_around_the_centre() {
+        let center = Point::new(MARGIN + 80.0, MARGIN + 36.0);
+
+        // R0 (and no record at all): pins on the left/right edges.
+        let plain = SchematicScene::layout(&oriented_resistor(Orientation::R0));
+        let r1 = plain.instance("R1").expect("R1");
+        assert_eq!(r1.orientation(), Orientation::R0);
+        assert_eq!(r1.rect().center(), center);
+        assert_eq!(
+            plain.pin_anchor("R1", 0),
+            Some(Point::new(MARGIN, center.y))
+        );
+        assert_eq!(
+            plain.pin_anchor("R1", 1),
+            Some(Point::new(MARGIN + INSTANCE_WIDTH, center.y))
+        );
+        assert_eq!(r1.pins()[0].side(), PinSide::Left);
+        assert_eq!(r1.pins()[1].side(), PinSide::Right);
+
+        // R90 (counter-clockwise on the canvas): the left pin's
+        // (-80, 0) offset becomes (0, +80) — the bottom ray — and the
+        // right pin's (+80, 0) becomes (0, -80), the top ray. The box
+        // itself is unchanged and axis-aligned, so the anchors lie
+        // off its outline at their original centre distance.
+        let rotated = SchematicScene::layout(&oriented_resistor(Orientation::R90));
+        let r1 = rotated.instance("R1").expect("R1");
+        assert_eq!(r1.orientation(), Orientation::R90);
+        assert_eq!(
+            r1.rect(),
+            Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+        );
+        assert_eq!(
+            rotated.pin_anchor("R1", 0),
+            Some(Point::new(center.x, center.y + 80.0))
+        );
+        assert_eq!(
+            rotated.pin_anchor("R1", 1),
+            Some(Point::new(center.x, center.y - 80.0))
+        );
+        assert_eq!(r1.pins()[0].side(), PinSide::Bottom);
+        assert_eq!(r1.pins()[1].side(), PinSide::Top);
+        // Bounds cover the rotated anchors outside the box.
+        let bounds = rotated.bounds();
+        assert!(bounds.bottom() >= center.y + 80.0, "{bounds:?}");
+        assert!(bounds.y <= center.y - 80.0, "{bounds:?}");
+        // The orient_point helper agrees, and a quarter turn maps
+        // east to north on the canvas.
+        assert_eq!(
+            orient_point(
+                center,
+                Point::new(center.x + 10.0, center.y),
+                Orientation::R90
+            ),
+            Point::new(center.x, center.y - 10.0)
+        );
+
+        // MX mirrors left/right: the two pins swap edges, offsets
+        // along y (here zero) preserved.
+        let mirrored = SchematicScene::layout(&oriented_resistor(Orientation::MX));
+        let r1 = mirrored.instance("R1").expect("R1");
+        assert_eq!(r1.orientation(), Orientation::MX);
+        assert_eq!(
+            r1.rect(),
+            Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT)
+        );
+        assert_eq!(
+            mirrored.pin_anchor("R1", 0),
+            Some(Point::new(MARGIN + INSTANCE_WIDTH, center.y))
+        );
+        assert_eq!(
+            mirrored.pin_anchor("R1", 1),
+            Some(Point::new(MARGIN, center.y))
+        );
+        assert_eq!(r1.pins()[0].side(), PinSide::Right);
+        assert_eq!(r1.pins()[1].side(), PinSide::Left);
+    }
+
+    #[test]
+    fn orientation_keeps_device_symbol_classification_and_shapes() {
+        // The glyph classification (and the axis-aligned shapes drawn
+        // from it) do not depend on the orientation: only anchors move.
+        let plain = SchematicScene::layout(&oriented_resistor(Orientation::R0));
+        for orientation in Orientation::ALL {
+            let scene = SchematicScene::layout(&oriented_resistor(orientation));
+            let instance = scene.instance("R1").expect("R1 rotated");
+            assert_eq!(instance.orientation(), orientation);
+            assert_eq!(instance.symbol(), SymbolKind::Resistor, "{orientation}");
+            assert_eq!(
+                instance.symbol_shapes(),
+                plain.instance("R1").expect("R1 plain").symbol_shapes(),
+                "{orientation}"
+            );
+            assert_eq!(
+                instance.rect(),
+                plain.instance("R1").expect("R1 plain").rect(),
+                "{orientation}"
+            );
+            // Terminal identity is by index under every orientation.
+            let terminals: Vec<&str> = instance.pins().iter().map(|pin| pin.terminal()).collect();
+            assert_eq!(terminals, ["in", "out"], "{orientation}");
+        }
+    }
+
+    #[test]
+    fn rotated_bus_run_gets_a_top_or_bottom_glyph() {
+        // The bus run bundles onto the left edge first, then R90
+        // rotates those anchors onto the bottom ray: the glyph bar
+        // becomes horizontal just below them.
+        let schematic = bus_schematic(
+            "busrot",
+            vec![subcircuit(
+                "X1",
+                &["data[3]", "data[2]", "data[1]", "data[0]"],
+            )],
+        )
+        .with_orientation("X1", Orientation::R90)
+        .expect("orientation X1");
+        let scene = SchematicScene::layout(&schematic);
+        assert_eq!(scene.bus_glyphs().len(), 1, "{:?}", scene.bus_glyphs());
+        let glyph = &scene.bus_glyphs()[0];
+        assert_eq!(glyph.label(), "data[3:0]");
+        assert_eq!(glyph.side(), PinSide::Bottom);
+        let instance = scene.instance("X1").expect("X1");
+        let center = instance.rect().center();
+        for pin in instance.pins() {
+            assert_eq!(pin.side(), PinSide::Bottom);
+            assert_eq!(pin.position().y, center.y + INSTANCE_WIDTH / 2.0);
+        }
+        assert_eq!(
+            glyph.anchors(),
+            instance
+                .pins()
+                .iter()
+                .map(ScenePin::position)
+                .collect::<Vec<_>>()
+                .as_slice()
+        );
+        // Horizontal bar flush below the anchors, spanning them.
+        assert_eq!(glyph.rect().y, center.y + INSTANCE_WIDTH / 2.0);
+        assert_eq!(glyph.rect().height, BUS_GLYPH_THICKNESS);
+        assert_eq!(glyph.rect().x, glyph.anchors()[0].x - PIN_RADIUS);
+        assert!(glyph.label_rect().y >= glyph.rect().bottom());
+        assert!(scene.bounds().bottom() >= glyph.label_rect().bottom());
     }
 
     #[test]

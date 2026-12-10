@@ -38,9 +38,10 @@ use icstudio_results::{
     write_png, write_vcd,
 };
 use icstudio_schematic::{
-    DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, PatchOp, PinBinding, PinDirection,
-    PinRef, PinShape, SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch, SchematicStore,
-    Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire,
+    DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, Orientation, PatchOp, PinBinding,
+    PinDirection, PinRef, PinShape, SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch,
+    SchematicStore, Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape,
+    SymbolStore, Wire,
 };
 use icstudio_spice::{SimulationRequest, SimulationSummary, SolverKind};
 
@@ -6106,6 +6107,79 @@ impl Workbench {
             instance,
             transform: mirrored_transform(current),
         })
+    }
+
+    /// Rotates the selected schematic instance by one quarter turn
+    /// (+90 degrees, mirror bit preserved) through one
+    /// `set_orientation` patch: exactly one revision on success for a
+    /// store-backed schematic, an in-memory patch for an ephemeral
+    /// one. An error (no selection, unknown instance, or a rejected
+    /// commit) leaves memory and disk untouched and is recorded.
+    fn rotate_selected_schematic_instance(&mut self) -> Result<(), SchematicError> {
+        self.transform_selected_schematic_orientation(Orientation::rotate90)
+    }
+
+    /// Mirrors the selected schematic instance (toggles the mirror
+    /// bit, angle preserved) through one `set_orientation` patch,
+    /// with the same commit paths as
+    /// [`rotate_selected_schematic_instance`].
+    fn mirror_selected_schematic_instance(&mut self) -> Result<(), SchematicError> {
+        self.transform_selected_schematic_orientation(Orientation::mirrored)
+    }
+
+    /// Computes the selected schematic instance's next orientation
+    /// with `transform` and commits it as a single `set_orientation`
+    /// patch: revision-checked store save for a store-backed
+    /// schematic ([`apply_patch`](Workbench::apply_patch)), in-memory
+    /// patch for an ephemeral one (mirroring
+    /// [`add_wire_between`](Workbench::add_wire_between)). Failures
+    /// record the error and change neither memory nor disk.
+    fn transform_selected_schematic_orientation(
+        &mut self,
+        transform: fn(Orientation) -> Orientation,
+    ) -> Result<(), SchematicError> {
+        let Some(name) = self.selected_instance_name() else {
+            return Err(record_error(
+                &mut self.last_error,
+                SchematicError(
+                    "no instance selected: rotate/mirror requires a selected \
+                     schematic instance"
+                        .to_string(),
+                ),
+            ));
+        };
+        let Some(source) = self.schematic_source() else {
+            return Err(record_error(&mut self.last_error, no_schematic()));
+        };
+        if !source.instances().contains_key(&name) {
+            return Err(record_error(
+                &mut self.last_error,
+                SchematicError(format!(
+                    "instance '{name}' does not exist in schematic '{}'",
+                    source.name()
+                )),
+            ));
+        }
+        let operation = PatchOp::set_orientation(&name, transform(source.orientation(&name)))?;
+        if self.schematic_in_session().is_some() {
+            return self.apply_patch(vec![operation]);
+        }
+        match SchematicPatch::new(vec![operation]).apply(&source) {
+            Ok(next) => {
+                let scene = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
+                    self.last_error = scene.warnings().first().cloned();
+                    canvas.scene = scene;
+                    canvas.retain_wire_selection(&next);
+                    canvas.ephemeral = Some(next);
+                }
+                Ok(())
+            }
+            Err(error) => Err(record_error(&mut self.last_error, error)),
+        }
     }
 
     /// Adds an instance through the semantic patch path and saves it.
@@ -18150,7 +18224,9 @@ fn pin_annotation(
     let (pin_x, pin_y) = viewport.map(pin.position().x, pin.position().y);
     let (box_x, box_y) = viewport.map(rect.x, rect.y);
     let x = match pin.side() {
-        PinSide::Left => pin_x - box_x + PIN_RADIUS * 2.0 + space.half,
+        PinSide::Left | PinSide::Top | PinSide::Bottom => {
+            pin_x - box_x + PIN_RADIUS * 2.0 + space.half
+        }
         PinSide::Right => pin_x - box_x - metrics.pin_annotation_width,
     };
     Label::new(text.to_string())
@@ -18468,6 +18544,10 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 .child(info_row(
                     "inspector-instance-parameters",
                     format!("parameters: {parameters}"),
+                ))
+                .child(info_row(
+                    "inspector-instance-orientation",
+                    format!("orientation: {}", instance.orientation().text()),
                 ));
         } else {
             properties = properties.child(info_row("inspector-instance-none", "instance: none"));
@@ -19158,6 +19238,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     {
         panel = panel.child(schematic_editor(canvas, cx));
     }
+    if let Some(canvas) = schematic
+        && canvas.ephemeral.is_some()
+    {
+        panel = panel.child(schematic_orientation_panel(canvas, cx));
+    }
     if let Some(canvas) = layout
         && canvas.session.is_some()
     {
@@ -19711,6 +19796,105 @@ fn inspector_section(title: &'static str, body: impl IntoElement) -> impl IntoEl
         .child(body)
 }
 
+/// Rotate/Mirror controls for the selected schematic instance: the
+/// current orientation plus the two buttons committing one
+/// `set_orientation` patch each (store-backed or ephemeral; see
+/// [`Workbench::rotate_selected_schematic_instance`]). Disabled with
+/// the reason shown when no editable schematic is open or no single
+/// instance is selected, mirroring the layout editor's transform
+/// controls.
+fn schematic_orientation_controls(
+    canvas: &SchematicCanvas,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let editable = canvas.session.is_some() || canvas.ephemeral.is_some();
+    let selected = canvas
+        .selected_one()
+        .and_then(|name| canvas.scene.instance(name));
+    let (enabled, status) = match (editable, selected) {
+        (false, _) => (
+            false,
+            "orientation unavailable: no editable schematic is open".to_string(),
+        ),
+        (true, Some(instance)) => (
+            true,
+            format!("orientation: {}", instance.orientation().text()),
+        ),
+        (true, None) => (
+            false,
+            "orientation unavailable: no instance selected".to_string(),
+        ),
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(
+            Label::new(status)
+                .id("schematic-instance-orientation-status")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Button::new("schematic-instance-rotate")
+                        .label("Rotate")
+                        .compact()
+                        .tooltip("Rotate selected schematic instance 90 degrees")
+                        .disabled(!enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.rotate_selected_schematic_instance();
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("schematic-instance-mirror")
+                        .label("Mirror")
+                        .compact()
+                        .tooltip("Toggle selected schematic instance mirror bit")
+                        .disabled(!enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.mirror_selected_schematic_instance();
+                                cx.notify();
+                            },
+                        )),
+                ),
+        )
+}
+
+/// Orientation controls for an ephemeral schematic (no store
+/// session, so [`schematic_editor`] is not rendered): the same
+/// controls as the store-backed editor, committing in-memory
+/// patches instead of revision-checked saves.
+fn schematic_orientation_panel(
+    canvas: &SchematicCanvas,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .p(gpui_kit::px(space.md))
+        .border_b(gpui_kit::px(space.hairline))
+        .border_color(ink(palette.border))
+        .child(section_header("Schematic instance"))
+        .child(schematic_orientation_controls(canvas, cx))
+}
+
 /// Editing controls for the opened schematic: add form, remove, parameters.
 ///
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
@@ -19851,7 +20035,8 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
                             cx.notify();
                         },
                     )),
-            );
+            )
+            .child(schematic_orientation_controls(schematic, cx));
     }
     section
 }
@@ -23404,6 +23589,243 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn schematic_instance_rotate_and_mirror_commit_one_revision_each(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Select R1: the inspector shows its (default) orientation
+            // and enables Rotate/Mirror.
+            window.click("schematic-instance-R1", cx);
+            assert_eq!(
+                window.find("inspector-instance-orientation").value(),
+                Some("orientation: R0")
+            );
+            assert_eq!(
+                window.find("schematic-instance-orientation-status").value(),
+                Some("orientation: R0")
+            );
+            assert_ne!(
+                window.find("schematic-instance-rotate").disabled(),
+                Some(true)
+            );
+            assert_ne!(
+                window.find("schematic-instance-mirror").disabled(),
+                Some(true)
+            );
+
+            // Rotate: R0 -> R90, exactly one revision, verified from disk.
+            window.click("schematic-instance-rotate", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(
+                window.find("inspector-instance-orientation").value(),
+                Some("orientation: R90")
+            );
+            assert_eq!(
+                window.find("schematic-instance-orientation-status").value(),
+                Some("orientation: R90")
+            );
+            let reopened = stored(root.path(), 2);
+            assert_eq!(reopened.orientation("R1"), Orientation::R90);
+            assert_eq!(reopened.instances()["R1"].terminals(), ["out", "gnd"]);
+
+            // Mirror: R90 -> MXR90, one more revision, from disk.
+            window.click("schematic-instance-mirror", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(
+                window.find("inspector-instance-orientation").value(),
+                Some("orientation: MXR90")
+            );
+            assert_eq!(stored(root.path(), 3).orientation("R1"), Orientation::MXR90);
+
+            // Rotating again cycles within the mirrored set
+            // (MXR90 -> MY), and mirroring again clears the mirror
+            // bit (MY -> R180): one revision each, from disk. The
+            // selection survives every commit.
+            window.click("schematic-instance-rotate", cx);
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            assert_eq!(stored(root.path(), 4).orientation("R1"), Orientation::MY);
+
+            window.click("schematic-instance-mirror", cx);
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 5")
+            );
+            assert_eq!(
+                window.find("inspector-instance-orientation").value(),
+                Some("orientation: R180")
+            );
+            assert_eq!(stored(root.path(), 5).orientation("R1"), Orientation::R180);
+        })
+        .unwrap();
+
+        assert_eq!(stored(root.path(), 5).orientation("R1"), Orientation::R180);
+    }
+
+    #[gpui_kit::test]
+    fn schematic_instance_orientation_is_unavailable_without_a_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Nothing selected: no orientation row in Properties (the
+            // controls live in the selected-instance branch) and no
+            // revision is spent.
+            assert!(window.try_find("inspector-instance-orientation").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        assert_eq!(stored(root.path(), 1).orientation("R1"), Orientation::R0);
+    }
+
+    #[gpui_kit::test]
+    fn stale_schematic_instance_rotate_is_rejected_without_a_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        // The workbench reads revision 1 first...
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        // ...then another writer advances the file behind its back.
+        let external = SchematicPatch::new(vec![
+            PatchOp::set_orientation("R1", Orientation::R180).expect("op"),
+        ])
+        .apply(&SchematicStore::open(root.path(), "amp").expect("open"))
+        .expect("external patch");
+        let bumped = SchematicStore::save(root.path(), 1, &external).expect("external save");
+        assert_eq!(bumped.revision(), 2);
+
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("schematic-instance-R1", cx);
+            window.click("schematic-instance-rotate", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("revision conflict: expected 1, current 2"),
+                "unexpected error: {error}"
+            );
+            // In-memory state did not advance and the newer file survived.
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-instance-orientation").value(),
+                Some("orientation: R0")
+            );
+            assert_eq!(stored(root.path(), 2).orientation("R1"), Orientation::R180);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn schematic_orientation_uses_in_memory_patch_on_ephemeral_schematics() {
+        // No store session: rotate/mirror apply the set_orientation
+        // patch to the in-memory schematic and repaint its anchors;
+        // no revision exists to advance.
+        let mut workbench = Workbench::new(None, None).with_schematic(stored_fixture());
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            assert!(canvas.session.is_none());
+            canvas.select_only("M1");
+        }
+        workbench
+            .rotate_selected_schematic_instance()
+            .expect("rotate");
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(ephemeral.orientation("M1"), Orientation::R90);
+        assert_eq!(ephemeral.revision(), 0);
+        let placed = canvas.scene.instance("M1").expect("M1 placed");
+        assert_eq!(placed.orientation(), Orientation::R90);
+        // Pin 0 was the left-edge anchor; after R90 it sits on the
+        // bottom ray at its original centre distance.
+        let center = placed.rect().center();
+        assert_eq!(placed.pins()[0].position().y, center.y + 80.0);
+        assert_eq!(placed.pins()[0].side(), PinSide::Bottom);
+        assert_eq!(workbench.last_error, None);
+
+        workbench
+            .mirror_selected_schematic_instance()
+            .expect("mirror");
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert_eq!(
+            canvas
+                .ephemeral
+                .as_ref()
+                .expect("ephemeral")
+                .orientation("M1"),
+            Orientation::MXR90
+        );
+        assert_eq!(
+            canvas
+                .scene
+                .instance("M1")
+                .expect("M1 placed")
+                .orientation(),
+            Orientation::MXR90
+        );
+        assert_eq!(workbench.last_error, None);
+
+        // A stale selection (instance gone from the schematic) fails
+        // and leaves the in-memory schematic untouched.
+        workbench
+            .schematic
+            .as_mut()
+            .expect("canvas")
+            .select_only("NOPE");
+        let error = workbench.rotate_selected_schematic_instance().unwrap_err();
+        assert!(error.0.contains("NOPE"), "{error}");
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert_eq!(
+            canvas
+                .ephemeral
+                .as_ref()
+                .expect("ephemeral")
+                .orientation("M1"),
+            Orientation::MXR90
+        );
+        assert!(
+            workbench
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("NOPE"))
+        );
     }
 
     // --- Editable layout through the revision-checked store ---

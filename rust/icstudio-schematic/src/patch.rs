@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::SchematicError;
 use crate::ir::{
-    Instance, Master, NetLabel, PinRef, Schematic, Wire, validate_instance_position,
+    Instance, Master, NetLabel, Orientation, PinRef, Schematic, Wire, validate_instance_position,
     validate_label, validate_name, validate_net_ref, validate_value, validate_via_list,
     validate_wire,
 };
@@ -34,6 +34,10 @@ pub enum PatchOp {
     SetPosition {
         instance: String,
         position: (i64, i64),
+    },
+    SetOrientation {
+        instance: String,
+        orientation: Orientation,
     },
     AddWire(Wire),
     RemoveWire(Wire),
@@ -129,6 +133,22 @@ impl PatchOp {
         Ok(PatchOp::SetPosition { instance, position })
     }
 
+    /// Sets an instance's graphical orientation (replacing any
+    /// existing one; [`Orientation::R0`] clears the record). The
+    /// instance name is checked here; existence is checked when the
+    /// patch applies.
+    pub fn set_orientation(
+        instance: impl Into<String>,
+        orientation: Orientation,
+    ) -> Result<Self, SchematicError> {
+        let instance = instance.into();
+        validate_name("instance", &instance)?;
+        Ok(PatchOp::SetOrientation {
+            instance,
+            orientation,
+        })
+    }
+
     /// Adds a graphical wire joining two pins. Endpoint-name syntax is
     /// checked here; endpoint existence, pin range, and duplication
     /// are checked when the patch applies (the whole patch is
@@ -200,6 +220,7 @@ impl PatchOp {
             PatchOp::RemoveParameter(_) => "remove_parameter",
             PatchOp::SetInstanceParameter { .. } => "set_instance_parameter",
             PatchOp::SetPosition { .. } => "set_position",
+            PatchOp::SetOrientation { .. } => "set_orientation",
             PatchOp::AddWire(_) => "add_wire",
             PatchOp::RemoveWire(_) => "remove_wire",
             PatchOp::SetWireVia { .. } => "set_wire_via",
@@ -238,6 +259,13 @@ impl PatchOp {
             }
             PatchOp::SetPosition { instance, position } => {
                 schematic.set_position(instance, *position)?;
+                Ok(schematic)
+            }
+            PatchOp::SetOrientation {
+                instance,
+                orientation,
+            } => {
+                schematic.set_orientation(instance, *orientation)?;
                 Ok(schematic)
             }
             PatchOp::AddWire(wire) => {

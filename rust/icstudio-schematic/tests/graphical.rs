@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use icstudio_connectivity::Terminal;
 use icstudio_netlist::{DeviceKind, SpiceParser, SpiceWriter};
 use icstudio_schematic::{
-    Instance, MAX_WIRE_VIA_POINTS, NetLabel, PatchOp, PinRef, Schematic, SchematicCodec,
-    SchematicPatch, Wire, netlist,
+    Instance, MAX_WIRE_VIA_POINTS, NetLabel, Orientation, PatchOp, PinRef, Schematic,
+    SchematicCodec, SchematicPatch, Wire, netlist,
 };
 
 fn nets(names: &[&str]) -> Vec<String> {
@@ -863,4 +863,394 @@ fn set_wire_via_patch_replaces_one_wire_all_or_nothing() {
         via: vec![(10, 0)],
     }]);
     assert!(literal.apply(&base).is_err());
+}
+
+// --- Graphical instance orientations (presentational only) ---
+
+#[test]
+fn orientation_tokens_and_helpers_cycle_the_eight_variants() {
+    use Orientation::*;
+    assert_eq!(Orientation::default(), R0);
+    let tokens = [
+        (R0, "R0"),
+        (R90, "R90"),
+        (R180, "R180"),
+        (R270, "R270"),
+        (MX, "MX"),
+        (MY, "MY"),
+        (MXR90, "MXR90"),
+        (MYR90, "MYR90"),
+    ];
+    for (orientation, token) in tokens {
+        assert_eq!(orientation.text(), token);
+        assert_eq!(orientation.to_string(), token);
+        assert_eq!(Orientation::parse(token).unwrap(), orientation);
+    }
+    assert!(Orientation::parse("R45").is_err());
+    assert!(Orientation::parse("mx").is_err());
+    assert!(Orientation::parse("").is_err());
+
+    // rotate90 advances the angle by 90 degrees, mirror bit preserved.
+    assert_eq!(R0.rotate90(), R90);
+    assert_eq!(R90.rotate90(), R180);
+    assert_eq!(R180.rotate90(), R270);
+    assert_eq!(R270.rotate90(), R0);
+    assert_eq!(MX.rotate90(), MXR90);
+    assert_eq!(MXR90.rotate90(), MY);
+    assert_eq!(MY.rotate90(), MYR90);
+    assert_eq!(MYR90.rotate90(), MX);
+    for orientation in Orientation::ALL {
+        assert_eq!(
+            orientation.rotate90().is_mirrored(),
+            orientation.is_mirrored()
+        );
+        assert_eq!(
+            orientation.rotate90().angle_degrees(),
+            (orientation.angle_degrees() + 90) % 360
+        );
+        // Four quarter turns return to the start.
+        assert_eq!(
+            orientation.rotate90().rotate90().rotate90().rotate90(),
+            orientation
+        );
+    }
+
+    // mirrored toggles the mirror bit, angle preserved.
+    assert_eq!(R0.mirrored(), MX);
+    assert_eq!(MX.mirrored(), R0);
+    assert_eq!(R90.mirrored(), MXR90);
+    assert_eq!(MXR90.mirrored(), R90);
+    assert_eq!(R180.mirrored(), MY);
+    assert_eq!(MY.mirrored(), R180);
+    assert_eq!(R270.mirrored(), MYR90);
+    assert_eq!(MYR90.mirrored(), R270);
+    for orientation in Orientation::ALL {
+        assert_ne!(
+            orientation.mirrored().is_mirrored(),
+            orientation.is_mirrored()
+        );
+        assert_eq!(
+            orientation.mirrored().angle_degrees(),
+            orientation.angle_degrees()
+        );
+        assert_eq!(orientation.mirrored().mirrored(), orientation);
+    }
+}
+
+#[test]
+fn orientations_default_to_r0_and_validate_instance_names() {
+    let base = Schematic::new("s")
+        .unwrap()
+        .with_instance(resistor("R1", &["a", "b"], "1k"))
+        .unwrap()
+        .with_instance(resistor("R2", &["c", "d"], "2k"))
+        .unwrap();
+
+    // Absent means R0, for known and unknown names alike.
+    assert_eq!(base.orientation("R1"), Orientation::R0);
+    assert_eq!(base.orientation("NOPE"), Orientation::R0);
+    assert!(base.orientations().is_empty());
+
+    let oriented = base
+        .clone()
+        .with_orientation("R1", Orientation::MXR90)
+        .unwrap();
+    assert_eq!(oriented.orientation("R1"), Orientation::MXR90);
+    assert_eq!(oriented.orientation("R2"), Orientation::R0);
+    assert_eq!(
+        oriented.orientations(),
+        &BTreeMap::from([("R1".to_string(), Orientation::MXR90)])
+    );
+    oriented.validate().unwrap();
+
+    // Setting R0 again clears the record: absence and R0 are one state.
+    let cleared = oriented
+        .clone()
+        .with_orientation("R1", Orientation::R0)
+        .unwrap();
+    assert_eq!(cleared, base);
+    assert!(cleared.orientations().is_empty());
+
+    // An orientation may be recorded before its instance (builder
+    // semantics, like positions), but validating a schematic whose
+    // instance never arrives names the unknown instance.
+    let dangling = base
+        .clone()
+        .with_orientation("NOPE", Orientation::R90)
+        .unwrap();
+    let error = dangling.validate().unwrap_err();
+    assert!(error.0.contains("orientation"), "{error}");
+    assert!(error.0.contains("NOPE"), "{error}");
+    // And an invalid instance name is rejected at build time.
+    assert!(
+        base.clone()
+            .with_orientation("bad name", Orientation::R90)
+            .is_err()
+    );
+}
+
+#[test]
+fn v2_codec_round_trips_orientations_and_keeps_v1_bytes_without_them() {
+    // Orientation only (no positions/wires/labels): version 2 with a
+    // single orient record, byte-stable through a round trip.
+    let schematic = Schematic::new("s")
+        .unwrap()
+        .with_revision(3)
+        .with_port("in")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", "out"], "1k"))
+        .unwrap()
+        .with_instance(resistor("R2", &["out", "0"], "2k"))
+        .unwrap()
+        .with_orientation("R1", Orientation::R90)
+        .unwrap()
+        .with_orientation("R2", Orientation::MY)
+        .unwrap();
+    let text = SchematicCodec::serialize(&schematic).unwrap();
+    assert!(text.starts_with("ICSTUDIO_SCHEMATIC\t2\n"), "{text}");
+    assert!(text.contains("orient\tR1\tR90\n"), "{text}");
+    assert!(text.contains("orient\tR2\tMY\n"), "{text}");
+    let decoded = SchematicCodec::deserialize(&text).unwrap();
+    assert_eq!(decoded, schematic);
+    assert_eq!(decoded.orientation("R1"), Orientation::R90);
+    assert_eq!(decoded.orientation("R2"), Orientation::MY);
+    assert_eq!(SchematicCodec::serialize(&decoded).unwrap(), text);
+
+    // Every non-default token round-trips.
+    for orientation in Orientation::ALL {
+        if orientation == Orientation::R0 {
+            continue;
+        }
+        let one = Schematic::new("s")
+            .unwrap()
+            .with_instance(resistor("R1", &["a", "b"], "1k"))
+            .unwrap()
+            .with_orientation("R1", orientation)
+            .unwrap();
+        let encoded = SchematicCodec::serialize(&one).unwrap();
+        assert!(
+            encoded.contains(&format!("orient\tR1\t{}\n", orientation.text())),
+            "{encoded}"
+        );
+        assert_eq!(SchematicCodec::deserialize(&encoded).unwrap(), one);
+    }
+
+    // A v2 file written before orientations existed (graphical
+    // records, but no orient lines) re-emits byte-for-byte, with no
+    // orient records invented.
+    let legacy = graphical_sample();
+    let legacy_text = SchematicCodec::serialize(&legacy).unwrap();
+    assert!(!legacy_text.contains("orient\t"), "{legacy_text}");
+    assert_eq!(
+        SchematicCodec::serialize(&SchematicCodec::deserialize(&legacy_text).unwrap()).unwrap(),
+        legacy_text
+    );
+
+    // Hand-written v2: an orient record may precede its instance
+    // record (graphical records apply once every instance is known),
+    // as may the other graphical records.
+    let head_first = "ICSTUDIO_SCHEMATIC\t2\n\
+        schematic\ts\t0\n\
+        orient\tR1\tMXR90\n\
+        instance\tR1\tprimitive:resistor\ta,b\t1k\t\n";
+    let decoded = SchematicCodec::deserialize(head_first).unwrap();
+    assert_eq!(decoded.orientation("R1"), Orientation::MXR90);
+    // Canonical emission orders orient records after the instances.
+    let emitted = SchematicCodec::serialize(&decoded).unwrap();
+    assert!(emitted.contains("orient\tR1\tMXR90\n"), "{emitted}");
+
+    // An explicit R0 record in a v2 file reads as the default and
+    // re-emits without a record (canonical absence).
+    let explicit_r0 = "ICSTUDIO_SCHEMATIC\t2\n\
+        schematic\ts\t0\n\
+        instance\tR1\tprimitive:resistor\ta,b\t1k\t\n\
+        orient\tR1\tR0\n";
+    let decoded = SchematicCodec::deserialize(explicit_r0).unwrap();
+    assert_eq!(decoded.orientation("R1"), Orientation::R0);
+    assert!(decoded.orientations().is_empty());
+    assert_eq!(
+        SchematicCodec::serialize(&decoded).unwrap(),
+        explicit_r0
+            .replacen("ICSTUDIO_SCHEMATIC\t2", "ICSTUDIO_SCHEMATIC\t1", 1)
+            .replacen("orient\tR1\tR0\n", "", 1)
+    );
+}
+
+#[test]
+fn codec_rejects_v1_duplicate_malformed_and_dangling_orientations() {
+    // Orientation records in a v1 file are an error, exactly like the
+    // other graphical records.
+    let v1_orient = "ICSTUDIO_SCHEMATIC\t1\nschematic\ts\t0\norient\tR1\tR90\n";
+    let error = SchematicCodec::deserialize(v1_orient).unwrap_err();
+    assert!(error.0.contains("line 3"), "{error}");
+    assert!(error.0.contains("version 2"), "{error}");
+
+    let head = "ICSTUDIO_SCHEMATIC\t2\nschematic\ts\t0\n\
+                instance\tR1\tprimitive:resistor\ta,b\t1k\t\n";
+    // Duplicate record for one instance (even a different token).
+    let duplicate = format!("{head}orient\tR1\tR90\norient\tR1\tMX\n");
+    let error = SchematicCodec::deserialize(&duplicate).unwrap_err();
+    assert!(error.0.contains("line 5"), "{error}");
+    assert!(error.0.contains("duplicate orientation"), "{error}");
+    assert!(error.0.contains("R1"), "{error}");
+    // Unknown token, wrong field counts, and a dangling instance are
+    // all rejected (token/arity with the line number).
+    for bad in [
+        format!("{head}orient\tR1\tR45\n"),
+        format!("{head}orient\tR1\n"),
+        format!("{head}orient\tR1\tR90\textra\n"),
+        format!("{head}orient\n"),
+    ] {
+        let error = SchematicCodec::deserialize(&bad).unwrap_err();
+        assert!(error.0.contains("line 4"), "{error} in {bad:?}");
+    }
+    let dangling = format!("{head}orient\tNOPE\tR90\n");
+    let error = SchematicCodec::deserialize(&dangling).unwrap_err();
+    assert!(error.0.contains("orientation"), "{error}");
+    assert!(error.0.contains("NOPE"), "{error}");
+}
+
+#[test]
+fn set_orientation_patch_applies_all_or_nothing() {
+    let base = Schematic::new("s")
+        .unwrap()
+        .with_instance(resistor("R1", &["a", "b"], "1k"))
+        .unwrap()
+        .with_instance(resistor("R2", &["c", "d"], "2k"))
+        .unwrap();
+    let patch = SchematicPatch::new(vec![
+        PatchOp::set_orientation("R1", Orientation::R270).unwrap(),
+    ]);
+    assert_eq!(patch.describe(), "1 operations: set_orientation x1");
+    let patched = patch.apply(&base).unwrap();
+    // Input untouched, revision not advanced.
+    assert_eq!(base.orientation("R1"), Orientation::R0);
+    assert_eq!(patched.revision(), 0);
+    assert_eq!(patched.orientation("R1"), Orientation::R270);
+    assert_eq!(patched.orientation("R2"), Orientation::R0);
+    // The patched design is a v2 schematic carrying the orient record.
+    let text = SchematicCodec::serialize(&patched).unwrap();
+    assert!(text.contains("orient\tR1\tR270\n"), "{text}");
+
+    // Setting R0 clears the record again.
+    let cleared = SchematicPatch::new(vec![
+        PatchOp::set_orientation("R1", Orientation::R0).unwrap(),
+    ])
+    .apply(&patched)
+    .unwrap();
+    assert_eq!(cleared, base);
+
+    // An unknown instance fails the whole patch: the valid first
+    // operation is discarded with it, and the input is untouched.
+    let atomic = SchematicPatch::new(vec![
+        PatchOp::set_orientation("R2", Orientation::MX).unwrap(),
+        PatchOp::set_orientation("NOPE", Orientation::R90).unwrap(),
+    ]);
+    let error = atomic.apply(&base).unwrap_err();
+    assert!(error.0.contains("unknown instance"), "{error}");
+    assert!(error.0.contains("NOPE"), "{error}");
+    assert_eq!(base.orientation("R2"), Orientation::R0);
+    assert!(base.orientations().is_empty());
+
+    // describe() counts the operation kind among others.
+    let mixed = SchematicPatch::new(vec![
+        PatchOp::set_position("R1", (100, 0)).unwrap(),
+        PatchOp::set_orientation("R1", Orientation::MY).unwrap(),
+        PatchOp::set_orientation("R2", Orientation::MYR90).unwrap(),
+    ]);
+    assert_eq!(
+        mixed.describe(),
+        "3 operations: set_position x1, set_orientation x2"
+    );
+
+    // Removing an instance cascades to its orientation record.
+    let removed = SchematicPatch::new(vec![
+        PatchOp::set_orientation("R1", Orientation::R90).unwrap(),
+    ])
+    .apply(&base)
+    .unwrap();
+    let removed = SchematicPatch::new(vec![PatchOp::remove_instance("R1").unwrap()])
+        .apply(&removed)
+        .unwrap();
+    assert!(!removed.instances().contains_key("R1"));
+    assert!(removed.orientations().is_empty());
+    assert_eq!(removed.orientation("R1"), Orientation::R0);
+}
+
+#[test]
+fn orientations_do_not_change_netlisting_or_connectivity() {
+    let library = BTreeMap::new();
+    let plain = wire_divider();
+    let plain_flat = netlist(&plain, &library).unwrap();
+    let plain_text = SpiceWriter::canonical_text(&plain_flat).unwrap();
+
+    // Every orientation of every instance: flattened netlist and
+    // connectivity are identical, because pins are still identified
+    // by terminal index.
+    for orientation in Orientation::ALL {
+        let oriented = plain
+            .clone()
+            .with_orientation("R1", orientation)
+            .unwrap()
+            .with_orientation("R2", orientation.rotate90())
+            .unwrap();
+        let flattened = netlist(&oriented, &library).unwrap();
+        assert_eq!(
+            SpiceWriter::canonical_text(&flattened).unwrap(),
+            plain_text,
+            "orientation {orientation}"
+        );
+        assert_eq!(
+            flattened_terminals(&oriented, &library, "R_R1"),
+            flattened_terminals(&plain, &library, "R_R1"),
+            "orientation {orientation}"
+        );
+        assert_eq!(
+            oriented
+                .connectivity(&[])
+                .unwrap()
+                .iter()
+                .map(|net| net.name.clone())
+                .collect::<Vec<_>>(),
+            plain
+                .connectivity(&[])
+                .unwrap()
+                .iter()
+                .map(|net| net.name.clone())
+                .collect::<Vec<_>>(),
+            "orientation {orientation}"
+        );
+    }
+
+    // A rotated subcircuit instance still binds terminal i to port i.
+    let divider = Schematic::new("divider")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", "out"], "1k"))
+        .unwrap();
+    let mut lib = BTreeMap::new();
+    lib.insert("divider".to_string(), divider);
+    let top = |orientation: Orientation| {
+        Schematic::new("top")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(Instance::subcircuit("X1", "divider", nets(&["in", "out"])).unwrap())
+            .unwrap()
+            .with_orientation("X1", orientation)
+            .unwrap()
+    };
+    let plain_top = top(Orientation::R0);
+    for orientation in Orientation::ALL {
+        assert_eq!(
+            SpiceWriter::canonical_text(&netlist(&top(orientation), &lib).unwrap()).unwrap(),
+            SpiceWriter::canonical_text(&netlist(&plain_top, &lib).unwrap()).unwrap(),
+            "orientation {orientation}"
+        );
+    }
 }

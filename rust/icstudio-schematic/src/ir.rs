@@ -12,7 +12,9 @@
 //! netlisting.
 //!
 //! A schematic may also carry optional graphical data: instance
-//! `positions` on the [`SCHEMATIC_GRID`], pin-to-pin `wires` (each wire
+//! `positions` on the [`SCHEMATIC_GRID`], per-instance `orientations`
+//! (rotate/mirror, presentational only: pin identity stays by terminal
+//! index), pin-to-pin `wires` (each wire
 //! may carry editable via points, presentational only), and
 //! `labels` naming nets. An instance terminal stored as `""` is
 //! connected only through wires (and, through them, a label or another
@@ -123,6 +125,144 @@ pub const MAX_GRAPHICAL_COORDINATE: i64 = 1_000_000_000;
 /// Via points are presentational only (see [`Wire::via`]); the cap keeps a
 /// stored wire bounded exactly like the other graphical collections.
 pub const MAX_WIRE_VIA_POINTS: usize = 64;
+
+/// Graphical orientation of one schematic instance: a rotation angle
+/// in quarter turns plus a mirror bit, spelled with the eight
+/// conventional tokens.
+///
+/// The decomposition is (angle, mirrored): `R0`/`R90`/`R180`/`R270`
+/// are the unmirrored quarter turns, `MX`/`MXR90`/`MY`/`MYR90` are the
+/// same angles (0/90/180/270 degrees) with the mirror bit set.
+/// [`rotate90`](Orientation::rotate90) advances the angle by 90
+/// degrees preserving the mirror bit, and
+/// [`mirrored`](Orientation::mirrored) toggles the mirror bit
+/// preserving the angle, so rotations cycle
+/// `R0 -> R90 -> R180 -> R270 -> R0` and
+/// `MX -> MXR90 -> MY -> MYR90 -> MX`, and mirroring pairs
+/// `R0<->MX`, `R90<->MXR90`, `R180<->MY`, `R270<->MYR90`.
+///
+/// Orientation is presentational only: an instance keeps its
+/// terminals in index order under every orientation, so connectivity
+/// and netlisting never look at it. `R0` is the default (no record).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Orientation {
+    /// No rotation, not mirrored (the default).
+    #[default]
+    R0,
+    /// 90 degrees, not mirrored.
+    R90,
+    /// 180 degrees, not mirrored.
+    R180,
+    /// 270 degrees, not mirrored.
+    R270,
+    /// 0 degrees, mirrored.
+    MX,
+    /// 180 degrees, mirrored.
+    MY,
+    /// 90 degrees, mirrored.
+    MXR90,
+    /// 270 degrees, mirrored.
+    MYR90,
+}
+
+impl Orientation {
+    /// Every orientation, in token order.
+    pub const ALL: [Orientation; 8] = [
+        Orientation::R0,
+        Orientation::R90,
+        Orientation::R180,
+        Orientation::R270,
+        Orientation::MX,
+        Orientation::MY,
+        Orientation::MXR90,
+        Orientation::MYR90,
+    ];
+
+    /// Durable token: `R0`, `R90`, `R180`, `R270`, `MX`, `MY`,
+    /// `MXR90`, or `MYR90`.
+    pub fn text(self) -> &'static str {
+        match self {
+            Orientation::R0 => "R0",
+            Orientation::R90 => "R90",
+            Orientation::R180 => "R180",
+            Orientation::R270 => "R270",
+            Orientation::MX => "MX",
+            Orientation::MY => "MY",
+            Orientation::MXR90 => "MXR90",
+            Orientation::MYR90 => "MYR90",
+        }
+    }
+
+    /// Parses a durable token produced by [`text`](Orientation::text).
+    pub fn parse(text: &str) -> Result<Self, SchematicError> {
+        match text {
+            "R0" => Ok(Orientation::R0),
+            "R90" => Ok(Orientation::R90),
+            "R180" => Ok(Orientation::R180),
+            "R270" => Ok(Orientation::R270),
+            "MX" => Ok(Orientation::MX),
+            "MY" => Ok(Orientation::MY),
+            "MXR90" => Ok(Orientation::MXR90),
+            "MYR90" => Ok(Orientation::MYR90),
+            other => Err(SchematicError(format!("unknown orientation '{other}'"))),
+        }
+    }
+
+    /// Rotation angle in degrees (`0`, `90`, `180`, or `270`),
+    /// ignoring the mirror bit.
+    pub fn angle_degrees(self) -> u16 {
+        match self {
+            Orientation::R0 | Orientation::MX => 0,
+            Orientation::R90 | Orientation::MXR90 => 90,
+            Orientation::R180 | Orientation::MY => 180,
+            Orientation::R270 | Orientation::MYR90 => 270,
+        }
+    }
+
+    /// Whether the mirror bit is set.
+    pub fn is_mirrored(self) -> bool {
+        matches!(
+            self,
+            Orientation::MX | Orientation::MY | Orientation::MXR90 | Orientation::MYR90
+        )
+    }
+
+    /// The orientation one quarter turn (+90 degrees) on: the angle
+    /// advances by 90 degrees and the mirror bit is preserved.
+    pub fn rotate90(self) -> Self {
+        match self {
+            Orientation::R0 => Orientation::R90,
+            Orientation::R90 => Orientation::R180,
+            Orientation::R180 => Orientation::R270,
+            Orientation::R270 => Orientation::R0,
+            Orientation::MX => Orientation::MXR90,
+            Orientation::MXR90 => Orientation::MY,
+            Orientation::MY => Orientation::MYR90,
+            Orientation::MYR90 => Orientation::MX,
+        }
+    }
+
+    /// This orientation with the mirror bit toggled; the angle is
+    /// preserved.
+    pub fn mirrored(self) -> Self {
+        match self {
+            Orientation::R0 => Orientation::MX,
+            Orientation::MX => Orientation::R0,
+            Orientation::R90 => Orientation::MXR90,
+            Orientation::MXR90 => Orientation::R90,
+            Orientation::R180 => Orientation::MY,
+            Orientation::MY => Orientation::R180,
+            Orientation::R270 => Orientation::MYR90,
+            Orientation::MYR90 => Orientation::R270,
+        }
+    }
+}
+
+impl std::fmt::Display for Orientation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.text())
+    }
+}
 
 /// A reference to one instance terminal (pin), by instance name and
 /// zero-based pin index into that instance's terminals.
@@ -814,7 +954,8 @@ impl Instance {
 }
 
 /// An ordered-port schematic cell with parameters, named instances, and
-/// optional graphical data (instance positions, wires, and net labels).
+/// optional graphical data (instance positions and orientations,
+/// wires, and net labels).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schematic {
     name: String,
@@ -823,6 +964,9 @@ pub struct Schematic {
     parameters: BTreeMap<String, String>,
     instances: BTreeMap<String, Instance>,
     positions: BTreeMap<String, (i64, i64)>,
+    /// Non-default orientations by instance name; the default `R0`
+    /// is represented by absence, never by a stored record.
+    orientations: BTreeMap<String, Orientation>,
     wires: Vec<Wire>,
     labels: Vec<NetLabel>,
 }
@@ -839,6 +983,7 @@ impl Schematic {
             parameters: BTreeMap::new(),
             instances: BTreeMap::new(),
             positions: BTreeMap::new(),
+            orientations: BTreeMap::new(),
             wires: Vec::new(),
             labels: Vec::new(),
         })
@@ -920,6 +1065,24 @@ impl Schematic {
         Ok(self)
     }
 
+    /// Sets the graphical orientation of an instance (set semantics:
+    /// an existing orientation is replaced, and the default
+    /// [`Orientation::R0`] clears the record so absence and `R0` are
+    /// one canonical state).
+    ///
+    /// The instance name is checked here; whether the instance exists
+    /// is a schematic-wide check made by
+    /// [`validate`](Schematic::validate), so an orientation may be
+    /// recorded before its instance is added.
+    pub fn with_orientation(
+        mut self,
+        instance: impl Into<String>,
+        orientation: Orientation,
+    ) -> Result<Self, SchematicError> {
+        self.insert_orientation(&instance.into(), orientation)?;
+        Ok(self)
+    }
+
     /// Appends a graphical wire; a duplicate wire (endpoints in either
     /// order) is rejected here. Whether the endpoints reference
     /// existing instances and pins is checked by
@@ -986,6 +1149,20 @@ impl Schematic {
         self.positions.get(instance).copied()
     }
 
+    /// Non-default graphical orientations by instance name; an
+    /// instance carrying the default [`Orientation::R0`] has no
+    /// entry here.
+    pub fn orientations(&self) -> &BTreeMap<String, Orientation> {
+        &self.orientations
+    }
+
+    /// The graphical orientation of one instance: its recorded
+    /// orientation, or the default [`Orientation::R0`] when the
+    /// instance (known or not) carries no orientation record.
+    pub fn orientation(&self, instance: &str) -> Orientation {
+        self.orientations.get(instance).copied().unwrap_or_default()
+    }
+
     /// Graphical pin-to-pin wires, in insertion order.
     pub fn wires(&self) -> &[Wire] {
         &self.wires
@@ -1026,6 +1203,43 @@ impl Schematic {
         }
         self.positions.insert(instance.to_string(), position);
         Ok(())
+    }
+
+    /// Inserts or replaces an orientation (builder semantics: the
+    /// intrinsic instance-name check runs, existence is deferred to
+    /// [`validate`](Schematic::validate)). The default
+    /// [`Orientation::R0`] is stored as absence, so a schematic that
+    /// only ever carries `R0` has no orientation records at all.
+    pub(crate) fn insert_orientation(
+        &mut self,
+        instance: &str,
+        orientation: Orientation,
+    ) -> Result<(), SchematicError> {
+        validate_name("instance", instance)?;
+        if orientation == Orientation::R0 {
+            self.orientations.remove(instance);
+        } else {
+            self.orientations.insert(instance.to_string(), orientation);
+        }
+        Ok(())
+    }
+
+    /// Inserts or replaces an orientation, requiring the instance to
+    /// exist (patch semantics).
+    pub(crate) fn set_orientation(
+        &mut self,
+        instance: &str,
+        orientation: Orientation,
+    ) -> Result<(), SchematicError> {
+        validate_name("instance", instance)?;
+        if !self.instances.contains_key(instance) {
+            return Err(SchematicError(format!(
+                "orientation references unknown instance '{instance}' \
+                 in schematic '{}'",
+                self.name
+            )));
+        }
+        self.insert_orientation(instance, orientation)
     }
 
     /// Appends a wire (builder semantics: endpoint-name syntax and the
@@ -1211,7 +1425,8 @@ impl Schematic {
 
     /// Removes an instance, erroring when it does not exist.
     ///
-    /// The instance's graphical position and any wires touching it are
+    /// The instance's graphical position and orientation and any wires
+    /// touching it are
     /// removed with it (there is no patch operation to delete a
     /// position, so cascading keeps removal usable); labels are left
     /// in place and may be removed by a companion operation before the
@@ -1224,6 +1439,7 @@ impl Schematic {
             )));
         }
         self.positions.remove(name);
+        self.orientations.remove(name);
         self.wires
             .retain(|wire| wire.from.instance != name && wire.to.instance != name);
         Ok(())
@@ -1255,7 +1471,8 @@ impl Schematic {
     /// ports must not expand to the same scalar net twice.
     ///
     /// It also checks the graphical data: positions name existing
-    /// instances and sit on the grid; wire endpoints name existing
+    /// instances and sit on the grid; orientations name existing
+    /// instances; wire endpoints name existing
     /// instances and pins and no wire is duplicated (endpoint order is
     /// ignored); label nets are valid references used by some terminal
     /// or port; and resolving the wire/label connectivity succeeds (no
@@ -1295,6 +1512,21 @@ impl Schematic {
             if !self.instances.contains_key(instance) {
                 return Err(SchematicError(format!(
                     "position references unknown instance '{instance}' \
+                     in schematic '{}'",
+                    self.name
+                )));
+            }
+        }
+
+        // Orientations are keyed by instance name, so a duplicate
+        // record cannot be represented here (the codec rejects a
+        // second record for one instance while reading); what
+        // remains is the name syntax and existence check.
+        for instance in self.orientations.keys() {
+            validate_name("instance", instance)?;
+            if !self.instances.contains_key(instance) {
+                return Err(SchematicError(format!(
+                    "orientation references unknown instance '{instance}' \
                      in schematic '{}'",
                     self.name
                 )));
