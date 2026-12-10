@@ -10,8 +10,8 @@ use std::path::{Component, Path};
 use icstudio_netlist::{Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape};
 use icstudio_results::{
-    DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd,
-    write_csv, write_png, write_vcd,
+    DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst,
+    read_vcd, write_csv, write_png, write_vcd,
 };
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
@@ -976,6 +976,95 @@ impl McpServer {
         }
     }
 
+    /// `waveform.import_fst`: read and parse a bounded FST file relative to
+    /// the active project and return the same bounded summary shape as a
+    /// result read (at most 16 signals, at most 256 preview points each).
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`); a missing file (`cannot read FST '<path>': ...`) or a
+    /// malformed file (`invalid FST '<path>': ...`) is an execution failure
+    /// (`-32001`). With no active project the tool reports `-32003`. With
+    /// `persist` the exact result set is stored through [`ResultStore`]
+    /// under `<activeProject>/.icstudio/results/<runId>/` (the bounded
+    /// reader's manifest run id, currently `fst-import`) and the summary
+    /// gains a `persistedRun` member.
+    ///
+    /// The FST subset is the bounded subset documented on [`read_fst`]:
+    /// big-endian TLV blocks after a mandatory header block, zlib
+    /// hierarchy/geometry tables, blackout blocks framed and skipped, and
+    /// `FST_BL_VCDATA` / `FST_BL_VCDATA_DYN_ALIAS2` value-change blocks
+    /// (bits arrays, waves/position/time tables; each change stream raw or
+    /// zlib). The header timescale exponent defines the time unit but is
+    /// not applied: axis values stay in the file's timescale units,
+    /// mirroring VCD. Unsupported inputs fail the whole read with a named
+    /// error rather than dropping a signal: `FST_BL_VCDATA_DYN_ALIAS`, the
+    /// LZ4 hierarchy blocks, the whole-file wrapper, unknown block types,
+    /// fastlz/lz4 wave packs, and real/string/sparse-array variable types.
+    /// The same bounds as VCD apply (at most 256 flattened signals and at
+    /// most 1,000,000 changes/samples); values map like VCD (`0`/`1`,
+    /// `x`/`z` and the other IEEE-1164 letters to NaN, a vector as its
+    /// unsigned value or NaN when any bit is not `0`/`1`), and every
+    /// variable is sampled over the union of bits-array begin times and
+    /// all change times, holding its last value. This subset has not yet
+    /// been validated against real GTKWave files.
+    pub(crate) fn waveform_import_fst_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_fst_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let file = active.join(Path::new(&path));
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return error_response(id, -32001, &format!("cannot read FST '{path}': {error}"));
+            }
+        };
+        let results = match read_fst(&bytes) {
+            Ok(results) => results,
+            Err(error) => {
+                return error_response(id, -32001, &format!("invalid FST '{path}': {error}"));
+            }
+        };
+        let persisted_run = if persist {
+            let run_id = results.manifest().run_id.clone();
+            if !crate::results::valid_run_id(&run_id) {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("cannot persist FST '{path}': invalid run id '{run_id}'"),
+                );
+            }
+            let directory = crate::results::results_root(active).join(&run_id);
+            match ResultStore::save(&directory, &results) {
+                Ok(_) => Some(run_id),
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("cannot persist FST '{path}': {error}"),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        match crate::results::bounded_result_json_with_persisted(&results, persisted_run.as_deref())
+        {
+            Ok(body) => tool_result(id, &body),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
     /// `waveform.export_vcd`: digitize one persisted result run to a one-bit
     /// VCD file at a project-relative output path.
     ///
@@ -1600,6 +1689,43 @@ fn validate_vcd_path(value: &str) -> Result<(), String> {
     if !has_normal {
         return Err(format!(
             "VCD path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `waveform.import_fst` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+fn validate_fst_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("FST path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "FST path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "FST path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "FST path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "FST path '{value}' must name a file under the active project"
         ));
     }
     Ok(())

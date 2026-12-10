@@ -55,8 +55,8 @@ pub(crate) fn bounded_result_json(results: &ResultSet) -> Result<String, ResultE
 }
 
 /// [`bounded_result_json`] with an optional `persistedRun` member appended,
-/// for tools (such as `waveform.import_vcd`) that store the exact result set
-/// before returning the same bounded summary shape.
+/// for tools (such as `waveform.import_vcd` and `waveform.import_fst`) that
+/// store the exact result set before returning the same bounded summary shape.
 pub(crate) fn bounded_result_json_with_persisted(
     results: &ResultSet,
     persisted_run: Option<&str>,

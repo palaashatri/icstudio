@@ -233,6 +233,7 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "tapeout.package",
             "tapeout.verify",
             "waveform.import_vcd",
+            "waveform.import_fst",
             "waveform.export_vcd",
             "waveform.export",
             "layout.export",

@@ -1,6 +1,7 @@
-//! `waveform.import_vcd`: bounded VCD import over the active project,
-//! traversal rejection, missing/malformed failures, signal/preview caps,
-//! and the persist round trip through `icstudio://result/{runId}`.
+//! `waveform.import_vcd` and `waveform.import_fst`: bounded VCD/FST import
+//! over the active project, traversal rejection, missing/malformed
+//! failures, signal/preview caps, and the persist round trip through
+//! `icstudio://result/{runId}`.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
-use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal, read_vcd};
+use icstudio_results::{ResultSet, ResultStore, RunManifest, Signal, read_fst, read_vcd};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -114,6 +115,14 @@ fn write_file(root: &Path, relative: &str, text: &str) {
     std::fs::write(&path, text).unwrap();
 }
 
+fn write_bytes(root: &Path, relative: &str, bytes: &[u8]) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&path, bytes).unwrap();
+}
+
 /// `top.clk` toggles 0/1/0 and `top.q` goes 0/0/x (NaN) over t = 0/10/20.
 fn small_vcd() -> &'static str {
     "$timescale 1ns $end\n\
@@ -150,6 +159,52 @@ fn capped_vcd() -> String {
     }
     text
 }
+
+// Minimal valid FST stream (497 bytes) produced by the test-builder
+// logic in `icstudio-results` (`vcd.rs` test helpers: big-endian block
+// framing, a 321-byte header with timescale -9, a raw geometry block
+// `[1]`, a zlib hierarchy block for scope `top` / wire var `clk`
+// (length 1), and one `FST_BL_VCDATA_DYN_ALIAS2` block whose bits
+// array is `0` at time 0 and whose single scalar wave changes `clk`
+// to `1` at time 5). `icstudio-mcp` has no FST writer and does not
+// depend on `flate2`, so the builder's output bytes are embedded
+// here (copied from the `icstudio-cli` results-import FST test) as an
+// escaped byte-string literal instead of being rebuilt in-test.
+// Decoding it with `icstudio_results::read_fst` yields one signal,
+// `top.clk`, on axis `[0, 5]` with values `[0, 1]`.
+const FST_FIXTURE: &[u8] = b"\
+    \x00\x00\x00\x00\x00\x00\x00\x01\x49\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x05\x40\x05\xbf\x0a\x8b\x14\x57\
+    \x69\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\
+    \x01\x00\x00\x00\x00\x00\x00\x00\x01\xf7\x74\x65\x73\x74\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\
+    \x00\x00\x63\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+    \x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x02\x01\x09\x01\x78\x9c\
+    \x33\x00\x00\x00\x31\x00\x31\x01\x5a\x01\x78\x9c\x63\x03\x00\x00\
+    \x07\x00\x07\x03\x00\x00\x00\x00\x00\x00\x00\x01\x78\x9c\x63\x60\
+    \x05\x00\x00\x07\x00\x06\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\
+    \x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x02\x03\x00\
+    \x00\x00\x00\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00\x00\x01\x00\
+    \x00\x00\x00\x00\x00\x00\x01\x01\x04\x00\x00\x00\x00\x00\x00\x00\
+    \x28\x00\x00\x00\x00\x00\x00\x00\x10\x78\x9c\xfb\xc7\x50\x92\x5f\
+    \xc0\xc0\x20\xc0\x90\x9c\x93\xcd\xc0\xc8\xf0\x1f\x00\x2a\x11\x04\
+    \x9c";
 
 fn signal_named<'a>(signals: &'a [JsonValue], name: &str) -> &'a JsonValue {
     signals
@@ -373,6 +428,221 @@ fn import_vcd_persist_round_trips_through_the_result_resource() {
             .and_then(JsonValue::as_f64),
         Some(1.0)
     );
+}
+
+#[test]
+fn import_fst_returns_the_bounded_result_summary() {
+    let root = vcd_project();
+    write_bytes(&root, "waves/top.fst", FST_FIXTURE);
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            130,
+            "waveform.import_fst",
+            "{\"path\":\"waves/top.fst\"}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    let manifest = summary.get("manifest").expect("manifest");
+    assert_eq!(
+        manifest.get("runId").and_then(JsonValue::as_str),
+        Some("fst-import")
+    );
+    assert_eq!(
+        manifest.get("analysis").and_then(JsonValue::as_str),
+        Some("digital")
+    );
+    assert_eq!(
+        manifest.get("solver").and_then(JsonValue::as_str),
+        Some("fst")
+    );
+    assert_eq!(
+        summary.get("signalCount").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+    assert_eq!(summary.get("truncated"), Some(&JsonValue::Bool(false)));
+    assert!(summary.get("persistedRun").is_none());
+
+    let signals = summary.get("signals").unwrap().as_array().unwrap();
+    assert_eq!(signals.len(), 1);
+    let clk = signal_named(signals, "top.clk");
+    assert_eq!(clk.get("unit").and_then(JsonValue::as_str), Some("logic"));
+    assert_eq!(clk.get("samples").and_then(JsonValue::as_i64), Some(2));
+    assert_eq!(clk.get("min").and_then(JsonValue::as_f64), Some(0.0));
+    assert_eq!(clk.get("max").and_then(JsonValue::as_f64), Some(1.0));
+    assert_eq!(clk.get("first").and_then(JsonValue::as_f64), Some(0.0));
+    assert_eq!(clk.get("last").and_then(JsonValue::as_f64), Some(1.0));
+    let preview: Vec<(f64, f64)> = clk
+        .get("preview")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|point| {
+            let pair = point.as_array().unwrap();
+            (pair[0].as_f64().unwrap(), pair[1].as_f64().unwrap())
+        })
+        .collect();
+    assert_eq!(preview, [(0.0, 0.0), (5.0, 1.0)]);
+
+    // Without persist nothing is stored.
+    assert!(!root.join(".icstudio/results").exists());
+}
+
+#[test]
+fn import_fst_persist_round_trips_through_the_result_resource() {
+    let root = vcd_project();
+    write_bytes(&root, "waves/top.fst", FST_FIXTURE);
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            131,
+            "waveform.import_fst",
+            "{\"path\":\"waves/top.fst\",\"persist\":true}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    let run = summary
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persisted run")
+        .to_string();
+    assert_eq!(run, "fst-import");
+    assert_eq!(
+        summary.get("signalCount").and_then(JsonValue::as_i64),
+        Some(1)
+    );
+
+    // The exact result set is stored under .icstudio/results/<runId>/ and
+    // reopens equal to the reader's result set.
+    let expected = read_fst(FST_FIXTURE).expect("parse fixture FST");
+    let stored = ResultStore::open(&root.join(".icstudio/results").join(&run))
+        .expect("persisted result set");
+    assert_eq!(stored, expected);
+    assert_eq!(stored.manifest().run_id, run);
+    assert_eq!(stored.signals().len(), 1);
+    assert_eq!(stored.signals()["top.clk"].axis, [0.0, 5.0]);
+    assert_eq!(stored.signals()["top.clk"].values, [0.0, 1.0]);
+    assert_eq!(stored.signals()["top.clk"].unit, "logic");
+
+    // And it reads back through the bounded result resource.
+    let uri = format!("icstudio://result/{run}");
+    let responses = serve(&server, &[resources_list(132), resource_read(133, &uri)]);
+    let uris: Vec<&str> = responses[0]
+        .get("result")
+        .unwrap()
+        .get("resources")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|resource| resource.get("uri"))
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert!(uris.contains(&uri.as_str()), "{uris:?}");
+    let body = parse(&resource_text(&responses[1])).unwrap();
+    assert_eq!(
+        body.get("manifest")
+            .unwrap()
+            .get("runId")
+            .and_then(JsonValue::as_str),
+        Some(run.as_str())
+    );
+    assert_eq!(body.get("signalCount").and_then(JsonValue::as_i64), Some(1));
+    let signals = body.get("signals").unwrap().as_array().unwrap();
+    assert_eq!(signals.len(), 1);
+    assert_eq!(
+        signal_named(signals, "top.clk")
+            .get("max")
+            .and_then(JsonValue::as_f64),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn import_fst_rejects_traversal_absolute_paths_and_bad_arguments() {
+    let root = vcd_project();
+    write_bytes(&root, "waves/top.fst", FST_FIXTURE);
+    let server = McpServer::new(root.clone(), Some(root));
+    let arguments = [
+        "{\"path\":\"/tmp/abs.fst\"}",
+        "{\"path\":\"../escape.fst\"}",
+        "{\"path\":\"waves/../../escape.fst\"}",
+        "{\"path\":\"\"}",
+        // The path field itself is required and must be a string, and
+        // persist must be a boolean (the same discipline as import_vcd).
+        "{}",
+        "{\"path\":123}",
+        "{\"path\":\"waves/top.fst\",\"persist\":\"yes\"}",
+    ];
+    let requests: Vec<String> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| tool_call(index as u64 + 140, "waveform.import_fst", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(error_message(&responses[0]).contains("FST"));
+    assert!(error_message(&responses[1]).contains(".."));
+    assert!(error_message(&responses[4]).contains("path"));
+}
+
+#[test]
+fn import_fst_maps_missing_and_malformed_files_to_32001() {
+    let root = vcd_project();
+    write_bytes(&root, "bad.fst", b"not an fst file");
+    write_bytes(&root, "empty.fst", b"");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(150, "waveform.import_fst", "{\"path\":\"missing.fst\"}"),
+            tool_call(151, "waveform.import_fst", "{\"path\":\"bad.fst\"}"),
+            tool_call(152, "waveform.import_fst", "{\"path\":\"empty.fst\"}"),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("cannot read FST 'missing.fst':"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("invalid FST 'bad.fst':"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert_eq!(error_code(&responses[2]), -32001);
+    assert!(
+        error_message(&responses[2]).contains("invalid FST 'empty.fst':"),
+        "{}",
+        error_message(&responses[2])
+    );
+    // Nothing was persisted for any refused import.
+    assert!(!root.join(".icstudio/results").exists());
+}
+
+#[test]
+fn import_fst_requires_an_active_project() {
+    let root = unique_temp();
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &[tool_call(
+            160,
+            "waveform.import_fst",
+            "{\"path\":\"top.fst\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
 }
 
 /// Stored fixture for export: a sine-like sweep (midpoint 0), a square wave
