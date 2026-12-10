@@ -60,6 +60,8 @@ Commands:\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
 \x20 results import --path PATH --input FILE [--format vcd|fst]\n\
+\x20 lef inspect --input FILE\n\
+\x20 lef emit --input FILE --output FILE\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -241,6 +243,7 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         "pex" => pex_command(&root, &mut args, out),
         "schematic" => schematic_command(&root, &mut args, out),
         "layout" => layout_command(&root, &mut args, out),
+        "lef" => lef_command(&root, &mut args, out),
         "results" => results_command(&root, &mut args, out),
         "tapeout" => tapeout_command(&root, &mut args, out),
         "tapeout.package" => {
@@ -1886,6 +1889,156 @@ fn layout_summary_json(layout: &icstudio_project::Layout, revision: u64) -> Stri
     )
 }
 
+/// `lef inspect|emit --input FILE [--output FILE]`.
+///
+/// LEF is parsed and emitted as a standalone file surface only: there is
+/// deliberately no project technology attachment here (no `--path`, nothing
+/// is stored in a project, and no `Technology` is built from the library).
+/// Attaching a LEF library to a project technology remains the #29/#36
+/// design work; until then LEF reaches layouts only as the
+/// `layout import --format def --lef` companion.
+///
+/// `lef inspect` prints one bounded JSON line (see [`lef_summary_json`]).
+/// `lef emit` serializes the parsed library with
+/// [`icstudio_project::write_lef`] and writes it to `--output` resolved like
+/// the other CLI outputs (`resolve(root, --output)`, parent directories
+/// created, existing file truncated/replaced, mirroring `layout export`
+/// and `results export`); on success it prints one bounded JSON line
+/// `{"output":<as given>,"bytes":N,"layers":N,"vias":N,"macros":N}` with the
+/// exact layer/via/macro counts. Serialization happens before anything is
+/// written, so a `write_lef` failure (`cannot emit lef library '<input>':
+/// ...`) writes nothing.
+fn lef_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("lef requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    match subcommand.as_str() {
+        "inspect" => {
+            let input = take_option(args, "--input")?
+                .ok_or_else(|| usage("lef inspect requires --input"))?;
+            require_empty(args)?;
+            let library = load_lef_library(root, &input)?;
+            writeln!(out, "{}", lef_summary_json(&library))?;
+            Ok(())
+        }
+        "emit" => {
+            let input =
+                take_option(args, "--input")?.ok_or_else(|| usage("lef emit requires --input"))?;
+            let output = take_option(args, "--output")?
+                .ok_or_else(|| usage("lef emit requires --output"))?;
+            require_empty(args)?;
+            let library = load_lef_library(root, &input)?;
+            let text = icstudio_project::write_lef(&library).map_err(|error| {
+                CliError::Failure(format!("cannot emit lef library '{input}': {error}"))
+            })?;
+            let destination = resolve(root, &output);
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    CliError::Failure(format!("cannot write lef library '{output}': {error}"))
+                })?;
+            }
+            std::fs::write(&destination, &text).map_err(|error| {
+                CliError::Failure(format!("cannot write lef library '{output}': {error}"))
+            })?;
+            writeln!(
+                out,
+                "{{\"output\":{},\"bytes\":{},\"layers\":{},\"vias\":{},\"macros\":{}}}",
+                json_string(&output),
+                text.len(),
+                library.layers.len(),
+                library.vias.len(),
+                library.macros.len()
+            )?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown lef command '{other}'"))),
+    }
+}
+
+/// Reads and parses a standalone LEF library file named as the user gave it:
+/// `cannot read lef library '<input>': ...` when the file cannot be read and
+/// `invalid lef library '<input>': ...` when it does not parse.
+fn load_lef_library(root: &Path, input: &str) -> Result<icstudio_project::LefLibrary, CliError> {
+    let text = read_input_text(root, root, input, "lef library")?;
+    icstudio_project::parse_lef(&text)
+        .map_err(|error| CliError::Failure(format!("invalid lef library '{input}': {error}")))
+}
+
+/// Bounded LEF inspect JSON (one line):
+/// `{"version":string|null,"busbitchars":...,"dividerchar":...,
+/// "dbuPerMicron":int,"layerCount":int,
+/// "layers":[{"name":...,"type":"ROUTING"|"CUT"|"MASTERSLICE"}...],
+/// "viaCount":int,"vias":[name...],"macroCount":int,
+/// "macros":[{"name":...,"class":string|null,"size":[w,h]|null,
+/// "site":string|null,"obsCount":int}...]}`
+/// where `type` is the LEF keyword from
+/// [`icstudio_project::LefLayerType::as_str`]. Lists are capped at
+/// [`MAX_SUMMARY_ENTRIES`] entries; the counts are always exact, so any
+/// truncation is visible by comparing a count with its list length.
+fn lef_summary_json(library: &icstudio_project::LefLibrary) -> String {
+    let layers = library
+        .layers
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|layer| {
+            format!(
+                "{{\"name\":{},\"type\":{}}}",
+                json_string(&layer.name),
+                json_string(layer.layer_type.as_str())
+            )
+        })
+        .collect::<Vec<_>>();
+    let vias = library
+        .vias
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|via| json_string(&via.name))
+        .collect::<Vec<_>>();
+    let macros = library
+        .macros
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|mac| {
+            let size = match mac.size {
+                Some((width, height)) => {
+                    format!("[{},{}]", json_number(width), json_number(height))
+                }
+                None => "null".to_string(),
+            };
+            format!(
+                "{{\"name\":{},\"class\":{},\"size\":{size},\"site\":{},\"obsCount\":{}}}",
+                json_string(&mac.name),
+                lef_optional_string_json(mac.class.as_deref()),
+                lef_optional_string_json(mac.site.as_deref()),
+                mac.obs.len()
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"version\":{},\"busbitchars\":{},\"dividerchar\":{},\"dbuPerMicron\":{},\
+\"layerCount\":{},\"layers\":[{}],\"viaCount\":{},\"vias\":[{}],\"macroCount\":{},\
+\"macros\":[{}]}}",
+        lef_optional_string_json(library.version.as_deref()),
+        json_string(&library.busbitchars),
+        json_string(&library.dividerchar),
+        library.dbu_per_micron,
+        library.layers.len(),
+        layers.join(","),
+        library.vias.len(),
+        vias.join(","),
+        library.macros.len(),
+        macros.join(",")
+    )
+}
+
+/// A LEF optional string as a JSON string, or `null` when absent.
+fn lef_optional_string_json(value: Option<&str>) -> String {
+    value.map(json_string).unwrap_or_else(|| "null".to_string())
+}
+
 /// Maximum violation entries in one bounded DRC summary (as in the MCP tool).
 const MAX_DRC_VIOLATIONS: usize = 32;
 
@@ -3351,6 +3504,7 @@ mod tests {
             "pex",
             "schematic",
             "layout",
+            "lef",
             "results",
             "help",
         ] {
@@ -3394,6 +3548,8 @@ mod tests {
             "project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME",
             "project unlink-view --path PATH --library LIB --cell CELL --view VIEW",
             "project links --path PATH",
+            "lef inspect --input FILE",
+            "lef emit --input FILE --output FILE",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -8767,5 +8923,421 @@ $enddefinitions $end
         assert!(out.is_empty());
         assert!(err.contains("--expected-revision"), "{err}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A fresh temporary directory for the standalone `lef` tests. Unlike
+    /// `new_commands_project` this is not a project: `lef inspect|emit`
+    /// take no `--path` and store nothing.
+    fn lef_temp_dir(label: &str) -> PathBuf {
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-{label}-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("create lef temp dir");
+        directory
+    }
+
+    /// LEF fixture for `lef inspect|emit`, adapted from the
+    /// `icstudio-project` LEF/DEF test sample: routing/cut/masterslice
+    /// layers, one via, a fully described macro, and a bare macro with no
+    /// class/size/site/OBS. DBU is 2000 (not the 1000 default) so the
+    /// inspect summary proves it was read from the file.
+    const LEF_CLI_FIXTURE: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+END via1
+LAYER OVERLAP
+  TYPE MASTERSLICE ;
+END OVERLAP
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+MACRO INVX1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  ORIGIN 0 0 ;
+  SITE core ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+    LAYER via1 ;
+    RECT 0.10 1.10 0.90 1.30 ;
+  END
+END INVX1
+MACRO BUFX2
+END BUFX2
+END LIBRARY
+"#;
+
+    #[test]
+    fn lef_inspect_reports_the_library_summary() {
+        let root = lef_temp_dir("lefinspect");
+        let input = write_text_file(&root, "design.lef", LEF_CLI_FIXTURE);
+
+        let (status, out, err) = run_capture(&["lef", "inspect", "--input", &input]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let inspected = summary(&out);
+        assert_eq!(
+            inspected.get("version").and_then(|value| value.as_str()),
+            Some("5.8")
+        );
+        assert_eq!(
+            inspected
+                .get("busbitchars")
+                .and_then(|value| value.as_str()),
+            Some("[]")
+        );
+        assert_eq!(
+            inspected
+                .get("dividerchar")
+                .and_then(|value| value.as_str()),
+            Some("/")
+        );
+        assert_eq!(
+            inspected
+                .get("dbuPerMicron")
+                .and_then(|value| value.as_i64()),
+            Some(2000)
+        );
+        assert_eq!(
+            inspected.get("layerCount").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let layers = inspected
+            .get("layers")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(layers.len(), 3);
+        for (index, (name, kind)) in [
+            ("metal1", "ROUTING"),
+            ("via1", "CUT"),
+            ("OVERLAP", "MASTERSLICE"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                layers[index].get("name").and_then(|value| value.as_str()),
+                Some(name),
+                "layer {index}"
+            );
+            assert_eq!(
+                layers[index].get("type").and_then(|value| value.as_str()),
+                Some(kind),
+                "layer {index}"
+            );
+        }
+        assert_eq!(
+            inspected.get("viaCount").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let vias = inspected
+            .get("vias")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(vias.len(), 1);
+        assert_eq!(vias[0].as_str(), Some("VIA12"));
+        assert_eq!(
+            inspected.get("macroCount").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let macros = inspected
+            .get("macros")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(macros.len(), 2);
+        let invx1 = &macros[0];
+        assert_eq!(
+            invx1.get("name").and_then(|value| value.as_str()),
+            Some("INVX1")
+        );
+        assert_eq!(
+            invx1.get("class").and_then(|value| value.as_str()),
+            Some("CORE")
+        );
+        let size = invx1
+            .get("size")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(size.len(), 2);
+        assert_eq!(size[0].as_f64(), Some(1.0));
+        assert_eq!(size[1].as_f64(), Some(2.0));
+        assert_eq!(
+            invx1.get("site").and_then(|value| value.as_str()),
+            Some("core")
+        );
+        assert_eq!(
+            invx1.get("obsCount").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        // The bare macro carries JSON nulls, not omitted keys.
+        let bufx2 = &macros[1];
+        assert_eq!(
+            bufx2.get("name").and_then(|value| value.as_str()),
+            Some("BUFX2")
+        );
+        assert_eq!(bufx2.get("class"), Some(&JsonValue::Null));
+        assert_eq!(bufx2.get("size"), Some(&JsonValue::Null));
+        assert_eq!(bufx2.get("site"), Some(&JsonValue::Null));
+        assert_eq!(
+            bufx2.get("obsCount").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+
+        // A headerless LEF reports a null version and the parser defaults.
+        let minimal = write_text_file(
+            &root,
+            "minimal.lef",
+            "LAYER m1\n  TYPE ROUTING ;\n  WIDTH 0.1 ;\nEND m1\n",
+        );
+        let (status, out, err) = run_capture(&["lef", "inspect", "--input", &minimal]);
+        assert_eq!(status, 0, "{err}");
+        let inspected = summary(&out);
+        assert_eq!(inspected.get("version"), Some(&JsonValue::Null));
+        assert_eq!(
+            inspected
+                .get("busbitchars")
+                .and_then(|value| value.as_str()),
+            Some("[]")
+        );
+        assert_eq!(
+            inspected
+                .get("dividerchar")
+                .and_then(|value| value.as_str()),
+            Some("/")
+        );
+        assert_eq!(
+            inspected
+                .get("dbuPerMicron")
+                .and_then(|value| value.as_i64()),
+            Some(1000)
+        );
+        assert_eq!(
+            inspected.get("layerCount").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            inspected.get("viaCount").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            inspected.get("macroCount").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lef_inspect_bounds_lists_but_keeps_exact_counts() {
+        let root = lef_temp_dir("lefbounded");
+        let mut text = String::from("VERSION 5.8 ;\n");
+        for index in 0..70 {
+            text.push_str(&format!("LAYER L{index}\n  TYPE ROUTING ;\nEND L{index}\n"));
+        }
+        for index in 0..65 {
+            text.push_str(&format!("VIA V{index}\nEND V{index}\n"));
+        }
+        for index in 0..65 {
+            text.push_str(&format!("MACRO M{index}\nEND M{index}\n"));
+        }
+        text.push_str("END LIBRARY\n");
+        let input = write_text_file(&root, "many.lef", &text);
+
+        let (status, out, err) = run_capture(&["lef", "inspect", "--input", &input]);
+        assert_eq!(status, 0, "{err}");
+        let inspected = summary(&out);
+        assert_eq!(
+            inspected.get("layerCount").and_then(|value| value.as_i64()),
+            Some(70)
+        );
+        assert_eq!(
+            inspected
+                .get("layers")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            MAX_SUMMARY_ENTRIES
+        );
+        assert_eq!(
+            inspected.get("viaCount").and_then(|value| value.as_i64()),
+            Some(65)
+        );
+        assert_eq!(
+            inspected
+                .get("vias")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            MAX_SUMMARY_ENTRIES
+        );
+        assert_eq!(
+            inspected.get("macroCount").and_then(|value| value.as_i64()),
+            Some(65)
+        );
+        assert_eq!(
+            inspected
+                .get("macros")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            MAX_SUMMARY_ENTRIES
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lef_emit_round_trips_and_overwrites_the_output() {
+        let root = lef_temp_dir("lefemit");
+        let input = write_text_file(&root, "design.lef", LEF_CLI_FIXTURE);
+        // A nested output exercises parent-directory creation, and the
+        // pre-existing sentinel exercises the truncate/replace policy
+        // (mirroring `layout export`/`results export`).
+        let output = root.join("nested").join("emitted.lef");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, "sentinel-to-be-replaced").unwrap();
+        let output_text = output.to_string_lossy().to_string();
+
+        let (status, out, err) =
+            run_capture(&["lef", "emit", "--input", &input, "--output", &output_text]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let emitted = summary(&out);
+        assert_eq!(
+            emitted.get("output").and_then(|value| value.as_str()),
+            Some(output_text.as_str())
+        );
+        assert_eq!(
+            emitted.get("layers").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            emitted.get("vias").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            emitted.get("macros").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let text = std::fs::read_to_string(&output).expect("read emitted LEF");
+        assert_ne!(text, "sentinel-to-be-replaced");
+        assert_eq!(
+            emitted.get("bytes").and_then(|value| value.as_i64()),
+            Some(text.len() as i64)
+        );
+        // The emitted file parses back to exactly the parsed input model.
+        let original = icstudio_project::parse_lef(LEF_CLI_FIXTURE).expect("parse fixture LEF");
+        let reparsed = icstudio_project::parse_lef(&text).expect("parse emitted LEF");
+        assert_eq!(reparsed, original);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lef_inspect_and_emit_name_missing_and_malformed_inputs() {
+        let root = lef_temp_dir("leferrors");
+        let output = root.join("emitted.lef");
+        let output_text = output.to_string_lossy().to_string();
+
+        // A missing input is named with the path as given, in both
+        // subcommands, and emit writes nothing.
+        let missing = root.join("absent.lef");
+        let missing_text = missing.to_string_lossy().to_string();
+        for arguments in [
+            vec!["lef", "inspect", "--input", &missing_text],
+            vec![
+                "lef",
+                "emit",
+                "--input",
+                &missing_text,
+                "--output",
+                &output_text,
+            ],
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1);
+            assert!(out.is_empty());
+            assert!(
+                err.contains(&format!("cannot read lef library '{missing_text}'")),
+                "{err}"
+            );
+            assert!(!output.exists());
+        }
+
+        // Malformed LEF (unterminated LAYER) is named in both subcommands,
+        // and emit writes nothing.
+        let malformed = write_text_file(&root, "malformed.lef", "LAYER metal1\n  TYPE ROUTING ;\n");
+        for arguments in [
+            vec!["lef", "inspect", "--input", &malformed],
+            vec![
+                "lef",
+                "emit",
+                "--input",
+                &malformed,
+                "--output",
+                &output_text,
+            ],
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1);
+            assert!(out.is_empty());
+            assert!(
+                err.contains(&format!("invalid lef library '{malformed}'")),
+                "{err}"
+            );
+            assert!(!output.exists());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lef_usage_errors_name_the_missing_option_or_subcommand() {
+        for (arguments, needle) in [
+            (vec!["lef"], "lef requires a subcommand"),
+            (vec!["lef", "inspect"], "lef inspect requires --input"),
+            (vec!["lef", "emit"], "lef emit requires --input"),
+            (
+                vec!["lef", "emit", "--input", "design.lef"],
+                "lef emit requires --output",
+            ),
+            (
+                vec!["lef", "emit", "--output", "emitted.lef"],
+                "lef emit requires --input",
+            ),
+            (
+                vec!["lef", "frobnicate"],
+                "unknown lef command 'frobnicate'",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}");
+            assert!(
+                err.starts_with(&format!("icstudio: {needle}\n")),
+                "{needle}: {err}"
+            );
+        }
+        // Usage errors print the usage text, which documents both commands.
+        let (status, _, err) = run_capture(&["lef", "frobnicate"]);
+        assert_eq!(status, 1);
+        assert!(err.contains("lef inspect --input FILE"), "{err}");
+        assert!(err.contains("lef emit --input FILE --output FILE"), "{err}");
     }
 }
