@@ -32,7 +32,8 @@ use icstudio_project::{
     DefDesign, Geometry, Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore,
     LayoutStoreError, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
     RoutingLayer, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks, parse_def, parse_lef,
-    read_gds, read_oasis, route_net as route_layout_net, write_def, write_gds, write_oasis,
+    read_gds, read_oasis, route_net as route_layout_net, write_def, write_gds, write_lef,
+    write_oasis,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst, read_vcd,
@@ -2721,6 +2722,26 @@ pub struct Workbench {
     /// `schematic-export-error` label; cleared by the next successful
     /// export. Failed exports write nothing.
     schematic_export_error: Option<String>,
+    /// LEF input path entry of the Hierarchy panel's "LEF file" controls,
+    /// created on first render. The same typed path feeds both Inspect
+    /// and Emit, mirroring CLI `lef inspect --input` / `lef emit --input`.
+    lef_input_path: Option<Entity<InputState>>,
+    /// LEF output path entry of the "LEF file" Emit controls, created on
+    /// first render (CLI `lef emit --output`).
+    lef_output_path: Option<Entity<InputState>>,
+    /// Last successful LEF inspect confirmation, rendered in the
+    /// `lef-inspect-confirmation` label; cleared by the next failure.
+    lef_inspect_confirmation: Option<String>,
+    /// Last LEF inspect failure, rendered as `error: <message>` in the
+    /// `lef-inspect-error` label; cleared by the next success.
+    lef_inspect_error: Option<String>,
+    /// Last successful LEF emit confirmation, rendered in the
+    /// `lef-emit-confirmation` label; cleared by the next failure.
+    lef_emit_confirmation: Option<String>,
+    /// Last LEF emit failure, rendered as `error: <message>` in the
+    /// `lef-emit-error` label; cleared by the next success. Failed emits
+    /// write nothing.
+    lef_emit_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -3135,6 +3156,12 @@ impl Workbench {
             schematic_export_format: SchematicExportFormat::default(),
             schematic_export_confirmation: None,
             schematic_export_error: None,
+            lef_input_path: None,
+            lef_output_path: None,
+            lef_inspect_confirmation: None,
+            lef_inspect_error: None,
+            lef_emit_confirmation: None,
+            lef_emit_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -11191,6 +11218,16 @@ impl Workbench {
         }
     }
 
+    /// Creates the LEF input and output inputs on first render.
+    fn ensure_lef_file_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lef_input_path.is_none() {
+            self.lef_input_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.lef_output_path.is_none() {
+            self.lef_output_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
     /// Resolves a typed layout import/export path against the project
     /// root: a relative path is joined to the open project root (as typed
     /// paths otherwise resolve), an absolute path is used as given, and
@@ -11250,6 +11287,22 @@ impl Workbench {
     /// Text currently in the schematic export path field.
     fn schematic_export_path_value(&self, cx: &Context<Self>) -> String {
         self.schematic_export_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the LEF input path field.
+    fn lef_input_path_value(&self, cx: &Context<Self>) -> String {
+        self.lef_input_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the LEF output path field.
+    fn lef_output_path_value(&self, cx: &Context<Self>) -> String {
+        self.lef_output_path
             .as_ref()
             .map(|state| state.read(cx).value().to_string())
             .unwrap_or_default()
@@ -11912,6 +11965,214 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Reads and parses the LEF library at `path`, mirroring CLI
+    /// `lef inspect` (and MCP `lef.inspect`) exactly.
+    ///
+    /// File-only surface: nothing is stored in a project, and no
+    /// `Technology` is built or attached from the library. Attaching a
+    /// LEF library to a project technology remains the #29/#36 design
+    /// work; until then LEF reaches layouts only as the
+    /// `layout import --format def --lef` companion.
+    ///
+    /// `path` is resolved like the other typed paths (see
+    /// [`Workbench::resolve_typed_layout_path`]): a relative path is
+    /// joined to the open project root, an absolute path is used as
+    /// given, and with no project open the path is used as given. The
+    /// path is taken as given (trimmed) for messages, as in the CLI, so
+    /// failures quote the path as typed: an empty/blank path is
+    /// `enter a lef file path`, a read failure is
+    /// `cannot read lef library '<path-as-given>': ...`, and a parse
+    /// failure is `invalid lef library '<path-as-given>': ...`
+    /// ([`parse_lef`]).
+    ///
+    /// On success the one-line confirmation
+    /// (`inspected lef library '<path>': <n> layers, <n> vias, <n>
+    /// macros, dbuPerMicron <n>`) is recorded in
+    /// `lef_inspect_confirmation` — rendered in the
+    /// `lef-inspect-confirmation` label — and returned. The counts are
+    /// always exact: the GUI shows no layer/via/macro name lists at all
+    /// (unlike the CLI/MCP bounded JSON lists), so nothing is truncated.
+    /// On any failure the message is recorded in `lef_inspect_error` —
+    /// rendered as `error: <message>` in the `lef-inspect-error` label —
+    /// the confirmation is cleared, and the message is returned as
+    /// `Err`. Inspecting writes nothing.
+    pub fn inspect_lef(&mut self, path: &Path) -> Result<String, String> {
+        match self.inspect_lef_inner(path) {
+            Ok(confirmation) => {
+                self.lef_inspect_error = None;
+                self.lef_inspect_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.lef_inspect_confirmation = None;
+                self.lef_inspect_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Parses `path` and formats the one-line inspect confirmation, in
+    /// CLI order (see [`Workbench::inspect_lef`]).
+    fn inspect_lef_inner(&self, path: &Path) -> Result<String, String> {
+        let (display, library) = self.load_typed_lef_library(path)?;
+        Ok(format!(
+            "inspected lef library '{display}': {} layers, {} vias, {} macros, \
+             dbuPerMicron {}",
+            library.layers.len(),
+            library.vias.len(),
+            library.macros.len(),
+            library.dbu_per_micron
+        ))
+    }
+
+    /// Reads and parses the LEF library at `input`, serializes it with
+    /// [`write_lef`], and writes it to `output`, mirroring CLI
+    /// `lef emit` (and MCP `lef.emit`) exactly.
+    ///
+    /// File-only surface, as in [`Workbench::inspect_lef`]: nothing is
+    /// stored in a project, and no `Technology` is built or attached
+    /// from the library (#29/#36 design work remains).
+    ///
+    /// Both paths are resolved like the other typed paths (see
+    /// [`Workbench::resolve_typed_layout_path`]) and are taken as given
+    /// (trimmed) for messages, as in the CLI. The empty/blank checks run
+    /// before any file is read (`enter a lef file path` for the input,
+    /// `enter a lef output path` for the output, in CLI order); the
+    /// input is then read and parsed with the same named errors as
+    /// inspect (`cannot read lef library '<input>': ...` /
+    /// `invalid lef library '<input>': ...`). Serialization with
+    /// [`write_lef`] is completed fully before anything is written —
+    /// parent directories are not created and the destination is not
+    /// touched until the text exists — so a serialization failure is
+    /// the named `cannot emit lef library '<input>': ...` and writes
+    /// nothing. The destination is then written with
+    /// [`std::fs::write`], which truncates and replaces any existing
+    /// file (parent directories are created first, as in
+    /// [`Workbench::export_layout`]); there is deliberately no
+    /// existence check, so re-emitting replaces the old file. Parent
+    /// creation and write failures are
+    /// `cannot write lef library '<output>': ...`, as in the CLI.
+    ///
+    /// On success the confirmation
+    /// (`emitted lef library '<output>' (<n> bytes, <n> layers, <n>
+    /// vias, <n> macros)`, with the exact counts, never truncated lists)
+    /// is recorded in `lef_emit_confirmation` — rendered in the
+    /// `lef-emit-confirmation` label — and returned. On any failure the
+    /// message is recorded in `lef_emit_error` — rendered as
+    /// `error: <message>` in the `lef-emit-error` label — the
+    /// confirmation is cleared, and the message is returned as `Err`.
+    pub fn emit_lef(&mut self, input: &Path, output: &Path) -> Result<String, String> {
+        match self.emit_lef_inner(input, output) {
+            Ok(confirmation) => {
+                self.lef_emit_error = None;
+                self.lef_emit_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.lef_emit_confirmation = None;
+                self.lef_emit_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Presence checks, read/parse, full serialization, parent creation,
+    /// and the truncate/replace write of [`Workbench::emit_lef`], in CLI
+    /// order.
+    fn emit_lef_inner(&self, input: &Path, output: &Path) -> Result<String, String> {
+        let input_display = input.display().to_string();
+        let input_display = input_display.trim();
+        let output_display = output.display().to_string();
+        let output_display = output_display.trim();
+        // Presence checks in CLI order (input before output), before any
+        // file is read: `lef emit` requires both options before it loads
+        // the library.
+        if input_display.is_empty() {
+            return Err("enter a lef file path".to_string());
+        }
+        if output_display.is_empty() {
+            return Err("enter a lef output path".to_string());
+        }
+        let (_, library) = self.load_typed_lef_library(input)?;
+        // Serialize fully before writing: no parent directory is created
+        // and the destination is not touched until this succeeds, so a
+        // `write_lef` failure writes nothing.
+        let text = write_lef(&library)
+            .map_err(|error| format!("cannot emit lef library '{input_display}': {error}"))?;
+        let destination = self.resolve_typed_layout_path(output_display);
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot write lef library '{output_display}': {error}"))?;
+        }
+        std::fs::write(&destination, &text)
+            .map_err(|error| format!("cannot write lef library '{output_display}': {error}"))?;
+        Ok(format!(
+            "emitted lef library '{output_display}' ({} bytes, {} layers, {} vias, {} macros)",
+            text.len(),
+            library.layers.len(),
+            library.vias.len(),
+            library.macros.len()
+        ))
+    }
+
+    /// Reads and parses a LEF library named as given, returning the
+    /// trimmed path as given (for messages) beside the parsed library:
+    /// `enter a lef file path` for an empty/blank path,
+    /// `cannot read lef library '<path-as-given>': ...` when the file
+    /// cannot be read, and `invalid lef library '<path-as-given>': ...`
+    /// when it does not parse ([`parse_lef`]). The file itself is
+    /// resolved against the project root when relative (see
+    /// [`Workbench::resolve_typed_layout_path`]).
+    fn load_typed_lef_library(
+        &self,
+        path: &Path,
+    ) -> Result<(String, icstudio_project::LefLibrary), String> {
+        let display = path.display().to_string();
+        let display = display.trim().to_string();
+        if display.is_empty() {
+            return Err("enter a lef file path".to_string());
+        }
+        let resolved = self.resolve_typed_layout_path(&display);
+        let text = std::fs::read_to_string(&resolved)
+            .map_err(|error| format!("cannot read lef library '{display}': {error}"))?;
+        let library = parse_lef(&text)
+            .map_err(|error| format!("invalid lef library '{display}': {error}"))?;
+        Ok((display, library))
+    }
+
+    /// Applies the LEF input path typed into the Hierarchy "LEF file"
+    /// controls to Inspect.
+    ///
+    /// The typed text is passed as given (trimmed) so errors quote the
+    /// path as typed; [`Workbench::inspect_lef`] resolves it against
+    /// the project root when relative and records the outcome in
+    /// `lef_inspect_confirmation`/`lef_inspect_error`. The input is kept
+    /// on success and on failure, so the same path can be re-inspected
+    /// and then reused as the Emit input.
+    fn apply_lef_inspect(&mut self, cx: &mut Context<Self>) {
+        let text = self.lef_input_path_value(cx);
+        let _ = self.inspect_lef(Path::new(text.trim()));
+        cx.notify();
+    }
+
+    /// Applies the LEF input/output paths typed into the Hierarchy
+    /// "LEF file" controls to Emit.
+    ///
+    /// The typed texts are passed as given (trimmed) so errors quote the
+    /// paths as typed; [`Workbench::emit_lef`] resolves them against
+    /// the project root when relative and records the outcome in
+    /// `lef_emit_confirmation`/`lef_emit_error`. Both inputs are kept on
+    /// success and on failure, so re-emitting to the same output
+    /// truncates and replaces the file.
+    fn apply_lef_emit(&mut self, cx: &mut Context<Self>) {
+        let input_text = self.lef_input_path_value(cx);
+        let output_text = self.lef_output_path_value(cx);
+        let _ = self.emit_lef(Path::new(input_text.trim()), Path::new(output_text.trim()));
+        cx.notify();
+    }
+
     /// Name currently typed into the workspace field.
     fn workspace_name_value(&self, cx: &Context<Self>) -> String {
         self.workspace_name
@@ -12325,6 +12586,7 @@ impl Render for Workbench {
         self.ensure_layout_file_inputs(window, cx);
         self.ensure_schematic_import_input(window, cx);
         self.ensure_schematic_export_input(window, cx);
+        self.ensure_lef_file_inputs(window, cx);
         self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
@@ -13731,6 +13993,8 @@ struct HierarchyPanels<'a> {
     /// Schematic (CDL/Spectre) export/import controls of the Stored designs
     /// section.
     schematic_file: SchematicFileControls<'a>,
+    /// LEF inspect/emit controls of the Stored designs section.
+    lef_file: LefFileControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -13758,6 +14022,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         schematic_create_error,
         layout_file,
         schematic_file,
+        lef_file,
         display_resources,
         display_error,
         probed_net,
@@ -13797,6 +14062,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_create_error,
                 layout_file,
                 schematic_file,
+                lef_file,
                 cx,
             ));
 
@@ -13870,6 +14136,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_create_error,
                 layout_file,
                 schematic_file,
+                lef_file,
                 cx,
             ));
             content = content.child(empty_state(
@@ -13989,6 +14256,26 @@ struct SchematicFileControls<'a> {
     import_error: Option<&'a str>,
 }
 
+/// Borrowed state the "LEF file" inspect/emit controls render. File-only:
+/// nothing is stored and no `Technology` is built or attached (#29/#36
+/// design work remains; see [`Workbench::inspect_lef`]).
+struct LefFileControls<'a> {
+    /// LEF input path entry (shared by Inspect and Emit).
+    input_path: Option<&'a Entity<InputState>>,
+    /// Last inspect confirmation, shown in `lef-inspect-confirmation`.
+    inspect_confirmation: Option<&'a str>,
+    /// Last inspect failure, shown as `error: <message>` in
+    /// `lef-inspect-error`.
+    inspect_error: Option<&'a str>,
+    /// LEF output path entry (Emit only).
+    output_path: Option<&'a Entity<InputState>>,
+    /// Last emit confirmation, shown in `lef-emit-confirmation`.
+    emit_confirmation: Option<&'a str>,
+    /// Last emit failure, shown as `error: <message>` in
+    /// `lef-emit-error`.
+    emit_error: Option<&'a str>,
+}
+
 /// Stored design files beside the project DB: listed by name, opened on click.
 ///
 /// This Hierarchy section is the workbench's single surface that lists and
@@ -13998,7 +14285,8 @@ struct SchematicFileControls<'a> {
 /// sits beside it, under the same list, for the stored schematic rows, and
 /// the "Layout file" OASIS/GDS/DEF export and OASIS/GDS/DEF import controls sit
 /// beside those create forms under the same list. The "Schematic file" CDL/Spectre
-/// export/import controls sit beside the layout file controls.
+/// export/import controls sit beside the layout file controls, and the
+/// "LEF file" inspect/emit controls sit beside those.
 #[allow(clippy::too_many_arguments)]
 fn stored_designs_section(
     stored: &StoredDesigns,
@@ -14008,6 +14296,7 @@ fn stored_designs_section(
     schematic_create_error: Option<&str>,
     layout_file: LayoutFileControls<'_>,
     schematic_file: SchematicFileControls<'_>,
+    lef_file: LefFileControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut section = div()
@@ -14056,6 +14345,7 @@ fn stored_designs_section(
         ))
         .child(layout_file_controls(layout_file, cx))
         .child(schematic_file_controls(schematic_file, cx))
+        .child(lef_file_controls(lef_file, cx))
 }
 
 /// Typed name plus Create button for a new empty layout, under the stored
@@ -14708,6 +14998,150 @@ fn schematic_file_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("schematic-export-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// Typed LEF inspect/emit controls under the "Schematic file" controls
+/// (see [`Workbench::inspect_lef`] and [`Workbench::emit_lef`] for the
+/// CLI/MCP-mirroring semantics). File-only surface: nothing is stored
+/// and no `Technology` is built or attached (#29/#36 design work
+/// remains).
+///
+/// Element ids: input path `lef-input-path-input`, Inspect button
+/// `lef-inspect-button`, inspect confirmation `lef-inspect-confirmation`,
+/// inspect error `lef-inspect-error`; output path `lef-output-path-input`,
+/// Emit button `lef-emit-button`, emit confirmation `lef-emit-confirmation`,
+/// emit error `lef-emit-error`. Paths are typed only (no native dialog)
+/// and resolve against the project root when relative. Compactness: one
+/// compact inspect row (input + Inspect) followed by one compact emit
+/// row (output + Emit), with no separate header row -- like the
+/// schematic file controls above, a header row here would push the
+/// Hierarchy panel's fold-sensitive rows (the layout tree below) further
+/// down, and the two field rows are the minimum the surface needs (the
+/// Emit row reads the same typed input as Inspect).
+fn lef_file_controls(
+    controls_state: LefFileControls<'_>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let LefFileControls {
+        input_path,
+        inspect_confirmation,
+        inspect_error,
+        output_path,
+        emit_confirmation,
+        emit_error,
+    } = controls_state;
+    let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+
+    // Inspect row: typed LEF input path, Inspect button.
+    let mut inspect_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = input_path {
+        inspect_row = inspect_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("lef-input-path-input")
+                        .aria_label("LEF file path"),
+                ),
+        );
+    }
+    inspect_row = inspect_row.child(
+        Button::new("lef-inspect-button")
+            .label("Inspect")
+            .compact()
+            .tooltip(
+                "Read and parse the typed LEF library and show its layer/via/macro counts and dbu",
+            )
+            .accessibility_label("Inspect LEF library")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_lef_inspect(cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(inspect_row);
+    if let Some(confirmation) = inspect_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("lef-inspect-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = inspect_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("lef-inspect-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+
+    // Emit row: typed LEF output path, Emit button. Emit reads the same
+    // typed input as Inspect (previous row).
+    let mut emit_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = output_path {
+        emit_row = emit_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("lef-output-path-input")
+                        .aria_label("LEF output path"),
+                ),
+        );
+    }
+    emit_row = emit_row.child(
+        Button::new("lef-emit-button")
+            .label("Emit")
+            .compact()
+            .tooltip(
+                "Read, parse, and re-emit the typed LEF library to the typed output path \
+                 (replaces any existing file)",
+            )
+            .accessibility_label("Emit LEF library")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_lef_emit(cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(emit_row);
+    if let Some(confirmation) = emit_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("lef-emit-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = emit_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("lef-emit-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -16999,6 +17433,14 @@ fn dock_content(
                             import_format: workbench.schematic_import_format,
                             import_confirmation: workbench.schematic_import_confirmation.as_deref(),
                             import_error: workbench.schematic_import_error.as_deref(),
+                        },
+                        lef_file: LefFileControls {
+                            input_path: workbench.lef_input_path.as_ref(),
+                            inspect_confirmation: workbench.lef_inspect_confirmation.as_deref(),
+                            inspect_error: workbench.lef_inspect_error.as_deref(),
+                            output_path: workbench.lef_output_path.as_ref(),
+                            emit_confirmation: workbench.lef_emit_confirmation.as_deref(),
+                            emit_error: workbench.lef_emit_error.as_deref(),
                         },
                         display_resources: workbench.display_resources.as_ref(),
                         display_error: workbench.display_error.as_deref(),
@@ -29821,6 +30263,383 @@ END DESIGN
         assert!(!root.path().join("blocker/top.cdl").exists());
     }
 
+    /// LEF fixture for the GUI inspect/emit tests, adapted from the CLI
+    /// `lef inspect|emit` fixture: routing/cut/masterslice layers, one
+    /// via, a fully described macro, and a bare macro. DBU is 2000 (not
+    /// the 1000 default) so the confirmation proves it was read from
+    /// the file.
+    const LEF_GUI_FIXTURE: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 2000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+END via1
+LAYER OVERLAP
+  TYPE MASTERSLICE ;
+END OVERLAP
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+MACRO INVX1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  ORIGIN 0 0 ;
+  SITE core ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+    LAYER via1 ;
+    RECT 0.10 1.10 0.90 1.30 ;
+  END
+END INVX1
+MACRO BUFX2
+END BUFX2
+END LIBRARY
+"#;
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_inspect_shows_exact_counts_for_a_typed_relative_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic file controls in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("lef-input-path-input").is_some());
+            assert!(window.try_find("lef-output-path-input").is_some());
+            assert!(window.try_find("lef-inspect-confirmation").is_none());
+            assert!(window.try_find("lef-inspect-error").is_none());
+            assert!(window.try_find("lef-emit-confirmation").is_none());
+            assert!(window.try_find("lef-emit-error").is_none());
+
+            // A project-relative typed path resolves against the
+            // project root, but is quoted as typed in the confirmation.
+            type_into(window, cx, "lef-input-path-input", "design.lef");
+            window.click("lef-inspect-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("lef-inspect-error").is_none());
+            let confirmation = window
+                .find("lef-inspect-confirmation")
+                .value()
+                .expect("lef-inspect confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "inspected lef library 'design.lef': 3 layers, 1 vias, 2 macros, \
+                 dbuPerMicron 2000"
+            );
+        })
+        .unwrap();
+
+        // File-only: inspecting stored nothing in the project stores.
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty()
+        );
+        assert!(
+            LayoutStore::list(root.path())
+                .expect("list layouts")
+                .is_empty()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_emit_to_a_nested_path_round_trips_the_parsed_model(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let original = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        let expected_bytes = icstudio_project::write_lef(&original)
+            .expect("serialize fixture LEF")
+            .len();
+        let output = root.path().join("nested/emitted.lef");
+        assert!(!output.exists(), "the nested emit path starts absent");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF emit controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF inspect
+        // row in the Hierarchy panel, outside the default window's
+        // visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "lef-input-path-input", "design.lef");
+            type_into(window, cx, "lef-output-path-input", "nested/emitted.lef");
+            window.click("lef-emit-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("lef-emit-error").is_none());
+            let confirmation = window
+                .find("lef-emit-confirmation")
+                .value()
+                .expect("lef-emit confirmation label")
+                .to_string();
+            assert!(
+                confirmation.starts_with("emitted lef library 'nested/emitted.lef' ("),
+                "{confirmation}"
+            );
+            assert!(
+                confirmation.contains(&format!(
+                    "{expected_bytes} bytes, 3 layers, 1 vias, 2 macros)"
+                )),
+                "{confirmation}"
+            );
+        })
+        .unwrap();
+
+        // The nested project-relative file exists (parent directories
+        // were created) and parses back to exactly the parsed input
+        // model.
+        let text = std::fs::read_to_string(&output).expect("read emitted LEF");
+        assert_eq!(text.len(), expected_bytes);
+        let reparsed = icstudio_project::parse_lef(&text).expect("parse emitted LEF");
+        assert_eq!(reparsed, original);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_malformed_input_errors_and_writes_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // Unterminated LAYER, as in the CLI malformed fixture.
+        std::fs::write(
+            root.path().join("bad.lef"),
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        )
+        .expect("write malformed LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic file controls in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "lef-input-path-input", "bad.lef");
+            window.click("lef-inspect-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("lef-inspect-error")
+                .value()
+                .expect("lef-inspect error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: invalid lef library 'bad.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("lef-inspect-confirmation").is_none());
+
+            type_into(window, cx, "lef-output-path-input", "nested/emitted.lef");
+            window.click("lef-emit-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("lef-emit-error")
+                .value()
+                .expect("lef-emit error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: invalid lef library 'bad.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("lef-emit-confirmation").is_none());
+        })
+        .unwrap();
+
+        // Emit loaded nothing and serialized nothing, so it created no
+        // parent directory and wrote no output file.
+        assert!(!root.path().join("nested").exists());
+        assert!(!root.path().join("nested/emitted.lef").exists());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_missing_input_is_a_cannot_read_error_and_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic file controls in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "lef-input-path-input", "absent.lef");
+            window.click("lef-inspect-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("lef-inspect-error")
+                .value()
+                .expect("lef-inspect error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: cannot read lef library 'absent.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("lef-inspect-confirmation").is_none());
+
+            type_into(window, cx, "lef-output-path-input", "emitted.lef");
+            window.click("lef-emit-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("lef-emit-error")
+                .value()
+                .expect("lef-emit error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: cannot read lef library 'absent.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("lef-emit-confirmation").is_none());
+        })
+        .unwrap();
+
+        assert!(!root.path().join("emitted.lef").exists());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_empty_paths_are_named_errors_and_write_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic file controls in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Inspect with the input untouched (empty).
+            window.click("lef-inspect-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("lef-inspect-error")
+                .value()
+                .expect("lef-inspect error label")
+                .to_string();
+            assert_eq!(error, "error: enter a lef file path");
+            assert!(window.try_find("lef-inspect-confirmation").is_none());
+
+            // Emit with both paths empty names the input first (CLI
+            // order: --input is required before --output).
+            window.click("lef-emit-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("lef-emit-error")
+                .value()
+                .expect("lef-emit error label")
+                .to_string();
+            assert_eq!(error, "error: enter a lef file path");
+            assert!(window.try_find("lef-emit-confirmation").is_none());
+
+            // Emit with an input but no output names the output.
+            type_into(window, cx, "lef-input-path-input", "design.lef");
+            window.click("lef-emit-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("lef-emit-error")
+                .value()
+                .expect("lef-emit error label")
+                .to_string();
+            assert_eq!(error, "error: enter a lef output path");
+            assert!(window.try_find("lef-emit-confirmation").is_none());
+        })
+        .unwrap();
+
+        // Nothing was written: the fixture input is the only entry the
+        // failed empty-path operations left in the project root.
+        let mut entries: Vec<String> = std::fs::read_dir(root.path())
+            .expect("list project root")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["design.lef"]);
+    }
+
+    #[test]
+    fn lef_inspect_and_emit_empty_paths_are_named_errors_and_write_nothing() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        // Programmatic empty/blank inspect paths record the same named
+        // error the typed-field handler surfaces.
+        for path in [Path::new(""), Path::new("  ")] {
+            let error = workbench.inspect_lef(path).unwrap_err();
+            assert_eq!(error, "enter a lef file path");
+            assert_eq!(
+                workbench.lef_inspect_error.as_deref(),
+                Some("enter a lef file path")
+            );
+            assert!(workbench.lef_inspect_confirmation.is_none());
+        }
+
+        let error = workbench
+            .emit_lef(Path::new(""), Path::new("emitted.lef"))
+            .unwrap_err();
+        assert_eq!(error, "enter a lef file path");
+        assert_eq!(
+            workbench.lef_emit_error.as_deref(),
+            Some("enter a lef file path")
+        );
+        assert!(workbench.lef_emit_confirmation.is_none());
+
+        let error = workbench
+            .emit_lef(Path::new("design.lef"), Path::new(""))
+            .unwrap_err();
+        assert_eq!(error, "enter a lef output path");
+        assert_eq!(
+            workbench.lef_emit_error.as_deref(),
+            Some("enter a lef output path")
+        );
+        assert!(workbench.lef_emit_confirmation.is_none());
+
+        assert!(!root.path().join("emitted.lef").exists());
+    }
+
     #[gpui_kit::test]
     fn hierarchy_layout_export_is_disabled_when_no_layout_is_open(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -30608,7 +31427,11 @@ END DESIGN
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so this palette pick needs the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30725,7 +31548,11 @@ END DESIGN
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so this palette pick needs the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30753,7 +31580,11 @@ END DESIGN
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so this palette pick needs the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30785,7 +31616,11 @@ END DESIGN
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so this palette pick needs the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30847,7 +31682,11 @@ END DESIGN
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so this palette pick needs the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30897,7 +31736,11 @@ END DESIGN
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so this palette pick needs the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30944,7 +31787,11 @@ END DESIGN
             .push(rectangle(9, 0, 0, 0, 10, 10));
         assert_eq!(LayoutStore::save_at(root.path(), 1, &external).unwrap(), 2);
 
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so this palette pick needs the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -32363,7 +33210,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let root = TempRoot::new();
         LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save layout");
         let workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette (and the route-net button
+        // below it) below the default test window's fold, so this
+        // layer pick needs the headroom (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -33526,7 +34377,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         cx.update(gpui_kit::init);
         let root = root_with_layout_fixture();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the LEF file rows added in Stored designs
+        // pushed the layout layer palette below the default test
+        // window's fold, so these palette clicks need the headroom
+        // (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
