@@ -46,6 +46,7 @@ Commands:\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...\n\
 \x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n\
@@ -794,6 +795,7 @@ fn experiment_command(
         "corners" => experiment_corners_command(root, args, out),
         "montecarlo" => experiment_montecarlo_command(root, args, out),
         "optimize" => experiment_optimize_command(root, args, out),
+        "sensitivity" => experiment_sensitivity_command(root, args, out),
         other => Err(usage(format!("unknown experiment command '{other}'"))),
     }
 }
@@ -1924,6 +1926,365 @@ fn experiment_optimize_json(
         result.iterations,
         result.converged,
         result.history.len()
+    )
+}
+
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]`.
+///
+/// Computes the relative sensitivity `d(output)/d(param) * param / output`
+/// of the operating-point voltage of `--measure NODE` with respect to each
+/// requested schematic parameter, at the parameters' declared nominal
+/// values, using [`icstudio_experiment::optimize::sensitivity`] for the
+/// normalization. The gradient of the measure with respect to each
+/// parameter is a CENTRAL finite difference
+/// `(f(x+h) - f(x-h)) / (2h)`, where each evaluation takes an in-memory
+/// copy of the stored schematic with that one parameter overridden,
+/// flattens it over the project schematics, runs it at an operating
+/// point with the same netlist entry point as `experiment corners`
+/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at Moderate
+/// accuracy with the dense solver and no persistence, and reads the
+/// measure node's voltage from the run summary. The nominal output
+/// `f(x)` is measured the same way, with no overrides. The stored
+/// schematic is never modified and no result is stored.
+///
+/// `--param` is repeatable and required at least once; a duplicate
+/// parameter is a usage error naming it, because reporting one parameter
+/// twice would make the output ambiguous to the caller. Every requested
+/// parameter must be declared on the stored schematic: an undeclared
+/// parameter is a usage-style error naming the parameter and the
+/// declared ones, reported before any simulation, mirroring
+/// `experiment corners`.
+///
+/// Nominal values are the declared parameter strings parsed as SPICE
+/// literals with [`icstudio_spice::parse_spice_value`] (so `"1k"` is
+/// 1000.0); a declared value that does not parse is a named error naming
+/// the parameter and its string, reported before any simulation. The
+/// perturbation follows the library finite-difference convention in
+/// `icstudio_experiment::optimize`:
+/// `h = step_scale * 1e-6 * (1 + |x|)`, with `--step-scale` an optional
+/// positive finite flag (default 1.0; anything else is a usage error).
+/// Perturbed values are formatted with `{}` Display and passed verbatim
+/// as override strings, with no suffix scaling, mirroring the other
+/// experiment commands.
+///
+/// There are no bounds in this command: declared values are perturbed
+/// freely and may go negative (for example a resistor nominal of 0
+/// perturbed below zero). A negative resistance or similar may make a
+/// perturbed simulation fail; like every evaluation failure here (a
+/// missing or non-finite measure node at the nominal point or at a
+/// perturbed point, a non-finite perturbed value, or a non-finite
+/// gradient), it fails the WHOLE command with a named error and exit
+/// status 1. There are deliberately no partial sensitivities: unlike
+/// `experiment corners`/`experiment montecarlo`, automation must not
+/// mistake a subset of the requested parameters for the full answer.
+///
+/// Prints one bounded JSON line:
+/// `{"schematic":NAME,"measure":NODE,"nominal":OUTPUT,"stepScale":F64,"sensitivities":[{"parameter":PARAM,"value":number|null,"gradient":number,"nominal":number,"nonFinite":bool}...]}`
+/// where the top-level `nominal` is the nominal output `f(x)`, each
+/// entry's `nominal` is that parameter's nominal value `x`, `gradient`
+/// is the central-difference `d(output)/d(param)` at `x`, and `value`
+/// is the relative sensitivity `gradient * x / nominal output` from
+/// [`icstudio_experiment::optimize::sensitivity`]. Entries are in the
+/// library's sorted parameter order (not `--param` order).
+///
+/// Non-finite sensitivities use exactly one representation: the library
+/// does not special-case a zero nominal output, so IEEE division yields
+/// an infinity or `NaN` there (and `0 * x / 0` is `NaN` in general).
+/// JSON has no spelling for those, so a non-finite `value` is emitted
+/// as `null` with `"nonFinite":true`; a finite `value` is emitted as a
+/// number with `"nonFinite":false`. The `nonFinite` member is always
+/// present, so consumers never have to guess which case they are in,
+/// and no invalid JSON number (`inf`/`NaN`) is ever printed.
+fn experiment_sensitivity_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment sensitivity requires --path"))?;
+    let schematic_name = take_option(args, "--schematic")?
+        .ok_or_else(|| usage("experiment sensitivity requires --schematic"))?;
+    let measure = take_option(args, "--measure")?
+        .ok_or_else(|| usage("experiment sensitivity requires --measure"))?;
+    let step_scale_text = take_option(args, "--step-scale")?;
+    let param_names = take_all_options(args, "--param")?;
+    require_empty(args)?;
+    if schematic_name.is_empty() {
+        return Err(usage(
+            "experiment sensitivity requires a non-empty --schematic value",
+        ));
+    }
+    if measure.is_empty() {
+        return Err(usage(
+            "experiment sensitivity requires a non-empty --measure value",
+        ));
+    }
+    let step_scale = match &step_scale_text {
+        Some(text) => {
+            let value: f64 = text.parse().map_err(|_| {
+                usage(format!(
+                    "experiment sensitivity --step-scale requires a positive finite number, \
+                     found '{text}'"
+                ))
+            })?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(usage(format!(
+                    "experiment sensitivity --step-scale requires a positive finite number, \
+                     found '{text}'"
+                )));
+            }
+            value
+        }
+        None => 1.0,
+    };
+    if param_names.is_empty() {
+        return Err(usage(
+            "experiment sensitivity requires at least one --param PARAM",
+        ));
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(param_names.len());
+    for parameter in &param_names {
+        if parameter.is_empty() {
+            return Err(usage(
+                "experiment sensitivity requires a non-empty --param value",
+            ));
+        }
+        if seen.contains(&parameter.as_str()) {
+            return Err(usage(format!(
+                "duplicate --param '{parameter}'; \
+                 each parameter may be measured only once"
+            )));
+        }
+        seen.push(parameter.as_str());
+    }
+    // The existing named error for a missing schematic, before the
+    // declared-parameter check and any simulation.
+    let stored = open_stored_schematic(&path, &schematic_name)?;
+    let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+    for parameter in &param_names {
+        if !stored.parameters().contains_key(parameter) {
+            return Err(usage(format!(
+                "experiment sensitivity --param '{parameter}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                bounded_names(&declared)
+            )));
+        }
+    }
+    // Nominal values: the declared strings, parsed as SPICE literals so
+    // suffixes such as `1k` scale correctly. An unparseable declared
+    // value is a named error before any simulation, because there is
+    // no nominal point to perturb around without silently inventing one.
+    let mut nominal_parameters: std::collections::BTreeMap<String, f64> =
+        std::collections::BTreeMap::new();
+    for parameter in &param_names {
+        let declared_text = &stored.parameters()[parameter];
+        let value = icstudio_spice::parse_spice_value(declared_text).map_err(|error| {
+            CliError::Failure(format!(
+                "experiment sensitivity: declared parameter '{parameter}' on schematic \
+                 '{schematic_name}' has unparseable nominal value '{declared_text}': {error}"
+            ))
+        })?;
+        nominal_parameters.insert(parameter.clone(), value);
+    }
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            ))
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            ))
+        })?;
+    let base_library = icstudio_spice::schematic_library(&path)?;
+    // Measure one evaluation, mirroring the per-corner closure of
+    // `experiment_corners_command`: the overridden copy, flattened over
+    // the project library with the named schematic replaced by its
+    // overridden copy, at an operating point (Moderate accuracy, dense
+    // solver, no persistence), with the measure node's voltage read
+    // from the run summary.
+    let measure_evaluation =
+        |overrides: &std::collections::BTreeMap<String, String>| -> Result<f64, String> {
+            let top = stored
+                .with_overridden_parameters(overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened =
+                icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+                    continue;
+                }
+                if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+                &path,
+                &flattened,
+                &schematic_name,
+                &models,
+                &icstudio_spice::Analysis::Op,
+                icstudio_spice::AccuracyMode::Moderate,
+                false,
+                icstudio_spice::SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                Some((_, voltage)) => Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                )),
+                None => Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                     available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                )),
+            }
+        };
+    // The nominal output first: if the measure node is missing or
+    // non-finite there, the whole command fails named before any
+    // perturbed evaluation is attempted.
+    let nominal_output =
+        measure_evaluation(&std::collections::BTreeMap::new()).map_err(|error| {
+            CliError::Failure(format!(
+                "experiment sensitivity: nominal evaluation failed for schematic \
+             '{schematic_name}' measuring '{measure}': {error}"
+            ))
+        })?;
+    // Central-difference gradient per parameter, in the BTreeMap's
+    // sorted order. Any perturbed failure aborts the whole command (see
+    // the command docs): no partial sensitivities are ever printed.
+    let mut gradient: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    for (parameter, &nominal) in &nominal_parameters {
+        let h = step_scale * 1e-6 * (1.0 + nominal.abs());
+        if !h.is_finite() || h <= 0.0 {
+            return Err(CliError::Failure(format!(
+                "experiment sensitivity: perturbation step for parameter '{parameter}' \
+                 at nominal {nominal} with --step-scale {step_scale} is not a positive \
+                 finite number (h = {h})"
+            )));
+        }
+        let mut perturbed_values = Vec::with_capacity(2);
+        for perturbed in [nominal + h, nominal - h] {
+            if !perturbed.is_finite() {
+                return Err(CliError::Failure(format!(
+                    "experiment sensitivity: perturbed value {perturbed} for parameter \
+                     '{parameter}' at nominal {nominal} (h = {h}) is not finite"
+                )));
+            }
+            let overrides =
+                std::collections::BTreeMap::from([(parameter.clone(), format!("{perturbed}"))]);
+            let value = measure_evaluation(&overrides).map_err(|error| {
+                CliError::Failure(format!(
+                    "experiment sensitivity: perturbed evaluation failed for parameter \
+                     '{parameter}' at {perturbed} (nominal {nominal}, h = {h}) measuring \
+                     '{measure}' in schematic '{schematic_name}': {error}"
+                ))
+            })?;
+            perturbed_values.push(value);
+        }
+        let component = (perturbed_values[0] - perturbed_values[1]) / (2.0 * h);
+        if !component.is_finite() {
+            return Err(CliError::Failure(format!(
+                "experiment sensitivity: gradient for parameter '{parameter}' at nominal \
+                 {nominal} measuring '{measure}' in schematic '{schematic_name}' is \
+                 non-finite ({component})"
+            )));
+        }
+        gradient.insert(parameter.clone(), component);
+    }
+    let sensitivities =
+        icstudio_experiment::optimize::sensitivity(&gradient, &nominal_parameters, nominal_output);
+    writeln!(
+        out,
+        "{}",
+        experiment_sensitivity_json(
+            &schematic_name,
+            &measure,
+            nominal_output,
+            step_scale,
+            &nominal_parameters,
+            &gradient,
+            &sensitivities,
+        )
+    )?;
+    Ok(())
+}
+
+/// The one bounded JSON line printed by `experiment sensitivity` (see
+/// [`experiment_sensitivity_command`] for the documented shape and the
+/// non-finite representation). `sensitivities` iterates in the library's
+/// sorted parameter order; every name it reports also appears in
+/// `nominal_parameters` and `gradient` by construction.
+fn experiment_sensitivity_json(
+    schematic_name: &str,
+    measure: &str,
+    nominal_output: f64,
+    step_scale: f64,
+    nominal_parameters: &std::collections::BTreeMap<String, f64>,
+    gradient: &std::collections::BTreeMap<String, f64>,
+    sensitivities: &std::collections::BTreeMap<String, f64>,
+) -> String {
+    let entries = sensitivities
+        .iter()
+        .map(|(parameter, value)| {
+            // A non-finite sensitivity (a zero nominal output divides by
+            // zero in the library) has no JSON number spelling: emit
+            // `null` with `"nonFinite":true` instead of ever printing
+            // `inf`/`NaN`. Finite entries carry `"nonFinite":false`.
+            let (value_json, non_finite) = if value.is_finite() {
+                (json_number(*value), false)
+            } else {
+                ("null".to_string(), true)
+            };
+            format!(
+                "{{\"parameter\":{},\"value\":{value_json},\"gradient\":{},\"nominal\":{},\"nonFinite\":{non_finite}}}",
+                json_string(parameter),
+                json_number(gradient[parameter]),
+                json_number(nominal_parameters[parameter])
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"nominal\":{},\"stepScale\":{},\"sensitivities\":[{}]}}",
+        json_string(schematic_name),
+        json_string(measure),
+        json_number(nominal_output),
+        json_number(step_scale),
+        entries.join(",")
     )
 }
 
@@ -5401,6 +5762,7 @@ mod tests {
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...",
             "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -7949,6 +8311,387 @@ mod tests {
             std::fs::read(&schematic_file).expect("stored schematic bytes"),
             bytes_before
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `experiment sensitivity` arguments for `path` and the given run.
+    fn experiment_sensitivity_args<'a>(
+        path: &'a str,
+        schematic: &'a str,
+        measure: &'a str,
+        params: &[&'a str],
+        extra: &[&'a str],
+    ) -> Vec<&'a str> {
+        let mut args = vec![
+            "experiment",
+            "sensitivity",
+            "--path",
+            path,
+            "--schematic",
+            schematic,
+            "--measure",
+            measure,
+        ];
+        for param in params {
+            args.push("--param");
+            args.push(param);
+        }
+        args.extend(extra.iter().copied());
+        args
+    }
+
+    /// A project root holding a divider like `simulate_param_project`, but
+    /// with `rval` declared as the unparseable string `nope`.
+    fn simulate_bad_param_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-simulate-bad-param-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "simulate-bad-param-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let divider = Schematic::new("divider")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "nope")
+            .unwrap()
+            .with_parameter("r2val", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &divider).expect("save schematic");
+        directory
+    }
+
+    #[test]
+    fn experiment_sensitivity_reports_analytic_divider_sensitivities_in_sorted_order() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // The 1k/1k divider (rval/r2val = 1k, as in `simulate_param_project`)
+        // at 1 V in: out = r2/(rval+r2) = 0.5.
+        //   d(out)/d(rval) = -r2/(rval+r2)^2 = -1000/4e6 = -2.5e-4, so the
+        //     relative sensitivity is -2.5e-4 * 1000 / 0.5 = -0.5.
+        //   d(out)/d(r2val) = rval/(rval+r2)^2 = +2.5e-4, relative +0.5.
+        // The parameters are requested in reverse sorted order to prove the
+        // output follows the library's sorted order, not the CLI order.
+        // Tolerances are derived from the actual run on this fixture
+        // (measured output: nominal 0.49999999975, r2val sensitivity
+        // 0.4999999997511354 with gradient 0.0002499999997505677, rval
+        // sensitivity -0.5000000003056924 with gradient
+        // -0.00025000000002784617): the largest deviation from analytic
+        // is ~3.1e-10 (the rval sensitivity), so the assertions use
+        // 1e-6 on sensitivities/gradients/nominal, a >1000x margin over
+        // the measured deviation for the central difference with
+        // h ~= 1e-6 * 1001 and the Moderate-accuracy OP solve.
+        let args = experiment_sensitivity_args(&path, "divider", "out", &["rval", "r2val"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err} (out: {out})");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("schematic").and_then(|value| value.as_str()),
+            Some("divider"),
+            "{out}"
+        );
+        assert_eq!(
+            parsed.get("measure").and_then(|value| value.as_str()),
+            Some("out"),
+            "{out}"
+        );
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("nominal output");
+        assert!(
+            (nominal - 0.5).abs() < 1e-6,
+            "nominal {nominal} (out: {out})"
+        );
+        assert_eq!(
+            parsed.get("stepScale").and_then(|value| value.as_f64()),
+            Some(1.0),
+            "{out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("sensitivities array");
+        assert_eq!(entries.len(), 2, "{out}");
+        // Sorted parameter order: r2val before rval ('2' < 'v').
+        let names: Vec<&str> = entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .get("parameter")
+                    .and_then(|value| value.as_str())
+                    .expect("entry parameter")
+            })
+            .collect();
+        assert_eq!(names, ["r2val", "rval"], "{out}");
+        for (entry, expected_gradient, expected_value) in
+            [(&entries[0], 2.5e-4, 0.5), (&entries[1], -2.5e-4, -0.5)]
+        {
+            let gradient = entry
+                .get("gradient")
+                .and_then(|value| value.as_f64())
+                .expect("entry gradient");
+            assert!(
+                (gradient - expected_gradient).abs() < 1e-6,
+                "gradient {gradient} vs analytic {expected_gradient} (out: {out})"
+            );
+            let entry_nominal = entry
+                .get("nominal")
+                .and_then(|value| value.as_f64())
+                .expect("entry nominal");
+            assert!(
+                (entry_nominal - 1000.0).abs() < 1e-9,
+                "entry nominal {entry_nominal} (out: {out})"
+            );
+            let value = entry
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("entry value");
+            assert!(
+                (value - expected_value).abs() < 1e-6,
+                "value {value} vs analytic {expected_value} (out: {out})"
+            );
+            assert_eq!(
+                entry.get("nonFinite"),
+                Some(&icstudio_platform::json::JsonValue::Bool(false)),
+                "{out}"
+            );
+        }
+        // No persistence was requested, and the stored schematic is untouched.
+        assert!(!root.join(".icstudio/results").exists());
+        let stored =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_zero_output_uses_null_with_nonfinite_marker() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Measuring the ground node `0` gives a nominal output of exactly
+        // 0 V and a zero gradient for every parameter, so the library's
+        // relative sensitivity is 0 * 1000 / 0 = NaN (IEEE). The
+        // documented representation is `"value":null` with
+        // `"nonFinite":true` (never an invalid JSON number).
+        let args = experiment_sensitivity_args(&path, "divider", "0", &["rval"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err} (out: {out})");
+        assert!(err.is_empty(), "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("nominal").and_then(|value| value.as_f64()),
+            Some(0.0),
+            "{out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("sensitivities array");
+        assert_eq!(entries.len(), 1, "{out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval"),
+            "{out}"
+        );
+        assert_eq!(
+            entry.get("value"),
+            Some(&icstudio_platform::json::JsonValue::Null),
+            "{out}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "{out}"
+        );
+        assert_eq!(
+            entry.get("gradient").and_then(|value| value.as_f64()),
+            Some(0.0),
+            "{out}"
+        );
+        assert_eq!(
+            entry.get("nominal").and_then(|value| value.as_f64()),
+            Some(1000.0),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_rejects_undeclared_duplicate_and_missing_params() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // An undeclared parameter is a named usage error listing the
+        // declared ones, before any simulation.
+        let args = experiment_sensitivity_args(&path, "divider", "out", &["nope"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "experiment sensitivity --param 'nope' is not declared on schematic 'divider'"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("rval"), "{err}");
+        assert!(err.contains("r2val"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // A duplicate `--param` is refused with a named usage error.
+        let args = experiment_sensitivity_args(&path, "divider", "out", &["rval", "rval"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("duplicate --param 'rval'"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // No `--param` at all is a usage error, as is an empty one.
+        let args = experiment_sensitivity_args(&path, "divider", "out", &[], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("at least one --param"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        let args = experiment_sensitivity_args(&path, "divider", "out", &[""], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("--param"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // A nonexistent schematic keeps the existing named error.
+        let args = experiment_sensitivity_args(&path, "missing", "out", &["rval"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("unknown schematic 'missing'; available: divider"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_bad_step_scale_is_a_usage_error_and_valid_one_applies() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // `--step-scale` must be positive and finite.
+        for value in ["0", "-1", "inf", "NaN", "abc"] {
+            let args = experiment_sensitivity_args(
+                &path,
+                "divider",
+                "out",
+                &["rval"],
+                &["--step-scale", value],
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--step-scale"), "{value}: {err}");
+            assert!(err.contains(value), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        // A valid `--step-scale` is reported back and still gives the
+        // analytic -0.5 for `rval` (tolerance as in the main test).
+        let args =
+            experiment_sensitivity_args(&path, "divider", "out", &["rval"], &["--step-scale", "2"]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err} (out: {out})");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("stepScale").and_then(|value| value.as_f64()),
+            Some(2.0),
+            "{out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("sensitivities array");
+        let value = entries[0]
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("entry value");
+        assert!(
+            (value - (-0.5)).abs() < 1e-6,
+            "value {value} vs analytic -0.5 (out: {out})"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_unknown_measure_node_fails_the_whole_command() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // No partial sensitivities: the nominal evaluation fails on the
+        // unknown node and the whole command exits 1 with a named error
+        // and no JSON on stdout.
+        let args = experiment_sensitivity_args(&path, "divider", "missing-node", &["rval"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown measure node 'missing-node'"), "{err}");
+        assert!(err.contains("available:"), "{err}");
+        assert!(err.contains("out"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_unparseable_declared_value_is_a_named_error() {
+        let root = simulate_bad_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // `rval` is declared as `nope`, which `parse_spice_value`
+        // rejects: the error names the parameter and its string, and no
+        // simulation is attempted (no JSON, exit 1).
+        let args = experiment_sensitivity_args(&path, "divider", "out", &["rval"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("declared parameter 'rval'"), "{err}");
+        assert!(err.contains("'nope'"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 
