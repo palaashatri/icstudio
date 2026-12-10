@@ -179,6 +179,10 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Export a persisted result run as a one-bit VCD file at a project-relative .vcd path (absolute paths and '..' are rejected): each sample digitizes to 1 at or above threshold (default: the per-signal midpoint of finite min/max; NaN becomes x) and times are the signal axis values in VCD timescale units, not converted to seconds. Returns {output, signals, samples, bytes, thresholdUsed} with thresholdUsed null when the per-signal default applies.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"runId\":{\"type\":\"string\",\"description\":\"Persisted result run id under <activeProject>/.icstudio/results\"},\"output\":{\"type\":\"string\",\"description\":\"Output .vcd path relative to the active project, e.g. waves/export.vcd ('..' and absolute paths are rejected)\"},\"threshold\":{\"type\":\"number\",\"description\":\"Optional digitization threshold applied to every signal (default: per-signal midpoint of finite min/max)\"}},\"required\":[\"runId\",\"output\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"waveform.export_fst\",\"title\":\"Export result run as FST\",\
+\"description\":\"Export a persisted result run as a bounded-subset FST file at a project-relative .fst path (absolute paths and '..' are rejected), digitizing exactly as waveform.export_vcd (1 at or above threshold, default the per-signal midpoint of finite min/max, NaN becomes x) and re-materializing through VCD before writing FST, so a fractional or otherwise out-of-subset axis is refused with nothing written. Returns {output, format, signals, samples, bytes, thresholdUsed} with format always fst and thresholdUsed null when the per-signal default applies.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"runId\":{\"type\":\"string\",\"description\":\"Persisted result run id under <activeProject>/.icstudio/results\"},\"output\":{\"type\":\"string\",\"description\":\"Output .fst path relative to the active project, e.g. waves/export.fst ('..' and absolute paths are rejected)\"},\"threshold\":{\"type\":\"number\",\"description\":\"Optional digitization threshold applied to every signal (default: per-signal midpoint of finite min/max)\"}},\"required\":[\"runId\",\"output\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"waveform.export\",\"title\":\"Export result run as CSV or PNG\",\
 \"description\":\"Export a persisted result run at a project-relative output path (absolute paths and '..' are rejected) as CSV (header row plus one row per axis point of the first signal, other signals resampled onto it by linear interpolation when their axes differ, NaN as an empty field) or as a PNG waveform raster (1px traces over a light background, width/height in pixels, default 800x600, at most 4096 each). Returns {output, format, signals, samples, bytes} with samples the total stored sample count across signals.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"runId\":{\"type\":\"string\",\"description\":\"Persisted result run id under <activeProject>/.icstudio/results\"},\"output\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. waves/export.csv or waves/export.png ('..' and absolute paths are rejected)\"},\"format\":{\"type\":\"string\",\"enum\":[\"csv\",\"png\"],\"description\":\"Export format\"},\"width\":{\"type\":\"integer\",\"default\":800,\"description\":\"PNG width in pixels (1 to 4096; png only)\"},\"height\":{\"type\":\"integer\",\"default\":600,\"description\":\"PNG height in pixels (1 to 4096; png only)\"}},\"required\":[\"runId\",\"output\",\"format\"],\"additionalProperties\":false},\
@@ -616,6 +620,7 @@ impl McpServer {
             | "waveform.import_vcd"
             | "waveform.import_fst"
             | "waveform.export_vcd"
+            | "waveform.export_fst"
             | "waveform.export"
             | "lef.inspect"
             | "lef.emit"
@@ -658,6 +663,7 @@ impl McpServer {
                     "waveform.import_vcd" => self.waveform_import_vcd_tool(id, &arguments),
                     "waveform.import_fst" => self.waveform_import_fst_tool(id, &arguments),
                     "waveform.export_vcd" => self.waveform_export_vcd_tool(id, &arguments),
+                    "waveform.export_fst" => self.waveform_export_fst_tool(id, &arguments),
                     "waveform.export" => self.waveform_export_tool(id, &arguments),
                     "lef.inspect" => self.lef_inspect_tool(id, &arguments),
                     "lef.emit" => self.lef_emit_tool(id, &arguments),

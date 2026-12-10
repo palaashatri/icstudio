@@ -11,7 +11,7 @@ use icstudio_netlist::{Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape};
 use icstudio_results::{
     DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst,
-    read_vcd, write_csv, write_png, write_vcd,
+    read_vcd, write_csv, write_fst, write_png, write_vcd,
 };
 use icstudio_schematic::{
     Instance, Master, PatchOp, Schematic, SchematicPatch, SchematicStore, netlist,
@@ -1143,6 +1143,128 @@ impl McpServer {
         )
     }
 
+    /// `waveform.export_fst`: digitize one persisted result run to a
+    /// bounded-subset FST file at a project-relative output path,
+    /// mirroring the CLI `results export --format fst` route.
+    ///
+    /// Arguments mirror `waveform.export_vcd` exactly (`runId`, `output`,
+    /// optional `threshold`): absolute paths and any `..` component are
+    /// invalid parameters (`-32602`), as are missing or mistyped fields.
+    /// A run id that names no stored run, or a stored result that fails
+    /// to decode, is an execution failure (`-32001`). With no active
+    /// project the tool reports `-32003`. Samples digitize through
+    /// [`float_signals_to_vcd_trace`] exactly as the VCD export does:
+    /// `1` at or above the threshold (the caller's, or each signal's
+    /// finite min/max midpoint by default), `0` below, `x` for NaN, with
+    /// axis values as VCD timescale units. The digitized trace is then
+    /// re-materialized via `write_vcd` + `read_vcd` (so the FST signals
+    /// are exactly the signals a VCD export of the same run and
+    /// threshold imports as, `top.` prefix and `logic` unit included)
+    /// and serialized with `write_fst`, whose bound therefore applies:
+    /// at most 256 signals sharing one strictly increasing, finite,
+    /// non-negative, integer-valued axis, with scalar 0.0/1.0/NaN values
+    /// and non-empty dot-component names; anything outside it (for
+    /// example a fractional axis) is refused. The FST bytes are fully
+    /// serialized BEFORE parent directories are created or the output
+    /// is opened, so a refused export (`-32001`,
+    /// `cannot export run '<runId>' as fst: ...`) writes nothing and
+    /// leaves any existing destination untouched. On success parent
+    /// directories are created and an existing destination is truncated
+    /// and replaced via `std::fs::write`.
+    ///
+    /// The structured result is
+    /// `{output, format, signals, samples, bytes, thresholdUsed}`: the
+    /// CLI `results export --format fst` summary fields
+    /// (`{output, format, signals, samples, bytes}`, with `format`
+    /// always `"fst"` and `samples` the total stored sample count
+    /// across signals) adapted with `waveform.export_vcd`'s
+    /// `thresholdUsed` member (the caller's threshold, or `null` when
+    /// the per-signal default applied), keeping the MCP threshold
+    /// tools' shared convention. Nothing is persisted to the result
+    /// store.
+    pub(crate) fn waveform_export_fst_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let output = match required_string(arguments, "output") {
+            Ok(output) => output,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_output_path(&output) {
+            return error_response(id, -32602, &message);
+        }
+        let threshold = match optional_threshold(arguments) {
+            Ok(threshold) => threshold,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        // Serialize fully before touching the output path, mirroring
+        // the CLI `results_export_fst_bytes` route: a refused export
+        // therefore writes nothing, not even a truncated destination
+        // or its parent directories.
+        let named = |error: icstudio_results::ResultError| {
+            error_response(
+                id,
+                -32001,
+                &format!("cannot export run '{run_id}' as fst: {error}"),
+            )
+        };
+        let text = write_vcd(&float_signals_to_vcd_trace(&results, threshold));
+        let digital = match read_vcd(&text) {
+            Ok(digital) => digital,
+            Err(error) => return named(error),
+        };
+        let bytes = match write_fst(&digital) {
+            Ok(bytes) => bytes,
+            Err(error) => return named(error),
+        };
+        let destination = active.join(Path::new(&output));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(id, -32001, &format!("cannot write FST '{output}': {error}"));
+        }
+        if let Err(error) = std::fs::write(&destination, &bytes) {
+            return error_response(id, -32001, &format!("cannot write FST '{output}': {error}"));
+        }
+        let samples: usize = results
+            .signals()
+            .values()
+            .map(|signal| signal.values.len())
+            .sum();
+        let threshold_used = match threshold {
+            Some(value) => format!("{value}"),
+            None => "null".to_string(),
+        };
+        tool_result(
+            id,
+            &format!(
+                "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{},\"thresholdUsed\":{}}}",
+                json_string(&output),
+                json_string("fst"),
+                results.signals().len(),
+                samples,
+                bytes.len(),
+                threshold_used
+            ),
+        )
+    }
+
     /// `waveform.export`: render one persisted result run to a CSV or PNG
     /// file at a project-relative output path.
     ///
@@ -1768,9 +1890,9 @@ fn validate_output_path(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the optional `waveform.export_vcd` `threshold`: absent is `None`
-/// (the per-signal midpoint default); a present value must be a finite
-/// number.
+/// Reads the optional `waveform.export_vcd`/`waveform.export_fst`
+/// `threshold`: absent is `None` (the per-signal midpoint default); a
+/// present value must be a finite number.
 fn optional_threshold(object: &JsonValue) -> Result<Option<f64>, String> {
     match object.get("threshold") {
         Some(value) => match value.as_f64() {

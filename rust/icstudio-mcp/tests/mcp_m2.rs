@@ -157,6 +157,7 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "waveform.import_vcd",
             "waveform.import_fst",
             "waveform.export_vcd",
+            "waveform.export_fst",
             "waveform.export",
             "layout.export",
             "layout.import",

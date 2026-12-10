@@ -1,7 +1,8 @@
-//! `waveform.import_vcd` and `waveform.import_fst`: bounded VCD/FST import
+//! `waveform.import_vcd`, `waveform.import_fst`, `waveform.export_vcd`,
+//! `waveform.export_fst`, and `waveform.export`: bounded VCD/FST import
 //! over the active project, traversal rejection, missing/malformed
-//! failures, signal/preview caps, and the persist round trip through
-//! `icstudio://result/{runId}`.
+//! failures, signal/preview caps, the persist round trip through
+//! `icstudio://result/{runId}`, and threshold-digital file export.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -696,6 +697,56 @@ fn exported_value_at(set: &ResultSet, name: &str, time: f64) -> f64 {
     signal.values[index]
 }
 
+/// Stored fixture whose fractional axis is outside the FST subset.
+fn fractional_export_fixture(root: &Path, run_id: &str) {
+    let manifest = RunManifest {
+        run_id: run_id.to_string(),
+        project_id: "0123456789abcdef0123456789abcdef".to_string(),
+        project_revision: 1,
+        analysis: "transient".to_string(),
+        input_hash: "export".to_string(),
+        solver: "test".to_string(),
+        solver_version: "0.1.0".to_string(),
+    };
+    let results = ResultSet::new(
+        manifest,
+        [Signal {
+            name: "v(out)".to_string(),
+            unit: "V".to_string(),
+            axis: vec![0.0, 0.5, 1.5],
+            values: vec![-1.0, 0.5, 1.0],
+        }],
+    )
+    .expect("fractional export fixture");
+    ResultStore::save(&root.join(".icstudio/results").join(run_id), &results)
+        .expect("store fractional export fixture");
+}
+
+/// NaN-aware signal comparison (manifests differ by construction:
+/// `vcd-import` versus `fst-import`, so only signals are compared).
+fn assert_result_signals_equal(expected: &ResultSet, actual: &ResultSet) {
+    assert_eq!(actual.signals().len(), expected.signals().len());
+    for (name, expected_signal) in expected.signals() {
+        let actual_signal = &actual.signals()[name];
+        assert_eq!(actual_signal.unit, expected_signal.unit, "{name}");
+        assert_eq!(actual_signal.axis, expected_signal.axis, "{name}");
+        assert_eq!(
+            actual_signal.values.len(),
+            expected_signal.values.len(),
+            "{name}"
+        );
+        for (expected_value, actual_value) in
+            expected_signal.values.iter().zip(&actual_signal.values)
+        {
+            assert!(
+                (expected_value.is_nan() && actual_value.is_nan())
+                    || expected_value == actual_value,
+                "{name}: expected {expected_value}, got {actual_value}"
+            );
+        }
+    }
+}
+
 #[test]
 fn export_vcd_writes_a_readable_file_and_reports_counts() {
     let root = vcd_project();
@@ -838,6 +889,294 @@ fn export_vcd_requires_an_active_project() {
         )],
     );
     assert_eq!(error_code(&responses[0]), -32003);
+}
+
+#[test]
+fn export_fst_matches_vcd_for_the_same_threshold_and_reports_counts() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Default (per-signal midpoint) threshold: the FST export reads
+    // back as exactly the signals the VCD export of the same run
+    // imports as.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                170,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/export.fst\"}",
+            ),
+            tool_call(
+                171,
+                "waveform.export_vcd",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/export.vcd\"}",
+            ),
+        ],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(
+        summary.get("output").and_then(JsonValue::as_str),
+        Some("waves/export.fst")
+    );
+    assert_eq!(
+        summary.get("format").and_then(JsonValue::as_str),
+        Some("fst")
+    );
+    assert_eq!(summary.get("signals").and_then(JsonValue::as_i64), Some(3));
+    assert_eq!(summary.get("samples").and_then(JsonValue::as_i64), Some(12));
+    assert_eq!(summary.get("thresholdUsed"), Some(&JsonValue::Null));
+    let fst_bytes = std::fs::read(root.join("waves/export.fst")).expect("written FST");
+    assert_eq!(
+        summary.get("bytes").and_then(JsonValue::as_i64),
+        Some(fst_bytes.len() as i64)
+    );
+    let fst_set = read_fst(&fst_bytes).expect("exported FST parses");
+    let vcd_set =
+        read_vcd(&std::fs::read_to_string(root.join("waves/export.vcd")).expect("written VCD"))
+            .expect("exported VCD parses");
+    assert_result_signals_equal(&vcd_set, &fst_set);
+    assert_eq!(exported_value_at(&fst_set, "top.v(in)", 0.0), 0.0);
+    assert_eq!(exported_value_at(&fst_set, "top.v(in)", 10.0), 0.0);
+    assert_eq!(exported_value_at(&fst_set, "top.v(in)", 20.0), 1.0);
+    assert_eq!(exported_value_at(&fst_set, "top.v(in)", 30.0), 1.0);
+    assert_eq!(exported_value_at(&fst_set, "top.clk", 10.0), 0.0);
+    assert_eq!(exported_value_at(&fst_set, "top.clk", 20.0), 1.0);
+    assert!(exported_value_at(&fst_set, "top.q", 10.0).is_nan());
+    assert_eq!(exported_value_at(&fst_set, "top.q", 20.0), 1.0);
+
+    // The same pairing at an explicit threshold digitizes both
+    // formats identically.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                172,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/threshold.fst\",\"threshold\":0.75}",
+            ),
+            tool_call(
+                173,
+                "waveform.export_vcd",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/threshold.vcd\",\"threshold\":0.75}",
+            ),
+        ],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(
+        summary.get("thresholdUsed").and_then(JsonValue::as_f64),
+        Some(0.75)
+    );
+    let thresholded_fst =
+        read_fst(&std::fs::read(root.join("waves/threshold.fst")).expect("written FST"))
+            .expect("thresholded FST parses");
+    let thresholded_vcd =
+        read_vcd(&std::fs::read_to_string(root.join("waves/threshold.vcd")).expect("written VCD"))
+            .expect("thresholded VCD parses");
+    assert_result_signals_equal(&thresholded_vcd, &thresholded_fst);
+    // 0.25 digitized high against the default midpoint 0, but low at 0.75.
+    assert_eq!(exported_value_at(&thresholded_fst, "top.v(in)", 20.0), 0.0);
+    assert_eq!(exported_value_at(&thresholded_fst, "top.v(in)", 30.0), 1.0);
+
+    // Export stored no new run.
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results")).unwrap(),
+        ["export-run-1".to_string()]
+    );
+}
+
+#[test]
+fn export_fst_refuses_a_fractional_axis_and_writes_nothing() {
+    let root = vcd_project();
+    fractional_export_fixture(&root, "frac-run");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let destination = root.join("waves/frac.fst");
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, b"sentinel").unwrap();
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            180,
+            "waveform.export_fst",
+            "{\"runId\":\"frac-run\",\"output\":\"waves/frac.fst\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("cannot export run 'frac-run' as fst:"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[0]).contains("fractional"),
+        "{}",
+        error_message(&responses[0])
+    );
+    // Serialization happens before the output is opened: the
+    // pre-existing destination is untouched.
+    assert_eq!(std::fs::read(&destination).unwrap(), b"sentinel");
+
+    // And a refused export does not even create parent directories.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            181,
+            "waveform.export_fst",
+            "{\"runId\":\"frac-run\",\"output\":\"newdir/frac.fst\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(!root.join("newdir").exists());
+}
+
+#[test]
+fn export_fst_rejects_bad_arguments_and_maps_unknown_runs() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let bad = root.join(".icstudio/results/bad-run");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join(ResultStore::MANIFEST), "garbage\n").unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let arguments = [
+        "{\"runId\":\"export-run-1\",\"output\":\"/tmp/abs.fst\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"../escape.fst\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/../../escape.fst\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"\"}",
+        // runId and output are both required strings; threshold must
+        // be a finite number; the FST format is fixed by the tool, so
+        // no `format` argument is accepted or needed.
+        "{\"output\":\"waves/x.fst\"}",
+        "{\"runId\":\"export-run-1\"}",
+        "{\"runId\":42,\"output\":\"waves/x.fst\"}",
+        "{\"runId\":\"export-run-1\",\"output\":42}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"threshold\":\"high\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"threshold\":true}",
+    ];
+    let requests: Vec<String> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| tool_call(index as u64 + 190, "waveform.export_fst", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(error_message(&responses[1]).contains(".."));
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                220,
+                "waveform.export_fst",
+                "{\"runId\":\"missing-run\",\"output\":\"waves/x.fst\"}",
+            ),
+            tool_call(
+                221,
+                "waveform.export_fst",
+                "{\"runId\":\"bad-run\",\"output\":\"waves/x.fst\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(error_message(&responses[0]).contains("missing-run"));
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(!root.join("waves/x.fst").exists());
+}
+
+#[test]
+fn export_fst_requires_an_active_project() {
+    let root = unique_temp();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &[tool_call(
+            230,
+            "waveform.export_fst",
+            "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
+}
+
+#[test]
+fn export_fst_is_advertised_with_the_waveform_export_annotations() {
+    let root = unique_temp();
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":240,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("tool '{name}' advertised"))
+    };
+    // The new tool mirrors waveform.export / waveform.export_vcd:
+    // read-only hints despite writing a derived file, so it is not a
+    // mutating tool in the parity permission model.
+    for name in [
+        "waveform.export_fst",
+        "waveform.export_vcd",
+        "waveform.export",
+    ] {
+        let annotations = find(name).get("annotations").expect("annotations");
+        assert_eq!(
+            annotations.get("readOnlyHint"),
+            Some(&JsonValue::Bool(true)),
+            "{name}"
+        );
+        assert_eq!(
+            annotations.get("destructiveHint"),
+            Some(&JsonValue::Bool(false)),
+            "{name}"
+        );
+        assert_eq!(
+            annotations.get("idempotentHint"),
+            Some(&JsonValue::Bool(true)),
+            "{name}"
+        );
+        assert_eq!(
+            annotations.get("openWorldHint"),
+            Some(&JsonValue::Bool(false)),
+            "{name}"
+        );
+    }
+    let schema = find("waveform.export_fst")
+        .get("inputSchema")
+        .expect("input schema");
+    let required: Vec<&str> = schema
+        .get("required")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["runId", "output"]);
+    let properties = schema.get("properties").expect("properties");
+    for field in ["runId", "output", "threshold"] {
+        assert!(properties.get(field).is_some(), "property '{field}'");
+    }
+    assert_eq!(
+        properties
+            .get("threshold")
+            .unwrap()
+            .get("type")
+            .and_then(JsonValue::as_str),
+        Some("number")
+    );
 }
 
 #[test]
