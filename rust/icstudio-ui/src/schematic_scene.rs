@@ -53,6 +53,13 @@
 //! [`SchematicScene::routed_bend_at`], tolerance
 //! [`VIA_POINT_HIT_TOLERANCE`]). Presses on a multi-pin bus lane, on a
 //! straight segment with no bend, or on a pin anchor have no bend.
+//! Materializing a bend captures *every* bend of that lane's routed
+//! path, in route order from the pair's canonical first pin anchor
+//! to its second (see [`SchematicScene::routed_bends_for_pair`]):
+//! straight-through (collinear) vertices and consecutive duplicate
+//! points — in canvas coordinates, and again after snapping to IR
+//! grid units — are dropped, while a point the path genuinely
+//! revisits non-consecutively keeps one entry per visit.
 //!
 //! Graphical instance orientations rotate each pin anchor around the
 //! instance centre (see [`orient_point`]): the quarter-turn cycles
@@ -817,6 +824,13 @@ pub struct RoutedBend {
     from_pin: PinRef,
     to_pin: PinRef,
     point: Point,
+    /// Index of this bend within [`RoutedBend::ordered_bends`] (its
+    /// pair's full ordered bend list).
+    bend_index: usize,
+    /// Every bend of this bend's lane, in route order from the
+    /// canonical first pin anchor to the second, as snapped IR
+    /// coordinates (see [`SchematicScene::routed_bends_for_pair`]).
+    ordered_bends: Vec<(i64, i64)>,
 }
 
 impl RoutedBend {
@@ -833,6 +847,22 @@ impl RoutedBend {
     /// Bend vertex in canvas coordinates.
     pub fn point(&self) -> Point {
         self.point
+    }
+
+    /// Index of this bend within [`RoutedBend::ordered_bends`]: the
+    /// entry a materializing drag replaces with the dragged position,
+    /// every other entry staying at its lane position.
+    pub fn bend_index(&self) -> usize {
+        self.bend_index
+    }
+
+    /// Every bend of this lane's routed path, in route order from
+    /// the first pin anchor ([`RoutedBend::from_pin`]) to the second,
+    /// as snapped IR coordinates. This is the via list materializing
+    /// this bend stores, with entry [`RoutedBend::bend_index`]
+    /// replaced by the dragged snapped position.
+    pub fn ordered_bends(&self) -> &[(i64, i64)] {
+        &self.ordered_bends
     }
 }
 
@@ -1332,15 +1362,86 @@ impl SchematicScene {
         best.map(|(hit, _)| hit)
     }
 
-    /// Every bend vertex of every definite-pair routed lane, in scene
-    /// order (see the module docs for which lanes have a definite
-    /// pair). A bend is a point shared by two segments of the same
-    /// pair meeting at a right angle, excluding the pair's own pin
-    /// anchors: multi-pin bus-lane stubs/trunks, straight segments,
-    /// and straight-through (collinear) vertices contribute none.
+    /// Every bend vertex of every definite-pair routed lane: lanes
+    /// in first-appearance (scene) order, bends within each lane in
+    /// route order from the pair's canonical first pin anchor to
+    /// its second (see the module docs for which lanes have a
+    /// definite pair). A bend is a point where the lane's path
+    /// changes direction at a right angle, excluding the pair's own
+    /// pin anchors: multi-pin bus-lane stubs/trunks, straight
+    /// segments, and straight-through (collinear) vertices
+    /// contribute none. Each bend carries its index into, and a
+    /// copy of, its lane's full ordered bend list (see
+    /// [`RoutedBend::ordered_bends`]).
     pub fn routed_bends(&self) -> Vec<RoutedBend> {
-        // Group routed segments by their definite pair, keeping
-        // first-appearance order so the result is deterministic.
+        let mut bends = Vec::new();
+        for ((from_pin, to_pin), segments) in self.routed_groups() {
+            let Some(points) =
+                self.ordered_bend_points(&(from_pin.clone(), to_pin.clone()), &segments)
+            else {
+                continue;
+            };
+            let (ordered_bends, indices) = snapped_bend_list(&points);
+            for (point, bend_index) in points.into_iter().zip(indices) {
+                bends.push(RoutedBend {
+                    from_pin: from_pin.clone(),
+                    to_pin: to_pin.clone(),
+                    point,
+                    bend_index,
+                    ordered_bends: ordered_bends.clone(),
+                });
+            }
+        }
+        bends
+    }
+
+    /// Every bend of one definite pin pair's routed path, in route
+    /// order from the pair's canonical first pin anchor to its
+    /// second, as snapped IR coordinates (so every point is on the
+    /// [`SCHEMATIC_GRID`] database grid, ready to store as a wire's
+    /// via list). `pair` is canonicalized first, so either endpoint
+    /// order returns the same anchor-to-anchor list.
+    ///
+    /// Ordering and dedup guarantees: the list walks the same
+    /// polyline the lane renders, from the canonical first anchor
+    /// to the second, keeping one entry per change of direction.
+    /// Straight-through (collinear) vertices are not bends and
+    /// never appear; consecutive duplicate points are dropped both
+    /// in canvas coordinates (zero-length legs) and again after
+    /// snapping to IR (two nearby canvas bends snapping to one grid
+    /// point collapse to that point's first occurrence, which is
+    /// also the [`RoutedBend::bend_index`] both bends report). A
+    /// point the path genuinely revisits non-consecutively keeps
+    /// one entry per visit. Returns empty when the pair has no
+    /// definite routed lane in this scene — a straight lane with
+    /// no bend, a multi-pin bus lane (no definite pair), a pair a
+    /// stored wire already suppresses, or an unknown pin.
+    ///
+    /// Termination and exact segment coverage of the walk are
+    /// guaranteed for every lane `route_nets` emits (bus-lane
+    /// stubs/trunk and A* chains are single anchor-to-anchor
+    /// trails); if a lane's segments ever failed to form one trail
+    /// from anchor to anchor, the bends fall back to the historical
+    /// incident-segment rule in first-appearance order (see
+    /// `fallback_bend_points`).
+    pub fn routed_bends_for_pair(&self, pair: &(PinRef, PinRef)) -> Vec<(i64, i64)> {
+        let canonical = canonical_pin_pair(&pair.0, &pair.1);
+        for ((from_pin, to_pin), segments) in self.routed_groups() {
+            if (from_pin.clone(), to_pin.clone()) != canonical {
+                continue;
+            }
+            let Some(points) = self.ordered_bend_points(&canonical, &segments) else {
+                return Vec::new();
+            };
+            return snapped_bend_list(&points).0;
+        }
+        Vec::new()
+    }
+
+    /// Routed segments grouped by their definite pair, keeping
+    /// first-appearance order so every derived list is
+    /// deterministic.
+    fn routed_groups(&self) -> Vec<((PinRef, PinRef), Vec<&WireSegment>)> {
         let mut groups: Vec<((PinRef, PinRef), Vec<&WireSegment>)> = Vec::new();
         for segment in &self.wires {
             let Some(pair) = segment.routed_endpoints.as_ref() else {
@@ -1351,61 +1452,22 @@ impl SchematicScene {
                 None => groups.push((pair.clone(), vec![segment])),
             }
         }
-        let mut bends = Vec::new();
-        for ((from_pin, to_pin), segments) in &groups {
-            let (Some(from_anchor), Some(to_anchor)) = (
-                self.pin_anchor(&from_pin.instance, from_pin.pin),
-                self.pin_anchor(&to_pin.instance, to_pin.pin),
-            ) else {
-                continue;
-            };
-            // Candidate vertices in first-appearance order.
-            let mut vertices: Vec<Point> = Vec::new();
-            for segment in segments {
-                for point in [segment.from, segment.to] {
-                    if !vertices.contains(&point) {
-                        vertices.push(point);
-                    }
-                }
-            }
-            for point in vertices {
-                if point == from_anchor || point == to_anchor {
-                    continue;
-                }
-                // A bend needs at least two incident segments of this
-                // pair, one horizontal and one vertical; a
-                // straight-through vertex has only one orientation.
-                let mut horizontal = false;
-                let mut vertical = false;
-                let mut incident = 0usize;
-                for segment in segments.iter() {
-                    if segment.from == point {
-                        incident += 1;
-                        if segment.horizontal() {
-                            horizontal = true;
-                        } else {
-                            vertical = true;
-                        }
-                    }
-                    if segment.to == point {
-                        incident += 1;
-                        if segment.horizontal() {
-                            horizontal = true;
-                        } else {
-                            vertical = true;
-                        }
-                    }
-                }
-                if incident >= 2 && horizontal && vertical {
-                    bends.push(RoutedBend {
-                        from_pin: from_pin.clone(),
-                        to_pin: to_pin.clone(),
-                        point,
-                    });
-                }
-            }
+        groups
+    }
+
+    /// The bend vertices of one pair's lane in route order (canvas
+    /// coordinates), or `None` when either pin anchor is unknown.
+    fn ordered_bend_points(
+        &self,
+        pair: &(PinRef, PinRef),
+        segments: &[&WireSegment],
+    ) -> Option<Vec<Point>> {
+        let from_anchor = self.pin_anchor(&pair.0.instance, pair.0.pin)?;
+        let to_anchor = self.pin_anchor(&pair.1.instance, pair.1.pin)?;
+        if let Some(polyline) = ordered_routed_polyline(segments, from_anchor, to_anchor) {
+            return Some(bend_points_of_polyline(&polyline, from_anchor, to_anchor));
         }
-        bends
+        Some(fallback_bend_points(segments, from_anchor, to_anchor))
     }
 
     /// The routed-lane bend nearest the point, when within
@@ -1469,6 +1531,155 @@ impl SchematicScene {
         }
         annotated
     }
+}
+
+/// The polyline of one definite pair's lane, walked from `from`
+/// anchor to `to` anchor over the pair's segments, or `None` when
+/// the segments do not form one trail using every (non-degenerate)
+/// segment exactly once and ending at `to`. The walk always takes
+/// the earliest unused incident segment in scene order, which
+/// reproduces the emitting route's own order for both lane shapes
+/// `route_nets` produces: A* chains list their segments in path
+/// order, and a bus lane's stubs-then-trunk emission still walks
+/// stub -> trunk -> stub because only the trunk is incident at
+/// each junction besides the stub just consumed. Consecutive
+/// duplicate points are removed from the result.
+fn ordered_routed_polyline(
+    segments: &[&WireSegment],
+    from: Point,
+    to: Point,
+) -> Option<Vec<Point>> {
+    let usable: Vec<&WireSegment> = segments
+        .iter()
+        .copied()
+        .filter(|segment| segment.from != segment.to)
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    let mut used = vec![false; usable.len()];
+    let mut points = vec![from];
+    let mut current = from;
+    while let Some(index) = usable
+        .iter()
+        .enumerate()
+        .find(|(index, segment)| {
+            !used[*index] && (segment.from == current || segment.to == current)
+        })
+        .map(|(index, _)| index)
+    {
+        used[index] = true;
+        let segment = usable[index];
+        current = if segment.from == current {
+            segment.to
+        } else {
+            segment.from
+        };
+        points.push(current);
+        if current == to {
+            break;
+        }
+    }
+    if points.last() != Some(&to) || used.iter().any(|used| !used) {
+        return None;
+    }
+    points.dedup();
+    Some(points)
+}
+
+/// The bends of an ordered lane polyline (canvas coordinates): the
+/// interior points where the path changes axis (one leg horizontal,
+/// the next vertical), excluding any point equal to either pin
+/// anchor. Straight-through interior points (both legs on one axis)
+/// are collinear and contribute none; a point revisited
+/// non-consecutively contributes once per visit.
+fn bend_points_of_polyline(points: &[Point], from_anchor: Point, to_anchor: Point) -> Vec<Point> {
+    let mut bends = Vec::new();
+    for index in 1..points.len().saturating_sub(1) {
+        let (previous, point, next) = (points[index - 1], points[index], points[index + 1]);
+        if point == from_anchor || point == to_anchor {
+            continue;
+        }
+        let incoming_horizontal = previous.y == point.y;
+        let outgoing_horizontal = point.y == next.y;
+        if incoming_horizontal != outgoing_horizontal {
+            bends.push(point);
+        }
+    }
+    bends
+}
+
+/// Fallback bend detection for a lane whose segments do not form a
+/// single anchor-to-anchor trail (never produced by `route_nets`
+/// today): candidate vertices in first-appearance order, keeping
+/// those with at least two incident segments of the pair, one
+/// horizontal and one vertical, excluding the pin anchors. This is
+/// the pre-route-order rule, kept so such a lane still reports the
+/// same bends it always did.
+fn fallback_bend_points(
+    segments: &[&WireSegment],
+    from_anchor: Point,
+    to_anchor: Point,
+) -> Vec<Point> {
+    let mut vertices: Vec<Point> = Vec::new();
+    for segment in segments {
+        for point in [segment.from, segment.to] {
+            if !vertices.contains(&point) {
+                vertices.push(point);
+            }
+        }
+    }
+    let mut bends = Vec::new();
+    for point in vertices {
+        if point == from_anchor || point == to_anchor {
+            continue;
+        }
+        let mut horizontal = false;
+        let mut vertical = false;
+        let mut incident = 0usize;
+        for segment in segments.iter() {
+            if segment.from == point {
+                incident += 1;
+                if segment.horizontal() {
+                    horizontal = true;
+                } else {
+                    vertical = true;
+                }
+            }
+            if segment.to == point {
+                incident += 1;
+                if segment.horizontal() {
+                    horizontal = true;
+                } else {
+                    vertical = true;
+                }
+            }
+        }
+        if incident >= 2 && horizontal && vertical {
+            bends.push(point);
+        }
+    }
+    bends
+}
+
+/// Snaps canvas bend points to IR grid coordinates (see
+/// [`canvas_position_to_ir`]) and drops consecutive duplicates the
+/// snapping creates, returning the ordered IR list plus, per input
+/// point, the index of its entry in that list (a collapsed
+/// duplicate reports the first occurrence's index).
+fn snapped_bend_list(points: &[Point]) -> (Vec<(i64, i64)>, Vec<usize>) {
+    let mut ordered = Vec::new();
+    let mut indices = Vec::with_capacity(points.len());
+    for point in points {
+        let ir = canvas_position_to_ir(*point);
+        if ordered.last() == Some(&ir) {
+            indices.push(ordered.len() - 1);
+        } else {
+            ordered.push(ir);
+            indices.push(ordered.len() - 1);
+        }
+    }
+    (ordered, indices)
 }
 
 fn layout_instances(
@@ -3690,6 +3901,102 @@ mod tests {
             scene.wires()
         );
         assert_eq!(scene.routed_bend_at(bend.point().x, bend.point().y), None);
+    }
+
+    #[test]
+    fn routed_bends_for_pair_returns_every_bend_in_route_order() {
+        // Obstacle-forced lane: R3's inflated box (canvas x
+        // 299..509, y 49..171) covers both horizontal legs of either
+        // one-bend L route between the anchors (24, 60) and
+        // (624, 160), so the lane must detour around it with at
+        // least two bends. The pair's bends come back as snapped
+        // IR points in anchor-to-anchor route order — every bend,
+        // not just one.
+        let schematic = Schematic::new("net-obstructed-ordered-bends")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["n", "a"]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["n", "b"]))
+            .expect("add R2")
+            .with_instance(resistor("R3", &["aa", "bb"]))
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (600, 100))
+            .expect("position R2")
+            .with_position("R3", (300, 50))
+            .expect("position R3");
+        let scene = SchematicScene::layout(&schematic);
+        assert!(scene.warnings().is_empty(), "{:?}", scene.warnings());
+        let pair = (pin_ref("R1", 0), pin_ref("R2", 0));
+        let bends = scene.routed_bends_for_pair(&pair);
+        assert!(bends.len() >= 2, "obstructed lane bends: {bends:?}");
+        for bend in &bends {
+            assert_eq!(bend.0 % SCHEMATIC_GRID, 0, "on grid: {bend:?}");
+            assert_eq!(bend.1 % SCHEMATIC_GRID, 0, "on grid: {bend:?}");
+        }
+        // Endpoints order: from-anchor, bends, to-anchor is one
+        // orthogonal chain (consecutive points share an axis).
+        let from = scene.pin_anchor("R1", 0).expect("R1 pin 0 anchor");
+        let to = scene.pin_anchor("R2", 0).expect("R2 pin 0 anchor");
+        let mut chain: Vec<Point> = vec![from];
+        chain.extend(bends.iter().map(|bend| ir_position_to_canvas(*bend)));
+        chain.push(to);
+        for window in chain.windows(2) {
+            assert!(
+                window[0].x == window[1].x || window[0].y == window[1].y,
+                "route-order chain is orthogonal-connected: {chain:?}"
+            );
+        }
+        // The pair argument is canonicalized: reversed order, same list.
+        assert_eq!(
+            scene.routed_bends_for_pair(&(pair.1.clone(), pair.0.clone())),
+            bends
+        );
+        // `routed_bends` agrees per bend: index == position in the
+        // ordered list, ordered list attached, snapped point matches.
+        let lane_bends: Vec<RoutedBend> = scene
+            .routed_bends()
+            .into_iter()
+            .filter(|bend| bend.from_pin() == &pair.0 && bend.to_pin() == &pair.1)
+            .collect();
+        assert_eq!(lane_bends.len(), bends.len(), "{lane_bends:?}");
+        for (index, bend) in lane_bends.iter().enumerate() {
+            assert_eq!(bend.bend_index(), index);
+            assert_eq!(bend.ordered_bends(), bends.as_slice());
+            assert_eq!(canvas_position_to_ir(bend.point()), bends[index]);
+        }
+        // No definite routed lane: single-pin nets and unknown pins.
+        assert!(
+            scene
+                .routed_bends_for_pair(&(pin_ref("R1", 1), pin_ref("R2", 1)))
+                .is_empty()
+        );
+        assert!(
+            scene
+                .routed_bends_for_pair(&(pin_ref("R9", 0), pair.1.clone()))
+                .is_empty()
+        );
+
+        // Unobstructed two-pin bus lane: both trunk junctions, in
+        // anchor order (the first pin's junction first). Lane x is
+        // the pins' midpoint 224 canvas minus the lane-0 spread of
+        // 5, snapped to IR (200, 50) / (200, 150).
+        let plain = Schematic::new("ordered-buslane")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["n", "a"]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["n", "b"]))
+            .expect("add R2")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 100))
+            .expect("position R2");
+        let scene = SchematicScene::layout(&plain);
+        assert_eq!(
+            scene.routed_bends_for_pair(&(pin_ref("R1", 0), pin_ref("R2", 0))),
+            [(200, 50), (200, 150)]
+        );
     }
 
     #[test]

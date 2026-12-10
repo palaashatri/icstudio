@@ -987,15 +987,19 @@ struct PendingViaDrag {
 /// shared stubs/trunk, a straight segment, a pin anchor, an instance
 /// box, and a bus glyph do not, and presses there start nothing.
 /// The preview is an ephemeral in-memory wire copy — endpoints the
-/// lane's definite pair, one via at the dragged snapped point —
-/// repainted through a patched layout, so the preview shows
-/// endpoint -> via -> endpoint and (by scene precedence) the routed
-/// lane it replaces disappears. Release after real movement commits
-/// exactly that one wire through the existing patch path (one
-/// revision store-backed, in-memory patch ephemeral); an unmoved
-/// press/release commits nothing. Esc cancels the drag first
-/// (preview discarded, committed scene repainted, no revision);
-/// a further Esc then follows the normal unwind (see
+/// lane's definite pair, carrying *every* bend of the lane's routed
+/// path as via points in route order (see
+/// [`SchematicScene::routed_bends_for_pair`]) with the grabbed
+/// bend's entry replaced by the dragged snapped point — repainted
+/// through a patched layout, so the preview shows the full
+/// endpoint -> bends -> endpoint polyline (dragged bend live, the
+/// rest at their lane positions) and (by scene precedence) the
+/// routed lane it replaces disappears. Release after real movement
+/// commits exactly that one wire through the existing patch path
+/// (one revision store-backed, in-memory patch ephemeral); an
+/// unmoved press/release commits nothing. Esc cancels the drag
+/// first (preview discarded, committed scene repainted, no
+/// revision); a further Esc then follows the normal unwind (see
 /// [`Workbench::handle_key_down`]).
 #[derive(Debug, Clone, PartialEq)]
 struct RoutedBendDrag {
@@ -1007,8 +1011,14 @@ struct RoutedBendDrag {
     to: (String, usize),
     /// The bend vertex grabbed, in scene coordinates.
     bend: ScenePoint,
-    /// Latest preview via list: always the one dragged point,
-    /// snapped to IR. Starts at the snapped bend.
+    /// Index of the grabbed bend within the lane's full ordered
+    /// bend list: the one `preview_via` entry the drag replaces.
+    bend_index: usize,
+    /// Latest preview via list: the lane's full ordered bend list
+    /// (snapped IR) with the grabbed bend's entry replaced by the
+    /// dragged point, snapped to IR. Starts at the lane's bends
+    /// verbatim, so a single-bend lane previews exactly one via,
+    /// as before.
     preview_via: Vec<(i64, i64)>,
     /// Pointer scene position when the drag started.
     start: (f32, f32),
@@ -8492,14 +8502,18 @@ impl Workbench {
     // (within `VIA_POINT_HIT_TOLERANCE`, the same tolerance family
     // as a stored via point) begins a preview-only drag of an
     // ephemeral in-memory wire copy whose endpoints are that lane's
-    // definite pin pair and whose only via is the dragged snapped
-    // point. The preview repaints endpoint -> via -> endpoint
-    // through a patched layout (where scene precedence suppresses
-    // the routed lane being replaced); release after real movement
-    // commits exactly that one wire through the existing patch path
+    // definite pin pair and whose vias are every bend of the lane's
+    // routed path in route order, with the grabbed bend's entry
+    // replaced by the dragged snapped point (the other bends stay
+    // at their lane positions, so a multi-bend lane materializes
+    // as a multi-vertex wire the user can keep editing). The
+    // preview repaints endpoint -> all bends -> endpoint through a
+    // patched layout (where scene precedence suppresses the routed
+    // lane being replaced); release after real movement commits
+    // exactly that one wire through the existing patch path
     // (`add_wire_between_via`: revision-checked store save, or the
     // in-memory patch for an ephemeral schematic) and selects the
-    // new wire's via point, so ordinary via drag/Delete and
+    // new wire's dragged via point, so ordinary via drag/Delete and
     // Select-mode wire selection work on it immediately. An
     // unmoved press/release and an Esc-cancelled drag commit
     // nothing. Eligibility is the scene's definite-pair rule (see
@@ -8561,11 +8575,27 @@ impl Workbench {
         if already_stored {
             return false;
         }
+        // The materialized wire carries every bend of the lane in
+        // route order (the bend's own ordered list), not just the
+        // grabbed bend; a single-bend lane's list is the one
+        // grabbed point, exactly as before. The fallback covers a
+        // bend reporting no ordered list.
+        let preview_via = if bend.ordered_bends().is_empty() {
+            vec![canvas_position_to_ir(bend.point())]
+        } else {
+            bend.ordered_bends().to_vec()
+        };
+        let bend_index = if bend.ordered_bends().is_empty() {
+            0
+        } else {
+            bend.bend_index().min(preview_via.len() - 1)
+        };
         self.routed_bend_drag = Some(RoutedBendDrag {
             from: (bend.from_pin().instance.clone(), bend.from_pin().pin),
             to: (bend.to_pin().instance.clone(), bend.to_pin().pin),
             bend: bend.point(),
-            preview_via: vec![canvas_position_to_ir(bend.point())],
+            bend_index,
+            preview_via,
             start: scene,
             current: scene,
             moved: false,
@@ -8574,11 +8604,13 @@ impl Workbench {
     }
 
     /// Tracks a routed-bend drag to a scene point: past the click
-    /// jitter threshold the dragged point's snapped position feeds
-    /// an ephemeral in-memory wire copy (the definite pair plus the
-    /// one via), repainted through a patched layout. The committed
-    /// schematic is never mutated by the preview, and nothing is
-    /// committed by movement.
+    /// jitter threshold the dragged point's snapped position
+    /// replaces the grabbed bend's entry in the lane's full ordered
+    /// bend list (every other bend stays at its lane position) and
+    /// feeds an ephemeral in-memory wire copy (the definite pair
+    /// plus that full via list), repainted through a patched
+    /// layout. The committed schematic is never mutated by the
+    /// preview, and nothing is committed by movement.
     fn update_routed_bend_drag_at_scene(&mut self, scene: (f32, f32)) {
         let Some(source) = self.schematic_source() else {
             return;
@@ -8595,7 +8627,15 @@ impl Workbench {
         if !drag.moved {
             return;
         }
-        let preview_via = vec![canvas_position_to_ir(ScenePoint::new(scene.0, scene.1))];
+        // Replace only the grabbed bend's entry; the other bends
+        // keep their lane positions, in route order.
+        let mut preview_via = drag.preview_via.clone();
+        let snapped = canvas_position_to_ir(ScenePoint::new(scene.0, scene.1));
+        if drag.bend_index < preview_via.len() {
+            preview_via[drag.bend_index] = snapped;
+        } else {
+            preview_via = vec![snapped];
+        }
         if preview_via == drag.preview_via {
             return;
         }
@@ -8630,9 +8670,11 @@ impl Workbench {
     }
 
     /// Releases a routed-bend drag at a scene point: a moved drag
-    /// commits exactly one wire (the definite pair carrying the one
-    /// previewed via) through the existing patch path and selects
-    /// that via point; an unmoved press/release commits nothing and
+    /// commits exactly one wire (the definite pair carrying the
+    /// full previewed via list: every lane bend in route order with
+    /// the grabbed bend at its dragged position) through the
+    /// existing patch path and selects that grabbed bend's via
+    /// point; an unmoved press/release commits nothing and
     /// repaints the committed routed lane. A commit that does not
     /// land (a stale revision, a duplicate) repaints the committed
     /// scene and keeps the recorded error.
@@ -8672,7 +8714,7 @@ impl Workbench {
                             && wire.to.pin == drag.from.1))
             });
         if committed {
-            self.select_wire_via(expected_index, 0);
+            self.select_wire_via(expected_index, drag.bend_index);
         } else {
             self.rebuild_schematic_scene();
         }
@@ -31398,6 +31440,53 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             .expect("position R3")
     }
 
+    /// A named net `n` (R1.0-R2.0) whose bus lane is obstructed by
+    /// R3 so thoroughly that both one-bend L routes cross R3's
+    /// inflated box: the lane detours with at least two bends (the
+    /// multi-bend materialization fixture; see the scene test
+    /// `routed_bends_for_pair_returns_every_bend_in_route_order`
+    /// for the verified two-bend geometry).
+    fn multi_bend_routed_fixture() -> Schematic {
+        Schematic::new("bend")
+            .expect("schematic")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["n".into(), "a".into()],
+                    "1k",
+                )
+                .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive(
+                    "R2",
+                    DeviceKind::Resistor,
+                    vec!["n".into(), "b".into()],
+                    "2k",
+                )
+                .expect("R2"),
+            )
+            .expect("add R2")
+            .with_instance(
+                Instance::primitive(
+                    "R3",
+                    DeviceKind::Resistor,
+                    vec!["aa".into(), "bb".into()],
+                    "3k",
+                )
+                .expect("R3"),
+            )
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (600, 100))
+            .expect("position R2")
+            .with_position("R3", (300, 50))
+            .expect("position R3")
+    }
+
     /// The first materializable bend of `schematic`'s routed lanes:
     /// its definite pin pair and scene point.
     fn first_routed_bend(schematic: &Schematic) -> (PinRef, PinRef, ScenePoint) {
@@ -31680,6 +31769,119 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             );
         }
         assert_eq!(workbench.last_error, None);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_one_bend_of_multi_bend_lane_materializes_every_bend(cx: &mut TestAppContext) {
+        // Obstacle-forced lane with >= 2 bends: dragging ONE bend
+        // materializes a stored wire whose via list (read back from
+        // disk) is every bend of the lane in route order, the
+        // dragged entry moved and the others at their lane
+        // positions, in exactly one revision. An ordinary via drag
+        // on a non-dragged via of that wire then still works, in
+        // one more revision, leaving the materialized entries be.
+        let fixture = multi_bend_routed_fixture();
+        let scene = SchematicScene::layout(&fixture);
+        let lane_bends: Vec<_> = scene
+            .routed_bends()
+            .into_iter()
+            .filter(|bend| bend.from_pin().instance == "R1" && bend.to_pin().instance == "R2")
+            .collect();
+        assert!(
+            lane_bends.len() >= 2,
+            "fixture lane must have at least two bends: {lane_bends:?}"
+        );
+        let from_pin = lane_bends[0].from_pin().clone();
+        let to_pin = lane_bends[0].to_pin().clone();
+        let bends_ir = scene.routed_bends_for_pair(&(from_pin.clone(), to_pin.clone()));
+        assert_eq!(bends_ir.len(), lane_bends.len(), "{bends_ir:?}");
+        // Drag the LAST bend (not the first), so the captured list
+        // proves order preservation around the moved entry.
+        let dragged_index = lane_bends.len() - 1;
+        let bend = lane_bends[dragged_index].point();
+        assert_eq!(lane_bends[dragged_index].bend_index(), dragged_index);
+        let target = ScenePoint::new(bend.x + 100.0, bend.y + 100.0);
+        let mut expected_via = bends_ir.clone();
+        expected_via[dragged_index] = canvas_position_to_ir(target);
+
+        let (root, window) = schematic_window(cx, fixture);
+        let reopen = |revision: u64| {
+            let stored = SchematicStore::open(root.path(), "bend").expect("reopen schematic");
+            assert_eq!(stored.revision(), revision, "durable revision");
+            stored
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+            assert_eq!(reopen(1).wires().len(), 0);
+
+            // Press the last bend, drag it: the preview shows the
+            // full polyline (dragged via dot and an untouched bend
+            // dot both render) and still commits nothing.
+            let at_bend = schematic_scene_window_point(r1_bounds, bend.x, bend.y);
+            let at_target = schematic_scene_window_point(r1_bounds, target.x, target.y);
+            mouse_down_at(window, cx, at_bend, 1);
+            mouse_move_at(window, cx, at_target, true);
+            assert_eq!(dragged_index, 1, "two-bend fixture (see scene test)");
+            assert!(
+                window.find("schematic-wire-via-0-1").visible(),
+                "preview shows the dragged bend"
+            );
+            assert!(
+                window.find("schematic-wire-via-0-0").visible(),
+                "preview shows the untouched bends too"
+            );
+            let during = reopen(1);
+            assert!(during.wires().is_empty(), "preview commits nothing");
+
+            // Release: one revision, and the stored via list from
+            // disk is every bend in order, dragged one moved.
+            mouse_up_at(window, cx, at_target);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(2);
+            assert_eq!(
+                stored.wires(),
+                [Wire {
+                    from: from_pin.clone(),
+                    to: to_pin.clone(),
+                    via: expected_via.clone(),
+                }]
+            );
+            assert_eq!(stored.instances()["R1"].terminals(), ["n", "a"]);
+            assert_eq!(stored.instances()["R2"].terminals(), ["n", "b"]);
+
+            // Ordinary via drag on a NON-dragged via (index 0): one
+            // more revision, that entry moves to the dragged spot,
+            // the materialized entries (incl. the routed-dragged
+            // bend) are otherwise untouched.
+            let other_index = 0usize;
+            let other_bend = lane_bends[other_index].point();
+            let other_target = ScenePoint::new(other_bend.x + 100.0, other_bend.y + 100.0);
+            let via_dot = window.find("schematic-wire-via-0-0").bounds();
+            let via_from = via_dot.center();
+            let at_other_target =
+                schematic_scene_window_point(r1_bounds, other_target.x, other_target.y);
+            mouse_down_at(window, cx, via_from, 1);
+            mouse_move_at(window, cx, at_other_target, true);
+            mouse_up_at(window, cx, at_other_target);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let mut expected_after = expected_via;
+            expected_after[other_index] = canvas_position_to_ir(other_target);
+            let stored = reopen(3);
+            assert_eq!(
+                stored.wires(),
+                [Wire {
+                    from: from_pin,
+                    to: to_pin,
+                    via: expected_after,
+                }]
+            );
+        })
+        .unwrap();
     }
 
     #[test]
