@@ -51,6 +51,10 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Return the same authoritative project and revision summary exposed by the CLI.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"schematic.create\",\"title\":\"Create stored schematic\",\
+\"description\":\"Create a new empty stored schematic and persist it at revision 1.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New schematic name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"schematic.inspect\",\"title\":\"Inspect stored schematic\",\
 \"description\":\"Return the bounded revision, ports, instances, and parameters of a stored schematic.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored schematic name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
@@ -530,7 +534,8 @@ impl McpServer {
                 };
                 recipe::agent_recipe_tool(self, id, &arguments)
             }
-            "schematic.inspect"
+            "schematic.create"
+            | "schematic.inspect"
             | "schematic.patch"
             | "simulate"
             | "drc.run"
@@ -559,6 +564,7 @@ impl McpServer {
                     Err(message) => return error_response(id, -32602, &message),
                 };
                 match name.as_str() {
+                    "schematic.create" => self.schematic_create_tool(id, &arguments),
                     "schematic.inspect" => self.schematic_inspect_tool(id, &arguments),
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),

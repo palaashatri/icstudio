@@ -54,6 +54,58 @@ const DEFAULT_EXPORT_PNG_HEIGHT: usize = 600;
 const MAX_EXPORT_PNG_DIMENSION: usize = 4096;
 
 impl McpServer {
+    /// `schematic.create`: persist a new empty schematic at revision 1,
+    /// mirroring the CLI `schematic create` semantics.
+    ///
+    /// Like the CLI, the name is used verbatim (never trimmed): the CLI
+    /// passes `--name` straight to [`Schematic::new`], which rejects empty
+    /// names and names containing whitespace or control characters, so a
+    /// name such as `" amp "` is invalid here rather than silently trimmed.
+    /// Missing or mistyped `name` is an invalid parameter (`-32602`); an
+    /// invalid schematic, an already-existing schematic name, and store
+    /// failures are execution failures (`-32001`). Nothing is written when
+    /// the name is taken. On success the response is the same bounded
+    /// summary `schematic.inspect` returns for the created schematic.
+    pub(crate) fn schematic_create_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let schematic = match Schematic::new(name.clone()) {
+            Ok(schematic) => schematic,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("invalid schematic '{name}': {}", error.0),
+                );
+            }
+        };
+        // Validate here so an invalid schematic is a named execution error
+        // before anything is written.
+        if let Err(error) = schematic.validate() {
+            return error_response(
+                id,
+                -32001,
+                &format!("invalid schematic '{name}': {}", error.0),
+            );
+        }
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if available.contains(&name) {
+            return error_response(id, -32001, &format!("schematic '{name}' already exists"));
+        }
+        match SchematicStore::save(active, 0, &schematic) {
+            Ok(saved) => tool_result(id, &schematic_summary(&saved)),
+            Err(error) => error_response(id, -32001, &error.0),
+        }
+    }
+
     pub(crate) fn schematic_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,

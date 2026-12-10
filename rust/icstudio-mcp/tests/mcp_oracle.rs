@@ -67,7 +67,7 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 /// Compares the recorded M1 `tools/list` response as a byte-exact prefix.
 ///
 /// The deliberate M2/M4/M5/M6 extension is the appended tool definitions
-/// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`,
+/// (`schematic.create`, `schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`,
 /// `pex.run`, `layout.create`, `layout.inspect`, `layout.patch`, `agent.recipe`, `rf.sparams`,
 /// `fastspice.report`, `digital.simulate`, `em.extract`, `branch.create`,
 /// `branch.list`, `branch.compare`, `review.package`, `job.status`,
@@ -100,6 +100,7 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
     assert_eq!(
         names,
         [
+            "schematic.create",
             "schematic.inspect",
             "schematic.patch",
             "simulate",

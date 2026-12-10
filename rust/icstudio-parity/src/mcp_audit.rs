@@ -799,6 +799,7 @@ pub fn authorization() -> Report {
         "layout.create",
         "layout.patch",
         "review.package",
+        "schematic.create",
         "schematic.patch",
     ];
     report.record(

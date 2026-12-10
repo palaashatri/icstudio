@@ -125,6 +125,7 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
     assert_eq!(
         &names[2..],
         [
+            "schematic.create",
             "schematic.inspect",
             "schematic.patch",
             "simulate",
@@ -1186,4 +1187,131 @@ fn errors_map_to_the_documented_codes() {
     assert_eq!(error_code(&responses[0]), -32001);
     assert_eq!(error_code(&responses[1]), -32602);
     assert_eq!(error_code(&responses[2]), -32602);
+}
+
+#[test]
+fn schematic_create_persists_an_empty_schematic_at_revision_1_and_inspect_agrees() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(20, "schematic.create", "{\"name\":\"fresh\"}"),
+            tool_call(21, "schematic.inspect", "{\"name\":\"fresh\"}"),
+        ],
+    );
+    let created = structured(&responses[0]);
+    assert_eq!(created.get("name").unwrap().as_str(), Some("fresh"));
+    assert_eq!(created.get("revision").unwrap().as_i64(), Some(1));
+    assert_eq!(created.get("ports").unwrap().as_array().unwrap().len(), 0);
+    assert_eq!(
+        created.get("instances").unwrap().as_array().unwrap().len(),
+        0
+    );
+    assert_eq!(
+        created.get("parameters").unwrap(),
+        &JsonValue::Object(Default::default())
+    );
+    // The create summary is exactly the inspect summary of the stored schematic.
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+
+    let stored = SchematicStore::open(&root, "fresh").unwrap();
+    assert_eq!(stored.name(), "fresh");
+    assert_eq!(stored.revision(), 1);
+    assert!(stored.ports().is_empty());
+    assert!(stored.instances().is_empty());
+    assert!(stored.parameters().is_empty());
+}
+
+#[test]
+fn duplicate_schematic_create_is_a_named_error_and_leaves_the_stored_schematic_unchanged() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let before = SchematicStore::open(&root, "divider").unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(22, "schematic.create", "{\"name\":\"divider\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("schematic 'divider' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    let after = SchematicStore::open(&root, "divider").unwrap();
+    assert_eq!(after.name(), before.name());
+    assert_eq!(after.revision(), before.revision());
+    assert_eq!(after.ports(), before.ports());
+    assert_eq!(
+        after.instances().keys().collect::<Vec<_>>(),
+        before.instances().keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["divider".to_string()]
+    );
+}
+
+#[test]
+fn bad_schematic_create_parameters_are_invalid_params_and_never_write() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            // Missing name.
+            tool_call(23, "schematic.create", "{}"),
+            // Name must be a string.
+            tool_call(24, "schematic.create", "{\"name\":42}"),
+        ],
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(error_code(response), -32602, "response {index}");
+    }
+    // None of the rejected creates reached the store.
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["divider".to_string()]
+    );
+}
+
+#[test]
+fn invalid_schematic_create_is_a_named_execution_error_and_never_writes() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(25, "schematic.create", "{\"name\":\"\"}"),
+            // The CLI passes --name verbatim to Schematic::new without
+            // trimming, so a whitespace-padded name is invalid, not trimmed.
+            tool_call(26, "schematic.create", "{\"name\":\" fresh \"}"),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid schematic ''"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("invalid schematic ' fresh '"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["divider".to_string()]
+    );
+}
+
+#[test]
+fn schematic_create_requires_an_active_project() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[tool_call(27, "schematic.create", "{\"name\":\"fresh\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
 }
