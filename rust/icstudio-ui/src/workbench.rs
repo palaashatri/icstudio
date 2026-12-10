@@ -25,7 +25,10 @@ use icstudio_connectivity::{
     PinMap, Port, Terminal, check as erc_check,
 };
 use icstudio_drc::DrcReport;
-use icstudio_experiment::{Corner, Summary, run_corners_checked};
+use icstudio_experiment::{
+    Corner, Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, Summary, Variation,
+    run_corners_checked,
+};
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
@@ -1013,6 +1016,185 @@ impl SimulateCornersReadout {
     }
 }
 
+/// Maximum samples drawn by one Simulation-section Monte Carlo run: the
+/// same 256-sample bound as CLI `experiment montecarlo`
+/// (`MAX_EXPERIMENT_MONTECARLO_SAMPLES` in `icstudio-cli`). The CLI/MCP
+/// surfaces show every drawn sample (at most this many, in their JSON);
+/// the GUI nevertheless display-caps its readout rows (see
+/// [`MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS`]).
+const MAX_SIMULATE_MONTECARLO_SAMPLES: usize = 256;
+
+/// Maximum Monte Carlo sample rows rendered by the Simulation section:
+/// a GUI-only display bound (16, the same cap as the waveform statistics
+/// readout). Every drawn sample is still simulated and summarised; only
+/// the rendered rows are capped, with an exact
+/// `showing first 16 of N samples` note naming the omitted tail. This
+/// differs deliberately from CLI/MCP `experiment montecarlo`, whose
+/// JSON shows every sample up to [`MAX_SIMULATE_MONTECARLO_SAMPLES`].
+const MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS: usize = 16;
+
+/// Parses the Simulation section's Monte Carlo variations field.
+///
+/// Format: semicolon-separated CLI grammar entries
+/// `param=normal(mu,sigma)` / `param=uniform(lo,hi)`, mirroring CLI
+/// `experiment montecarlo --variation` (`parse_experiment_montecarlo_variations`
+/// in `icstudio-cli`, where each entry is a repeatable option) on a
+/// single line. Whitespace around an entry is trimmed; each entry then
+/// follows the CLI discipline exactly: a non-empty parameter name before
+/// the first `=`, a `normal(...)`/`uniform(...)` distribution with its
+/// closing `)`, exactly two finite `f64` arguments (argument whitespace
+/// trimmed, as in the CLI), and no parameter varied twice. Degenerate
+/// but finite arguments (reversed uniform bounds, a negative standard
+/// deviation) are accepted; [`MonteCarlo`] defines their semantics.
+///
+/// Errors name the offending entry: an empty field, bad grammar,
+/// non-finite or non-numeric arguments, and a duplicate parameter are
+/// all rejected here so nothing is simulated.
+fn parse_simulate_montecarlo_variations(text: &str) -> Result<Vec<Variation>, String> {
+    if text.trim().is_empty() {
+        return Err("simulate monte carlo requires at least one variation \
+             PARAM=normal(MU,SIGMA) or PARAM=uniform(LO,HI)"
+            .to_string());
+    }
+    let mut variations: Vec<Variation> = Vec::new();
+    for raw_entry in text.split(';') {
+        let spec = raw_entry.trim();
+        let invalid = |reason: &str| {
+            format!(
+                "invalid simulate monte carlo variation '{spec}': {reason}; expected \
+                 PARAM=normal(MU,SIGMA) or PARAM=uniform(LO,HI)"
+            )
+        };
+        let finite_arg = |text: &str| -> Result<f64, String> {
+            let text = text.trim();
+            text.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| invalid("arguments must be finite numbers"))
+        };
+        let Some((parameter, distribution_text)) = spec.split_once('=') else {
+            return Err(invalid("missing '='"));
+        };
+        if parameter.is_empty() {
+            return Err(invalid("parameter name is empty"));
+        }
+        let (is_normal, args_text) = if let Some(inner) = distribution_text.strip_prefix("normal(")
+        {
+            (true, inner)
+        } else if let Some(inner) = distribution_text.strip_prefix("uniform(") {
+            (false, inner)
+        } else {
+            return Err(invalid("distribution must be normal(...) or uniform(...)"));
+        };
+        let Some(args_text) = args_text.strip_suffix(')') else {
+            return Err(invalid("missing closing ')'"));
+        };
+        let mut args = args_text.split(',');
+        let first_text = args.next().unwrap_or_default();
+        let Some(second_text) = args.next() else {
+            return Err(invalid("expected exactly two arguments"));
+        };
+        if args.next().is_some() {
+            return Err(invalid("expected exactly two arguments"));
+        }
+        let first = finite_arg(first_text)?;
+        let second = finite_arg(second_text)?;
+        let distribution = if is_normal {
+            Distribution::Normal {
+                mean: first,
+                stddev: second,
+            }
+        } else {
+            Distribution::Uniform {
+                low: first,
+                high: second,
+            }
+        };
+        if variations.iter().any(|v| v.parameter == parameter) {
+            return Err(format!(
+                "duplicate simulate monte carlo variation parameter '{parameter}' in \
+                 '{spec}'; each parameter may be varied only once"
+            ));
+        }
+        variations.push(Variation {
+            parameter: parameter.to_string(),
+            distribution,
+        });
+    }
+    Ok(variations)
+}
+
+/// Last Simulation-section Monte Carlo run (`Workbench::run_montecarlo`):
+/// one `(drawn parameters, Result)` per attempted sample, in draw order,
+/// plus the [`Summary`] over the successful sample values only and the
+/// sampling algorithm identifier.
+///
+/// Session-only UI state on the schematic canvas: never persisted, and
+/// the single-run Simulate summary/annotations and the corners readout
+/// are never touched by a Monte Carlo run. Mirrors the CLI
+/// `experiment montecarlo` JSON members (`samples`, `summary`,
+/// `failed`, `algorithm`): `summary` is `None` exactly when no sample
+/// succeeded (the readout then ends with the literal `summary: none`
+/// line), matching the CLI's `summary: null` structured-partial result.
+/// [`MONTE_CARLO_ALGORITHM_VERSION`] surfaces twice: stored in
+/// `algorithm` here and rendered as the readout's
+/// `inspector-simulate-mc-algorithm` line (`algorithm: <id>`), beside
+/// the summary, so a GUI run names the exact frozen sampling procedure
+/// just as the CLI JSON `algorithm` member does. Every sample is kept
+/// in this readout; only the rendered rows are display-capped (see
+/// [`MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS`]).
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateMonteCarloReadout {
+    /// `(drawn parameters, measured voltage or per-sample error)` in
+    /// draw order. Drawn values are absolute base units (see
+    /// [`run_simulate_montecarlo`]).
+    samples: Vec<(BTreeMap<String, f64>, Result<f64, String>)>,
+    /// Summary over the successful sample values; `None` when none succeed.
+    summary: Option<Summary>,
+    /// Frozen sampling algorithm identifier
+    /// ([`MONTE_CARLO_ALGORITHM_VERSION`]), rendered as the readout's
+    /// algorithm line.
+    algorithm: &'static str,
+}
+
+impl SimulateMonteCarloReadout {
+    /// One compact readout line for a sample: `<index>: <drawn
+    /// parameters> = <value>` on success (drawn parameters as
+    /// `name=value` pairs with [`std::fmt::Display`] formatting joined
+    /// by `, `, the value through the GUI's [`metric`] formatting like
+    /// the corners readout), `<index>: <drawn parameters>: error
+    /// <message>` on failure -- the per-sample error already names the
+    /// node and the available nodes (see [`run_simulate_montecarlo`]).
+    fn line(
+        index: usize,
+        parameters: &BTreeMap<String, f64>,
+        result: &Result<f64, String>,
+    ) -> String {
+        let drawn = parameters
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        match result {
+            Ok(value) => format!("{index}: {drawn} = {}", metric(*value)),
+            Err(error) => format!("{index}: {drawn}: error {error}"),
+        }
+    }
+
+    /// The summary readout line: the [`WaveformStatsReadout::line`] field
+    /// order (`summary: count · mean · stddev · min · max · p05 · p50 ·
+    /// p95`) over the successes, or the literal `summary: none` when no
+    /// sample succeeded. [`MONTE_CARLO_ALGORITHM_VERSION`] does not ride
+    /// on this line; it surfaces on the readout's separate algorithm
+    /// line (see the type docs).
+    fn summary_line(&self) -> String {
+        match &self.summary {
+            Some(summary) => WaveformStatsReadout::line("summary", summary),
+            None => "summary: none".to_string(),
+        }
+    }
+}
+
 /// Runs one simulation with run-only parameter `overrides` applied to the
 /// current session copy of a stored schematic, mirroring the CLI/MCP
 /// overridden path (`overridden_flattened` in `icstudio-cli`, the
@@ -1184,74 +1366,18 @@ fn run_simulate_corners(
             .name
             .strip_prefix(&prefix)
             .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
-        // The overridden copy, flattened over the project library with the
-        // named schematic replaced by its overridden copy (only the swept
-        // parameter changes), mirroring `run_simulation_with_parameter_overrides`.
+        // Only the swept parameter changes (see `measure_op_with_overrides`).
         let overrides = BTreeMap::from([(parameter.to_string(), value.to_string())]);
-        let top = session_schematic
-            .with_overridden_parameters(&overrides)
-            .map_err(|error| error.to_string())?;
-        let mut library = base_library.clone();
-        library.insert(top.name().to_string(), top.clone());
-        let flattened =
-            icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
-        let top_circuit = flattened
-            .circuits()
-            .get(flattened.top())
-            .ok_or_else(|| "netlist top circuit is missing".to_string())?;
-        for instance in top_circuit.instances().values() {
-            if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
-                continue;
-            }
-            if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
-                return Err(format!(
-                    "unknown MOSFET model '{}' in package '{}'",
-                    instance.model_or_value,
-                    devices.name()
-                ));
-            }
-            if models.device(&instance.model_or_value).is_none() {
-                return Err(format!(
-                    "unknown MOSFET model '{}' in model package '{}'",
-                    instance.model_or_value, models.name
-                ));
-            }
-        }
-        // Operating point at Moderate accuracy with the dense solver and
-        // no persistence (see the function docs).
-        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+        measure_op_with_overrides(
             root,
-            &flattened,
             schematic_name,
+            session_schematic,
+            &base_library,
+            &devices,
             &models,
-            &icstudio_spice::Analysis::Op,
-            icstudio_spice::AccuracyMode::Moderate,
-            false,
-            SolverKind::Dense,
-            false,
+            &overrides,
+            measure,
         )
-        .map_err(|error| error.message().to_string())?;
-        match run_summary
-            .node_voltages()
-            .iter()
-            .find(|(node, _)| node.as_str() == measure)
-        {
-            Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-            Some((_, voltage)) => Err(format!(
-                "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                 '{schematic_name}'"
-            )),
-            None => Err(format!(
-                "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                bounded_store_names(
-                    &run_summary
-                        .node_voltages()
-                        .iter()
-                        .map(|(node, _)| node.clone())
-                        .collect::<Vec<_>>()
-                )
-            )),
-        }
     });
     let successful: Vec<f64> = results
         .iter()
@@ -1269,6 +1395,226 @@ fn run_simulate_corners(
     Ok(SimulateCornersReadout {
         corners: results,
         summary,
+    })
+}
+
+/// Measures one node of one operating-point run with run-only parameter
+/// `overrides` applied to a copy of the session schematic, shared by the
+/// corners sweep ([`run_simulate_corners`]) and the Monte Carlo run
+/// ([`run_simulate_montecarlo`]) -- the per-corner closure both CLI
+/// experiment commands carry inline.
+///
+/// The overridden copy (never persisted) is flattened over the project
+/// library (`base_library`, every stored schematic with the named one
+/// replaced by its overridden copy) and run through
+/// [`icstudio_spice::run_netlist_simulation_with_solver`] at an operating
+/// point, [`icstudio_spice::AccuracyMode::Moderate`] accuracy, the dense
+/// solver, and no persistence -- neither GUI sweep exposes an
+/// accuracy/solver choice, documented like the CLI. The flattened
+/// MOSFET models are checked against both default packages first, with
+/// the same messages the CLI experiment paths report. The measure
+/// node's voltage is the result; a missing or non-finite node is an
+/// error naming the node (and, when missing, the available nodes).
+#[allow(clippy::too_many_arguments)]
+fn measure_op_with_overrides(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    base_library: &BTreeMap<String, Schematic>,
+    devices: &DevicePackage,
+    models: &icstudio_models::DeviceModelPackage,
+    overrides: &BTreeMap<String, String>,
+    measure: &str,
+) -> Result<f64, String> {
+    let top = session_schematic
+        .with_overridden_parameters(overrides)
+        .map_err(|error| error.to_string())?;
+    let mut library = base_library.clone();
+    library.insert(top.name().to_string(), top.clone());
+    let flattened =
+        icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+    let top_circuit = flattened
+        .circuits()
+        .get(flattened.top())
+        .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+    for instance in top_circuit.instances().values() {
+        if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+            continue;
+        }
+        if icstudio_spice::mosfet_model(devices, &instance.model_or_value).is_none() {
+            return Err(format!(
+                "unknown MOSFET model '{}' in package '{}'",
+                instance.model_or_value,
+                devices.name()
+            ));
+        }
+        if models.device(&instance.model_or_value).is_none() {
+            return Err(format!(
+                "unknown MOSFET model '{}' in model package '{}'",
+                instance.model_or_value, models.name
+            ));
+        }
+    }
+    // Operating point at Moderate accuracy with the dense solver and no
+    // persistence (see the function docs).
+    let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+        root,
+        &flattened,
+        schematic_name,
+        models,
+        &icstudio_spice::Analysis::Op,
+        icstudio_spice::AccuracyMode::Moderate,
+        false,
+        SolverKind::Dense,
+        false,
+    )
+    .map_err(|error| error.message().to_string())?;
+    match run_summary
+        .node_voltages()
+        .iter()
+        .find(|(node, _)| node.as_str() == measure)
+    {
+        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+        Some((_, voltage)) => Err(format!(
+            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+             '{schematic_name}'"
+        )),
+        None => Err(format!(
+            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+            bounded_store_names(
+                &run_summary
+                    .node_voltages()
+                    .iter()
+                    .map(|(node, _)| node.clone())
+                    .collect::<Vec<_>>()
+            )
+        )),
+    }
+}
+
+/// Draws `samples` deterministic samples over the session schematic's
+/// declared parameters and measures one node per sample, mirroring CLI
+/// `experiment montecarlo` (`experiment_montecarlo_command` in
+/// `icstudio-cli`).
+///
+/// Every varied parameter must be declared on the session schematic
+/// (checked for all `variations` before any simulation, with a named
+/// error listing the declared parameters, exactly as the CLI refuses to
+/// vary a parameter the netlister would ignore); `variations` comes
+/// from [`parse_simulate_montecarlo_variations`], `seed`/`samples` are
+/// the caller's parsed `u64`/`1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`]
+/// values. Draws come from [`MonteCarlo::samples`] (algorithm
+/// [`MONTE_CARLO_ALGORITHM_VERSION`], stored in the readout and rendered
+/// as its algorithm line). Per sample, every drawn parameter overrides
+/// the session copy by its [`std::fmt::Display`] text in ABSOLUTE base
+/// units -- no suffix scaling, so `uniform(1000,3000)` for a resistor
+/// draws 1000..3000 ohms -- the copy is flattened and measured at an
+/// operating point through [`measure_op_with_overrides`] (Moderate
+/// accuracy, dense solver, no persistence, the GUI exposing no
+/// accuracy/solver choice for a run, documented like the CLI). The
+/// stored schematic file/revision are never modified and no result set
+/// is persisted.
+///
+/// Samples are iterated manually over the draws rather than through
+/// synthesized `sample-<index>` corners, mirroring the CLI: a Monte
+/// Carlo sample carries no temperature/supply corner state, and
+/// iterating the draws directly keeps each draw beside its `Result` for
+/// the readout. Every sample is attempted, in draw order; a failing
+/// sample (for example an unknown or non-finite measure node) is
+/// reported in its own slot and never aborts the run, so this returns
+/// `Ok` with the full readout (and `summary: none` semantics when every
+/// sample failed) even when individual samples fail, matching the
+/// CLI's structured-partial contract. Only pre-run failures -- an
+/// undeclared varied parameter, an unknown default package, or a
+/// project-library load failure -- return `Err`, and the caller reports
+/// those in the inspector error slot without touching any previous
+/// readout.
+fn run_simulate_montecarlo(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    variations: &[Variation],
+    seed: u64,
+    samples: usize,
+    measure: &str,
+) -> Result<SimulateMonteCarloReadout, String> {
+    let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
+    for variation in variations {
+        if !session_schematic
+            .parameters()
+            .contains_key(&variation.parameter)
+        {
+            return Err(format!(
+                "simulate monte carlo --variation '{}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                variation.parameter,
+                bounded_store_names(&declared)
+            ));
+        }
+    }
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            )
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            )
+        })?;
+    let base_library =
+        icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
+    let experiment = MonteCarlo {
+        seed,
+        samples,
+        variations: variations.to_vec(),
+    };
+    let draws = experiment.samples();
+    // Manual checked iteration (see the function docs): every sample is
+    // attempted in draw order; a per-sample failure is kept in its slot
+    // and does not abort the run.
+    let mut outcomes: Vec<(BTreeMap<String, f64>, Result<f64, String>)> =
+        Vec::with_capacity(draws.len());
+    for draw in &draws {
+        // Drawn values are absolute base units: the `{}` Display text is
+        // the override string (no suffix scaling).
+        let overrides: BTreeMap<String, String> = draw
+            .iter()
+            .map(|(name, value)| (name.clone(), format!("{value}")))
+            .collect();
+        let result = measure_op_with_overrides(
+            root,
+            schematic_name,
+            session_schematic,
+            &base_library,
+            &devices,
+            &models,
+            &overrides,
+            measure,
+        );
+        outcomes.push((draw.clone(), result));
+    }
+    let successful: Vec<f64> = outcomes
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().ok().copied())
+        .collect();
+    // Summary over the successful samples only; `None` (the readout's
+    // `summary: none` line) when no sample succeeds. The run itself
+    // still succeeds either way: the per-sample errors in the readout
+    // carry what failed.
+    let summary = if successful.is_empty() {
+        None
+    } else {
+        Some(Summary::from_measurements(&successful)?)
+    };
+    Ok(SimulateMonteCarloReadout {
+        samples: outcomes,
+        summary,
+        algorithm: MONTE_CARLO_ALGORITHM_VERSION,
     })
 }
 
@@ -1296,6 +1642,11 @@ struct SchematicCanvas {
     /// failure, and cleared only by the next completed sweep -- see
     /// [`Workbench::run_corners`].
     simulation_corners: Option<SimulateCornersReadout>,
+    /// Last Monte Carlo readout of the Simulation section; `None` until
+    /// a run completes. Kept (not cleared) by a later whole-action input
+    /// failure, and replaced only by the next completed run -- see
+    /// [`Workbench::run_montecarlo`].
+    simulation_monte_carlo: Option<SimulateMonteCarloReadout>,
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
@@ -2919,8 +3270,22 @@ struct SchematicForm {
     /// Corners sweep values (comma-separated, verbatim entries), read by
     /// every Corners run.
     corners_values: Entity<InputState>,
-    /// Corners sweep measure node, read by every Corners run.
+    /// Corners sweep measure node, read by every Corners run. The
+    /// Monte Carlo run reuses this same field as its measure node (the
+    /// documented coupling: one `measure node` field in the shared
+    /// param/measure row serves both experiment actions, so the
+    /// Monte Carlo row needs no second measure field of its own --
+    /// see `Workbench::run_montecarlo`).
     corners_measure: Entity<InputState>,
+    /// Monte Carlo seed (a `u64` decimal), read by every Monte Carlo run.
+    monte_carlo_seed: Entity<InputState>,
+    /// Monte Carlo sample count (1..=256), read by every Monte Carlo run.
+    monte_carlo_samples: Entity<InputState>,
+    /// Monte Carlo variations (semicolon-separated
+    /// `param=normal(mu,sigma)` / `param=uniform(lo,hi)` entries), read
+    /// by every Monte Carlo run. The measure node is the shared
+    /// `corners_measure` field above, not a field of its own.
+    monte_carlo_variations: Entity<InputState>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -4055,6 +4420,7 @@ impl Workbench {
             simulation: None,
             simulation_controls: SimulationControls::default(),
             simulation_corners: None,
+            simulation_monte_carlo: None,
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
@@ -4123,6 +4489,7 @@ impl Workbench {
                 simulation: None,
                 simulation_controls: SimulationControls::default(),
                 simulation_corners: None,
+                simulation_monte_carlo: None,
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
@@ -8050,6 +8417,149 @@ impl Workbench {
         }
     }
 
+    /// Runs the Simulation section's Monte Carlo experiment from its
+    /// fields (`inspector-simulate-mc-seed-input`,
+    /// `inspector-simulate-mc-samples-input`, and
+    /// `inspector-simulate-mc-variations-input`, on their own row below
+    /// the corners controls) plus the corners measure field
+    /// (`inspector-simulate-corners-measure-input`), mirroring CLI
+    /// `experiment montecarlo` through [`run_simulate_montecarlo`].
+    ///
+    /// Measure-node coupling (documented choice): Monte Carlo reuses
+    /// the corners measure field instead of a dedicated field. The
+    /// field is the shared `measure node` input of the param/measure
+    /// row, so one typed node serves both experiment actions and the
+    /// Monte Carlo surface needs only its seed/samples/variations row
+    /// (see the render-site comment for why joining the corners rows
+    /// is not feasible at the inspector width). A dedicated measure
+    /// field would have cost a second copy of the same string in that
+    /// row.
+    ///
+    /// Like Simulate and Corners, this requires an editable
+    /// store-backed session schematic (the session copy is the override
+    /// receiver, so unsaved session edits run exactly as Simulate sees
+    /// them); without one it reports the same
+    /// `no editable schematic is open` named error. Ephemeral/read-only
+    /// canvases have no Simulation Monte Carlo controls at all. The run
+    /// is operating-point only (dense, Moderate, no persistence -- see
+    /// [`run_simulate_montecarlo`]); the analysis/solver chips of the
+    /// single-run controls do not apply to it.
+    ///
+    /// Whole-action input failures -- an empty measure field, a bad
+    /// seed (not a `u64`), a samples count outside
+    /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
+    /// ([`parse_simulate_montecarlo_variations`]), an undeclared varied
+    /// parameter, or a pre-run library/package failure -- land in
+    /// `last_error` (the inspector error slot shared with Simulate and
+    /// Corners) naming the problem, simulate nothing, and leave any
+    /// previous Monte Carlo readout untouched, exactly as Corners
+    /// keeps its readout on input failure. A completed run -- including
+    /// one where every sample failed individually (unknown measure
+    /// node, solver failure) -- replaces the readout, ends with its
+    /// summary line (`summary: none` when no sample succeeded) and its
+    /// algorithm line, and clears `last_error`, matching the CLI's
+    /// structured-partial contract. The single-run summary, pin
+    /// annotations, and corners readout are never touched by a run.
+    /// Drawn values are absolute base units (see
+    /// [`run_simulate_montecarlo`]), and the rendered rows are capped
+    /// at [`MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS`] with an exact
+    /// `showing first 16 of N samples` note when truncated -- a GUI
+    /// display bound only; the CLI/MCP JSON shows every sample.
+    fn run_montecarlo(&mut self, cx: &mut Context<Self>) {
+        let Some((
+            root,
+            name,
+            session_schematic,
+            seed_text,
+            samples_text,
+            variations_text,
+            measure_text,
+        )) = self.schematic.as_ref().and_then(|canvas| {
+            let session = canvas.session.as_ref()?;
+            let form = session.form.as_ref()?;
+            Some((
+                session.root.clone(),
+                session.name.clone(),
+                session.schematic.clone(),
+                form.monte_carlo_seed.read(cx).value().to_string(),
+                form.monte_carlo_samples.read(cx).value().to_string(),
+                form.monte_carlo_variations.read(cx).value().to_string(),
+                // The shared corners measure field (see the docs above).
+                form.corners_measure.read(cx).value().to_string(),
+            ))
+        })
+        else {
+            self.last_error = Some("no editable schematic is open".to_string());
+            return;
+        };
+        // Whole-action validation, in the CLI's order: non-empty
+        // measure, then the seed, then the samples count, then the
+        // variations grammar, then (inside the runner) the
+        // declared-parameter check before any simulation. Any failure
+        // keeps the previous readout (see the docs above).
+        let measure = measure_text.trim();
+        if measure.is_empty() {
+            self.last_error =
+                Some("simulate monte carlo requires a non-empty measure value".to_string());
+            return;
+        }
+        let seed_text = seed_text.trim();
+        let seed: u64 = match seed_text.parse() {
+            Ok(seed) => seed,
+            Err(_) => {
+                self.last_error = Some(format!(
+                    "simulate monte carlo --seed requires an unsigned 64-bit integer, \
+                     found '{seed_text}'"
+                ));
+                return;
+            }
+        };
+        let samples_text = samples_text.trim();
+        let samples_count: usize = match samples_text.parse() {
+            Ok(samples) => samples,
+            Err(_) => {
+                self.last_error = Some(format!(
+                    "simulate monte carlo --samples requires an integer between 1 and \
+                     {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
+                ));
+                return;
+            }
+        };
+        if !(1..=MAX_SIMULATE_MONTECARLO_SAMPLES).contains(&samples_count) {
+            self.last_error = Some(format!(
+                "simulate monte carlo --samples must be between 1 and \
+                 {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
+            ));
+            return;
+        }
+        let variations = match parse_simulate_montecarlo_variations(&variations_text) {
+            Ok(variations) => variations,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        match run_simulate_montecarlo(
+            &root,
+            &name,
+            &session_schematic,
+            &variations,
+            seed,
+            samples_count,
+            measure,
+        ) {
+            Ok(readout) => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.simulation_monte_carlo = Some(readout);
+                }
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
     /// Creates the editing form on first render; an [`InputState`] needs a window.
     fn ensure_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self
@@ -8071,6 +8581,9 @@ impl Workbench {
                 corners_param: cx.new(|cx| InputState::new(window, cx)),
                 corners_values: cx.new(|cx| InputState::new(window, cx)),
                 corners_measure: cx.new(|cx| InputState::new(window, cx)),
+                monte_carlo_seed: cx.new(|cx| InputState::new(window, cx)),
+                monte_carlo_samples: cx.new(|cx| InputState::new(window, cx)),
+                monte_carlo_variations: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -25093,6 +25606,38 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // the default window height, so those tests use the taller
         // window helper instead -- assertions unchanged (see
         // `editable_tall_window`).
+        //
+        // The Monte Carlo controls (CLI `experiment montecarlo`: a seed,
+        // a sample count, semicolon-separated
+        // `param=normal(mu,sigma)`/`param=uniform(lo,hi)` variations in
+        // absolute units, one measure node, operating point per draw)
+        // get one dedicated row below the corners rows. Joining them
+        // into the corners rows was tried first and is not feasible:
+        // the param/measure row with the seed/samples fields and both
+        // buttons exceeds the 288 px inspector's inner width at the
+        // fields' min-content widths, pushing the Corners button
+        // outside the panel so the headless corners tests could no
+        // longer click it (verified: all three corners GUI tests
+        // failed on the missing readout). One row is the minimum for
+        // readable labelled fields -- the same conclusion as the
+        // corners row above ("joining further would need bare
+        // unlabelled inputs") -- so the Monte Carlo row stands alone
+        // and its tests (like the drag-move tests above) use the
+        // taller window helper instead, assertions unchanged. The
+        // four fold-sensitive tests this row displaced (the two
+        // pending-via drag tests and the two inspector
+        // parameter-editor tests) likewise switched to the taller
+        // window helper at their call sites, assertions unchanged.
+        //
+        // The measure node is the corners measure field reused as-is
+        // (the documented coupling in `Workbench::run_montecarlo`): the
+        // `measure node` label in the row above serves both experiment
+        // actions, which is what keeps the Monte Carlo surface to this
+        // one row with no second measure field. The variations grammar
+        // (entries, separator, absolute units) rides on the MC button
+        // tooltip hint and the field labels rather than a separate hint
+        // row, and is documented in full on
+        // `parse_simulate_montecarlo_variations`.
         if let Some(form) = canvas
             .session
             .as_ref()
@@ -25144,6 +25689,48 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-simulate-mc-seed-input",
+                        "mc seed",
+                        &form.monte_carlo_seed,
+                    ))
+                    .child(text_field(
+                        "inspector-simulate-mc-samples-input",
+                        "mc samples",
+                        &form.monte_carlo_samples,
+                    ))
+                    .child(text_field(
+                        "inspector-simulate-mc-variations-input",
+                        "mc variations",
+                        &form.monte_carlo_variations,
+                    ))
+                    .child(
+                        Button::new("inspector-simulate-mc-button")
+                            .label("MC")
+                            .compact()
+                            .tooltip(
+                                "Run Monte Carlo (operating point): mc variations are \
+                                 semicolon-separated param=normal(mu,sigma) or \
+                                 param=uniform(lo,hi) in absolute units, measured at the \
+                                 measure node field above",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_montecarlo(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
         }
         // Corners readout: one row per attempted corner
         // (`inspector-simulate-corners-<index>`, following the net-voltage
@@ -25166,6 +25753,54 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             readout = readout.child(info_row(
                 "inspector-simulate-corners-summary",
                 corners.summary_line(),
+            ));
+            simulation = simulation.child(readout);
+        }
+        // Monte Carlo readout: one row per displayed sample
+        // (`inspector-simulate-mc-<index>`: index, drawn parameters,
+        // value or per-sample error), display-capped at
+        // [`MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS`] rows with the exact
+        // `showing first 16 of N samples` note when truncated (the GUI
+        // bound; CLI/MCP show every sample), plus the summary line and
+        // the algorithm line carrying
+        // [`MONTE_CARLO_ALGORITHM_VERSION`]. Rendered only after a
+        // completed run; a whole-action input failure keeps it
+        // untouched (see `Workbench::run_montecarlo`).
+        if let Some(monte_carlo) = canvas.simulation_monte_carlo.as_ref() {
+            let mut readout = div()
+                .id("inspector-simulate-mc-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline));
+            let displayed = monte_carlo
+                .samples
+                .len()
+                .min(MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS);
+            for (index, (parameters, result)) in
+                monte_carlo.samples.iter().take(displayed).enumerate()
+            {
+                readout = readout.child(info_row(
+                    format!("inspector-simulate-mc-{index}"),
+                    SimulateMonteCarloReadout::line(index, parameters, result),
+                ));
+            }
+            if monte_carlo.samples.len() > displayed {
+                readout = readout.child(info_row(
+                    "inspector-simulate-mc-truncation-note",
+                    format!(
+                        "showing first {displayed} of {} samples",
+                        monte_carlo.samples.len()
+                    ),
+                ));
+            }
+            readout = readout.child(info_row(
+                "inspector-simulate-mc-summary",
+                monte_carlo.summary_line(),
+            ));
+            readout = readout.child(info_row(
+                "inspector-simulate-mc-algorithm",
+                format!("algorithm: {}", monte_carlo.algorithm),
             ));
             simulation = simulation.child(readout);
         }
@@ -31292,6 +31927,775 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn simulate_montecarlo_variations_parse_semicolon_grammar_with_cli_discipline() {
+        // One entry, exactly the CLI `experiment montecarlo --variation`
+        // grammar.
+        assert_eq!(
+            parse_simulate_montecarlo_variations("rval=uniform(1000,3000)").expect("one variation"),
+            vec![Variation {
+                parameter: "rval".to_string(),
+                distribution: Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }]
+        );
+        // Semicolon-separated entries in one field, in order, with the
+        // CLI's argument trimming and finite checks; degenerate but
+        // finite arguments (reversed bounds) parse.
+        assert_eq!(
+            parse_simulate_montecarlo_variations("rval=normal(2000, 250); r2val=uniform(1500,500)")
+                .expect("two variations"),
+            vec![
+                Variation {
+                    parameter: "rval".to_string(),
+                    distribution: Distribution::Normal {
+                        mean: 2000.0,
+                        stddev: 250.0,
+                    },
+                },
+                Variation {
+                    parameter: "r2val".to_string(),
+                    distribution: Distribution::Uniform {
+                        low: 1500.0,
+                        high: 500.0,
+                    },
+                },
+            ]
+        );
+
+        // An empty field is a named error before anything simulates.
+        for text in ["", "   "] {
+            let error = parse_simulate_montecarlo_variations(text)
+                .expect_err("empty variations field must fail");
+            assert!(error.contains("at least one variation"), "{error}");
+            assert!(
+                error.contains("PARAM=normal(MU,SIGMA)"),
+                "empty field names the grammar: {error}"
+            );
+        }
+
+        // Bad grammar, an unknown distribution, and non-finite or
+        // non-numeric arguments: every failure echoes the offending
+        // entry and the expected grammar, exactly as the CLI does.
+        for spec in [
+            "rval",
+            "rval=normal(1000)",
+            "rval=normal(1000,100,5)",
+            "rval=normal(1000,100",
+            "rval=normal1000,100)",
+            "=normal(1,2)",
+            "rval=foo(1,2)",
+            "rval=normal(1000,inf)",
+            "rval=uniform(0,NaN)",
+            "rval=uniform(a,b)",
+        ] {
+            let error = parse_simulate_montecarlo_variations(spec).expect_err("bad spec must fail");
+            assert!(
+                error.contains(&format!("invalid simulate monte carlo variation '{spec}'")),
+                "{spec}: {error}"
+            );
+            assert!(
+                error.contains("PARAM=normal(MU,SIGMA) or PARAM=uniform(LO,HI)"),
+                "{spec}: {error}"
+            );
+        }
+        let unknown = parse_simulate_montecarlo_variations("rval=foo(1,2)").expect_err("unknown");
+        assert!(
+            unknown.contains("distribution must be normal(...) or uniform(...)"),
+            "{unknown}"
+        );
+        let non_finite =
+            parse_simulate_montecarlo_variations("rval=normal(1000,inf)").expect_err("non-finite");
+        assert!(
+            non_finite.contains("arguments must be finite"),
+            "{non_finite}"
+        );
+        // A trailing separator leaves an empty entry, which is bad
+        // grammar for that (empty) entry, not silently dropped.
+        let trailing =
+            parse_simulate_montecarlo_variations("rval=uniform(1,2);").expect_err("trailing ;");
+        assert!(
+            trailing.contains("invalid simulate monte carlo variation ''"),
+            "{trailing}"
+        );
+
+        // A parameter varied twice is a named duplicate error naming
+        // the parameter and the second spec.
+        let duplicate =
+            parse_simulate_montecarlo_variations("rval=uniform(1000,3000);rval=normal(2000,100)")
+                .expect_err("duplicate parameter must fail");
+        assert!(
+            duplicate.contains("duplicate simulate monte carlo variation parameter 'rval'"),
+            "{duplicate}"
+        );
+        assert!(duplicate.contains("rval=normal(2000,100)"), "{duplicate}");
+    }
+
+    /// Temp project holding the parameterized divider, opened with its
+    /// session form created (two frames) in the taller window, for the
+    /// Monte Carlo tests.
+    ///
+    /// Tall-window rationale: the Monte Carlo row sits below the
+    /// corners rows (one added inspector row -- joining the corners
+    /// rows overflowed the inspector width, see the render-site
+    /// comment), and the readout below it adds up to 16 sample rows
+    /// plus the truncation note, summary, and algorithm lines. At the
+    /// default window height that pushes the MC button and readout
+    /// toward/below the visible fold the headless harness clicks and
+    /// reads in. The taller window (see `open_tall_workbench`) keeps
+    /// them in view without touching any assertion, the same approach
+    /// as `editable_tall_window` for the drag-move tests.
+    fn montecarlo_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    /// The Monte Carlo field states of the open session form, plus the
+    /// shared measure state (the corners measure field Monte Carlo
+    /// reuses): `(seed, samples, variations, measure)`.
+    fn montecarlo_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<InputState>,
+    ) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.monte_carlo_seed.clone(),
+                form.monte_carlo_samples.clone(),
+                form.monte_carlo_variations.clone(),
+                form.corners_measure.clone(),
+            )
+        })
+    }
+
+    /// Sets all four Monte Carlo fields (seed, samples, variations,
+    /// shared measure) in one call.
+    #[allow(clippy::too_many_arguments)]
+    fn set_montecarlo_fields(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        seed_state: &Entity<InputState>,
+        samples_state: &Entity<InputState>,
+        variations_state: &Entity<InputState>,
+        measure_state: &Entity<InputState>,
+        seed: &str,
+        samples: &str,
+        variations: &str,
+        measure: &str,
+    ) {
+        set_input_value(window, cx, seed_state, seed);
+        set_input_value(window, cx, samples_state, samples);
+        set_input_value(window, cx, variations_state, variations);
+        set_input_value(window, cx, measure_state, measure);
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_uniform_draws_match_direct_samples_and_analytic_divider(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = montecarlo_workbench(cx, "simulate-montecarlo-demo");
+        let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+        let saved = SchematicStore::open(root.path(), "divider").expect("stored divider");
+        let revision_before = saved.revision();
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-seed-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-samples-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-variations-input")
+                    .is_some()
+            );
+            assert!(window.try_find("inspector-simulate-mc-button").is_some());
+            // No readout until a run completes.
+            assert!(window.try_find("inspector-simulate-mc-readout").is_none());
+
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            // A Monte Carlo run never touches the single-run summary or
+            // the corners readout.
+            assert!(window.try_find("inspector-simulate-run").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-readout")
+                    .is_none()
+            );
+
+            // The direct draws this run must reproduce, in order.
+            let direct = MonteCarlo {
+                seed: 42,
+                samples: 4,
+                variations: vec![Variation {
+                    parameter: "rval".to_string(),
+                    distribution: Distribution::Uniform {
+                        low: 1000.0,
+                        high: 3000.0,
+                    },
+                }],
+            }
+            .samples();
+            for (index, draw) in direct.iter().enumerate() {
+                let expected_draw = draw["rval"];
+                let line = window
+                    .find(format!("inspector-simulate-mc-{index}"))
+                    .value()
+                    .expect("sample line")
+                    .to_string();
+                let rest = line
+                    .strip_prefix(&format!("{index}: rval="))
+                    .unwrap_or_else(|| panic!("line {index} names index and draw: {line}"));
+                let (drawn_text, value_text) = rest
+                    .split_once(" = ")
+                    .unwrap_or_else(|| panic!("line {index} shows a value: {line}"));
+                let drawn: f64 = drawn_text
+                    .parse()
+                    .unwrap_or_else(|_| panic!("line {index} drawn value: {line}"));
+                assert!(
+                    (drawn - expected_draw).abs() <= 1e-9,
+                    "sample {index}: drawn {drawn}, expected {expected_draw}"
+                );
+                let measured: f64 = value_text
+                    .parse()
+                    .unwrap_or_else(|_| panic!("line {index} shows a number: {line}"));
+                // Analytic divider: 1 V in, fixed r2val=1000, so
+                // out = r2 / (rval + r2) with r2 = 1000.
+                let expected_value = 1000.0 / (expected_draw + 1000.0);
+                assert!(
+                    (measured - expected_value).abs() < 1e-6,
+                    "sample {index}: {measured}, expected {expected_value}"
+                );
+            }
+            let summary_line = window
+                .find("inspector-simulate-mc-summary")
+                .value()
+                .expect("summary line")
+                .to_string();
+            assert!(
+                summary_line.starts_with("summary: count 4"),
+                "{summary_line}"
+            );
+            // The frozen algorithm identifier surfaces on its own line.
+            assert_eq!(
+                window.find("inspector-simulate-mc-algorithm").value(),
+                Some(format!("algorithm: {MONTE_CARLO_ALGORITHM_VERSION}").as_str())
+            );
+        })
+        .unwrap();
+
+        // The stored readout is the CLI-shaped result: the direct draws,
+        // the analytic sample values, and the direct summary of them.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_monte_carlo
+                    .clone()
+            })
+            .expect("monte carlo readout");
+        assert_eq!(readout.algorithm, MONTE_CARLO_ALGORITHM_VERSION);
+        let direct = MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![Variation {
+                parameter: "rval".to_string(),
+                distribution: Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        assert_eq!(readout.samples.len(), 4);
+        let mut analytic_values: Vec<f64> = Vec::new();
+        for (index, (parameters, result)) in readout.samples.iter().enumerate() {
+            assert_eq!(
+                parameters, &direct[index],
+                "sample {index} drawn parameters are the direct Monte Carlo draw"
+            );
+            let value = result.as_ref().expect("sample succeeds");
+            let expected = 1000.0 / (direct[index]["rval"] + 1000.0);
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "sample {index}: {value}, expected {expected}"
+            );
+            analytic_values.push(expected);
+        }
+        let expected_summary =
+            Summary::from_measurements(&analytic_values).expect("direct summary");
+        let summary = readout.summary.expect("summary over successes");
+        assert_eq!(summary.count, expected_summary.count);
+        for (actual, expected) in [
+            (summary.mean, expected_summary.mean),
+            (summary.stddev, expected_summary.stddev),
+            (summary.min, expected_summary.min),
+            (summary.max, expected_summary.max),
+            (summary.p05, expected_summary.p05),
+            (summary.p50, expected_summary.p50),
+            (summary.p95, expected_summary.p95),
+        ] {
+            assert!((actual - expected).abs() <= 1e-6, "{actual} vs {expected}");
+        }
+
+        // The stored schematic is untouched by the run: same bytes,
+        // same revision, same declared parameter values.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
+        let stored = SchematicStore::open(root.path(), "divider").expect("reopen stored divider");
+        assert_eq!(stored.revision(), revision_before);
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_is_deterministic_for_the_same_fields(cx: &mut TestAppContext) {
+        let (_root, window, content) = montecarlo_workbench(cx, "simulate-montecarlo-determinism");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let first: Vec<String> = (0..4)
+                .map(|index| {
+                    window
+                        .find(format!("inspector-simulate-mc-{index}"))
+                        .value()
+                        .expect("first sample line")
+                        .to_string()
+                })
+                .chain(std::iter::once(
+                    window
+                        .find("inspector-simulate-mc-summary")
+                        .value()
+                        .expect("first summary line")
+                        .to_string(),
+                ))
+                .chain(std::iter::once(
+                    window
+                        .find("inspector-simulate-mc-algorithm")
+                        .value()
+                        .expect("first algorithm line")
+                        .to_string(),
+                ))
+                .collect();
+
+            // The same fields again reproduce the identical readout.
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let second: Vec<String> = (0..4)
+                .map(|index| {
+                    window
+                        .find(format!("inspector-simulate-mc-{index}"))
+                        .value()
+                        .expect("second sample line")
+                        .to_string()
+                })
+                .chain(std::iter::once(
+                    window
+                        .find("inspector-simulate-mc-summary")
+                        .value()
+                        .expect("second summary line")
+                        .to_string(),
+                ))
+                .chain(std::iter::once(
+                    window
+                        .find("inspector-simulate-mc-algorithm")
+                        .value()
+                        .expect("second algorithm line")
+                        .to_string(),
+                ))
+                .collect();
+            assert_eq!(second, first);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_bad_specs_are_named_errors_without_a_readout(cx: &mut TestAppContext) {
+        let (_root, window, content) = montecarlo_workbench(cx, "simulate-montecarlo-bad-specs");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // (case label, seed, samples, variations, expected error
+            // substrings). Every case is a whole-action input failure:
+            // a named inspector error, nothing simulated, and no
+            // readout (there is no previous readout to keep here).
+            let cases: [(&str, &str, &str, &str, &[&str]); 5] = [
+                (
+                    "duplicate parameter",
+                    "42",
+                    "4",
+                    "rval=uniform(1000,3000);rval=normal(2000,100)",
+                    &[
+                        "duplicate simulate monte carlo variation parameter 'rval'",
+                        "rval=normal(2000,100)",
+                    ],
+                ),
+                (
+                    "unknown distribution",
+                    "42",
+                    "4",
+                    "rval=foo(1,2)",
+                    &[
+                        "invalid simulate monte carlo variation 'rval=foo(1,2)'",
+                        "distribution must be normal(...) or uniform(...)",
+                    ],
+                ),
+                (
+                    "zero samples",
+                    "42",
+                    "0",
+                    "rval=uniform(1000,3000)",
+                    &[
+                        "simulate monte carlo --samples must be between 1 and 256",
+                        "'0'",
+                    ],
+                ),
+                (
+                    "257 samples",
+                    "42",
+                    "257",
+                    "rval=uniform(1000,3000)",
+                    &[
+                        "simulate monte carlo --samples must be between 1 and 256",
+                        "'257'",
+                    ],
+                ),
+                (
+                    "bad seed",
+                    "abc",
+                    "4",
+                    "rval=uniform(1000,3000)",
+                    &[
+                        "simulate monte carlo --seed requires an unsigned 64-bit integer",
+                        "'abc'",
+                    ],
+                ),
+            ];
+            for (label, seed, samples, variations, expected) in cases {
+                set_montecarlo_fields(
+                    window,
+                    cx,
+                    &seed_state,
+                    &samples_state,
+                    &variations_state,
+                    &measure_state,
+                    seed,
+                    samples,
+                    variations,
+                    "out",
+                );
+                window.click("inspector-simulate-mc-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .unwrap_or_else(|| panic!("{label}: named error expected"))
+                    .to_string();
+                for needle in expected {
+                    assert!(
+                        error.contains(needle),
+                        "{label}: error {error:?} must contain {needle:?}"
+                    );
+                }
+                assert!(
+                    window.try_find("inspector-simulate-mc-readout").is_none(),
+                    "{label}: a bad spec must not produce a readout"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_undeclared_varied_parameter_is_a_named_error(cx: &mut TestAppContext) {
+        let (_root, window, content) = montecarlo_workbench(cx, "simulate-montecarlo-undeclared");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // One declared and one undeclared variation: every varied
+            // parameter is checked, so the error names the undeclared
+            // one and lists the declared parameters.
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "2",
+                "rval=uniform(1000,2000);nope=normal(1,1)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("undeclared-variation error")
+                .to_string();
+            assert!(
+                error.contains("--variation 'nope' is not declared on schematic 'divider'"),
+                "{error}"
+            );
+            assert!(error.contains("declared parameters:"), "{error}");
+            assert!(error.contains("rval"), "{error}");
+            assert!(error.contains("r2val"), "{error}");
+            assert!(window.try_find("inspector-simulate-mc-readout").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_unknown_measure_node_fails_every_sample_without_summary(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = montecarlo_workbench(cx, "simulate-montecarlo-missing-node");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "3",
+                "rval=uniform(1000,3000)",
+                "missing-node",
+            );
+            window.click("inspector-simulate-mc-button", cx);
+
+            // The action itself succeeds (structured partial results, as
+            // in the CLI): no inspector error, one named per-sample
+            // error each, and the literal `summary: none` line.
+            assert!(window.try_find("inspector-error").is_none());
+            for index in 0..3 {
+                let line = window
+                    .find(format!("inspector-simulate-mc-{index}"))
+                    .value()
+                    .expect("sample line")
+                    .to_string();
+                assert!(
+                    line.starts_with(&format!("{index}: rval=")),
+                    "sample {index}: {line}"
+                );
+                assert!(
+                    line.contains(": error unknown measure node 'missing-node'"),
+                    "sample {index}: {line}"
+                );
+                assert!(line.contains("available:"), "sample {index}: {line}");
+                assert!(line.contains("out"), "sample {index}: {line}");
+            }
+            assert_eq!(
+                window.find("inspector-simulate-mc-summary").value(),
+                Some("summary: none")
+            );
+            assert_eq!(
+                window.find("inspector-simulate-mc-algorithm").value(),
+                Some(format!("algorithm: {MONTE_CARLO_ALGORITHM_VERSION}").as_str())
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_readout_caps_rows_at_16_with_exact_note(cx: &mut TestAppContext) {
+        let (_root, window, content) = montecarlo_workbench(cx, "simulate-montecarlo-cap");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "20",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            for index in 0..16 {
+                assert!(
+                    window
+                        .try_find(format!("inspector-simulate-mc-{index}"))
+                        .is_some(),
+                    "displayed sample row {index}"
+                );
+            }
+            assert!(
+                window.try_find("inspector-simulate-mc-16").is_none(),
+                "rows beyond the display cap are not rendered"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-mc-truncation-note").value(),
+                Some("showing first 16 of 20 samples")
+            );
+            let summary_line = window
+                .find("inspector-simulate-mc-summary")
+                .value()
+                .expect("summary line")
+                .to_string();
+            assert!(
+                summary_line.starts_with("summary: count 20"),
+                "{summary_line}"
+            );
+        })
+        .unwrap();
+
+        // The display cap is render-only: every drawn sample is still
+        // simulated, stored, and summarised.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_monte_carlo
+                    .clone()
+            })
+            .expect("monte carlo readout");
+        assert_eq!(readout.samples.len(), 20);
+        assert_eq!(readout.summary.expect("summary over successes").count, 20);
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_controls_require_an_editable_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Ephemeral (non-store) schematic: no Simulation section Monte
+        // Carlo controls at all, mirroring Corners/Simulate's session
+        // requirement.
+        let workbench = Workbench::new(None, None).with_schematic(divider_fixture());
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-simulate-mc-button").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-seed-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-samples-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-variations-input")
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn adds_instance_through_the_form_and_saves_a_new_revision(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -31360,7 +32764,10 @@ mod tests {
         cx.update(gpui_kit::init);
         let root = root_with_fixture();
         let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: see `editable_tall_window` (the Monte
+        // Carlo row below the corners rows pushes the inspector's
+        // parameter editor below the default-height fold).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -38333,11 +39740,12 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     /// Like [`editable_window`] in the taller window, for the drag-move
     /// coordinate tests only: the Simulation section's corners row (one
-    /// added inspector row) shifts the headless canvas fit at the default
-    /// window height enough to move the dragged instance's Y by a few
-    /// pixels, failing their exact-Y assertions. The taller window keeps
-    /// the fit stable without touching those assertions; every other
-    /// `editable_window` test still runs at the default height.
+    /// added inspector row, and now the Monte Carlo row below it) shifts
+    /// the headless canvas fit at the default window height enough to
+    /// move the dragged instance's Y by a few pixels, failing their
+    /// exact-Y assertions. The taller window keeps the fit stable
+    /// without touching those assertions; every other `editable_window`
+    /// test still runs at the default height.
     fn editable_tall_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
         cx.update(gpui_kit::init);
         let root = root_with_fixture();
@@ -38357,6 +39765,28 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let workbench =
             Workbench::open_schematic(root.path(), schematic.name()).expect("open schematic");
         let (window, _content) = open_workbench(cx, workbench);
+        (root, window)
+    }
+
+    /// Like [`schematic_window`] in the taller window, for the
+    /// pending-via drag tests only: the Simulation section's Monte
+    /// Carlo row (one added inspector row below the corners rows)
+    /// shifts the headless canvas fit at the default window height
+    /// enough that the drag preview dot stops following the pointer,
+    /// failing those tests' exact coordinate assertions. The taller
+    /// window keeps the fit stable without touching those assertions;
+    /// every other `schematic_window` test still runs at the default
+    /// height (see also `editable_tall_window`).
+    fn schematic_tall_window(
+        cx: &mut TestAppContext,
+        schematic: Schematic,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &schematic).expect("save schematic");
+        let workbench =
+            Workbench::open_schematic(root.path(), schematic.name()).expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
         (root, window)
     }
 
@@ -40053,7 +41483,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     fn dragging_placed_creation_via_moves_it_and_commits_once_on_target_click(
         cx: &mut TestAppContext,
     ) {
-        let (root, window) = schematic_window(cx, wire_creation_fixture());
+        // The taller window: see `schematic_tall_window` (the Monte
+        // Carlo row shifts the canvas fit at the default height).
+        let (root, window) = schematic_tall_window(cx, wire_creation_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -40149,7 +41581,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         // drag cancels only the drag (preview reverts, gesture
         // stays armed); a second Esc cancels the whole gesture.
         // Neither writes a revision.
-        let (root, window) = schematic_window(cx, wire_creation_fixture());
+        // The taller window: see `schematic_tall_window` (the Monte
+        // Carlo row shifts the canvas fit at the default height).
+        let (root, window) = schematic_tall_window(cx, wire_creation_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -42062,7 +43496,10 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         );
         let workbench =
             Workbench::open_schematic(root.path(), "topamp").expect("open parent schematic");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: see `editable_tall_window` (the Monte
+        // Carlo row below the corners rows pushes the inspector's
+        // parameter editor below the default-height fold).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
