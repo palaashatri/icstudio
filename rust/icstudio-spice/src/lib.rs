@@ -174,11 +174,11 @@ pub enum Waveform {
     /// a PWL source contributes its value at `t = 0` (interpolated or held
     /// per the rules above), because the DC value stamped at construction is
     /// `value(0.0)`; a DC sweep of the source itself sweeps that DC value,
-    /// as it does for pulse/sine sources. Transient analyses (fixed-step and adaptive alike)
-    /// stamp the interpolated value at each step end through the shared
-    /// source-stamping path; PWL breakpoints are not special-cased as step
-    /// landings -- no waveform (pulse, sine, or PWL) has breakpoint stepping
-    /// in this engine.
+    /// as it does for pulse/sine sources. Transient analyses (fixed-step and
+    /// adaptive alike) stamp the interpolated value at each step end through
+    /// the shared source-stamping path and land integration steps exactly on
+    /// source breakpoints (see [`Waveform::breakpoints_until`]), so a step
+    /// never straddles a PWL kink or a pulse edge.
     Pwl {
         /// `(time, value)` breakpoints, in increasing time order.
         points: Vec<(f64, f64)>,
@@ -213,6 +213,35 @@ pub(crate) fn validate_pwl_points(points: &[(f64, f64)]) -> Result<(), SimError>
     Ok(())
 }
 
+/// Adds `time` to `breakpoints` when it is a finite time in `(0, stop]`.
+fn push_breakpoint(breakpoints: &mut Vec<f64>, time: f64, stop: f64) {
+    if time.is_finite() && time > 0.0 && time <= stop {
+        breakpoints.push(time);
+    }
+}
+
+/// Sorts breakpoint times ascending and removes duplicates.
+fn sort_dedup_breakpoints(breakpoints: &mut Vec<f64>) {
+    breakpoints.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    breakpoints.dedup();
+}
+
+/// Clamps a proposed step end `target` down to the next source breakpoint
+/// strictly after `current`, when that breakpoint shortens the step.
+///
+/// The search is strictly greater than `current`, so a breakpoint exactly
+/// at `current` never produces a zero-length step, and a breakpoint at or
+/// beyond `target` leaves the step unchanged (landing on a breakpoint is
+/// already exact, and a step is never lengthened).
+pub(crate) fn clamp_to_next_breakpoint(current: f64, target: f64, breakpoints: &[f64]) -> f64 {
+    // First breakpoint strictly after `current` (the list is sorted).
+    let index = breakpoints.partition_point(|&bp| bp <= current);
+    match breakpoints.get(index) {
+        Some(&bp) if bp < target => bp,
+        _ => target,
+    }
+}
+
 impl Waveform {
     /// Builds a piecewise-linear waveform from `(time, value)` points.
     ///
@@ -221,6 +250,105 @@ impl Waveform {
     pub fn pwl(points: Vec<(f64, f64)>) -> Result<Waveform, SimError> {
         validate_pwl_points(&points)?;
         Ok(Waveform::Pwl { points })
+    }
+
+    /// Breakpoint times of this waveform in `(0, stop]`, sorted ascending
+    /// and de-duplicated.
+    ///
+    /// These are the times at which the waveform's slope (or value) changes
+    /// discontinuously, so a transient step that lands exactly on the next
+    /// breakpoint never straddles a kink:
+    ///
+    /// - [`Waveform::Pwl`]: the point times in range. Points with a
+    ///   non-finite time or value, or outside `(0, stop]`, are skipped (a
+    ///   directly constructed table may be degenerate; validated tables
+    ///   from [`Waveform::pwl`] are not).
+    /// - [`Waveform::Pulse`]: the four edges `delay`, `delay + rise`,
+    ///   `delay + rise + width`, and `delay + rise + width + fall`, repeated
+    ///   once per period (`+ period` each repetition) while in range. A
+    ///   period `<= 0` means no repeats beyond the first set. Zero-length
+    ///   rise/fall/width segments collapse onto the neighbouring edge and
+    ///   de-duplicate away.
+    /// - [`Waveform::Sine`]: empty. Sine is smooth on `(0, stop]`, so it has
+    ///   no breakpoints. There is no DC or step waveform variant in this
+    ///   enum: a plain DC source carries no waveform (`waveform: None` on
+    ///   the source element) and likewise contributes no breakpoints (see
+    ///   [`Circuit::source_breakpoints_until`]).
+    ///
+    /// Degenerate inputs yield no breakpoints: a non-finite or
+    /// non-positive `stop`, and for a pulse a non-finite (except an
+    /// infinite `period`, which simply never repeats) or negative
+    /// `delay`, `rise`, `fall`, or `width`, or a NaN `period`.
+    pub fn breakpoints_until(&self, stop: f64) -> Vec<f64> {
+        if !stop.is_finite() || stop <= 0.0 {
+            return Vec::new();
+        }
+        let mut breakpoints = Vec::new();
+        match self {
+            Waveform::Pulse {
+                delay,
+                rise,
+                fall,
+                width,
+                period,
+                ..
+            } => {
+                let (delay, rise, fall, width, period) = (*delay, *rise, *fall, *width, *period);
+                // `period <= 0` (or infinite) is not degenerate: it means
+                // no repeats beyond the first set, handled below. A NaN
+                // period makes the repetition undefined.
+                if period.is_nan()
+                    || [delay, rise, fall, width]
+                        .iter()
+                        .any(|t| !t.is_finite() || *t < 0.0)
+                {
+                    return Vec::new();
+                }
+                let edges = [
+                    delay,
+                    delay + rise,
+                    delay + rise + width,
+                    delay + rise + width + fall,
+                ];
+                // NaN was rejected above, so a non-finite period here is
+                // infinite and likewise never repeats.
+                if !period.is_finite() || period <= 0.0 {
+                    for edge in edges {
+                        push_breakpoint(&mut breakpoints, edge, stop);
+                    }
+                } else {
+                    // One set of edges per period while within `stop`. The
+                    // offset is computed by multiplication (not accumulated)
+                    // and the loop stops as soon as the first edge of a
+                    // period passes `stop`, or the offset stops advancing
+                    // (a period too small to move the sum).
+                    let mut repetition = 0usize;
+                    loop {
+                        let offset = repetition as f64 * period;
+                        if !offset.is_finite() || edges[0] + offset > stop {
+                            break;
+                        }
+                        for edge in edges {
+                            push_breakpoint(&mut breakpoints, edge + offset, stop);
+                        }
+                        repetition += 1;
+                        if repetition as f64 * period == offset {
+                            break;
+                        }
+                    }
+                }
+            }
+            Waveform::Sine { .. } => {}
+            Waveform::Pwl { points } => {
+                for &(time, value) in points {
+                    if value.is_finite() {
+                        push_breakpoint(&mut breakpoints, time, stop);
+                    }
+                }
+            }
+        }
+        sort_dedup_breakpoints(&mut breakpoints);
+        breakpoints
     }
 
     /// Source value at `time` (seconds).
@@ -598,6 +726,42 @@ impl Circuit {
         })
     }
 
+    /// Current source driven by a trapezoidal pulse during transient.
+    ///
+    /// Mirrors [`Circuit::voltage_pulse`] (fall time equals rise time): the
+    /// initial value seeds the operating point, and transient steps stamp
+    /// the pulse value at each step end, landing exactly on its edges.
+    #[allow(clippy::too_many_arguments)]
+    pub fn current_pulse(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        initial: f64,
+        pulsed: f64,
+        delay: f64,
+        rise: f64,
+        width: f64,
+        period: f64,
+    ) -> &mut Self {
+        self.push(Element::CurrentSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc: initial,
+            ac: Complex::ZERO,
+            waveform: Some(Waveform::Pulse {
+                initial,
+                pulsed,
+                delay,
+                rise,
+                fall: rise,
+                width,
+                period,
+            }),
+        })
+    }
+
     /// Voltage source with both a DC value and an AC phasor.
     pub fn voltage_source_ac(
         &mut self,
@@ -656,6 +820,33 @@ impl Circuit {
             ac: Complex::ZERO,
             waveform: Some(waveform),
         })
+    }
+
+    /// Every source breakpoint in `(0, stop]` from all voltage and current
+    /// sources carrying a waveform, sorted ascending and de-duplicated.
+    ///
+    /// Plain DC sources (`waveform: None`) and sine sources contribute
+    /// none; see [`Waveform::breakpoints_until`]. Transient analyses clamp
+    /// their integration steps to land exactly on these times.
+    pub fn source_breakpoints_until(&self, stop: f64) -> Vec<f64> {
+        let mut breakpoints = Vec::new();
+        for element in &self.elements {
+            let waveform = match element {
+                Element::VoltageSource { waveform, .. }
+                | Element::CurrentSource { waveform, .. } => waveform,
+                _ => continue,
+            };
+            if let Some(waveform) = waveform {
+                breakpoints.extend(waveform.breakpoints_until(stop));
+            }
+        }
+        sort_dedup_breakpoints(&mut breakpoints);
+        breakpoints
+    }
+
+    /// [`Circuit::source_breakpoints_until`] under the shorter name.
+    pub fn breakpoints_until(&self, stop: f64) -> Vec<f64> {
+        self.source_breakpoints_until(stop)
     }
 
     pub fn current_source_ac(
@@ -1337,6 +1528,11 @@ impl Circuit {
     }
 
     /// Backward-Euler transient analysis from the DC operating point.
+    ///
+    /// The output axis is the fixed grid `0, time_step, 2 * time_step, ...`;
+    /// integration steps are shortened internally to land exactly on source
+    /// breakpoints (see [`Waveform::breakpoints_until`]) inside an output
+    /// interval, so the emitted samples stay on that grid.
     pub fn transient(&self, time_step: f64, stop_time: f64) -> Result<TransientSolution, SimError> {
         self.transient_waveforms(time_step, stop_time)
             .map(|(solution, _)| solution)
@@ -1466,14 +1662,37 @@ impl Circuit {
             traces.get_mut(name).unwrap()[0] = if index == 0 { 0.0 } else { x_prev[index - 1] };
         }
 
+        // Source breakpoints (PWL kinks, pulse edges) inside `(0, stop_time]`.
+        // Integration steps land exactly on the next breakpoint (strictly
+        // after the current time, and only when that shortens the step), so
+        // no step straddles a kink or an edge.
+        let breakpoints = self.source_breakpoints_until(stop_time);
+        let mut t_prev = 0.0f64;
         for step in 1..=steps {
-            let time = step as f64 * time_step;
-            let (solution, spent) =
-                self.robust_transient_step(&x_prev, &committed, time, time_step)?;
-            iterations += spent;
-            x_prev = solution.x();
-            committed = self.verilog_a_dynamics(&x_prev, &committed, Some(time_step))?;
-            times.push(time);
+            let output_time = step as f64 * time_step;
+            // Integrate up to this output point, subdividing at any source
+            // breakpoint inside the interval. The shortened steps are
+            // internal integration steps only: samples are still emitted
+            // exactly at the fixed-step output points
+            // `output_time = step * time_step`, on the same axis as a run
+            // without breakpoints.
+            while t_prev < output_time {
+                let target = clamp_to_next_breakpoint(t_prev, output_time, &breakpoints);
+                let h = target - t_prev;
+                if h.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                    // Unreachable through the strictly-greater search in
+                    // `clamp_to_next_breakpoint`; guarded so a breakpoint
+                    // at the current time can never spin a zero-length step.
+                    break;
+                }
+                let (solution, spent) =
+                    self.robust_transient_step(&x_prev, &committed, target, h)?;
+                iterations += spent;
+                x_prev = solution.x();
+                committed = self.verilog_a_dynamics(&x_prev, &committed, Some(h))?;
+                t_prev = target;
+            }
+            times.push(output_time);
             for (index, name) in self.node_names.iter().enumerate() {
                 let value = if index == 0 { 0.0 } else { x_prev[index - 1] };
                 traces.get_mut(name).unwrap().push(value);
@@ -2760,5 +2979,182 @@ impl TransientSolution {
             .get(node)
             .map(Vec::as_slice)
             .ok_or_else(|| invalid(format!("unknown node '{node}'")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Circuit, Waveform};
+
+    fn pulse(period: f64) -> Waveform {
+        Waveform::Pulse {
+            initial: 0.0,
+            pulsed: 1.0,
+            delay: 1.0,
+            rise: 1.0,
+            fall: 1.0,
+            width: 2.0,
+            period,
+        }
+    }
+
+    #[test]
+    fn pwl_breakpoints_are_interior_sorted_and_deduplicated() {
+        // Directly constructed (unvalidated) table: out-of-order and
+        // duplicate times, times outside `(0, stop]`, and a point with a
+        // non-finite value inside the range.
+        let wave = Waveform::Pwl {
+            points: vec![
+                (3.0, 1.0),
+                (-1.0, 0.0),
+                (0.0, 0.0),
+                (2.0, 1.0),
+                (1.0, 0.0),
+                (2.0, 9.0),
+                (2.5, f64::INFINITY),
+                (f64::NAN, 0.0),
+            ],
+        };
+        assert_eq!(wave.breakpoints_until(2.5), vec![1.0, 2.0]);
+        // Exterior points only: nothing beyond `stop`, and the range is
+        // closed at `stop` but open at 0.
+        assert_eq!(wave.breakpoints_until(1.5), vec![1.0]);
+        assert_eq!(wave.breakpoints_until(1.0), vec![1.0]);
+        assert!(wave.breakpoints_until(0.5).is_empty());
+    }
+
+    #[test]
+    fn pulse_breakpoints_repeat_per_period_capped_at_stop() {
+        // Edges per period: 1, 1+1=2, 2+2=4, 4+1=5; periods repeat at +10.
+        assert_eq!(
+            pulse(10.0).breakpoints_until(25.0),
+            vec![
+                1.0, 2.0, 4.0, 5.0, 11.0, 12.0, 14.0, 15.0, 21.0, 22.0, 24.0, 25.0
+            ]
+        );
+        // Capped at `stop`: the second period is cut off entirely.
+        assert_eq!(
+            pulse(10.0).breakpoints_until(10.0),
+            vec![1.0, 2.0, 4.0, 5.0]
+        );
+        assert_eq!(pulse(10.0).breakpoints_until(4.5), vec![1.0, 2.0, 4.0]);
+    }
+
+    #[test]
+    fn pulse_breakpoints_with_nonpositive_period_have_no_repeats() {
+        for period in [0.0, -10.0, f64::INFINITY] {
+            assert_eq!(
+                pulse(period).breakpoints_until(25.0),
+                vec![1.0, 2.0, 4.0, 5.0],
+                "period {period}"
+            );
+        }
+        // Zero rise/fall/width edges collapse and deduplicate.
+        let collapsed = Waveform::Pulse {
+            initial: 0.0,
+            pulsed: 1.0,
+            delay: 2.0,
+            rise: 0.0,
+            fall: 0.0,
+            width: 0.0,
+            period: 0.0,
+        };
+        assert_eq!(collapsed.breakpoints_until(10.0), vec![2.0]);
+    }
+
+    #[test]
+    fn sine_and_degenerate_inputs_have_no_breakpoints() {
+        let sine = Waveform::Sine {
+            offset: 0.0,
+            amplitude: 1.0,
+            frequency: 1.0,
+            delay: 0.0,
+            damping: 0.0,
+        };
+        assert!(sine.breakpoints_until(10.0).is_empty());
+
+        let pwl = Waveform::Pwl {
+            points: vec![(0.0, 0.0), (1.0, 1.0)],
+        };
+        for stop in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(pwl.breakpoints_until(stop).is_empty(), "pwl stop {stop}");
+            assert!(
+                pulse(10.0).breakpoints_until(stop).is_empty(),
+                "pulse stop {stop}"
+            );
+        }
+
+        // Non-finite or negative pulse timing is degenerate.
+        for bad in [
+            Waveform::Pulse {
+                initial: 0.0,
+                pulsed: 1.0,
+                delay: f64::INFINITY,
+                rise: 1.0,
+                fall: 1.0,
+                width: 2.0,
+                period: 10.0,
+            },
+            Waveform::Pulse {
+                initial: 0.0,
+                pulsed: 1.0,
+                delay: 1.0,
+                rise: -1.0,
+                fall: 1.0,
+                width: 2.0,
+                period: 10.0,
+            },
+            Waveform::Pulse {
+                initial: 0.0,
+                pulsed: 1.0,
+                delay: 1.0,
+                rise: 1.0,
+                fall: 1.0,
+                width: 2.0,
+                period: f64::NAN,
+            },
+        ] {
+            assert!(bad.breakpoints_until(25.0).is_empty());
+        }
+    }
+
+    #[test]
+    fn circuit_breakpoints_collect_from_voltage_and_current_sources() {
+        let mut circuit = Circuit::new();
+        let node = circuit.node("out");
+        let ground = circuit.ground();
+        // DC source: no waveform, contributes nothing.
+        circuit.voltage_source("VDC", node, ground, 1.0);
+        circuit.voltage_waveform(
+            "V1",
+            node,
+            ground,
+            Waveform::Pwl {
+                points: vec![(0.0, 0.0), (2.0, 1.0), (4.0, 1.0)],
+            },
+        );
+        circuit.current_waveform("I1", node, ground, pulse(10.0));
+        circuit.current_pulse("I2", node, ground, 0.0, 1.0, 4.0, 1.0, 1.0, 0.0);
+        // Sine voltage source: contributes nothing.
+        circuit.voltage_waveform(
+            "VS",
+            node,
+            ground,
+            Waveform::Sine {
+                offset: 0.0,
+                amplitude: 1.0,
+                frequency: 1.0,
+                delay: 0.0,
+                damping: 0.0,
+            },
+        );
+
+        // PWL {2, 4} + pulse(period 10) {1, 2, 4, 5} + current_pulse
+        // (delay 4, rise = fall = 1, width 1, period 0) {4, 5, 6, 7},
+        // merged, sorted, deduplicated; 11+ is past the stop of 10.
+        let expected = vec![1.0, 2.0, 4.0, 5.0, 6.0, 7.0];
+        assert_eq!(circuit.source_breakpoints_until(10.0), expected);
+        assert_eq!(circuit.breakpoints_until(10.0), expected);
+        assert!(circuit.source_breakpoints_until(f64::NAN).is_empty());
     }
 }

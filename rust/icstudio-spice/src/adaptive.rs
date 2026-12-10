@@ -13,6 +13,13 @@
 //!    accept otherwise and grow the step (at most by a factor of two) when the
 //!    error is comfortably below one.
 //!
+//! Before each attempt the proposed step is clamped to land exactly on the
+//! next source breakpoint (PWL kink or pulse edge, strictly after the
+//! current time) when that shortens it, so a step never straddles a kink.
+//! The clamp happens before the attempt and does not bypass error control:
+//! a breakpoint-landing step is still rejected and halved by the LTE
+//! controller (or on Newton failure) exactly like any other step.
+//!
 //! ## Bounded scope
 //!
 //! Backward Euler only: there is no trapezoidal or Gear (BDF2+) integration
@@ -23,7 +30,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::{AccuracyMode, Circuit, GMIN, SimError, TransientState, invalid};
+use crate::{
+    AccuracyMode, Circuit, GMIN, SimError, TransientState, clamp_to_next_breakpoint, invalid,
+};
 
 /// Tolerances and bounds for [`Circuit::transient_adaptive`].
 ///
@@ -113,7 +122,8 @@ impl AdaptiveOptions {
 /// Newton iterations spent across every attempt (accepted and rejected), and
 /// `min_step_used`/`max_step_used` report the smallest and largest accepted
 /// step (the final step may be shorter than `min_step` so the run lands
-/// exactly on the stop time).
+/// exactly on the stop time, and a breakpoint-landing step may likewise be
+/// shorter than `min_step`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdaptiveTransientSolution {
     pub times: Vec<f64>,
@@ -178,6 +188,15 @@ impl Circuit {
     /// the last step is shortened to the remaining interval and may therefore
     /// be shorter than `min_step`.
     ///
+    /// Source breakpoints interact with this only through the proposed step:
+    /// before each attempt, the step end is clamped down to the next source
+    /// breakpoint strictly after the current time when that shortens the
+    /// step, so the accepted axis includes breakpoint times and no step
+    /// straddles a PWL kink or pulse edge. Error control is unchanged -- a
+    /// breakpoint-landing step is assessed (and rejected/halved) exactly
+    /// like any other, and the search is strictly greater than the current
+    /// time so a breakpoint there never yields a zero-length step.
+    ///
     /// ## Errors
     ///
     /// Instead of looping, the run fails when `max_steps` attempts are spent,
@@ -191,6 +210,9 @@ impl Circuit {
         options: AdaptiveOptions,
     ) -> Result<AdaptiveTransientSolution, SimError> {
         options.validate(initial_step, stop_time)?;
+        // Source breakpoints landings are clamped in before each attempt
+        // below; computed once for the whole run.
+        let breakpoints = self.source_breakpoints_until(stop_time);
         let mut x_prev = self.operating_point()?.x();
         // Verilog-A dynamic-operator state at the operating point: ddt starts
         // from the operating-point charge, idt from zero.
@@ -230,6 +252,14 @@ impl Circuit {
             } else {
                 t_prev + step
             };
+            // Clamp to the next source breakpoint BEFORE attempting the
+            // step, only when it shortens the step (strictly-greater search
+            // inside, so the current time never yields a zero step). The
+            // attempt then goes through the unchanged Newton/LTE acceptance
+            // below: landing on a breakpoint does not bypass rejection, and
+            // a rejected step retries at half the (clamped) size, with the
+            // clamp re-applied on every new attempt.
+            let target = clamp_to_next_breakpoint(t_prev, target, &breakpoints);
             let h = target - t_prev;
             let transient = TransientState {
                 time_step: h,
