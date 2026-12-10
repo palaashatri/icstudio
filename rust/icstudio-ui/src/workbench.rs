@@ -29,7 +29,8 @@ use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::DevicePackage;
 use icstudio_project::{
-    Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, Rect as LayoutRect,
+    Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, LinkKind, Rect as LayoutRect,
+    ViewLink, ViewLinks,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
@@ -1745,6 +1746,13 @@ pub struct Workbench {
     probed_net: Option<String>,
     /// Design files stored under the project root, refreshed when it changes.
     stored: StoredDesigns,
+    /// Links from hierarchy views to stored designs, loaded when the
+    /// project root is opened; a missing file means no links.
+    view_links: ViewLinks,
+    /// Last view-link load, link, or unlink failure, shown in the
+    /// Hierarchy panel. A corrupt links file leaves `view_links` empty
+    /// and records its error here without breaking the panel.
+    view_link_error: Option<String>,
     /// Last DRC run id loaded into the marker database.
     last_drc_run: Option<String>,
     /// Project-root entry of the Hierarchy panel, created on first render.
@@ -2088,11 +2096,190 @@ impl Workbench {
             highlights: HighlightGroups::default(),
             probed_net: None,
             stored: StoredDesigns::default(),
+            view_links: ViewLinks::new(),
+            view_link_error: None,
             last_drc_run: None,
             project_path: None,
         };
         workbench.refresh_stored();
+        workbench.refresh_view_links();
         workbench
+    }
+
+    /// Re-reads the view links of the project root.
+    ///
+    /// A missing links file loads as no links ([`ViewLinks::load`]); a
+    /// corrupt one leaves the links empty and records the error for the
+    /// Hierarchy panel instead of failing the open.
+    fn refresh_view_links(&mut self) {
+        let Some(root) = self.project_root.clone() else {
+            self.view_links = ViewLinks::new();
+            self.view_link_error = None;
+            return;
+        };
+        match ViewLinks::load(&root) {
+            Ok(links) => {
+                self.view_links = links;
+                self.view_link_error = None;
+            }
+            Err(error) => {
+                self.view_links = ViewLinks::new();
+                self.view_link_error = Some(error.to_string());
+            }
+        }
+    }
+
+    /// Name of the stored design of `kind` currently open in its editor.
+    fn open_design(&self, kind: LinkKind) -> Option<String> {
+        match kind {
+            LinkKind::Schematic => self
+                .schematic
+                .as_ref()?
+                .session
+                .as_ref()
+                .map(|session| session.name.clone()),
+            LinkKind::Layout => self
+                .layout
+                .as_ref()?
+                .session
+                .as_ref()
+                .map(|session| session.name.clone()),
+            LinkKind::Symbol => self
+                .symbol
+                .as_ref()?
+                .session
+                .as_ref()
+                .map(|session| session.name.clone()),
+        }
+    }
+
+    /// The first open stored design (schematic, then layout, then symbol)
+    /// as `(kind, name)`, when any editor has one.
+    fn current_design(&self) -> Option<(LinkKind, String)> {
+        [LinkKind::Schematic, LinkKind::Layout, LinkKind::Symbol]
+            .into_iter()
+            .find_map(|kind| self.open_design(kind).map(|name| (kind, name)))
+    }
+
+    /// The selected hierarchy view as `(library, cell, view)`, if a view
+    /// row (not a library or cell row) is selected.
+    fn selected_view(&self) -> Option<(String, String, String)> {
+        let selection = self.selection.as_ref()?;
+        if selection.kind != SelectionKind::View {
+            return None;
+        }
+        let mut parts = selection.path.split('/');
+        let library = parts.next()?.to_string();
+        let cell = parts.next()?.to_string();
+        let view = parts.next()?.to_string();
+        if parts.next().is_some() {
+            return None;
+        }
+        Some((library, cell, view))
+    }
+
+    /// Links the currently open design to the selected hierarchy view.
+    ///
+    /// The design's kind must match the open editor: a view named after a
+    /// kind (`schematic`, `layout`, or `symbol`) requires an open design
+    /// of that kind, while a view with any other name accepts the first
+    /// open design. The link is applied to a clone and persisted through
+    /// [`ViewLinks::save`] first; only a successful save replaces the
+    /// in-memory links, so a validation or write failure leaves both
+    /// memory and disk untouched and records the error for the panel.
+    pub fn link_current_design(&mut self) {
+        match self.link_current_design_inner() {
+            Ok(()) => {
+                self.view_link_error = None;
+                self.last_error = None;
+            }
+            Err(message) => {
+                self.view_link_error = Some(message.clone());
+                self.last_error = Some(message);
+            }
+        }
+    }
+
+    fn link_current_design_inner(&mut self) -> Result<(), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let snapshot = self
+            .snapshot
+            .clone()
+            .ok_or_else(|| "no project is open".to_string())?;
+        let (library, cell, view) = self.selected_view().ok_or_else(|| {
+            "select a view in the Hierarchy panel to link the current design".to_string()
+        })?;
+        let (kind, name) = match LinkKind::parse(&view) {
+            Some(expected) => {
+                let name =
+                    self.open_design(expected)
+                        .ok_or_else(|| match self.current_design() {
+                            Some((actual, actual_name)) => format!(
+                                "cannot link {actual} design '{actual_name}' to view \
+                             '{library}/{cell}/{view}': this view expects a {expected} design"
+                            ),
+                            None => format!(
+                                "no {expected} design is open to link to \
+                             '{library}/{cell}/{view}'"
+                            ),
+                        })?;
+                (expected, name)
+            }
+            None => self
+                .current_design()
+                .ok_or_else(|| "no schematic, layout, or symbol is open to link".to_string())?,
+        };
+        let link = ViewLink::new(kind, name).map_err(|error| error.to_string())?;
+        let mut candidate = self.view_links.clone();
+        candidate
+            .link(&snapshot, &library, &cell, &view, link)
+            .map_err(|error| error.to_string())?;
+        ViewLinks::save(&root, &candidate).map_err(|error| error.to_string())?;
+        self.view_links = candidate;
+        Ok(())
+    }
+
+    /// Removes the link of one hierarchy view, persisting the removal
+    /// through [`ViewLinks::save`] before the in-memory links change, so
+    /// a failure leaves both memory and disk untouched.
+    pub fn unlink_view(&mut self, library: &str, cell: &str, view: &str) {
+        let outcome = (|| -> Result<(), String> {
+            let root = self
+                .project_root
+                .clone()
+                .ok_or_else(|| "no project root is open".to_string())?;
+            let mut candidate = self.view_links.clone();
+            candidate
+                .unlink(library, cell, view)
+                .map_err(|error| error.to_string())?;
+            ViewLinks::save(&root, &candidate).map_err(|error| error.to_string())?;
+            self.view_links = candidate;
+            Ok(())
+        })();
+        match outcome {
+            Ok(()) => {
+                self.view_link_error = None;
+                self.last_error = None;
+            }
+            Err(message) => {
+                self.view_link_error = Some(message.clone());
+                self.last_error = Some(message);
+            }
+        }
+    }
+
+    /// Opens the stored design a view link points at, in the editor for
+    /// its kind.
+    pub fn open_linked_design(&mut self, kind: LinkKind, name: &str) {
+        let stored_kind = match kind {
+            LinkKind::Schematic => StoredKind::Schematic,
+            LinkKind::Layout => StoredKind::Layout,
+            LinkKind::Symbol => StoredKind::Symbol,
+        };
+        self.open_stored(stored_kind, name);
     }
 
     /// Re-reads the stored design listing of the project root.
@@ -7140,6 +7327,7 @@ impl Workbench {
                 self.schematic_redo.clear();
                 self.restore_workspace(root);
                 self.refresh_stored();
+                self.refresh_view_links();
                 self.last_error = None;
                 if let Some(state) = self.project_path.clone() {
                     state.update(cx, |state, cx| state.set_value("", window, cx));
@@ -8957,23 +9145,46 @@ fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
         )
 }
 
-/// Borrowed panels the left sidebar renders.
+/// Borrowed state the Hierarchy panel renders.
+struct HierarchyPanels<'a> {
+    snapshot: Option<&'a ProjectSnapshot>,
+    selection: Option<&'a Selection>,
+    layout: Option<&'a LayoutCanvas>,
+    stored: &'a StoredDesigns,
+    view_links: &'a ViewLinks,
+    view_link_error: Option<&'a str>,
+    current_design: Option<&'a (LinkKind, String)>,
+    project_path: Option<&'a Entity<InputState>>,
+}
+
 /// Hierarchy panel content: the project tree (libraries -> cells -> views)
 /// plus the open layout's cell tree, in `BTreeMap` (lexicographic) then walk
 /// order so rows are deterministic.
-fn hierarchy_panel(
-    snapshot: Option<&ProjectSnapshot>,
-    selection: Option<&Selection>,
-    layout: Option<&LayoutCanvas>,
-    stored: &StoredDesigns,
-    project_path: Option<&Entity<InputState>>,
-    cx: &mut Context<Workbench>,
-) -> gpui_kit::Div {
+fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+    let HierarchyPanels {
+        snapshot,
+        selection,
+        layout,
+        stored,
+        view_links,
+        view_link_error,
+        current_design,
+        project_path,
+    } = panels;
     let mut content = div()
         .flex()
         .flex_col()
         .gap(gpui_kit::px(space.xs))
         .child(section_header("Project"));
+
+    if let Some(error) = view_link_error {
+        content = content.child(
+            Label::new(format!("view links: {error}"))
+                .id("hierarchy-view-links-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
 
     match snapshot {
         Some(snapshot) => {
@@ -9020,6 +9231,7 @@ fn hierarchy_panel(
                         is_selected(SelectionKind::Cell, cell.id),
                     ));
                     for view in cell.views.values() {
+                        let view_selected = is_selected(SelectionKind::View, view.id);
                         content = content.child(hierarchy_row(
                             cx,
                             Selection {
@@ -9030,8 +9242,21 @@ fn hierarchy_panel(
                             },
                             format!("{}/{}/{}", library.name, cell.name, view.name),
                             2,
-                            is_selected(SelectionKind::View, view.id),
+                            view_selected,
                         ));
+                        if let Some(link) = view_links.get(&library.name, &cell.name, &view.name) {
+                            content = content.child(view_link_row(
+                                cx,
+                                &library.name,
+                                &cell.name,
+                                &view.name,
+                                view.id,
+                                link,
+                            ));
+                        }
+                        if view_selected && let Some(current) = current_design {
+                            content = content.child(link_current_controls(cx, current));
+                        }
                     }
                 }
             }
@@ -9133,6 +9358,141 @@ fn stored_designs_section(stored: &StoredDesigns, cx: &mut Context<Workbench>) -
         );
     }
     section
+}
+
+/// The linked stored design shown under its view row, plus its Unlink
+/// button. Clicking the design row selects the view and opens the design
+/// in the editor for its kind; Unlink clears the link (persisted through
+/// [`ViewLinks::save`] before the in-memory links change).
+fn view_link_row(
+    cx: &mut Context<Workbench>,
+    library: &str,
+    cell: &str,
+    view: &str,
+    view_id: ObjectId,
+    link: &ViewLink,
+) -> impl IntoElement {
+    let path = format!("{library}/{cell}/{view}");
+    let row_id = format!("hierarchy-view-link-{path}");
+    let kind = link.kind;
+    let name = link.name.clone();
+    let click_selection = Selection {
+        kind: SelectionKind::View,
+        name: view.to_string(),
+        path: path.clone(),
+        id: view_id,
+    };
+    let click_name = name.clone();
+    let linked_row = div()
+        .id(row_id.clone())
+        .test_support()
+        .role(Role::TreeItem)
+        .aria_label(format!("linked {} {name}", kind.as_str()))
+        .tab_index(0)
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.selection = Some(click_selection.clone());
+                this.open_linked_design(kind, &click_name);
+                cx.notify();
+            },
+        ))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.sm))
+        .h(gpui_kit::px(metrics.row_height))
+        .pl(gpui_kit::px(space.xs + 3.0 * space.lg))
+        .pr(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .cursor_pointer()
+        .hover(|style| style.bg(ink(palette.hover)))
+        .child(
+            div()
+                .w(gpui_kit::px(space.xs))
+                .h(gpui_kit::px(space.xs))
+                .rounded(gpui_kit::px(radii.sm))
+                .bg(ink(match kind {
+                    LinkKind::Schematic => palette.accent,
+                    LinkKind::Layout => palette.success,
+                    LinkKind::Symbol => palette.pin,
+                })),
+        )
+        .child(
+            Label::new(format!("{} {}", kind.as_str(), link.name))
+                .id(format!("{row_id}-label"))
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.text)),
+        );
+
+    let unlink_library = library.to_string();
+    let unlink_cell = cell.to_string();
+    let unlink_view = view.to_string();
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .child(linked_row)
+        .child(
+            Button::new(format!("hierarchy-view-unlink-{path}"))
+                .label("Unlink")
+                .compact()
+                .tooltip(format!("Remove the link for '{path}'"))
+                .accessibility_label(format!("Unlink {path}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.unlink_view(&unlink_library, &unlink_cell, &unlink_view);
+                        cx.notify();
+                    },
+                )),
+        )
+}
+
+/// "Link current design" control shown under the selected view row while
+/// a schematic, layout, or symbol is open. The button links that open
+/// design to the selected view (kind-checked in
+/// [`Workbench::link_current_design`]); the label beside it names the
+/// current design.
+fn link_current_controls(
+    cx: &mut Context<Workbench>,
+    current: &(LinkKind, String),
+) -> impl IntoElement {
+    let (kind, name) = current;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs))
+        .pl(gpui_kit::px(space.xs + 3.0 * space.lg))
+        .pr(gpui_kit::px(space.xs))
+        .child(
+            Button::new("hierarchy-link-current-design")
+                .label("Link current design")
+                .compact()
+                .tooltip("Link the open design to the selected view")
+                .accessibility_label("Link current design")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.link_current_design();
+                        cx.notify();
+                    },
+                )),
+        )
+        .child(
+            Label::new(format!("current: {} {name}", kind.as_str()))
+                .id("hierarchy-link-current-design-name")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
 }
 
 /// One stored design file row; clicking opens it on the matching canvas.
@@ -10876,12 +11236,18 @@ fn dock_content(
         .overflow_y_scroll();
     match active {
         Some(PanelKind::Hierarchy) => {
+            let current_design = workbench.current_design();
             content = content.child(div().p(gpui_kit::px(space.md)).child(hierarchy_panel(
-                workbench.snapshot.as_ref(),
-                workbench.selection.as_ref(),
-                workbench.layout.as_ref(),
-                &workbench.stored,
-                workbench.project_path.as_ref(),
+                HierarchyPanels {
+                    snapshot: workbench.snapshot.as_ref(),
+                    selection: workbench.selection.as_ref(),
+                    layout: workbench.layout.as_ref(),
+                    stored: &workbench.stored,
+                    view_links: &workbench.view_links,
+                    view_link_error: workbench.view_link_error.as_deref(),
+                    current_design: current_design.as_ref(),
+                    project_path: workbench.project_path.as_ref(),
+                },
                 cx,
             )));
         }
@@ -20706,6 +21072,297 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert!(window.find("schematic-instance-R1").visible());
         })
         .unwrap();
+    }
+
+    /// Temp project with the oracle hierarchy (`analog/inverter/schematic`
+    /// among others) and the stored `amp` schematic fixture.
+    fn view_link_root() -> TempRoot {
+        let root = TempRoot::new();
+        std::fs::create_dir_all(root.path().join(".icstudio")).expect("state directory");
+        std::fs::copy(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../oracle/project/expected-final.icst"),
+            root.path().join(".icstudio/project.icst"),
+        )
+        .expect("copy project snapshot");
+        SchematicStore::save(root.path(), 0, &stored_fixture()).expect("save schematic");
+        root
+    }
+
+    /// Writes a schematic link for `analog/inverter/schematic` through
+    /// `ViewLinks` directly, as the persisted file the panel consumes.
+    fn write_view_link(root: &Path) {
+        let snapshot = icstudio_project::ProjectStore::open_snapshot(root).expect("snapshot");
+        let mut links = icstudio_project::ViewLinks::new();
+        links
+            .link(
+                &snapshot,
+                "analog",
+                "inverter",
+                "schematic",
+                icstudio_project::ViewLink::new(icstudio_project::LinkKind::Schematic, "amp")
+                    .expect("view link"),
+            )
+            .expect("store view link");
+        icstudio_project::ViewLinks::save(root, &links).expect("save view links");
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_shows_view_link_and_opens_linked_schematic(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        // Opening the project loads the links written beside it.
+        let workbench = Workbench::open(root.path()).expect("open project");
+        assert_eq!(
+            workbench
+                .view_links
+                .get("analog", "inverter", "schematic")
+                .map(|link| (link.kind, link.name.as_str())),
+            Some((LinkKind::Schematic, "amp"))
+        );
+        assert_eq!(workbench.view_link_error, None);
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The flat stored-design listing still works beside the tree.
+            assert!(window.find("hierarchy-schematic-amp-label").visible());
+
+            // The linked design is shown under its view, with Unlink.
+            let linked = window.find("hierarchy-view-link-analog/inverter/schematic-label");
+            assert!(linked.visible());
+            assert_eq!(linked.value(), Some("schematic amp"));
+            assert!(
+                window
+                    .find("hierarchy-view-unlink-analog/inverter/schematic")
+                    .visible()
+            );
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+
+            // Clicking the linked row opens that design's editor.
+            window.click("hierarchy-view-link-analog/inverter/schematic-label", cx);
+            assert!(window.find("schematic-instance-M1").visible());
+            assert!(window.find("schematic-instance-R1").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_link_current_design_persists_and_unlink_clears(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+
+        // A missing links file means no links and no error.
+        let workbench = Workbench::open(root.path()).expect("open project");
+        assert!(workbench.view_links.is_empty());
+        assert_eq!(workbench.view_link_error, None);
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("hierarchy-view-link-analog/inverter/schematic-label")
+                    .is_none()
+            );
+
+            // Selecting the view alone offers no link control: no design
+            // is open yet.
+            window.click("hierarchy-view-analog/inverter/schematic", cx);
+            assert!(window.try_find("hierarchy-link-current-design").is_none());
+
+            // Opening the stored schematic (selection kept) arms the
+            // control for the still-selected view.
+            window.click("hierarchy-schematic-amp-label", cx);
+            assert!(window.find("schematic-instance-M1").visible());
+            assert!(window.find("hierarchy-link-current-design").visible());
+            assert_eq!(
+                window.find("hierarchy-link-current-design-name").value(),
+                Some("current: schematic amp")
+            );
+
+            // Linking commits in memory and on disk, atomically through
+            // `ViewLinks::save`.
+            window.click("hierarchy-link-current-design", cx);
+            window.render_frame(cx);
+            let linked = window.find("hierarchy-view-link-analog/inverter/schematic-label");
+            assert!(linked.visible());
+            assert_eq!(linked.value(), Some("schematic amp"));
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+            let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+            assert_eq!(
+                loaded
+                    .get("analog", "inverter", "schematic")
+                    .map(|link| link.name.as_str()),
+                Some("amp")
+            );
+
+            // Unlink clears the row and the persisted file.
+            window.click("hierarchy-view-unlink-analog/inverter/schematic", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("hierarchy-view-link-analog/inverter/schematic-label")
+                    .is_none()
+            );
+            let loaded = icstudio_project::ViewLinks::load(root.path()).expect("load links");
+            assert!(loaded.is_empty());
+        })
+        .unwrap();
+
+        // Reopening verifies the unlink persisted; the earlier link was
+        // verified on disk inside the window above.
+        let reopened = Workbench::open(root.path()).expect("reopen project");
+        assert!(reopened.view_links.is_empty());
+        assert_eq!(reopened.view_link_error, None);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_link_current_design_rejects_kind_mismatch(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        LayoutStore::save_at(root.path(), 0, &fixture_layout()).expect("save layout");
+
+        let workbench = Workbench::open(root.path()).expect("open project");
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The schematic view expects a schematic, but only the layout
+            // is open.
+            window.click("hierarchy-view-analog/inverter/schematic", cx);
+            window.click("hierarchy-layout-chip-label", cx);
+            assert!(window.find("layout-shape-0").visible());
+            assert_eq!(
+                window.find("hierarchy-link-current-design-name").value(),
+                Some("current: layout chip")
+            );
+
+            window.click("hierarchy-link-current-design", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("hierarchy-view-links-error")
+                .value()
+                .expect("view-link error label")
+                .to_string();
+            assert!(
+                error.contains("expects a schematic"),
+                "unexpected error: {error}"
+            );
+            assert!(
+                window
+                    .try_find("hierarchy-view-link-analog/inverter/schematic-label")
+                    .is_none()
+            );
+        })
+        .unwrap();
+
+        // The rejected link wrote nothing: memory and disk stay link-free.
+        assert!(!icstudio_project::ViewLinks::file_path(root.path()).exists());
+        let reopened = Workbench::open(root.path()).expect("reopen project");
+        assert!(reopened.view_links.is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_corrupt_view_links_file_shows_error_and_still_renders(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        std::fs::write(
+            icstudio_project::ViewLinks::file_path(root.path()),
+            "not json",
+        )
+        .expect("corrupt links file");
+
+        // Opening still succeeds; the panel surfaces the load error.
+        let workbench = Workbench::open(root.path()).expect("open still succeeds");
+        assert!(workbench.view_links.is_empty());
+        assert!(
+            workbench
+                .view_link_error
+                .as_deref()
+                .is_some_and(|error| error.contains("invalid view-links JSON")),
+            "{:?}",
+            workbench.view_link_error
+        );
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The hierarchy tree and flat stored listing still render.
+            assert!(window.find("hierarchy-counts").visible());
+            assert!(
+                window
+                    .find("hierarchy-view-analog/inverter/schematic")
+                    .visible()
+            );
+            assert!(window.find("hierarchy-schematic-amp-label").visible());
+            assert!(
+                window
+                    .try_find("hierarchy-view-link-analog/inverter/schematic-label")
+                    .is_none()
+            );
+
+            let error = window
+                .find("hierarchy-view-links-error")
+                .value()
+                .expect("view-link error label")
+                .to_string();
+            assert!(error.contains("invalid view-links JSON"), "{error}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_project_picker_loads_view_links(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = view_link_root();
+        write_view_link(root.path());
+
+        let (window, _content) = open_workbench(cx, Workbench::new(None, None));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            type_into(
+                window,
+                cx,
+                "open-project-path",
+                root.path().to_str().expect("UTF-8 root"),
+            );
+            window.click("open-project-apply", cx);
+            window.render_frame(cx);
+
+            let linked = window.find("hierarchy-view-link-analog/inverter/schematic-label");
+            assert!(linked.visible());
+            assert_eq!(linked.value(), Some("schematic amp"));
+            assert!(window.try_find("hierarchy-view-links-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn unlink_without_a_link_leaves_links_and_disk_untouched() {
+        let root = view_link_root();
+        let mut workbench = Workbench::open(root.path()).expect("open project");
+
+        workbench.unlink_view("analog", "inverter", "schematic");
+
+        assert!(workbench.view_links.is_empty());
+        assert!(
+            workbench
+                .view_link_error
+                .as_deref()
+                .is_some_and(|error| error.contains("no view link")),
+            "{:?}",
+            workbench.view_link_error
+        );
+        assert!(!icstudio_project::ViewLinks::file_path(root.path()).exists());
     }
 
     #[gpui_kit::test]
