@@ -54,6 +54,7 @@ Commands:\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
+\x20 results import --path PATH --input FILE\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -2196,7 +2197,13 @@ fn patch_required_index(object: &JsonValue, key: &str) -> Result<usize, String> 
         .map_err(|_| format!("field '{key}' must be a non-negative index, found {value}"))
 }
 
-/// `results list|show|export --path PATH ...`.
+/// `results list|show|export|import --path PATH ...`.
+///
+/// `import` reads a VCD file (path as given on the command line, with the
+/// usual project-relative fallback for relative input files) through
+/// `icstudio_results::read_vcd` and stores the exact result set at its
+/// manifest run id (`vcd-import`). An existing run directory is never
+/// clobbered: the import fails and the stored run is left untouched.
 fn results_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -2260,6 +2267,34 @@ fn results_command(
                 samples,
                 text.len()
             )?;
+            Ok(())
+        }
+        "import" => {
+            let input = take_option(args, "--input")?
+                .ok_or_else(|| usage("results import requires --input"))?;
+            require_empty(args)?;
+            let text = read_input_text(root, &path, &input, "VCD")?;
+            let results = icstudio_results::read_vcd(&text)
+                .map_err(|error| CliError::Failure(format!("invalid VCD '{input}': {error}")))?;
+            // Store at the manifest run id (`vcd-import` for a VCD import),
+            // refusing to clobber a run that is already stored so an
+            // existing result is never silently overwritten.
+            let run_id = results.manifest().run_id.clone();
+            if !valid_run_id(&run_id) {
+                return Err(CliError::Failure(format!(
+                    "cannot persist VCD '{input}': invalid run id '{run_id}'"
+                )));
+            }
+            let destination = icstudio_spice::results_root(&path).join(&run_id);
+            if destination.exists() {
+                return Err(CliError::Failure(format!(
+                    "cannot persist VCD '{input}': result run '{run_id}' already exists"
+                )));
+            }
+            icstudio_results::ResultStore::save(&destination, &results).map_err(|error| {
+                CliError::Failure(format!("cannot persist VCD '{input}': {error}"))
+            })?;
+            writeln!(out, "{}", bounded_result_json(&results))?;
             Ok(())
         }
         other => Err(usage(format!("unknown results command '{other}'"))),
@@ -2628,6 +2663,7 @@ mod tests {
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N]",
+            "results import --path PATH --input FILE",
             "drc run --path PATH --layout NAME --rules FILE [--persist]",
             "lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]",
             "pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]",
@@ -4358,6 +4394,165 @@ mod tests {
         assert!(out.is_empty());
         assert!(err.contains("unknown result run 'missing'"), "{err}");
         assert!(!root.join("waves").join("nope.vcd").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn results_import_stores_vcd_refuses_clobber_and_rejects_bad_inputs() {
+        fn value_at(set: &icstudio_results::ResultSet, name: &str, time: f64) -> f64 {
+            let signal = &set.signals()[name];
+            let index = signal
+                .axis
+                .iter()
+                .position(|candidate| *candidate == time)
+                .unwrap_or_else(|| panic!("no sample at {time} for {name}"));
+            signal.values[index]
+        }
+
+        let root = new_commands_project("resultsimport");
+        let path = root.to_string_lossy().to_string();
+        let destination = icstudio_spice::results_root(&root).join("vcd-import");
+
+        // A missing input names the path as given and stores nothing.
+        let (status, out, err) = run_capture(&[
+            "results",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            "missing.vcd",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read VCD 'missing.vcd':"), "{err}");
+        assert!(!destination.exists());
+
+        // A malformed VCD is named as invalid and stores nothing.
+        let malformed = write_text_file(&root, "bad.vcd", "$var wire 1 ! clk $end\n#0\n1!\n");
+        let (status, out, err) =
+            run_capture(&["results", "import", "--path", &path, "--input", &malformed]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid VCD '{malformed}':")),
+            "{err}"
+        );
+        assert!(!destination.exists());
+
+        // Missing --input is a usage error in the usual style.
+        let (status, out, err) = run_capture(&["results", "import", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: results import requires --input\n\n"),
+            "{err}"
+        );
+        assert!(!destination.exists());
+
+        // An unknown results subcommand still errors.
+        let (status, out, err) = run_capture(&["results", "frobnicate", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("unknown results command 'frobnicate'"),
+            "{err}"
+        );
+        assert!(!destination.exists());
+
+        // A small VCD imports successfully and prints the same bounded
+        // summary shape as `results show`.
+        let text = "\
+$timescale 1ns $end
+$scope module top $end
+$var wire 1 ! clk $end
+$var wire 1 \" data $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+0\"
+#10
+1!
+1\"
+#20
+0!
+";
+        let input = write_text_file(&root, "wave.vcd", text);
+        let (status, out, err) =
+            run_capture(&["results", "import", "--path", &path, "--input", &input]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let shown = summary(&out);
+        assert_eq!(
+            shown
+                .get("manifest")
+                .and_then(|manifest| manifest.get("runId"))
+                .and_then(|value| value.as_str()),
+            Some("vcd-import")
+        );
+        assert_eq!(
+            shown.get("signalCount").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert!(matches!(
+            shown.get("truncated"),
+            Some(icstudio_platform::json::JsonValue::Bool(false))
+        ));
+        let signals = shown
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(signals.len(), 2);
+        let clk = signals
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("top.clk"))
+            .expect("clk signal");
+        assert_eq!(clk.get("samples").and_then(|value| value.as_i64()), Some(3));
+        assert_eq!(clk.get("min").and_then(|value| value.as_f64()), Some(0.0));
+        assert_eq!(clk.get("max").and_then(|value| value.as_f64()), Some(1.0));
+
+        // The stored run reopens with identical signals and values,
+        // including at the known #10 transition.
+        let expected = icstudio_results::read_vcd(text).expect("parse fixture VCD");
+        let stored =
+            icstudio_results::ResultStore::open(&destination).expect("reopen imported run");
+        assert_eq!(stored, expected);
+        assert_eq!(stored.manifest().run_id, "vcd-import");
+        assert_eq!(stored.signals().len(), 2);
+        assert_eq!(value_at(&stored, "top.clk", 0.0), 0.0);
+        assert_eq!(value_at(&stored, "top.clk", 10.0), 1.0);
+        assert_eq!(value_at(&stored, "top.clk", 20.0), 0.0);
+        assert_eq!(value_at(&stored, "top.data", 10.0), 1.0);
+        assert_eq!(value_at(&stored, "top.data", 20.0), 1.0);
+        assert_eq!(stored.signals()["top.clk"].unit, "logic");
+
+        // `results show` agrees with the import summary for the stored run.
+        let (status, show_out, err) =
+            run_capture(&["results", "show", "--path", &path, "--run", "vcd-import"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(show_out, out);
+
+        // A second import of the same file fails by name and leaves the
+        // stored run byte-for-byte unchanged.
+        let manifest_before =
+            std::fs::read_to_string(destination.join(icstudio_results::ResultStore::MANIFEST))
+                .expect("read stored manifest");
+        let (status, out, err) =
+            run_capture(&["results", "import", "--path", &path, "--input", &input]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("result run 'vcd-import' already exists"),
+            "{err}"
+        );
+        let manifest_after =
+            std::fs::read_to_string(destination.join(icstudio_results::ResultStore::MANIFEST))
+                .expect("read stored manifest after refused import");
+        assert_eq!(manifest_after, manifest_before);
+        let reopened =
+            icstudio_results::ResultStore::open(&destination).expect("reopen after refusal");
+        assert_eq!(reopened, expected);
+        assert_eq!(value_at(&reopened, "top.clk", 10.0), 1.0);
         let _ = std::fs::remove_dir_all(root);
     }
 
