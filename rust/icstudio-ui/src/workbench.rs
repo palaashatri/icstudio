@@ -202,6 +202,55 @@ impl SchematicImportFormat {
     }
 }
 
+/// CDL/Spectre interchange format chosen by the Hierarchy "Schematic file"
+/// export controls, mirroring CLI `schematic export` / MCP
+/// `schematic.export` (`cdl|spectre`, the CDL/Spectre canonical writers of
+/// `icstudio-netlist`). The GUI default is CDL. This state is separate from
+/// [`SchematicImportFormat`]: choosing an export format never changes the
+/// import format, and vice versa.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SchematicExportFormat {
+    #[default]
+    Cdl,
+    Spectre,
+}
+
+impl SchematicExportFormat {
+    /// Formats offered by the export chips, CDL first (the default).
+    const ALL: [SchematicExportFormat; 2] =
+        [SchematicExportFormat::Cdl, SchematicExportFormat::Spectre];
+
+    /// Lowercase format name used in messages, as in the CLI/MCP.
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicExportFormat::Cdl => "cdl",
+            SchematicExportFormat::Spectre => "spectre",
+        }
+    }
+
+    /// Uppercase chip label.
+    fn label(self) -> &'static str {
+        match self {
+            SchematicExportFormat::Cdl => "CDL",
+            SchematicExportFormat::Spectre => "SPECTRE",
+        }
+    }
+
+    /// Serializes a (flattened) netlist through the `icstudio-netlist`
+    /// CDL/Spectre canonical writer for the format.
+    fn write(
+        self,
+        netlist: &icstudio_netlist::Netlist,
+    ) -> Result<String, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicExportFormat::Cdl => icstudio_netlist::cdl::CdlWriter::canonical_text(netlist),
+            SchematicExportFormat::Spectre => {
+                icstudio_netlist::spectre::SpectreWriter::canonical_text(netlist)
+            }
+        }
+    }
+}
+
 /// Routing grid for the layout editor's "Route net" action, in database
 /// units: the draw tools' snap step ([`ds::draw::SNAP_DBU`]), so terminal
 /// centres snapped to the grid land where drawn geometry lands.
@@ -2539,6 +2588,19 @@ pub struct Workbench {
     /// the `schematic-import-error` label; cleared by the next successful
     /// import. Failed imports write nothing.
     schematic_import_error: Option<String>,
+    /// Schematic-export path entry of the Hierarchy panel's "Schematic
+    /// file" controls, created on first render.
+    schematic_export_path: Option<Entity<InputState>>,
+    /// Format chosen by the Hierarchy schematic export chips (default CDL;
+    /// separate from the import format above).
+    schematic_export_format: SchematicExportFormat,
+    /// Last successful schematic-export confirmation, rendered in the
+    /// `schematic-export-confirmation` label; cleared by the next failure.
+    schematic_export_confirmation: Option<String>,
+    /// Last schematic-export failure, rendered as `error: <message>` in the
+    /// `schematic-export-error` label; cleared by the next successful
+    /// export. Failed exports write nothing.
+    schematic_export_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -2946,6 +3008,10 @@ impl Workbench {
             schematic_import_format: SchematicImportFormat::default(),
             schematic_import_confirmation: None,
             schematic_import_error: None,
+            schematic_export_path: None,
+            schematic_export_format: SchematicExportFormat::default(),
+            schematic_export_confirmation: None,
+            schematic_export_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -10889,6 +10955,13 @@ impl Workbench {
         }
     }
 
+    /// Creates the schematic export input on first render.
+    fn ensure_schematic_export_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.schematic_export_path.is_none() {
+            self.schematic_export_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
     /// Resolves a typed layout import/export path against the project
     /// root: a relative path is joined to the open project root (as typed
     /// paths otherwise resolve), an absolute path is used as given, and
@@ -10932,6 +11005,14 @@ impl Workbench {
     /// Text currently in the schematic import path field.
     fn schematic_import_path_value(&self, cx: &Context<Self>) -> String {
         self.schematic_import_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the schematic export path field.
+    fn schematic_export_path_value(&self, cx: &Context<Self>) -> String {
+        self.schematic_export_path
             .as_ref()
             .map(|state| state.read(cx).value().to_string())
             .unwrap_or_default()
@@ -11341,6 +11422,148 @@ impl Workbench {
         {
             state.update(cx, |state, cx| state.set_value("", window, cx));
         }
+        cx.notify();
+    }
+
+    /// Exports the currently open schematic to `path` in `format`,
+    /// mirroring CLI `schematic export` / MCP `schematic.export` exactly.
+    ///
+    /// The open schematic is the schematic session's schematic; with no
+    /// schematic open this is the named error `no schematic is open to
+    /// export` (the Hierarchy Export button is also disabled in that
+    /// state, so the error is the programmatic surface). The library is
+    /// built with the same shared
+    /// [`icstudio_spice::schematic_library`] helper the CLI/simulate paths
+    /// use (every stored schematic in the project root, keyed by name),
+    /// and the hierarchy is flattened via
+    /// [`icstudio_schematic::netlist`] before serialization.
+    ///
+    /// Flattened bounds (the CLI export contract): subcircuit boundaries
+    /// are lost, the netlister has already substituted every parameter
+    /// into the generated device text (no `.param`/`*.PARAM`/`parameters`
+    /// survive from the schematic scopes), and no graphical data
+    /// (positions, wires, labels) is carried into the netlist file.
+    /// Serialization uses the canonical CDL/Spectre writers and is
+    /// completed fully before the destination is touched, so a flattening
+    /// or serialization failure writes nothing. The destination is then
+    /// written with [`std::fs::write`], which truncates and replaces any
+    /// existing file (parent directories are created first); there is
+    /// deliberately no existence check, so re-exporting replaces the old
+    /// file.
+    ///
+    /// On success the confirmation text
+    /// (`exported <format> schematic '<path>' (<n> bytes)`) is recorded in
+    /// `schematic_export_confirmation` — rendered in the
+    /// `schematic-export-confirmation` label — and returned. On any
+    /// failure (empty path, no open schematic, library/flatten/serialize
+    /// failure, or unwritable path) the message is recorded in
+    /// `schematic_export_error` — rendered as `error: <message>` in the
+    /// `schematic-export-error` label — returned as `Err`, and nothing is
+    /// written.
+    pub fn export_schematic(
+        &mut self,
+        path: &Path,
+        format: SchematicExportFormat,
+    ) -> Result<String, String> {
+        match self.write_schematic_export(path, format) {
+            Ok(confirmation) => {
+                self.schematic_export_error = None;
+                self.schematic_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.schematic_export_confirmation = None;
+                self.schematic_export_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Builds the library, flattens the open schematic, serializes it
+    /// fully, and only then writes it to `path` (truncate/replace), in
+    /// CLI order.
+    fn write_schematic_export(
+        &self,
+        path: &Path,
+        format: SchematicExportFormat,
+    ) -> Result<String, String> {
+        if path.as_os_str().is_empty() {
+            return Err("schematic export path is empty".to_string());
+        }
+        let Some(session) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+        else {
+            return Err("no schematic is open to export".to_string());
+        };
+        // The project root the library is built from; the session root is
+        // the same root for every store-opened schematic, and covers a
+        // session installed without a project root binding.
+        let root = self
+            .project_root
+            .clone()
+            .unwrap_or_else(|| session.root.clone());
+        // The same library construction the CLI export (and the
+        // simulate/LVS/PEX paths) use: every stored schematic in the
+        // project, keyed by name. Flattening and serialization happen
+        // here, before any parent directory is created or the destination
+        // file is opened, so those failures write nothing.
+        let library =
+            icstudio_spice::schematic_library(&root).map_err(|error| error.to_string())?;
+        let flattened = icstudio_schematic::netlist(&session.schematic, &library)
+            .map_err(|error| error.to_string())?;
+        let text = format.write(&flattened).map_err(|error| {
+            format!(
+                "cannot export schematic '{}' as {}: {}",
+                session.name,
+                format.as_str(),
+                error.0
+            )
+        })?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "cannot write {} schematic '{}': {error}",
+                    format.as_str(),
+                    path.display()
+                )
+            })?;
+        }
+        std::fs::write(path, &text).map_err(|error| {
+            format!(
+                "cannot write {} schematic '{}': {error}",
+                format.as_str(),
+                path.display()
+            )
+        })?;
+        Ok(format!(
+            "exported {} schematic '{}' ({} bytes)",
+            format.as_str(),
+            path.display(),
+            text.len()
+        ))
+    }
+
+    /// Applies the path typed into the Hierarchy schematic export controls.
+    ///
+    /// The typed path is resolved against the project root when relative
+    /// (see [`Workbench::resolve_typed_layout_path`]); the result lands in
+    /// `schematic_export_confirmation`/`schematic_export_error`. Unlike
+    /// import, the input is kept on success (mirroring layout export), so
+    /// re-exporting to the same path truncates and replaces the file.
+    fn apply_schematic_export(&mut self, cx: &mut Context<Self>) {
+        let text = self.schematic_export_path_value(cx);
+        if text.trim().is_empty() {
+            self.schematic_export_confirmation = None;
+            self.schematic_export_error = Some("enter a schematic export path".to_string());
+            cx.notify();
+            return;
+        }
+        let destination = self.resolve_typed_layout_path(&text);
+        let _ = self.export_schematic(&destination, self.schematic_export_format);
         cx.notify();
     }
 
@@ -11756,6 +11979,7 @@ impl Render for Workbench {
         self.ensure_schematic_create_name(window, cx);
         self.ensure_layout_file_inputs(window, cx);
         self.ensure_schematic_import_input(window, cx);
+        self.ensure_schematic_export_input(window, cx);
         self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
@@ -13158,9 +13382,9 @@ struct HierarchyPanels<'a> {
     schematic_create_error: Option<&'a str>,
     /// Layout export/import controls of the Stored designs section.
     layout_file: LayoutFileControls<'a>,
-    /// Schematic (CDL/Spectre) import controls of the Stored designs
+    /// Schematic (CDL/Spectre) export/import controls of the Stored designs
     /// section.
-    schematic_import: SchematicImportControls<'a>,
+    schematic_file: SchematicFileControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -13187,7 +13411,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         schematic_create_name,
         schematic_create_error,
         layout_file,
-        schematic_import,
+        schematic_file,
         display_resources,
         display_error,
         probed_net,
@@ -13226,7 +13450,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_create_name,
                 schematic_create_error,
                 layout_file,
-                schematic_import,
+                schematic_file,
                 cx,
             ));
 
@@ -13299,7 +13523,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_create_name,
                 schematic_create_error,
                 layout_file,
-                schematic_import,
+                schematic_file,
                 cx,
             ));
             content = content.child(empty_state(
@@ -13391,8 +13615,21 @@ struct LayoutFileControls<'a> {
     import_error: Option<&'a str>,
 }
 
-/// Borrowed state the "Schematic file" CDL/Spectre import controls render.
-struct SchematicImportControls<'a> {
+/// Borrowed state the "Schematic file" CDL/Spectre export/import controls
+/// render.
+struct SchematicFileControls<'a> {
+    /// Schematic export path entry.
+    export_path: Option<&'a Entity<InputState>>,
+    /// Format chosen by the export chips (default CDL; separate from the
+    /// import format).
+    export_format: SchematicExportFormat,
+    /// Last export confirmation, shown in `schematic-export-confirmation`.
+    export_confirmation: Option<&'a str>,
+    /// Last export failure, shown as `error: <message>` in
+    /// `schematic-export-error`.
+    export_error: Option<&'a str>,
+    /// Whether a schematic is open; the Export button is disabled when not.
+    export_enabled: bool,
     /// Schematic import path entry.
     import_path: Option<&'a Entity<InputState>>,
     /// Format chosen by the import chips (default CDL).
@@ -13413,7 +13650,7 @@ struct SchematicImportControls<'a> {
 /// sits beside it, under the same list, for the stored schematic rows, and
 /// the "Layout file" OASIS/GDS export/import controls sit beside those
 /// create forms under the same list. The "Schematic file" CDL/Spectre
-/// import controls sit beside the layout file controls.
+/// export/import controls sit beside the layout file controls.
 #[allow(clippy::too_many_arguments)]
 fn stored_designs_section(
     stored: &StoredDesigns,
@@ -13422,7 +13659,7 @@ fn stored_designs_section(
     schematic_create_name: Option<&Entity<InputState>>,
     schematic_create_error: Option<&str>,
     layout_file: LayoutFileControls<'_>,
-    schematic_import: SchematicImportControls<'_>,
+    schematic_file: SchematicFileControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut section = div()
@@ -13470,7 +13707,7 @@ fn stored_designs_section(
             cx,
         ))
         .child(layout_file_controls(layout_file, cx))
-        .child(schematic_file_controls(schematic_import, cx))
+        .child(schematic_file_controls(schematic_file, cx))
 }
 
 /// Typed name plus Create button for a new empty layout, under the stored
@@ -13878,26 +14115,87 @@ fn schematic_import_format_chip(
     }
 }
 
-/// Typed CDL/Spectre schematic import controls under the "Layout file"
-/// controls (see [`Workbench::import_schematic`] for the CLI/MCP-mirroring
-/// semantics).
+/// One CDL/Spectre format chip of the "Schematic file" export controls.
 ///
-/// Element ids: format chips `schematic-import-format-cdl` /
-/// `schematic-import-format-spectre` (CDL is the documented default),
+/// `schematic-export-format-cdl` / `schematic-export-format-spectre`
+/// choose the export format (CDL is the documented default, held in state
+/// separate from the import format). Clicking sets
+/// [`Workbench::schematic_export_format`]; the active chip carries the
+/// accent styling of the import format chips.
+fn schematic_export_format_chip(
+    format: SchematicExportFormat,
+    active: bool,
+    id: &'static str,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let item = div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{} schematic export format", format.label()))
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.field_height))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.schematic_export_format = format;
+                cx.notify();
+            },
+        ))
+        .child(format.label());
+    if active {
+        item.bg(ink(palette.accent_soft))
+            .border_color(ink(palette.accent))
+            .text_color(ink(palette.accent))
+            .font_weight(type_.weight_semibold.into())
+    } else {
+        item.border_color(ink(palette.border))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
+/// Typed CDL/Spectre schematic export/import controls under the "Layout
+/// file" controls (see [`Workbench::export_schematic`] and
+/// [`Workbench::import_schematic`] for the CLI/MCP-mirroring semantics).
+///
+/// Element ids: export format chips `schematic-export-format-cdl` /
+/// `schematic-export-format-spectre` (CDL is the documented default),
+/// export path `schematic-export-path-input`, Export button
+/// `schematic-export-button` (disabled when no schematic is open),
+/// export confirmation `schematic-export-confirmation`, export error
+/// `schematic-export-error`; import format chips
+/// `schematic-import-format-cdl` / `schematic-import-format-spectre`,
 /// import path `schematic-import-path-input`, Import button
 /// `schematic-import-button`, success confirmation
 /// `schematic-import-confirmation`, import error
 /// `schematic-import-error`. Paths are typed only (no native dialog) and
-/// resolve against the project root when relative. Compactness: a single
-/// import row with no separate header row, so the panel growth beside the
-/// layout file controls is one field row -- a header row on top pushed
-/// the Hierarchy panel's fold-sensitive rows (the layout route-net
-/// button) below the default test window.
+/// resolve against the project root when relative. Compactness: one
+/// compact import row followed by one compact export row, with no
+/// separate header row -- a header row on top pushed the Hierarchy
+/// panel's fold-sensitive rows (the layout route-net button) below the
+/// default test window when the import row landed, and the export row
+/// keeps to the same single-field-row shape.
 fn schematic_file_controls(
-    controls_state: SchematicImportControls<'_>,
+    controls_state: SchematicFileControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
-    let SchematicImportControls {
+    let SchematicFileControls {
+        export_path,
+        export_format,
+        export_confirmation,
+        export_error,
+        export_enabled,
         import_path,
         import_format,
         import_confirmation,
@@ -13964,6 +14262,75 @@ fn schematic_file_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("schematic-import-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+
+    // Export row: format chips, typed path, Export button (disabled when
+    // no schematic is open, mirroring the layout export row).
+    let mut export_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    for candidate in SchematicExportFormat::ALL {
+        let id = match candidate {
+            SchematicExportFormat::Cdl => "schematic-export-format-cdl",
+            SchematicExportFormat::Spectre => "schematic-export-format-spectre",
+        };
+        export_row = export_row.child(schematic_export_format_chip(
+            candidate,
+            candidate == export_format,
+            id,
+            cx,
+        ));
+    }
+    if let Some(state) = export_path {
+        export_row = export_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("schematic-export-path-input")
+                        .aria_label("Schematic export path"),
+                ),
+        );
+    }
+    export_row = export_row.child(
+        Button::new("schematic-export-button")
+            .label("Export")
+            .compact()
+            .tooltip(
+                "Export the open schematic to the typed path as a flattened \
+                 CDL/Spectre netlist (replaces any existing file)",
+            )
+            .accessibility_label("Export schematic")
+            .disabled(!export_enabled)
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_schematic_export(cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(export_row);
+    if let Some(confirmation) = export_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("schematic-export-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = export_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("schematic-export-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -16138,7 +16505,16 @@ fn dock_content(
                             import_format: workbench.layout_import_format,
                             import_error: workbench.layout_import_error.as_deref(),
                         },
-                        schematic_import: SchematicImportControls {
+                        schematic_file: SchematicFileControls {
+                            export_path: workbench.schematic_export_path.as_ref(),
+                            export_format: workbench.schematic_export_format,
+                            export_confirmation: workbench.schematic_export_confirmation.as_deref(),
+                            export_error: workbench.schematic_export_error.as_deref(),
+                            export_enabled: workbench
+                                .schematic
+                                .as_ref()
+                                .and_then(|canvas| canvas.session.as_ref())
+                                .is_some(),
                             import_path: workbench.schematic_import_path.as_ref(),
                             import_format: workbench.schematic_import_format,
                             import_confirmation: workbench.schematic_import_confirmation.as_deref(),
@@ -27811,6 +28187,375 @@ mod tests {
         );
     }
 
+    /// A temp project holding a two-level hierarchy for schematic export:
+    /// `top` instantiates the child schematic `stage` (instance `X1`) and
+    /// adds its own resistor. `stage` declares the parameter `rval=1k` and
+    /// uses it as `R1`'s model-or-value, so flattening must substitute
+    /// `1k` (no parameter reference survives into the exported text), as
+    /// in the CLI `schematic export` fixture.
+    fn root_with_schematic_export_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let stage = Schematic::new("stage")
+            .expect("stage schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_port("vdd")
+            .expect("port vdd")
+            .with_port("vss")
+            .expect("port vss")
+            .with_parameter("rval", "1k")
+            .expect("parameter rval")
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .expect("M1")
+                .with_parameter("w", "2u")
+                .expect("M1 w"),
+            )
+            .expect("add M1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["out", "vss"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1");
+        SchematicStore::save(root.path(), 0, &stage).expect("save child schematic");
+        let top = Schematic::new("top")
+            .expect("top schematic")
+            .with_port("a")
+            .expect("port a")
+            .with_port("y")
+            .expect("port y")
+            .with_port("vdd")
+            .expect("port vdd")
+            .with_port("vss")
+            .expect("port vss")
+            .with_instance(
+                Instance::subcircuit("X1", "stage", nets(&["a", "y", "vdd", "vss"])).expect("X1"),
+            )
+            .expect("add X1")
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["y", "vss"]), "2k")
+                    .expect("R2"),
+            )
+            .expect("add R2");
+        SchematicStore::save(root.path(), 0, &top).expect("save top schematic");
+        root
+    }
+
+    /// `(name, kind, terminals, model-or-value, parameters)` of one
+    /// exported device, for flattened-netlist comparison in the export
+    /// tests below.
+    type SchematicExportDevice = (
+        String,
+        DeviceKind,
+        Vec<String>,
+        String,
+        BTreeMap<String, String>,
+    );
+
+    /// Every device as a [`SchematicExportDevice`], in the name-sorted
+    /// order of the IR instance maps.
+    fn schematic_export_devices(netlist: &icstudio_netlist::Netlist) -> Vec<SchematicExportDevice> {
+        netlist
+            .circuits()
+            .values()
+            .flat_map(|circuit| circuit.instances().values())
+            .map(|instance| {
+                (
+                    instance.name.clone(),
+                    instance.kind,
+                    instance.terminals.clone(),
+                    instance.model_or_value.clone(),
+                    instance.parameters.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The exported `text` parses back (in `format`) to exactly the
+    /// flattened netlist of the stored `top` schematic, and the export is
+    /// flattened: one circuit, no subcircuit instance of the child `stage`
+    /// (the child name and an `X1` instance are absent from the text), and
+    /// the substituted parameter value (`1k`, not `rval`) is what survives.
+    fn assert_schematic_export_matches_flattened(root: &Path, format: &str, text: &str) {
+        let top = SchematicStore::open(root, "top").expect("reopen top");
+        let library = icstudio_spice::schematic_library(root).expect("library");
+        let flattened = icstudio_schematic::netlist(&top, &library).expect("flatten top");
+        let parsed = if format == "cdl" {
+            icstudio_netlist::cdl::parse(text).expect("parse exported CDL")
+        } else {
+            icstudio_netlist::spectre::parse(text).expect("parse exported Spectre")
+        };
+        assert_eq!(parsed.top(), flattened.top(), "{format}");
+        assert_eq!(parsed.circuits().len(), 1, "{format}");
+        assert!(!parsed.circuits().contains_key("stage"), "{format}");
+        assert_eq!(
+            schematic_export_devices(&parsed),
+            schematic_export_devices(&flattened),
+            "{format}"
+        );
+        assert!(!text.contains("stage"), "{format}: {text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("X1 ") || line.starts_with("X1 (")),
+            "{format}: {text}"
+        );
+        assert!(!text.contains("rval"), "{format}: {text}");
+        assert!(text.contains("1k"), "{format}: {text}");
+        assert!(
+            parsed
+                .circuits()
+                .values()
+                .flat_map(|circuit| circuit.instances().values())
+                .all(|instance| instance.kind != icstudio_netlist::DeviceKind::Subcircuit),
+            "{format}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_export_cdl_flattens_the_open_top_to_a_nested_path(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_schematic_export_fixture();
+        let output = root.path().join("exports/nested/top.cdl");
+        assert!(!output.exists(), "the nested export path starts absent");
+        let workbench = Workbench::open_schematic(root.path(), "top").expect("open top");
+        // The taller window: the schematic export controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic import row in the Hierarchy panel,
+        // outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // CDL is the documented default export format.
+            assert_eq!(
+                window.find("schematic-export-format-cdl").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("schematic-export-format-spectre").selected(),
+                Some(false)
+            );
+            assert_ne!(
+                window.find("schematic-export-button").disabled(),
+                Some(true)
+            );
+            assert!(window.try_find("schematic-export-confirmation").is_none());
+            assert!(window.try_find("schematic-export-error").is_none());
+
+            type_into(
+                window,
+                cx,
+                "schematic-export-path-input",
+                "exports/nested/top.cdl",
+            );
+            window.click("schematic-export-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("schematic-export-error").is_none());
+            let confirmation = window
+                .find("schematic-export-confirmation")
+                .value()
+                .expect("schematic-export confirmation label")
+                .to_string();
+            assert!(
+                confirmation.starts_with("exported cdl schematic '"),
+                "{confirmation}"
+            );
+            assert!(
+                confirmation.contains("exports/nested/top.cdl"),
+                "{confirmation}"
+            );
+            assert!(confirmation.ends_with("bytes)"), "{confirmation}");
+        })
+        .unwrap();
+
+        // The nested project-relative file exists (parent directories were
+        // created) and parses back to the flattened netlist.
+        let text = std::fs::read_to_string(&output).expect("read exported CDL");
+        assert_schematic_export_matches_flattened(root.path(), "cdl", &text);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_export_spectre_flattens_the_open_top_and_replaces(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_schematic_export_fixture();
+        let output = root.path().join("exports/top.spectre");
+        std::fs::create_dir_all(output.parent().expect("output parent"))
+            .expect("create output dir");
+        std::fs::write(&output, "sentinel-to-be-replaced").expect("write sentinel");
+        let workbench = Workbench::open_schematic(root.path(), "top").expect("open top");
+        // The taller window: the schematic export controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic import row in the Hierarchy panel,
+        // outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Switch the export chip to Spectre; the import format state
+            // is separate and stays at its CDL default.
+            window.click("schematic-export-format-spectre", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("schematic-export-format-spectre").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("schematic-export-format-cdl").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("schematic-import-format-cdl").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("schematic-import-format-spectre").selected(),
+                Some(false)
+            );
+
+            type_into(
+                window,
+                cx,
+                "schematic-export-path-input",
+                "exports/top.spectre",
+            );
+            window.click("schematic-export-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("schematic-export-error").is_none());
+            let confirmation = window
+                .find("schematic-export-confirmation")
+                .value()
+                .expect("schematic-export confirmation label")
+                .to_string();
+            assert!(
+                confirmation.starts_with("exported spectre schematic '"),
+                "{confirmation}"
+            );
+            assert!(
+                confirmation.contains("exports/top.spectre"),
+                "{confirmation}"
+            );
+            assert!(confirmation.ends_with("bytes)"), "{confirmation}");
+        })
+        .unwrap();
+
+        // The pre-existing sentinel was truncated/replaced, and the file
+        // parses back to the flattened netlist.
+        let text = std::fs::read_to_string(&output).expect("read exported Spectre");
+        assert_ne!(text, "sentinel-to-be-replaced");
+        assert_schematic_export_matches_flattened(root.path(), "spectre", &text);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_export_is_disabled_when_no_schematic_is_open(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the schematic export controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic import row in the Hierarchy panel,
+        // outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Documented behaviour with no schematic open: the Export
+            // button is disabled (the programmatic `export_schematic`
+            // surface returns the named error
+            // "no schematic is open to export" instead).
+            assert_eq!(
+                window.find("schematic-export-button").disabled(),
+                Some(true)
+            );
+            assert!(window.try_find("schematic-export-error").is_none());
+            assert!(window.try_find("schematic-export-confirmation").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn schematic_export_without_an_open_schematic_is_a_named_error_and_writes_nothing() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let destination = root.path().join("top.cdl");
+
+        let error = workbench
+            .export_schematic(&destination, SchematicExportFormat::Cdl)
+            .unwrap_err();
+        assert_eq!(error, "no schematic is open to export");
+        assert_eq!(
+            workbench.schematic_export_error.as_deref(),
+            Some("no schematic is open to export")
+        );
+        assert!(workbench.schematic_export_confirmation.is_none());
+        assert!(!destination.exists(), "a failed export writes nothing");
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_schematic_export_through_a_file_as_directory_errors_and_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_schematic_export_fixture();
+        // A regular file where the export path needs a directory.
+        let blocker = root.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("write blocker file");
+        let workbench = Workbench::open_schematic(root.path(), "top").expect("open top");
+        // The taller window: the schematic export controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic import row in the Hierarchy panel,
+        // outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "schematic-export-path-input", "blocker/top.cdl");
+            window.click("schematic-export-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("schematic-export-error")
+                .value()
+                .expect("schematic-export error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: cannot write cdl schematic '"),
+                "{error}"
+            );
+            assert!(error.contains("blocker/top.cdl"), "{error}");
+            assert!(window.try_find("schematic-export-confirmation").is_none());
+        })
+        .unwrap();
+
+        // No partial file: the blocker is untouched and no destination
+        // file appeared through it.
+        assert_eq!(
+            std::fs::read_to_string(&blocker).expect("reread blocker"),
+            "not a directory"
+        );
+        assert!(!root.path().join("blocker/top.cdl").exists());
+    }
+
     #[gpui_kit::test]
     fn hierarchy_layout_export_is_disabled_when_no_layout_is_open(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -30206,7 +30951,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(saved, 1);
         let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
         workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the schematic export row added under the
+        // schematic import row in Stored designs pushed the layout
+        // route-net button below the default test window's fold, so this
+        // Route-net click needs the headroom (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30302,7 +31051,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(saved, 1);
         let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
         workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the schematic export row added under the
+        // schematic import row in Stored designs pushed the layout
+        // route-net button below the default test window's fold, so this
+        // Route-net click needs the headroom (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30583,7 +31336,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(saved, 1);
         let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
         workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the schematic export row added under the
+        // schematic import row in Stored designs pushed the layout
+        // route-net button below the default test window's fold, so this
+        // Route-net click needs the headroom (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -30706,7 +31463,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(saved, 1);
         let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
         workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the schematic export row added under the
+        // schematic import row in Stored designs pushed the layout
+        // route-net button below the default test window's fold, so this
+        // Route-net click needs the headroom (assertions unchanged).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
