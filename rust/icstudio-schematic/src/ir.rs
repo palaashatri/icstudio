@@ -1287,6 +1287,23 @@ impl Schematic {
         Ok(())
     }
 
+    /// Removes the wire at `index` (insertion order), erroring when the
+    /// index is out of range (patch semantics; the whole patch
+    /// re-validates). This is the index-addressed counterpart of
+    /// [`remove_wire`](Schematic::remove_wire), for callers that already
+    /// hold the wire's IR index (the UI selection identity).
+    pub(crate) fn remove_wire_at_index(&mut self, index: usize) -> Result<(), SchematicError> {
+        if index >= self.wires.len() {
+            return Err(SchematicError(format!(
+                "wire index {index} is out of range in schematic '{}' ({} wire(s))",
+                self.name,
+                self.wires.len()
+            )));
+        }
+        self.wires.remove(index);
+        Ok(())
+    }
+
     /// Removes the wire joining the same two pins (in either order),
     /// erroring when no such wire exists (patch semantics).
     pub(crate) fn remove_wire(&mut self, wire: &Wire) -> Result<(), SchematicError> {

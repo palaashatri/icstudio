@@ -41,6 +41,16 @@ pub enum PatchOp {
     },
     AddWire(Wire),
     RemoveWire(Wire),
+    /// Removes the wire at `index` in the schematic being patched
+    /// (insertion order). Index-addressed counterpart of
+    /// [`RemoveWire`](PatchOp::RemoveWire) for callers holding the IR
+    /// index (the UI wire-selection identity, as used by
+    /// [`SetWireVia`](PatchOp::SetWireVia)); the index range is
+    /// checked when the patch applies.
+    RemoveWireAtIndex {
+        /// Index into the schematic's wire list.
+        index: usize,
+    },
     SetWireVia {
         index: usize,
         via: Vec<(i64, i64)>,
@@ -180,6 +190,14 @@ impl PatchOp {
         Ok(PatchOp::RemoveWire(wire))
     }
 
+    /// Removes the wire at `index` (insertion order in the schematic
+    /// being patched). The index range is checked when the patch
+    /// applies, all-or-nothing like every other operation (an
+    /// out-of-range index discards the whole patch).
+    pub fn remove_wire_at_index(index: usize) -> Result<Self, SchematicError> {
+        Ok(PatchOp::RemoveWireAtIndex { index })
+    }
+
     /// Replaces the via list of the wire at `index` (insertion order in
     /// the schematic being patched), leaving its endpoints unchanged.
     /// The via list is checked here (count, grid, bounds); the index
@@ -223,6 +241,7 @@ impl PatchOp {
             PatchOp::SetOrientation { .. } => "set_orientation",
             PatchOp::AddWire(_) => "add_wire",
             PatchOp::RemoveWire(_) => "remove_wire",
+            PatchOp::RemoveWireAtIndex { .. } => "remove_wire_at_index",
             PatchOp::SetWireVia { .. } => "set_wire_via",
             PatchOp::AddLabel(_) => "add_label",
             PatchOp::RemoveLabel(_) => "remove_label",
@@ -274,6 +293,10 @@ impl PatchOp {
             }
             PatchOp::RemoveWire(wire) => {
                 schematic.remove_wire(wire)?;
+                Ok(schematic)
+            }
+            PatchOp::RemoveWireAtIndex { index } => {
+                schematic.remove_wire_at_index(*index)?;
                 Ok(schematic)
             }
             PatchOp::SetWireVia { index, via } => {

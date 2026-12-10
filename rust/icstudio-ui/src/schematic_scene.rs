@@ -20,9 +20,12 @@
 //! and reported in [`SchematicScene::warnings`] instead of panicking.
 //! Empty terminals are wire-only connectors, so they never take part in
 //! net routing. Net labels render at their IR anchor positions, mapped
-//! like instance positions. There is no wire/label selection model in
-//! Select mode: wires and labels only take the cross-probe/highlight
-//! colouring the workbench derives from their net name.
+//! like instance positions. In Select mode a graphical wire segment
+//! (within [`WIRE_HIT_TOLERANCE`], see [`SchematicScene::graphical_wire_at`])
+//! selects that wire in the workbench, and a label selects its net
+//! label; routed segments and otherwise unselected geometry only take
+//! the cross-probe/highlight colouring the workbench derives from
+//! their net name.
 //!
 //! A graphical wire carrying editable via points bypasses routing
 //! entirely: its polyline is the from-anchor, the via points mapped
@@ -86,7 +89,8 @@ pub const COLUMNS: usize = 3;
 /// Radius of a terminal pin dot.
 pub const PIN_RADIUS: f32 = 4.0;
 /// Canvas-distance tolerance for hit-testing a wire segment in Wire
-/// mode: a point within this distance of a segment selects that wire.
+/// mode and for graphical-wire selection in Select mode: a point
+/// within this distance of a segment selects that wire.
 pub const WIRE_HIT_TOLERANCE: f32 = 6.0;
 /// Canvas-distance tolerance for hit-testing a via point in Wire mode:
 /// a point within this distance of a via centre grabs that via point.

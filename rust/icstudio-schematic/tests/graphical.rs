@@ -865,6 +865,57 @@ fn set_wire_via_patch_replaces_one_wire_all_or_nothing() {
     assert!(literal.apply(&base).is_err());
 }
 
+#[test]
+fn remove_wire_at_index_patch_removes_one_wire_all_or_nothing() {
+    let second = Wire {
+        from: pin("R2", 1),
+        to: pin("R3", 0),
+        via: Vec::new(),
+    };
+    let base = wire_divider()
+        .with_instance(resistor("R3", &["", "gnd"], "3k"))
+        .unwrap()
+        .with_wire(second.clone())
+        .unwrap();
+    assert_eq!(base.wires().len(), 2);
+
+    // The builder and the literal variant agree; describe names the op.
+    let operation = PatchOp::remove_wire_at_index(0).unwrap();
+    assert_eq!(operation.kind(), "remove_wire_at_index");
+    let patch = SchematicPatch::new(vec![operation]);
+    assert_eq!(patch.describe(), "1 operations: remove_wire_at_index x1");
+    let patched = patch.apply(&base).unwrap();
+    // Only the indexed wire is gone; input untouched, revision kept.
+    assert_eq!(patched.wires(), std::slice::from_ref(&second));
+    assert_eq!(base.wires().len(), 2);
+    assert_eq!(patched.revision(), base.revision());
+    let literal = SchematicPatch::new(vec![PatchOp::RemoveWireAtIndex { index: 1 }])
+        .apply(&base)
+        .unwrap();
+    assert_eq!(literal.wires().len(), 1);
+    assert_eq!(literal.wires()[0].from, pin("R1", 1));
+
+    // Out-of-range index fails the whole patch (a valid first op is
+    // discarded with it), with the indexed-operation error shape.
+    let atomic = SchematicPatch::new(vec![
+        PatchOp::set_position("R1", (100, 100)).unwrap(),
+        PatchOp::remove_wire_at_index(9).unwrap(),
+    ]);
+    let error = atomic.apply(&base).unwrap_err();
+    assert!(error.0.contains("wire index 9 is out of range"), "{error}");
+    assert_eq!(base.position("R1"), None);
+    // Index 0 on a wire-free schematic is out of range too.
+    let empty = Schematic::new("s")
+        .unwrap()
+        .with_instance(resistor("R1", &["a", "b"], "1k"))
+        .unwrap();
+    assert!(
+        SchematicPatch::new(vec![PatchOp::remove_wire_at_index(0).unwrap()])
+            .apply(&empty)
+            .is_err()
+    );
+}
+
 // --- Graphical instance orientations (presentational only) ---
 
 #[test]
