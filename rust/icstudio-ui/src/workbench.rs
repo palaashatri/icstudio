@@ -3247,8 +3247,8 @@ impl Workbench {
     /// Returns the number of violations; the marker browser is activated so
     /// the result is visible. Pin directions come from the primitive device
     /// model (voltage and current sources drive, MOSFET gates receive,
-    /// passives are passive) and ports are bidirectional until the IR
-    /// carries directions.
+    /// passives are passive) and ports take their stored IR directions
+    /// (Bidirectional when unset).
     pub fn check_open_schematic(&mut self) -> usize {
         let Some(schematic) = self.schematic_in_session().cloned() else {
             self.last_error = Some("no editable schematic is open".to_string());

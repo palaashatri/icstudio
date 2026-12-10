@@ -42,8 +42,8 @@ fn invalid(message: impl Into<String>) -> NetlistError {
 /// beyond the frozen `schemas/schematic-v1.txt` enumeration, which lists
 /// only `resistor`, `capacitor`, `voltage_source`, and `mosfet`; the schema
 /// is frozen, so the extension is documented here rather than in the schema.
-/// The GUI device palette in `icstudio-ui` does not offer a current source
-/// (out of scope for this slice); current-source instances are created
+/// The GUI device palette in `icstudio-ui` offers a current source
+/// (`DevicePalette::CurrentSource`); instances can equally be created
 /// through the structural/schematic IRs directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
