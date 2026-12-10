@@ -180,7 +180,8 @@ pub fn parse_waveform(spec: &str) -> Result<Waveform, SimError> {
 }
 
 /// Parses a standard SPICE netlist PWL source value, `PWL(t1 v1 t2 v2 ...)`,
-/// as written in a source's value field (`Vname n+ n- PWL(...)`).
+/// as written in a source's value field (`Vname n+ n- PWL(...)` or
+/// `Iname n+ n- PWL(...)`).
 ///
 /// Fields inside the parentheses are SPICE literals separated by commas
 /// and/or whitespace -- the schematic `pwl:` parameter and the netlist
@@ -189,15 +190,18 @@ pub fn parse_waveform(spec: &str) -> Result<Waveform, SimError> {
 /// increasing times), and the same interpolation and hold rules as
 /// [`Waveform::Pwl`].
 ///
-/// This is the generic source path in this crate's binder: a voltage
-/// source whose value field is a `PWL(...)` literal (and which carries no
-/// schematic `waveform` parameter) is bound as a PWL waveform source.
-/// `SIN(...)`/`PULSE(...)` value literals have no generic binder path --
-/// they flow only through the schematic `waveform` parameter, exactly as
-/// before -- and the structural netlist IR has no current-source device
-/// kind, so an `Iname ... PWL(...)` line cannot reach this binder from a
-/// parsed netlist or schematic; programmatic current sources use
-/// [`Circuit::current_waveform`].
+/// This is the generic source path in this crate's binder: a voltage or
+/// current source whose value field is a `PWL(...)` literal (and which
+/// carries no schematic `waveform` parameter) is bound as a PWL waveform
+/// source. `SIN(...)`/`PULSE(...)` value literals have no generic binder
+/// path -- they flow only through the schematic `waveform` parameter,
+/// exactly as before. The structural netlist IR now has a current-source
+/// device kind (`I<name> n+ n- <value>`), so an `Iname ... PWL(...)` line
+/// reaches this binder through the structural path just like `V`; note the
+/// structural SPICE parser keeps the parenthesised literal as one token
+/// only when it contains no spaces, so the spaced textbook spelling
+/// `PWL(t1 v1 ...)` still does not survive structural parsing for either
+/// source kind (use the comma/no-space form, or the `waveform` parameter).
 pub fn parse_netlist_pwl(text: &str) -> Result<Waveform, SimError> {
     let text = text.trim();
     let malformed = || {
@@ -335,15 +339,38 @@ fn bind_instance(
                 }
                 None if is_netlist_pwl(&instance.model_or_value) => {
                     // Generic netlist form `Vname n+ n- PWL(...)`: the value
-                    // field itself carries the waveform. (The structural IR
-                    // has no current-source kind, so this path is voltage
-                    // only; see `parse_netlist_pwl`.)
+                    // field itself carries the waveform.
                     let waveform = parse_netlist_pwl(&instance.model_or_value)?;
                     circuit.voltage_waveform(&instance.name, positive, negative, waveform);
                 }
                 None => {
                     let value = parse_spice_value(&instance.model_or_value)?;
                     circuit.voltage_source(&instance.name, positive, negative, value);
+                }
+            }
+        }
+        DeviceKind::CurrentSource => {
+            // Mirrors the voltage-source binding exactly, with the current
+            // source's terminals in `Circuit::current_*` order: the first
+            // terminal is the positive (injection) node and the second the
+            // negative node, so `I1 out 0 1m` into a 1 kohm resistor to
+            // ground gives +1 V at `out` in this engine's convention.
+            let (positive, negative) = (terminal(0)?, terminal(1)?);
+            match instance.parameters.get("waveform") {
+                Some(spec) => {
+                    let waveform = parse_waveform(spec)?;
+                    circuit.current_waveform(&instance.name, positive, negative, waveform);
+                }
+                None if is_netlist_pwl(&instance.model_or_value) => {
+                    // Generic netlist form `Iname n+ n- PWL(...)`: the value
+                    // field itself carries the waveform (see
+                    // `parse_netlist_pwl` for the single-token caveat).
+                    let waveform = parse_netlist_pwl(&instance.model_or_value)?;
+                    circuit.current_waveform(&instance.name, positive, negative, waveform);
+                }
+                None => {
+                    let value = parse_spice_value(&instance.model_or_value)?;
+                    circuit.current_source(&instance.name, positive, negative, value);
                 }
             }
         }

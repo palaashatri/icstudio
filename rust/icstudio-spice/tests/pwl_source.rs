@@ -269,3 +269,65 @@ fn generic_netlist_pwl_voltage_source_is_bound_as_a_waveform() {
         "netlist PWL OP",
     );
 }
+
+#[test]
+fn dc_current_source_from_netlist_drives_a_resistor_at_op() {
+    // Structural `I` device bound through the binder: 1 mA into 1 kohm
+    // to ground is +1 V at the operating point (`v = iR`).
+    let text = "DC current\n.subckt top out 0\nI1 out 0 1m\nR1 out 0 1k\n.ends top\n";
+    let netlist = SpiceParser::parse(text).unwrap();
+    let circuit = from_netlist(&netlist, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+    close(
+        circuit.operating_point().unwrap().voltage("out").unwrap(),
+        1.0,
+        "DC current-source OP v=iR",
+    );
+}
+
+#[test]
+fn waveform_parameter_current_source_drives_a_resistor_in_transient() {
+    // The schematic `waveform` parameter convention, on a structural
+    // current source: `v = i(t) * R` with `i(t)` the PWL current.
+    let text = "waveform current\n.subckt top out 0\n\
+                I1 out 0 0 waveform=pwl:0,0,1u,1m,2u,1m,3u,-1m\nR1 out 0 1k\n.ends top\n";
+    let netlist = SpiceParser::parse(text).unwrap();
+    let circuit = from_netlist(&netlist, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+    let solution = circuit.transient(0.25e-6, 4e-6).unwrap();
+    let trace = &solution.traces["out"];
+    for (index, &time) in solution.times.iter().enumerate() {
+        close(
+            trace[index],
+            pwl_current_at(time) * 1000.0,
+            &format!("waveform-param PWL current v at {time:e} s"),
+        );
+    }
+    // The operating point sees the t=0 current, 0.
+    close(
+        circuit.operating_point().unwrap().voltage("out").unwrap(),
+        0.0,
+        "waveform-param PWL current OP",
+    );
+}
+
+#[test]
+fn generic_netlist_pwl_current_source_is_bound_as_a_waveform() {
+    // The binder's generic path for `I`: `Iname n+ n- PWL(...)` (single
+    // token, no spaces) with no schematic `waveform` parameter.
+    let text = "PWL current\n.subckt top out 0\nI1 out 0 PWL(0,0,1u,1m,2u,1m,3u,-1m)\nR1 out 0 1k\n.ends top\n";
+    let netlist = SpiceParser::parse(text).unwrap();
+    let circuit = from_netlist(&netlist, &BTreeMap::new(), &BTreeMap::new()).unwrap();
+    let solution = circuit.transient(0.25e-6, 4e-6).unwrap();
+    let trace = &solution.traces["out"];
+    for (index, &time) in solution.times.iter().enumerate() {
+        close(
+            trace[index],
+            pwl_current_at(time) * 1000.0,
+            &format!("netlist PWL current v at {time:e} s"),
+        );
+    }
+    close(
+        circuit.operating_point().unwrap().voltage("out").unwrap(),
+        0.0,
+        "netlist PWL current OP",
+    );
+}

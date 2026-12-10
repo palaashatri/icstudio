@@ -281,6 +281,7 @@ fn primitive_designator(kind: DeviceKind) -> Result<&'static str, SchematicError
         DeviceKind::Resistor => Ok("R"),
         DeviceKind::Capacitor => Ok("C"),
         DeviceKind::VoltageSource => Ok("V"),
+        DeviceKind::CurrentSource => Ok("I"),
         DeviceKind::Mosfet => Ok("M"),
         DeviceKind::Subcircuit => Err(SchematicError(
             "subcircuit device kind cannot be emitted as a primitive instance".to_string(),

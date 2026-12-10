@@ -10,7 +10,7 @@
 //! *.ENDS [<name>]                        (name, when present, must match)
 //! ```
 //!
-//! Device lines follow SPICE within this IR: `R`/`C`/`V` take two terminals
+//! Device lines follow SPICE within this IR: `R`/`C`/`V`/`I` take two terminals
 //! plus a value, `M` takes four terminals plus a model, and `X` takes two or
 //! more terminals plus the subcircuit name. Trailing instance tokens must be
 //! strict `key=value` assignments (non-empty name and value). Values remain

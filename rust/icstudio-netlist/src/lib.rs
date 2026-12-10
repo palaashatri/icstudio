@@ -37,11 +37,20 @@ fn invalid(message: impl Into<String>) -> NetlistError {
 }
 
 /// Structural device classes recognised by the M1 SPICE scaffold.
+///
+/// `CurrentSource` (`I`, canonical name `current_source`) is an extension
+/// beyond the frozen `schemas/schematic-v1.txt` enumeration, which lists
+/// only `resistor`, `capacitor`, `voltage_source`, and `mosfet`; the schema
+/// is frozen, so the extension is documented here rather than in the schema.
+/// The GUI device palette in `icstudio-ui` does not offer a current source
+/// (out of scope for this slice); current-source instances are created
+/// through the structural/schematic IRs directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceKind {
     Resistor,
     Capacitor,
     VoltageSource,
+    CurrentSource,
     Mosfet,
     Subcircuit,
 }
@@ -52,6 +61,7 @@ impl DeviceKind {
             DeviceKind::Resistor => "resistor",
             DeviceKind::Capacitor => "capacitor",
             DeviceKind::VoltageSource => "voltage_source",
+            DeviceKind::CurrentSource => "current_source",
             DeviceKind::Mosfet => "mosfet",
             DeviceKind::Subcircuit => "subcircuit",
         }
@@ -239,9 +249,11 @@ fn validate_name(kind: &str, value: &str) -> Result<(), NetlistError> {
 
 /// Bounded structural SPICE parser for the M1 scaffold.
 ///
-/// Supports one level of `.subckt`/`.ends`, `.param`, and the R, C, V, M, and X
-/// device designators. Values remain strings; no units, device equations, or
-/// model semantics.
+/// Supports one level of `.subckt`/`.ends`, `.param`, and the R, C, V, I, M,
+/// and X device designators. Values remain strings; no units, device
+/// equations, or model semantics. `I<name> n+ n- <value>` mirrors `V`: two
+/// terminals plus a value token (a single-token `PWL(...)` literal, with no
+/// spaces, also survives as the value token, exactly as for `V`).
 pub struct SpiceParser;
 
 impl SpiceParser {
@@ -300,6 +312,7 @@ fn parse_instance(tokens: &[&str], line_number: usize) -> Result<Instance, Netli
         'R' => (DeviceKind::Resistor, 2, 3),
         'C' => (DeviceKind::Capacitor, 2, 3),
         'V' => (DeviceKind::VoltageSource, 2, 3),
+        'I' => (DeviceKind::CurrentSource, 2, 3),
         'M' => (DeviceKind::Mosfet, 4, 5),
         'X' => {
             if tokens.len() < 4 {
@@ -449,6 +462,7 @@ pub(crate) fn device_kind(
         'R' => (DeviceKind::Resistor, Some(2)),
         'C' => (DeviceKind::Capacitor, Some(2)),
         'V' => (DeviceKind::VoltageSource, Some(2)),
+        'I' => (DeviceKind::CurrentSource, Some(2)),
         'M' => (DeviceKind::Mosfet, Some(4)),
         'X' => (DeviceKind::Subcircuit, None),
         other => {
@@ -719,6 +733,49 @@ M1 out in vdd vdd pmos w=2u l=0.15u\nM2 out in vss vss nmos w=1u l=0.15u\n.ends 
             SpiceWriter::canonical_text(&SpiceParser::parse(INVERTER).unwrap()).unwrap()
         );
         assert!(first.contains("M1 out in vdd vdd pmos"));
+    }
+
+    #[test]
+    fn parses_and_emits_a_current_source() {
+        let text = "current source\n.subckt top out 0\nI1 out 0 1m\nR1 out 0 1k\n.ends top\n";
+        let netlist = SpiceParser::parse(text).unwrap();
+        let circuit = netlist.circuits().get("top").unwrap();
+        let source = circuit.instances().get("I1").unwrap();
+        assert_eq!(source.kind, DeviceKind::CurrentSource);
+        assert_eq!(source.kind.canonical_name(), "current_source");
+        assert_eq!(source.terminals, ["out", "0"]);
+        assert_eq!(source.model_or_value, "1m");
+        let emitted = SpiceWriter::canonical_text(&netlist).unwrap();
+        assert!(
+            emitted.contains("I1 out 0 1m ; kind=current_source\n"),
+            "{emitted}"
+        );
+        // Note: the `; kind=` annotation the writer appends to every
+        // instance line is not accepted back by `SpiceParser` (a
+        // pre-existing limitation for all kinds, not current-source
+        // specific), so round-trip stability is asserted as parse -> emit
+        // producing the canonical line above, not emit -> re-parse.
+    }
+
+    #[test]
+    fn parses_a_current_source_with_a_pwl_value_token() {
+        // Single-token (no-space) PWL literal, exactly as for `V`.
+        let text = "pwl current\n.subckt top out 0\nI1 out 0 PWL(0,0,1u,1m)\n.ends top\n";
+        let netlist = SpiceParser::parse(text).unwrap();
+        let source = netlist
+            .circuits()
+            .get("top")
+            .unwrap()
+            .instances()
+            .get("I1")
+            .unwrap();
+        assert_eq!(source.kind, DeviceKind::CurrentSource);
+        assert_eq!(source.model_or_value, "PWL(0,0,1u,1m)");
+        let emitted = SpiceWriter::canonical_text(&netlist).unwrap();
+        assert!(
+            emitted.contains("I1 out 0 PWL(0,0,1u,1m) ; kind=current_source"),
+            "{emitted}"
+        );
     }
 
     #[test]

@@ -34,7 +34,8 @@ pub const MAX_NAME_BYTES: usize = 128;
 /// What an instance is an instance of: a primitive device or a subcircuit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Master {
-    /// A primitive structural device (resistor, capacitor, source, MOSFET).
+    /// A primitive structural device (resistor, capacitor, voltage source,
+    /// current source, MOSFET).
     Primitive(DeviceKind),
     /// A schematic referenced by name from the netlister library.
     Subcircuit(String),
@@ -64,6 +65,16 @@ impl Master {
                 "resistor" => DeviceKind::Resistor,
                 "capacitor" => DeviceKind::Capacitor,
                 "voltage_source" => DeviceKind::VoltageSource,
+                // `current_source` extends the device list beyond the
+                // frozen `schemas/schematic-v1.txt` enumeration (which
+                // names only resistor/capacitor/voltage_source/mosfet);
+                // the schema cannot change in this slice, so the
+                // extension is documented here. A current source carries
+                // the same `waveform` parameter convention as a voltage
+                // source (see the spice binder). The GUI palette in
+                // `icstudio-ui` offers no current source (out of scope);
+                // instances are created through this IR/API directly.
+                "current_source" => DeviceKind::CurrentSource,
                 "mosfet" => DeviceKind::Mosfet,
                 other => {
                     return Err(SchematicError(format!(
@@ -700,7 +711,10 @@ fn is_reserved_bus_syntax(value: &str) -> bool {
 /// `DeviceKind::Subcircuit` returns `None`: it is not a primitive.
 fn primitive_terminal_count(kind: DeviceKind) -> Option<usize> {
     match kind {
-        DeviceKind::Resistor | DeviceKind::Capacitor | DeviceKind::VoltageSource => Some(2),
+        DeviceKind::Resistor
+        | DeviceKind::Capacitor
+        | DeviceKind::VoltageSource
+        | DeviceKind::CurrentSource => Some(2),
         DeviceKind::Mosfet => Some(4),
         DeviceKind::Subcircuit => None,
     }
@@ -710,7 +724,7 @@ fn primitive_terminal_count(kind: DeviceKind) -> Option<usize> {
 ///
 /// Terminals are positional net names: for a subcircuit, terminal `i` binds to
 /// port `i` of the master. For primitives the count must match the SPICE
-/// device (two for R/C/V, four for M). A terminal stored as `""` carries
+/// device (two for R/C/V/I, four for M). A terminal stored as `""` carries
 /// no net name of its own: it is connected only through wires (and,
 /// through them, a label or another named terminal).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -12,7 +12,7 @@
 //! ends [<name>]                          (name, when present, must match)
 //! ```
 //!
-//! Instance kinds come from the instance-name designator (`R`/`C`/`V` two
+//! Instance kinds come from the instance-name designator (`R`/`C`/`V`/`I` two
 //! terminals, `M` four, `X` any positive count), exactly as in SPICE. The
 //! model token follows the parenthesised terminals; every remaining token
 //! must be a strict `key=value` assignment. Values remain strings.

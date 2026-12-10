@@ -135,7 +135,7 @@ impl ExpectedGraph {
                         value: parse_si(&instance.model_or_value),
                     });
                 }
-                DeviceKind::VoltageSource | DeviceKind::Subcircuit => {}
+                DeviceKind::VoltageSource | DeviceKind::CurrentSource | DeviceKind::Subcircuit => {}
             }
         }
         Ok(ExpectedGraph {
