@@ -31,8 +31,8 @@ use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
     DefDesign, Geometry, Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore,
     LayoutStoreError, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
-    RoutingLayer, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks, read_gds, read_oasis,
-    route_net as route_layout_net, write_def, write_gds, write_oasis,
+    RoutingLayer, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks, parse_def, parse_lef,
+    read_gds, read_oasis, route_net as route_layout_net, write_def, write_gds, write_oasis,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
@@ -111,13 +111,15 @@ const NEW_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
 /// Interchange format chosen by the Hierarchy "Layout file"
 /// controls, mirroring CLI/MCP `layout export`/`layout import` `--format`
-/// (`oasis|gds|def` for export, `oasis|gds` for import).
+/// (`oasis|gds|def` in both directions).
 ///
-/// [`LayoutFileFormat::Def`] is export-only: DEF export converts the
-/// layout with [`DefDesign::from_layout`] and writes it with
-/// [`write_def`]. DEF import is refused (it needs a LEF library, as
-/// [`DefDesign::to_layout`] takes one) and is not offered on the import
-/// chips. The GUI default is GDS for both export and import.
+/// DEF export converts the layout with [`DefDesign::from_layout`] and
+/// writes it with [`write_def`]. DEF import needs a LEF library (as
+/// [`DefDesign::to_layout`] takes one), so it is bound to a LEF path:
+/// selecting the DEF import chip reveals the LEF input, and
+/// [`Workbench::import_layout`] requires a `lef` with `def` and refuses
+/// one with `oasis|gds`, exactly as CLI `layout import --lef` does. The
+/// GUI default is GDS for both export and import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayoutFileFormat {
     Oasis,
@@ -127,8 +129,7 @@ pub enum LayoutFileFormat {
 }
 
 impl LayoutFileFormat {
-    /// Formats offered by the export chips, GDS first (the default):
-    /// DEF is export-only.
+    /// Formats offered by the export chips, GDS first (the default).
     const EXPORT_ALL: [LayoutFileFormat; 3] = [
         LayoutFileFormat::Gds,
         LayoutFileFormat::Oasis,
@@ -136,8 +137,13 @@ impl LayoutFileFormat {
     ];
 
     /// Formats offered by the import chips, GDS first (the default):
-    /// DEF import needs a LEF library and is not offered.
-    const IMPORT_ALL: [LayoutFileFormat; 2] = [LayoutFileFormat::Gds, LayoutFileFormat::Oasis];
+    /// DEF import is offered with its bound LEF path input (required
+    /// with `def`, refused otherwise; see the type docs).
+    const IMPORT_ALL: [LayoutFileFormat; 3] = [
+        LayoutFileFormat::Gds,
+        LayoutFileFormat::Oasis,
+        LayoutFileFormat::Def,
+    ];
 
     /// Lowercase format name used in messages, as in the CLI.
     fn as_str(self) -> &'static str {
@@ -175,14 +181,18 @@ impl LayoutFileFormat {
     }
 
     /// Parses layout bytes through the project kernel reader for the format.
-    /// DEF is refused here as a backstop; `import_layout` refuses it
-    /// before reading any file.
+    /// DEF is refused here as a backstop: DEF import needs the parsed LEF
+    /// library, so `import_layout` handles `def` from DEF/LEF text (with
+    /// its `lef` path) and never routes it through this bytes reader,
+    /// mirroring the CLI/MCP bytes-reader backstop.
     fn read(self, bytes: &[u8]) -> Result<Layout, LayoutError> {
         match self {
             LayoutFileFormat::Oasis => read_oasis(bytes),
             LayoutFileFormat::Gds => read_gds(bytes),
             LayoutFileFormat::Def => Err(LayoutError(
-                "DEF layout import needs a LEF library and is not offered".to_string(),
+                "DEF layout import needs a LEF library and is handled by `layout import \
+                 --format def` with a LEF path, not by the bytes reader"
+                    .to_string(),
             )),
         }
     }
@@ -2601,6 +2611,10 @@ pub struct Workbench {
     /// Imported-layout name entry of the "Layout file" controls, created
     /// on first render. The typed name wins over the file's library name.
     layout_import_name: Option<Entity<InputState>>,
+    /// LEF library path entry of the "Layout file" import controls,
+    /// created on first render and rendered only in DEF import mode
+    /// (the CLI/MCP `--lef` bound to `--format def`).
+    layout_import_lef_path: Option<Entity<InputState>>,
     /// Format chosen by the Hierarchy import chips (default GDS).
     layout_import_format: LayoutFileFormat,
     /// Last layout-import failure, rendered as `error: <message>` in the
@@ -3033,6 +3047,7 @@ impl Workbench {
             layout_export_error: None,
             layout_import_path: None,
             layout_import_name: None,
+            layout_import_lef_path: None,
             layout_import_format: LayoutFileFormat::default(),
             layout_import_error: None,
             schematic_import_path: None,
@@ -10977,6 +10992,9 @@ impl Workbench {
         if self.layout_import_name.is_none() {
             self.layout_import_name = Some(cx.new(|cx| InputState::new(window, cx)));
         }
+        if self.layout_import_lef_path.is_none() {
+            self.layout_import_lef_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
     }
 
     /// Creates the schematic import input on first render.
@@ -11028,6 +11046,14 @@ impl Workbench {
     /// Text currently in the imported-layout name field.
     fn layout_import_name_value(&self, cx: &Context<Self>) -> String {
         self.layout_import_name
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the LEF library path field (DEF import only).
+    fn layout_import_lef_value(&self, cx: &Context<Self>) -> String {
+        self.layout_import_lef_path
             .as_ref()
             .map(|state| state.read(cx).value().to_string())
             .unwrap_or_default()
@@ -11153,21 +11179,37 @@ impl Workbench {
     }
 
     /// Imports the layout file at `path` in `format` under `name`,
-    /// mirroring CLI `layout import` exactly.
+    /// mirroring CLI `layout import` exactly. `lef` is the LEF library
+    /// path bound to `def` (CLI/MCP `--lef`/`"lef"`); `None` (or an
+    /// empty/blank string) means no LEF was given.
     ///
-    /// Semantics (validated before anything is written): a `def` format
-    /// is refused with the named CLI/MCP refusal before any file is read
-    /// (DEF import needs a LEF library and is not offered); the typed name is
-    /// trimmed; an empty name is a named error. The file bytes are parsed
-    /// per `format`, the parsed layout is renamed to the typed name (the
-    /// source library name in the file is discarded; the top cell is
-    /// unchanged), validated, and refused when a stored layout already has
-    /// the name (`layout '<name>' already exists`, the GUI create message),
-    /// leaving the stored layout untouched. It is persisted with
-    /// [`LayoutStore::save_at`] at expected revision 0 so the store assigns
-    /// revision 1. Every failure is recorded in `layout_import_error` —
-    /// rendered as `error: <message>` in the `layout-import-error` label —
-    /// returned as `Err`, and writes nothing.
+    /// Semantics (validated before anything is written): the `lef`
+    /// discipline mirrors CLI/MCP before any file is read — `def`
+    /// without `lef` is the named error `layout import --format def
+    /// requires --lef: ...` (the CLI wording, rendered under the GUI
+    /// `layout-import-error` label), and `lef` with `oasis|gds` is the
+    /// named refusal `layout import --lef requires --format def: ...`
+    /// rather than a silent ignore. The typed name is trimmed; an empty
+    /// name is a named error. For `oasis|gds` the file bytes are parsed
+    /// per `format`; for `def` the DEF text is read first (`cannot read
+    /// layout '<path>': ...`), then the LEF text (`cannot read lef
+    /// library '<lef>': ...`), then parsed/converted
+    /// ([`parse_def`]/[`parse_lef`]/[`DefDesign::to_layout`], named
+    /// per-input as `invalid def layout '<path>': ...` / `invalid lef
+    /// library '<lef>': ...`, conversion failures naming both files).
+    /// The parsed layout is renamed to the typed name — only
+    /// `layout.name` changes: for `def`, `to_layout` named both `name`
+    /// and `top` after the DEF design, so `top` stays the DEF design
+    /// name while the typed name becomes the stored layout name (for
+    /// `oasis|gds` the source library name is discarded and the top
+    /// cell is unchanged) — validated, and refused when a stored layout
+    /// already has the name (`layout '<name>' already exists`, the GUI
+    /// create message), leaving the stored layout untouched. It is
+    /// persisted with [`LayoutStore::save_at`] at expected revision 0
+    /// so the store assigns revision 1. Every failure is recorded in
+    /// `layout_import_error` — rendered as `error: <message>` in the
+    /// `layout-import-error` label — returned as `Err`, and writes
+    /// nothing.
     ///
     /// On success the error is cleared, the stored listing is refreshed so
     /// the imported layout appears as a `hierarchy-layout-<name>` row, and
@@ -11181,8 +11223,9 @@ impl Workbench {
         path: &Path,
         name: &str,
         format: LayoutFileFormat,
+        lef: Option<&str>,
     ) -> Result<u64, String> {
-        match self.import_layout_inner(path, name, format) {
+        match self.import_layout_inner(path, name, format, lef) {
             Ok((imported, revision)) => {
                 self.layout_import_error = None;
                 self.refresh_stored();
@@ -11207,16 +11250,31 @@ impl Workbench {
         path: &Path,
         name: &str,
         format: LayoutFileFormat,
+        lef: Option<&str>,
     ) -> Result<(String, u64), String> {
-        // DEF is export-only, as in CLI/MCP `layout import --format def`:
-        // refuse it with the named refusal before reading any file.
-        if format == LayoutFileFormat::Def {
-            return Err(
-                "layout import --format def is not supported: DEF import needs a LEF library \
-                 (DefDesign::to_layout requires a LefLibrary) and is not offered; \
-                 use --format oasis|gds"
-                    .to_string(),
-            );
+        // `lef` discipline, checked before any file is read or anything
+        // is stored, mirroring CLI/MCP `layout import --lef`: DEF import
+        // REQUIRES a LEF path (the library `DefDesign::to_layout`
+        // converts against), and a LEF path with `oasis|gds` is a named
+        // refusal rather than a silent ignore. An empty/blank string
+        // counts as no LEF given (the typed field cleared/untouched).
+        let lef = lef.map(str::trim).filter(|text| !text.is_empty());
+        match (format, lef) {
+            (LayoutFileFormat::Def, None) => {
+                return Err(
+                    "layout import --format def requires --lef: DEF import needs a LEF \
+                     library path (the LEF library DefDesign::to_layout converts against)"
+                        .to_string(),
+                );
+            }
+            (LayoutFileFormat::Oasis | LayoutFileFormat::Gds, Some(_)) => {
+                return Err(
+                    "layout import --lef requires --format def: a LEF path is only \
+                     accepted with format def"
+                        .to_string(),
+                );
+            }
+            _ => {}
         }
         let root = self
             .project_root
@@ -11229,22 +11287,63 @@ impl Workbench {
         if path.as_os_str().is_empty() {
             return Err("layout import path is empty".to_string());
         }
-        let bytes = std::fs::read(path).map_err(|error| {
-            format!(
-                "cannot read {} layout '{}': {error}",
-                format.as_str(),
-                path.display()
-            )
-        })?;
-        let mut layout = format.read(&bytes).map_err(|error| {
-            format!(
-                "invalid {} layout '{}': {}",
-                format.as_str(),
-                path.display(),
-                error.0
-            )
-        })?;
-        // The destination name wins: rename before storing (top unchanged).
+        let mut layout = match format {
+            LayoutFileFormat::Def => {
+                // The discipline check above guarantees `lef` is `Some`
+                // here; keep the named error (not a panic) as the guard.
+                let lef_text = lef.ok_or_else(|| {
+                    "layout import --format def requires --lef: DEF import needs a LEF \
+                     library path (the LEF library DefDesign::to_layout converts against)"
+                        .to_string()
+                })?;
+                let lef_path = Path::new(lef_text);
+                // Read order per the CLI/MCP contract: DEF first
+                // (`cannot read layout '<path>': ...`), then the LEF
+                // (`cannot read lef library '<lef>': ...`), then
+                // parse/convert with named per-input errors
+                // (`invalid def layout '<path>': ...` / `invalid lef
+                // library '<lef>': ...`; conversion failures name both
+                // files). Nothing is written by this conversion.
+                let def_text = std::fs::read_to_string(path)
+                    .map_err(|error| format!("cannot read layout '{}': {error}", path.display()))?;
+                let lef_content = std::fs::read_to_string(lef_path).map_err(|error| {
+                    format!("cannot read lef library '{}': {error}", lef_path.display())
+                })?;
+                let design = parse_def(&def_text)
+                    .map_err(|error| format!("invalid def layout '{}': {error}", path.display()))?;
+                let library = parse_lef(&lef_content).map_err(|error| {
+                    format!("invalid lef library '{}': {error}", lef_path.display())
+                })?;
+                design.to_layout(&library).map_err(|error| {
+                    format!(
+                        "invalid def layout '{}': cannot convert using lef library '{}': {error}",
+                        path.display(),
+                        lef_path.display()
+                    )
+                })?
+            }
+            LayoutFileFormat::Oasis | LayoutFileFormat::Gds => {
+                let bytes = std::fs::read(path).map_err(|error| {
+                    format!(
+                        "cannot read {} layout '{}': {error}",
+                        format.as_str(),
+                        path.display()
+                    )
+                })?;
+                format.read(&bytes).map_err(|error| {
+                    format!(
+                        "invalid {} layout '{}': {}",
+                        format.as_str(),
+                        path.display(),
+                        error.0
+                    )
+                })?
+            }
+        };
+        // The destination name wins: rename only `layout.name` before
+        // storing. For DEF, `to_layout` named `top` after the DEF
+        // design, so `top` (and every cell/instance reference) is
+        // unchanged; for oasis/gds the top cell is likewise unchanged.
         layout.name = name.clone();
         // Validate here so a bad name is a named error before anything is
         // written, as in CLI `layout import`/`layout create`.
@@ -11261,31 +11360,54 @@ impl Workbench {
         Ok((name, revision))
     }
 
-    /// Applies the path/name typed into the Hierarchy layout import
-    /// controls.
+    /// Applies the path/name (and, in DEF mode, the LEF path) typed
+    /// into the Hierarchy layout import controls.
     ///
-    /// The typed path is resolved against the project root when relative
-    /// (see [`Workbench::resolve_typed_layout_path`]). Both inputs are
-    /// cleared only on success (so a second click cannot retry the same
-    /// import by accident); failures keep the typed text beside the
-    /// `error: <message>` label for correction.
+    /// The typed paths are resolved against the project root when
+    /// relative (see [`Workbench::resolve_typed_layout_path`]). The LEF
+    /// text is passed on in every format (resolved the same way when
+    /// non-blank, `None` when blank) so the `lef` discipline in
+    /// [`Workbench::import_layout`] refuses a leftover LEF path typed
+    /// in DEF mode and then switched to `oasis|gds`, rather than
+    /// silently ignoring it. All inputs are cleared only on success
+    /// (so a second click cannot retry the same import by accident);
+    /// failures keep the typed text beside the `error: <message>` label
+    /// for correction.
     fn apply_layout_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path_text = self.layout_import_path_value(cx);
         let name_text = self.layout_import_name_value(cx);
+        let lef_text = self.layout_import_lef_value(cx);
         if path_text.trim().is_empty() {
             self.layout_import_error = Some("enter a layout file path".to_string());
             cx.notify();
             return;
         }
         let source = self.resolve_typed_layout_path(&path_text);
+        let lef_resolved = if lef_text.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.resolve_typed_layout_path(&lef_text)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        };
         if self
-            .import_layout(&source, &name_text, self.layout_import_format)
+            .import_layout(
+                &source,
+                &name_text,
+                self.layout_import_format,
+                lef_resolved.as_deref(),
+            )
             .is_ok()
         {
             if let Some(state) = self.layout_import_path.clone() {
                 state.update(cx, |state, cx| state.set_value("", window, cx));
             }
             if let Some(state) = self.layout_import_name.clone() {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            if let Some(state) = self.layout_import_lef_path.clone() {
                 state.update(cx, |state, cx| state.set_value("", window, cx));
             }
         }
@@ -13651,6 +13773,8 @@ struct LayoutFileControls<'a> {
     import_path: Option<&'a Entity<InputState>>,
     /// Imported-layout name entry.
     import_name: Option<&'a Entity<InputState>>,
+    /// LEF library path entry (rendered only in DEF import mode).
+    import_lef: Option<&'a Entity<InputState>>,
     /// Format chosen by the import chips (default GDS).
     import_format: LayoutFileFormat,
     /// Last import failure, shown as `error: <message>` in
@@ -13691,7 +13815,7 @@ struct SchematicFileControls<'a> {
 /// "New layout" create form lives here, under the list it refreshes: it
 /// renders even when no design is stored yet. The "New schematic" form
 /// sits beside it, under the same list, for the stored schematic rows, and
-/// the "Layout file" OASIS/GDS/DEF export and OASIS/GDS import controls sit
+/// the "Layout file" OASIS/GDS/DEF export and OASIS/GDS/DEF import controls sit
 /// beside those create forms under the same list. The "Schematic file" CDL/Spectre
 /// export/import controls sit beside the layout file controls.
 #[allow(clippy::too_many_arguments)]
@@ -13884,10 +14008,11 @@ fn schematic_create_controls(
 /// Responsible for one format of one direction: `layout-export-format-gds`
 /// / `layout-export-format-oasis` / `layout-export-format-def` choose the
 /// export format and `layout-import-format-gds` / `layout-import-format-oasis`
-/// choose the import format (both default to GDS; DEF is export-only and
-/// has no import chip). Clicking sets the corresponding [`Workbench`]
-/// format field; the active chip carries the accent styling of the toolbar
-/// mode chips.
+/// / `layout-import-format-def` choose the import format (both default to
+/// GDS; selecting the DEF import chip reveals the LEF path input, rendered
+/// only in DEF mode — see [`layout_file_controls`]). Clicking sets the
+/// corresponding [`Workbench`] format field; the active chip carries the
+/// accent styling of the toolbar mode chips.
 fn layout_format_chip(
     format: LayoutFileFormat,
     active: bool,
@@ -13937,7 +14062,7 @@ fn layout_format_chip(
     }
 }
 
-/// Typed OASIS/GDS/DEF export and OASIS/GDS import controls under the
+/// Typed OASIS/GDS/DEF export and OASIS/GDS/DEF import controls under the
 /// stored-designs create forms (see [`Workbench::export_layout`] and
 /// [`Workbench::import_layout`] for the CLI-mirroring semantics).
 ///
@@ -13948,14 +14073,20 @@ fn layout_format_chip(
 /// `layout-export-confirmation`, export error `layout-export-error`;
 /// import path `layout-import-path-input`, import name
 /// `layout-import-name-input`, import format chips
-/// `layout-import-format-gds`/`layout-import-format-oasis` (DEF is
-/// export-only, so there is no DEF import chip), Import button
-/// `layout-import-button`, import error `layout-import-error`. Paths are
-/// typed only (no native dialog) and resolve against the project root
-/// when relative. Compact rows (one header, one export row, two import
-/// rows) keep the panel growth to three field rows so the rows below in
-/// the Hierarchy panel stay in the default test window; the DEF export
-/// chip joins the existing export row and adds no row.
+/// `layout-import-format-gds`/`layout-import-format-oasis`/
+/// `layout-import-format-def`, LEF path `layout-import-lef-path-input`,
+/// Import button `layout-import-button`, import error
+/// `layout-import-error`. Paths are typed only (no native dialog) and
+/// resolve against the project root when relative. Compact rows (one
+/// header, one export row, two import rows) keep the panel growth to
+/// three field rows so the rows below in the Hierarchy panel stay in
+/// the default test window; the DEF export chip joins the existing
+/// export row and adds no row. The LEF input is rendered only while
+/// the DEF import chip is selected — DEF import is bound to its LEF
+/// path, and rendering the field in `oasis|gds` mode would add a row
+/// the panel growth above exists to avoid (the typed text is kept in
+/// the hidden input state, so switching formats and back does not lose
+/// it, and a leftover value still trips the `lef` discipline).
 fn layout_file_controls(
     controls_state: LayoutFileControls<'_>,
     cx: &mut Context<Workbench>,
@@ -13968,6 +14099,7 @@ fn layout_file_controls(
         export_enabled,
         import_path,
         import_name,
+        import_lef,
         import_format,
         import_error,
     } = controls_state;
@@ -14054,10 +14186,7 @@ fn layout_file_controls(
         let id = match candidate {
             LayoutFileFormat::Gds => "layout-import-format-gds",
             LayoutFileFormat::Oasis => "layout-import-format-oasis",
-            // Unreachable: IMPORT_ALL has no DEF candidate (DEF is
-            // export-only); the arm keeps the match exhaustive without
-            // offering a DEF import chip.
-            LayoutFileFormat::Def => continue,
+            LayoutFileFormat::Def => "layout-import-format-def",
         };
         import_row = import_row.child(layout_format_chip(
             candidate,
@@ -14096,6 +14225,21 @@ fn layout_file_controls(
             )),
     );
     controls = controls.child(import_row);
+
+    // LEF library row: rendered only in DEF import mode (DEF import is
+    // bound to its LEF path; see the function docs for why the row is
+    // conditional rather than always rendered).
+    if import_format == LayoutFileFormat::Def
+        && let Some(state) = import_lef
+    {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("layout-import-lef-path-input")
+                    .aria_label("Layout import LEF library path"),
+            ),
+        );
+    }
 
     // Import name row: the destination stored-layout name.
     if let Some(state) = import_name {
@@ -16554,6 +16698,7 @@ fn dock_content(
                                 .is_some(),
                             import_path: workbench.layout_import_path.as_ref(),
                             import_name: workbench.layout_import_name.as_ref(),
+                            import_lef: workbench.layout_import_lef_path.as_ref(),
                             import_format: workbench.layout_import_format,
                             import_error: workbench.layout_import_error.as_deref(),
                         },
@@ -27670,6 +27815,67 @@ mod tests {
         assert_eq!(parsed.cells, fixture_layout().cells);
     }
 
+    /// One-macro LEF fixture for DEF import (grammar shapes copied from
+    /// the CLI `layout import --format def` tests): `metal1`/`metal2`
+    /// routing, `via1` cut, `VIA12`, and macro `INVX1` with one OBS
+    /// rectangle on `metal1`.
+    const UI_DEF_IMPORT_LEF: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal2
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+END via1
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+MACRO INVX1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  ORIGIN 0 0 ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+  END
+END INVX1
+END LIBRARY
+"#;
+
+    /// Matching DEF fixture (copied from the CLI DEF import tests):
+    /// design `top`, one `INVX1` component, and one routed net whose
+    /// `metal1` run reaches `VIA12` at `(3000, 2000)` before continuing
+    /// on `metal2`.
+    const UI_DEF_IMPORT_DEF: &str = r#"VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+COMPONENTS 1 ;
+  - U1 INVX1 + PLACED ( 1000 2000 ) N ;
+END COMPONENTS
+NETS 1 ;
+  - n1 ( U1 A ) ( U1 Y ) + ROUTED metal1 ( 1000 2000 ) ( 3000 2000 ) VIA12 ( 3000 2000 ) metal2 ( 3000 2000 ) ( 3000 4000 ) ;
+END NETS
+END DESIGN
+"#;
+
     #[gpui_kit::test]
     fn hierarchy_layout_export_def_writes_a_parseable_file(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -27683,8 +27889,9 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            // DEF is offered on the export row only (GDS remains the
-            // default for both directions); there is no DEF import chip.
+            // DEF is offered on both rows now (GDS remains the default
+            // for both directions); the LEF input renders only in DEF
+            // import mode, so it is absent while GDS is selected.
             assert!(window.try_find("layout-export-format-def").is_some());
             assert_eq!(
                 window.find("layout-export-format-gds").selected(),
@@ -27698,7 +27905,11 @@ mod tests {
                 window.find("layout-import-format-gds").selected(),
                 Some(true)
             );
-            assert!(window.try_find("layout-import-format-def").is_none());
+            assert_eq!(
+                window.find("layout-import-format-def").selected(),
+                Some(false)
+            );
+            assert!(window.try_find("layout-import-lef-path-input").is_none());
 
             window.click("layout-export-format-def", cx);
             type_into(
@@ -27763,27 +27974,43 @@ mod tests {
         assert!(parsed.nets.is_empty());
     }
 
+    /// DEF import without a LEF path is refused before any file is read
+    /// and stores nothing.
+    ///
+    /// Changed assertions (from the previous blanket DEF-refusal test):
+    /// DEF import is now offered, so the error is the CLI/MCP discipline
+    /// error `layout import --format def requires --lef: ...` instead of
+    /// `layout import --format def is not supported: ... is not offered`,
+    /// and the DEF import chip now exists (`layout-import-format-def`,
+    /// unselected, GDS still the default) instead of being absent. The
+    /// LEF input is absent here because it renders only in DEF mode.
+    /// Unchanged: the refusal precedes any file read (the DEF path does
+    /// not exist), renders in `layout-import-error`, lists/stores
+    /// nothing, and leaves the stored `chip` untouched at revision 1.
     #[gpui_kit::test]
-    fn hierarchy_layout_import_def_is_refused_and_stores_nothing(cx: &mut TestAppContext) {
+    fn hierarchy_layout_import_def_without_lef_is_refused_and_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
         cx.update(gpui_kit::init);
         let root = root_with_layout_fixture();
         let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
-        // Programmatic DEF import is refused before any file is read:
-        // the path does not exist, so a read-first implementation would
-        // report a read error instead of the named refusal.
+        // Programmatic DEF import without `lef` is refused before any
+        // file is read: the path does not exist, so a read-first
+        // implementation would report a read error instead of the
+        // named discipline error.
         let error = workbench
             .import_layout(
                 &root.path().join("missing.def"),
                 "importeddef",
                 LayoutFileFormat::Def,
+                None,
             )
-            .expect_err("DEF import must be refused");
+            .expect_err("DEF import without a LEF path must be refused");
         assert!(
-            error.starts_with("layout import --format def is not supported:"),
+            error.starts_with("layout import --format def requires --lef:"),
             "{error}"
         );
-        assert!(error.contains("DEF import needs a LEF library"), "{error}");
-        assert!(error.contains("not offered"), "{error}");
+        assert!(error.contains("DEF import needs a LEF"), "{error}");
         let expected_label = format!("error: {error}");
 
         // The taller window: the export/import controls sit below the
@@ -27794,14 +28021,20 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
-            // The refusal is rendered beside the import controls, DEF is
-            // offered on the export row only, and nothing was listed.
+            // The refusal is rendered beside the import controls, the
+            // DEF import chip exists (unselected; GDS is still the
+            // default), the LEF input is hidden outside DEF mode, and
+            // nothing was listed.
             assert_eq!(
                 window.find("layout-import-format-gds").selected(),
                 Some(true)
             );
             assert!(window.try_find("layout-export-format-def").is_some());
-            assert!(window.try_find("layout-import-format-def").is_none());
+            assert_eq!(
+                window.find("layout-import-format-def").selected(),
+                Some(false)
+            );
+            assert!(window.try_find("layout-import-lef-path-input").is_none());
             assert!(
                 window
                     .try_find("hierarchy-layout-importeddef-label")
@@ -27820,6 +28053,226 @@ mod tests {
             LayoutStore::list(root.path()).expect("list layouts"),
             vec!["chip".to_string()],
             "a refused DEF import must store nothing"
+        );
+        stored_layout(root.path(), 1);
+    }
+
+    /// A LEF path with a non-DEF format is the named refusal, before any
+    /// file is read, mirroring CLI/MCP `layout import --lef`.
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_lef_with_gds_is_refused_and_stores_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The GDS path does not exist either: the discipline refusal
+        // must win over any read error, proving it is checked first.
+        let error = workbench
+            .import_layout(
+                &root.path().join("missing.gds"),
+                "lefchip",
+                LayoutFileFormat::Gds,
+                Some("design.lef"),
+            )
+            .expect_err("a LEF path with GDS must be refused");
+        assert!(
+            error.starts_with("layout import --lef requires --format def:"),
+            "{error}"
+        );
+        let expected_label = format!("error: {error}");
+
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("hierarchy-layout-lefchip-label").is_none());
+            let label = window
+                .find("layout-import-error")
+                .value()
+                .expect("layout-import error label")
+                .to_string();
+            assert_eq!(label, expected_label);
+        })
+        .unwrap();
+
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string()],
+            "a refused LEF-with-GDS import must store nothing"
+        );
+        stored_layout(root.path(), 1);
+    }
+
+    /// DEF+LEF import through the Hierarchy controls stores the
+    /// converted layout at revision 1, lists it, and opens it. The
+    /// typed destination name renames only `layout.name`; `top` stays
+    /// the DEF design name `top` (the CLI `to_layout` result).
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_def_with_lef_opens_converted_layout_at_revision_1(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(root.path().join("design.lef"), UI_DEF_IMPORT_LEF)
+            .expect("write LEF fixture");
+        std::fs::write(root.path().join("design.def"), UI_DEF_IMPORT_DEF)
+            .expect("write DEF fixture");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold. The LEF row
+        // appears only in DEF mode, adding one field row under this
+        // same fold headroom.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // GDS is the default; the LEF input is not rendered yet.
+            assert_eq!(
+                window.find("layout-import-format-gds").selected(),
+                Some(true)
+            );
+            assert!(window.try_find("layout-import-lef-path-input").is_none());
+
+            // Selecting DEF reveals the LEF path input (DEF only).
+            window.click("layout-import-format-def", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-import-format-def").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("layout-import-format-gds").selected(),
+                Some(false)
+            );
+            assert!(window.try_find("layout-import-lef-path-input").is_some());
+
+            type_into(window, cx, "layout-import-path-input", "design.def");
+            type_into(window, cx, "layout-import-lef-path-input", "design.lef");
+            type_into(window, cx, "layout-import-name-input", "importeddef");
+            window.click("layout-import-button", cx);
+            window.render_frame(cx);
+
+            // No error, the imported layout is listed, and it opened.
+            assert!(window.try_find("layout-import-error").is_none());
+            let row = window.find("hierarchy-layout-importeddef-label");
+            assert!(row.visible());
+            assert_eq!(row.value(), Some("layout importeddef"));
+            assert_eq!(
+                window.find("inspector-layout-store").value(),
+                Some("store: importeddef")
+            );
+        })
+        .unwrap();
+
+        // Stored at revision 1: name is the typed destination, top is
+        // still the DEF design name, macro OBS cell, top instance, and
+        // routed shapes exactly as `DefDesign::to_layout` produces.
+        let (layout, revision) =
+            LayoutStore::open(root.path(), "importeddef").expect("reopen imported DEF layout");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.name, "importeddef");
+        assert_eq!(layout.top, "top");
+        assert!((layout.dbu_in_meters - 1e-9).abs() < 1e-18);
+        assert_eq!(layout.cells.len(), 2);
+
+        let macro_cell = &layout.cells["INVX1"];
+        assert_eq!(macro_cell.instances.len(), 0);
+        assert_eq!(macro_cell.shapes.len(), 1);
+        assert_eq!(macro_cell.shapes[0].layer, 1);
+        assert_eq!(macro_cell.shapes[0].datatype, 0);
+        assert_eq!(
+            macro_cell.shapes[0].geometry,
+            Geometry::Rectangle(icstudio_project::Rect::new(100, 100, 900, 300).unwrap())
+        );
+
+        let top = &layout.cells["top"];
+        assert_eq!(top.instances.len(), 1);
+        assert_eq!(top.instances[0].name, "U1");
+        assert_eq!(top.instances[0].cell, "INVX1");
+        assert_eq!(top.instances[0].origin, (1000, 2000));
+        assert_eq!(top.instances[0].transform, Transform::R0);
+        assert_eq!(top.shapes.len(), 2);
+        assert_eq!(
+            top.shapes[0].geometry,
+            Geometry::Path {
+                points: vec![(1000, 2000), (3000, 2000)],
+                width: 200,
+            }
+        );
+        assert_eq!(top.shapes[0].layer, 1);
+        assert_eq!(top.shapes[0].datatype, 0);
+        assert_eq!(
+            top.shapes[1].geometry,
+            Geometry::Path {
+                points: vec![(3000, 2000), (3000, 4000)],
+                width: 200,
+            }
+        );
+        assert_eq!(top.shapes[1].layer, 2);
+        assert_eq!(top.shapes[1].datatype, 1);
+
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string(), "importeddef".to_string()]
+        );
+    }
+
+    /// A malformed LEF is a named `invalid lef library` error through
+    /// the controls and stores nothing (the CLI malformed-LEF shape).
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_def_with_malformed_lef_errors_and_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(root.path().join("design.def"), UI_DEF_IMPORT_DEF)
+            .expect("write DEF fixture");
+        std::fs::write(
+            root.path().join("bad.lef"),
+            "LAYER metal1\n TYPE ROUTING ;\n WIDTH abc ;\nEND metal1\n",
+        )
+        .expect("write malformed LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold (the LEF row
+        // adds one field row under this same headroom in DEF mode).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("layout-import-format-def", cx);
+            window.render_frame(cx);
+            type_into(window, cx, "layout-import-path-input", "design.def");
+            type_into(window, cx, "layout-import-lef-path-input", "bad.lef");
+            type_into(window, cx, "layout-import-name-input", "broken");
+            window.click("layout-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("layout-import-error")
+                .value()
+                .expect("layout-import error label")
+                .to_string();
+            assert!(error.starts_with("error: invalid lef library '"), "{error}");
+            assert!(error.contains("bad.lef"), "{error}");
+            assert!(error.contains("invalid number 'abc'"), "{error}");
+            assert!(window.try_find("hierarchy-layout-broken-label").is_none());
+        })
+        .unwrap();
+
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string()],
+            "a malformed-LEF DEF import must store nothing"
         );
         stored_layout(root.path(), 1);
     }
