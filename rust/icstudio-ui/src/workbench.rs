@@ -879,6 +879,141 @@ impl SimulationControls {
     }
 }
 
+/// Parses the Simulation section's run-only parameter overrides field.
+///
+/// Format: `name=value;name=value` (semicolon-separated), mirroring the
+/// CLI `simulate --param NAME=VALUE` (repeatable) semantics of
+/// `parse_param_overrides` in `icstudio-cli` on a single line: every entry
+/// must contain `=` with a non-empty (trimmed) name and value, and each
+/// name may be overridden only once. Whitespace around an entry, its name,
+/// and its value is trimmed; whitespace *inside* a name or value is left
+/// for schematic validation when the override is applied. A blank field
+/// (empty or all whitespace) is no overrides at all.
+///
+/// Errors name the offending entry: a missing `=`, an empty name or value,
+/// and a duplicate name are all rejected here so nothing is simulated.
+///
+/// Bounds (documented in the inspector field label as well): overrides are
+/// run-only -- they are never persisted in the schematic and the stored
+/// schematic file/revision are never modified. A name the schematic does
+/// not declare is added as a parameter by
+/// [`Schematic::with_overridden_parameters`]; because the netlister only
+/// substitutes parameters that are referenced, an unused added parameter
+/// leaves the result unchanged.
+fn parse_simulate_parameter_overrides(text: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut overrides: BTreeMap<String, String> = BTreeMap::new();
+    if text.trim().is_empty() {
+        return Ok(overrides);
+    }
+    for raw_entry in text.split(';') {
+        let spec = raw_entry.trim();
+        let Some((name, value)) = spec.split_once('=') else {
+            return Err(format!(
+                "invalid simulate parameter '{spec}': expected NAME=VALUE"
+            ));
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() || value.is_empty() {
+            return Err(format!(
+                "invalid simulate parameter '{spec}': expected NAME=VALUE with a \
+                 non-empty name and value"
+            ));
+        }
+        if overrides.contains_key(name) {
+            return Err(format!(
+                "duplicate simulate parameter '{name}' in '{spec}': each parameter \
+                 may be overridden only once"
+            ));
+        }
+        overrides.insert(name.to_string(), value.to_string());
+    }
+    Ok(overrides)
+}
+
+/// Runs one simulation with run-only parameter `overrides` applied to the
+/// current session copy of a stored schematic, mirroring the CLI/MCP
+/// overridden path (`overridden_flattened` in `icstudio-cli`, the
+/// `parameters` arm of MCP `simulate`).
+///
+/// The session schematic is the receiver of
+/// [`Schematic::with_overridden_parameters`] (itself never mutated), the
+/// overridden copy is flattened over the project library (every stored
+/// schematic, with the named one replaced by its overridden copy), and the
+/// flattened netlist runs through
+/// [`icstudio_spice::run_netlist_simulation_with_solver`] honouring the
+/// request's analysis, solver, and adaptive selections from the GUI chips.
+/// Accuracy is [`icstudio_spice::AccuracyMode::Moderate`] -- the GUI
+/// exposes no accuracy choice, documented like the CLI overridden path --
+/// and the run is not persisted, exactly as the stored-schematic GUI path.
+/// The flattened MOSFET models are checked against both the request's
+/// device package and model package first, with the same messages the
+/// stored-schematic binding reports, because the netlist entry point binds
+/// only against the model package. Nothing is written to any store: the
+/// stored schematic file and revision are untouched.
+fn run_simulation_with_parameter_overrides(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    overrides: &BTreeMap<String, String>,
+    request: &SimulationRequest,
+) -> Result<SimulationSummary, String> {
+    let overridden = session_schematic
+        .with_overridden_parameters(overrides)
+        .map_err(|error| {
+            format!("invalid simulate parameters for schematic '{schematic_name}': {error}")
+        })?;
+    let mut library = icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
+    library.insert(overridden.name().to_string(), overridden.clone());
+    let flattened =
+        icstudio_schematic::netlist(&overridden, &library).map_err(|error| error.to_string())?;
+    let devices = icstudio_spice::device_package(&request.device_package).ok_or_else(|| {
+        format!(
+            "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+            request.device_package
+        )
+    })?;
+    let models = icstudio_spice::device_model_package(&request.model_package).ok_or_else(|| {
+        format!(
+            "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+            request.model_package
+        )
+    })?;
+    let top_circuit = flattened
+        .circuits()
+        .get(flattened.top())
+        .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+    for instance in top_circuit.instances().values() {
+        if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+            continue;
+        }
+        if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+            return Err(format!(
+                "unknown MOSFET model '{}' in package '{}'",
+                instance.model_or_value,
+                devices.name()
+            ));
+        }
+        if models.device(&instance.model_or_value).is_none() {
+            return Err(format!(
+                "unknown MOSFET model '{}' in model package '{}'",
+                instance.model_or_value, models.name
+            ));
+        }
+    }
+    icstudio_spice::run_netlist_simulation_with_solver(
+        root,
+        &flattened,
+        schematic_name,
+        &models,
+        &request.analysis,
+        icstudio_spice::AccuracyMode::Moderate,
+        false,
+        request.solver,
+        request.adaptive,
+    )
+    .map_err(|error| error.message().to_string())
+}
+
 /// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
@@ -2513,6 +2648,9 @@ struct SchematicForm {
     add_model: Entity<InputState>,
     parameter_key: Entity<InputState>,
     parameter_value: Entity<InputState>,
+    /// Run-only simulation parameter overrides (`name=value;name=value`),
+    /// read by every Simulate run and never applied to the schematic.
+    simulate_params: Entity<InputState>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -7471,21 +7609,67 @@ impl Workbench {
     /// exactly the historical operating-point behaviour, pin annotations
     /// included; a transient summary carries no operating-point node
     /// voltages, so it leaves existing annotations untouched.
-    fn simulate_open_schematic(&mut self) {
-        let Some((root, name, controls)) = self.schematic.as_ref().and_then(|canvas| {
-            canvas.session.as_ref().map(|session| {
-                (
+    ///
+    /// Run-only parameter overrides (the Simulation section's
+    /// `inspector-simulate-params-input` field, `name=value;name=value`):
+    /// a blank field takes the historical `run_simulation` path unchanged,
+    /// byte-identical including run ids. A non-empty field is parsed by
+    /// [`parse_simulate_parameter_overrides`] first -- a parse error lands
+    /// in `last_error` (the inspector error slot) naming the offending
+    /// entry and nothing is simulated, so any previous summary and pin
+    /// annotations stay untouched -- and then applied to the current
+    /// session copy by
+    /// [`run_simulation_with_parameter_overrides`], honouring the chips'
+    /// analysis/solver/adaptive selections. The stored schematic
+    /// file/revision are never modified and no result set is persisted.
+    ///
+    /// Ephemeral schematics are unchanged: the GUI Simulate action never
+    /// supported them (there is no Simulate button or Simulation section
+    /// for a read-only/ephemeral canvas, and this action has always
+    /// required an editable store-backed session), so they still report
+    /// `no editable schematic is open` and overrides are not applied.
+    fn simulate_open_schematic(&mut self, cx: &mut Context<Self>) {
+        let Some((root, name, controls, session_schematic, params_text)) =
+            self.schematic.as_ref().and_then(|canvas| {
+                let session = canvas.session.as_ref()?;
+                let params_text = session
+                    .form
+                    .as_ref()
+                    .map(|form| form.simulate_params.read(cx).value().to_string())
+                    .unwrap_or_default();
+                Some((
                     session.root.clone(),
                     session.name.clone(),
                     canvas.simulation_controls,
-                )
+                    session.schematic.clone(),
+                    params_text,
+                ))
             })
-        }) else {
+        else {
             self.last_error = Some("no editable schematic is open".to_string());
             return;
         };
+        let overrides = match parse_simulate_parameter_overrides(&params_text) {
+            Ok(overrides) => overrides,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         let request = controls.request(&name);
-        match icstudio_spice::run_simulation(&root, &request) {
+        let result = if overrides.is_empty() {
+            icstudio_spice::run_simulation(&root, &request)
+                .map_err(|error| error.message().to_string())
+        } else {
+            run_simulation_with_parameter_overrides(
+                &root,
+                &name,
+                &session_schematic,
+                &overrides,
+                &request,
+            )
+        };
+        match result {
             Ok(summary) => {
                 let voltages: BTreeMap<String, f64> =
                     summary.node_voltages().iter().cloned().collect();
@@ -7498,7 +7682,7 @@ impl Workbench {
                 self.last_error = None;
             }
             Err(error) => {
-                self.last_error = Some(error.message().to_string());
+                self.last_error = Some(error);
             }
         }
     }
@@ -7520,6 +7704,7 @@ impl Workbench {
                 add_model: cx.new(|cx| InputState::new(window, cx)),
                 parameter_key: cx.new(|cx| InputState::new(window, cx)),
                 parameter_value: cx.new(|cx| InputState::new(window, cx)),
+                simulate_params: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -10112,7 +10297,7 @@ impl Workbench {
             "?" => self.help_open = !self.help_open,
             "/" if modifiers.shift => self.help_open = !self.help_open,
             "enter" if self.draw_points_finishable() => self.finish_draw_points(cx),
-            "enter" if command => self.simulate_open_schematic(),
+            "enter" if command => self.simulate_open_schematic(cx),
             _ => return,
         }
         cx.notify();
@@ -10144,7 +10329,7 @@ impl Workbench {
             MenuAction::PresetVerification => self.apply_activity(Activity::Verification),
             MenuAction::PresetWaveform => self.apply_activity(Activity::Waveform),
             MenuAction::ResetLayout => self.workspace = Workspace::default_layout(),
-            MenuAction::Simulate => self.simulate_open_schematic(),
+            MenuAction::Simulate => self.simulate_open_schematic(cx),
             MenuAction::ShowHelp => self.help_open = true,
         }
     }
@@ -24519,6 +24704,26 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 "adaptive: tran only",
             ));
         }
+        // Run-only parameter overrides: `name=value;name=value`, blank =
+        // none. Applied to a copy for this run only (see
+        // `parse_simulate_parameter_overrides`); the stored schematic is
+        // never modified. Shown only for an editable store-backed
+        // schematic, like the rest of these controls. The format and
+        // run-only nature ride on the field label rather than a separate
+        // hint row: an extra inspector row shifted the headless canvas
+        // fit enough to break the drag-move coordinate assertions.
+        if let Some(params_input) = canvas
+            .session
+            .as_ref()
+            .and_then(|session| session.form.as_ref())
+            .map(|form| &form.simulate_params)
+        {
+            simulation = simulation.child(text_field(
+                "inspector-simulate-params-input",
+                "name=value;\u{2026} run-only",
+                params_input,
+            ));
+        }
     }
     if let Some(canvas) = schematic.as_ref()
         && let Some(summary) = canvas.simulation.as_ref()
@@ -25639,7 +25844,7 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
                  _: &ClickEvent,
                  _: &mut Window,
                  cx: &mut Context<Workbench>| {
-                    this.simulate_open_schematic();
+                    this.simulate_open_schematic(cx);
                     cx.notify();
                 },
             )),
@@ -29474,6 +29679,16 @@ mod tests {
         window.input(text, cx);
     }
 
+    /// Replaces a text field's whole value (typing only appends).
+    fn set_input_value(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        state: &Entity<InputState>,
+        text: &str,
+    ) {
+        state.update(cx, |state, cx| state.set_value(text, window, cx));
+    }
+
     fn stored(root: &Path, expected_revision: u64) -> Schematic {
         let schematic = SchematicStore::open(root, "amp").expect("reopen schematic");
         assert_eq!(
@@ -29533,6 +29748,38 @@ mod tests {
             .expect("add R1")
             .with_instance(
                 Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "1k")
+                    .expect("R2"),
+            )
+            .expect("add R2")
+    }
+
+    /// Like [`divider_fixture`], but the resistor values come from the
+    /// schematic parameters `rval`/`r2val` (both `1k`): the CLI
+    /// `simulate --param` fixture, so `rval=2k` moves `out` to 1/3 V.
+    fn parameterized_divider_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("divider")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_parameter("r2val", "1k")
+            .expect("r2val")
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .expect("V1"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val")
                     .expect("R2"),
             )
             .expect("add R2")
@@ -29943,6 +30190,243 @@ mod tests {
             assert!(window.try_find("inspector-error").is_none());
         })
         .unwrap();
+    }
+
+    #[test]
+    fn simulate_parameter_overrides_parse_blank_single_and_multiple() {
+        // Blank (or all-whitespace) is no overrides: the historical path.
+        assert_eq!(
+            parse_simulate_parameter_overrides("").expect("empty field"),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            parse_simulate_parameter_overrides("  \t ").expect("whitespace field"),
+            BTreeMap::new()
+        );
+        assert_eq!(
+            parse_simulate_parameter_overrides("rval=2k").expect("single override"),
+            BTreeMap::from([("rval".to_string(), "2k".to_string())])
+        );
+        // Semicolon-separated, with whitespace around entries tolerated.
+        assert_eq!(
+            parse_simulate_parameter_overrides("rval=2k; r2val=3k").expect("two overrides"),
+            BTreeMap::from([
+                ("r2val".to_string(), "3k".to_string()),
+                ("rval".to_string(), "2k".to_string()),
+            ])
+        );
+
+        // Missing `=`, empty name, and empty value name the entry.
+        for spec in ["rval", "=2k", "rval="] {
+            let error = parse_simulate_parameter_overrides(spec).expect_err("malformed spec");
+            assert!(error.contains(&format!("'{spec}'")), "{spec}: {error}");
+        }
+        // A repeated name names the duplicate and its entry.
+        let error =
+            parse_simulate_parameter_overrides("rval=1k;rval=2k").expect_err("duplicate override");
+        assert!(error.contains("duplicate"), "{error}");
+        assert!(error.contains("'rval'"), "{error}");
+        assert!(error.contains("'rval=2k'"), "{error}");
+    }
+
+    #[gpui_kit::test]
+    fn simulate_params_override_is_run_only_and_malformed_specs_do_not_run(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-params-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let saved = SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let revision_before = saved.revision();
+        let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_workbench(cx, workbench);
+
+        // First frames create the form (and its simulate-params input).
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let params_state = cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .simulate_params
+                .clone()
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-simulate-params-input").is_some());
+            assert_eq!(
+                window.find("inspector-simulate-params-input-label").value(),
+                Some("name=value;\u{2026} run-only")
+            );
+
+            // Blank field: the historical default run (1k/1k halves 1 V).
+            window.click("simulate-schematic", cx);
+            let default_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("default run label")
+                .to_string();
+            assert!(default_run.starts_with("run: divider-op-"), "{default_run}");
+            assert_eq!(
+                window.find("inspector-net-out").value(),
+                Some("out = 0.500")
+            );
+            assert_eq!(
+                window.find("schematic-pin-annotation-R1-1").value(),
+                Some("out 0.500")
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // `rval=2k`: 2k over 1k delivers one third of the input, with
+            // its own run identity and updated pin annotation.
+            type_into(window, cx, "inspector-simulate-params-input", "rval=2k");
+            window.click("simulate-schematic", cx);
+            let overridden_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("overridden run label")
+                .to_string();
+            assert!(
+                overridden_run.starts_with("run: divider-op-"),
+                "{overridden_run}"
+            );
+            assert_ne!(overridden_run, default_run);
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: op")
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: dense")
+            );
+            assert_eq!(
+                window.find("inspector-net-out").value(),
+                Some("out = 0.333")
+            );
+            assert_eq!(
+                window.find("schematic-pin-annotation-R1-1").value(),
+                Some("out 0.333")
+            );
+            assert_eq!(
+                window.find("schematic-pin-annotation-V1-0").value(),
+                Some("in 1.000")
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Malformed specs: a named error in the inspector error slot
+            // and no run -- the overridden run and annotations stay put.
+            for (spec, needle) in [
+                ("rval", "invalid simulate parameter 'rval'"),
+                ("=2k", "invalid simulate parameter '=2k'"),
+                ("rval=1k;rval=2k", "duplicate simulate parameter 'rval'"),
+            ] {
+                set_input_value(window, cx, &params_state, spec);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("malformed-spec error")
+                    .to_string();
+                assert!(error.contains(needle), "{spec}: {error}");
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-run")
+                        .value()
+                        .map(|value| value.to_string()),
+                    Some(overridden_run.clone()),
+                    "{spec} must not run"
+                );
+                assert_eq!(
+                    window.find("inspector-net-out").value(),
+                    Some("out = 0.333"),
+                    "{spec} must not re-annotate"
+                );
+            }
+
+            // Cleared field: the default run again, run id included.
+            set_input_value(window, cx, &params_state, "");
+            window.click("simulate-schematic", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(default_run),
+            );
+            assert_eq!(
+                window.find("inspector-net-out").value(),
+                Some("out = 0.500")
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Overrides honour the chips: sparse + tran + adaptive still
+            // run (and report their adaptive counts) with `rval=2k`.
+            set_input_value(window, cx, &params_state, "rval=2k");
+            window.click("inspector-simulate-solver-sparse", cx);
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: divider-tran-"), "{tran_run}");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: tran")
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: sparse")
+            );
+            let counts = window
+                .find("inspector-simulate-adaptive")
+                .value()
+                .expect("adaptive counts")
+                .to_string();
+            assert!(counts.starts_with("adaptive: accepted "), "{counts}");
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        // The stored schematic is untouched by every overridden run:
+        // same bytes, same revision, same declared parameter values.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
+        let stored = SchematicStore::open(root.path(), "divider").expect("reopen stored divider");
+        assert_eq!(stored.revision(), revision_before);
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
     }
 
     #[gpui_kit::test]
