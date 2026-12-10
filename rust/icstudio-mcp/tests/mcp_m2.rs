@@ -159,7 +159,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "waveform.export",
             "layout.export",
             "layout.import",
-            "schematic.import"
+            "schematic.import",
+            "schematic.export"
         ]
     );
     for tool in &tools[2..] {
@@ -1705,6 +1706,358 @@ fn schematic_import_requires_an_active_project() {
             60,
             "schematic.import",
             "{\"path\":\"import.cdl\",\"format\":\"cdl\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
+}
+
+/// A two-level hierarchy: `top` instantiates the child schematic `stage`
+/// (instance `X1`) and adds its own resistor. `stage` declares the
+/// parameter `rval=1k` and uses it as `R1`'s model-or-value, so flattening
+/// must substitute `1k` (no parameter reference survives into the
+/// exported text). Mirrors the CLI export fixture.
+fn export_project() -> PathBuf {
+    let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "export-demo",
+        icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+    )
+    .unwrap();
+    let stage = Schematic::new("stage")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_port("vdd")
+        .unwrap()
+        .with_port("vss")
+        .unwrap()
+        .with_parameter("rval", "1k")
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "M1",
+                DeviceKind::Mosfet,
+                nets(&["out", "in", "vdd", "vdd"]),
+                "pmos",
+            )
+            .unwrap()
+            .with_parameter("w", "2u")
+            .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R1", DeviceKind::Resistor, nets(&["out", "vss"]), "rval").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        SchematicStore::save(&root, 0, &stage).unwrap().revision(),
+        1
+    );
+    let top = Schematic::new("top")
+        .unwrap()
+        .with_port("a")
+        .unwrap()
+        .with_port("y")
+        .unwrap()
+        .with_port("vdd")
+        .unwrap()
+        .with_port("vss")
+        .unwrap()
+        .with_instance(
+            Instance::subcircuit("X1", "stage", nets(&["a", "y", "vdd", "vss"])).unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R2", DeviceKind::Resistor, nets(&["y", "vss"]), "2k").unwrap(),
+        )
+        .unwrap();
+    assert_eq!(SchematicStore::save(&root, 0, &top).unwrap().revision(), 1);
+    root
+}
+
+/// `(kind, terminals, model-or-value)` of every device, in the
+/// name-sorted order of the IR instance maps.
+fn netlist_devices(
+    netlist: &icstudio_netlist::Netlist,
+) -> Vec<(icstudio_netlist::DeviceKind, Vec<String>, String)> {
+    netlist
+        .circuits()
+        .values()
+        .flat_map(|circuit| circuit.instances().values())
+        .map(|instance| {
+            (
+                instance.kind,
+                instance.terminals.clone(),
+                instance.model_or_value.clone(),
+            )
+        })
+        .collect()
+}
+
+/// The exported `text` parses back (in `format`) to exactly the flattened
+/// netlist of the stored `top` schematic, and the export is flattened: one
+/// circuit, no subcircuit instance of the child `stage`, and the
+/// substituted parameter value (`1k`, not `rval`) is what survives.
+fn assert_export_matches_flattened(root: &std::path::Path, format: &str, text: &str) {
+    let top = SchematicStore::open(root, "top").unwrap();
+    let library = icstudio_spice::schematic_library(root).unwrap();
+    let flattened = icstudio_schematic::netlist(&top, &library).unwrap();
+    let parsed = if format == "cdl" {
+        icstudio_netlist::cdl::parse(text).expect("parse exported CDL")
+    } else {
+        icstudio_netlist::spectre::parse(text).expect("parse exported Spectre")
+    };
+    assert_eq!(parsed.top(), flattened.top(), "{format}");
+    assert_eq!(parsed.circuits().len(), 1, "{format}");
+    assert!(!parsed.circuits().contains_key("stage"), "{format}");
+    assert_eq!(
+        netlist_devices(&parsed),
+        netlist_devices(&flattened),
+        "{format}"
+    );
+    assert!(!text.contains("stage"), "{format}: {text}");
+    assert!(
+        !text
+            .lines()
+            .any(|line| line.starts_with("X1 ") || line.starts_with("X1 (")),
+        "{format}: {text}"
+    );
+    assert!(!text.contains("rval"), "{format}: {text}");
+    assert!(text.contains("1k"), "{format}: {text}");
+    assert!(
+        parsed
+            .circuits()
+            .values()
+            .flat_map(|circuit| circuit.instances().values())
+            .all(|instance| instance.kind != icstudio_netlist::DeviceKind::Subcircuit),
+        "{format}"
+    );
+}
+
+#[test]
+fn schematic_export_cdl_parses_back_to_the_flattened_netlist_and_truncates() {
+    let root = export_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // A nested output exercises parent-directory creation, and the
+    // pre-existing longer sentinel exercises the truncate/replace policy.
+    let relativepath = "exports/nested/top.cdl";
+    let destination = root.join(relativepath);
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, vec![b'x'; 10_000]).unwrap();
+    let arguments = format!("{{\"name\":\"top\",\"format\":\"cdl\",\"path\":\"{relativepath}\"}}");
+    let responses = serve(
+        &server,
+        &[
+            tool_call(70, "schematic.export", &arguments),
+            "{\"jsonrpc\":\"2.0\",\"id\":71,\"method\":\"tools/list\",\"params\":{}}".to_string(),
+        ],
+    );
+    // Documented shape: {name, format, path, bytes, top, devices} and
+    // nothing else (in particular, `path`, not the CLI's `output`).
+    let summary = structured(&responses[0]).clone();
+    assert_eq!(summary.get("name").unwrap().as_str(), Some("top"));
+    assert_eq!(summary.get("format").unwrap().as_str(), Some("cdl"));
+    assert_eq!(summary.get("path").unwrap().as_str(), Some(relativepath));
+    assert!(summary.get("output").is_none(), "{summary:?}");
+    assert_eq!(summary.get("top").unwrap().as_str(), Some("top"));
+    // Two devices from `stage` (M1, R1) plus `top`'s own R2.
+    assert_eq!(summary.get("devices").unwrap().as_i64(), Some(3));
+
+    let text = std::fs::read_to_string(&destination).expect("read exported CDL");
+    assert_eq!(
+        summary.get("bytes").unwrap().as_i64(),
+        Some(text.len() as i64),
+        "junk must have been truncated away"
+    );
+    assert_export_matches_flattened(&root, "cdl", &text);
+
+    // The tool advertises honest write hints: it writes a file (not
+    // read-only, not destructive), and re-exporting replaces (not
+    // idempotent-annotated).
+    let tools = responses[1]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let export_tool = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("schematic.export"))
+        .expect("schematic.export tool");
+    let annotations = export_tool.get("annotations").expect("annotations");
+    assert_eq!(
+        annotations.get("readOnlyHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("destructiveHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("idempotentHint"),
+        Some(&JsonValue::Bool(false))
+    );
+
+    // Exporting did not modify the stored schematics.
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["stage".to_string(), "top".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn schematic_export_spectre_parses_back_to_the_flattened_netlist() {
+    let root = export_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let relativepath = "exports/top.spectre";
+    let destination = root.join(relativepath);
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, "sentinel-to-be-replaced").unwrap();
+    let arguments =
+        format!("{{\"name\":\"top\",\"format\":\"spectre\",\"path\":\"{relativepath}\"}}");
+    let responses = serve(&server, &[tool_call(72, "schematic.export", &arguments)]);
+    let summary = structured(&responses[0]).clone();
+    assert_eq!(summary.get("name").unwrap().as_str(), Some("top"));
+    assert_eq!(summary.get("format").unwrap().as_str(), Some("spectre"));
+    assert_eq!(summary.get("path").unwrap().as_str(), Some(relativepath));
+    assert!(summary.get("output").is_none(), "{summary:?}");
+    assert_eq!(summary.get("top").unwrap().as_str(), Some("top"));
+    assert_eq!(summary.get("devices").unwrap().as_i64(), Some(3));
+
+    let text = std::fs::read_to_string(&destination).expect("read exported Spectre");
+    assert_ne!(text, "sentinel-to-be-replaced");
+    assert_eq!(
+        summary.get("bytes").unwrap().as_i64(),
+        Some(text.len() as i64)
+    );
+    assert_export_matches_flattened(&root, "spectre", &text);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn schematic_export_unknown_schematic_format_escapes_and_bad_arguments_write_nothing() {
+    let root = export_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let escape = root.parent().unwrap().join("escape-export.cdl");
+    let _ = std::fs::remove_file(&escape);
+    let responses = serve(
+        &server,
+        &[
+            // Unknown schematic: named -32001 listing what exists.
+            tool_call(
+                80,
+                "schematic.export",
+                "{\"name\":\"missing\",\"format\":\"cdl\",\"path\":\"missing.cdl\"}",
+            ),
+            // Unknown format.
+            tool_call(
+                81,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":\"verilog\",\"path\":\"top.v\"}",
+            ),
+            // Absolute and escaping paths.
+            tool_call(
+                82,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":\"cdl\",\"path\":\"/tmp/top.cdl\"}",
+            ),
+            tool_call(
+                83,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":\"cdl\",\"path\":\"../escape-export.cdl\"}",
+            ),
+            tool_call(
+                84,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":\"cdl\",\"path\":\"exports/../top.cdl\"}",
+            ),
+            tool_call(
+                85,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":\"cdl\",\"path\":\"\"}",
+            ),
+            // Missing fields.
+            tool_call(86, "schematic.export", "{}"),
+            tool_call(
+                87,
+                "schematic.export",
+                "{\"format\":\"cdl\",\"path\":\"top.cdl\"}",
+            ),
+            tool_call(
+                88,
+                "schematic.export",
+                "{\"name\":\"top\",\"path\":\"top.cdl\"}",
+            ),
+            tool_call(
+                89,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":\"cdl\"}",
+            ),
+            // Wrong-typed fields.
+            tool_call(
+                90,
+                "schematic.export",
+                "{\"name\":42,\"format\":\"cdl\",\"path\":\"top.cdl\"}",
+            ),
+            tool_call(
+                91,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":42,\"path\":\"top.cdl\"}",
+            ),
+            tool_call(
+                92,
+                "schematic.export",
+                "{\"name\":\"top\",\"format\":\"cdl\",\"path\":42}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "response 0");
+    assert!(
+        error_message(&responses[0]).contains("unknown schematic 'missing'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[0]).contains("stage")
+            && error_message(&responses[0]).contains("top"),
+        "{}",
+        error_message(&responses[0])
+    );
+    for (index, response) in responses.iter().enumerate().skip(1) {
+        assert_eq!(error_code(response), -32602, "response {index}");
+    }
+    assert!(
+        error_message(&responses[1])
+            .contains("unknown schematic export format 'verilog'; expected 'cdl|spectre'"),
+        "{}",
+        error_message(&responses[1])
+    );
+    // None of the rejected calls wrote anything.
+    assert!(!root.join("missing.cdl").exists());
+    assert!(!root.join("top.v").exists());
+    assert!(!root.join("top.cdl").exists());
+    assert!(!escape.exists(), "no file may escape the active project");
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["stage".to_string(), "top".to_string()]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn schematic_export_requires_an_active_project() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[tool_call(
+            93,
+            "schematic.export",
+            "{\"name\":\"top\",\"format\":\"cdl\",\"path\":\"top.cdl\"}",
         )],
     );
     assert_eq!(error_code(&responses[0]), -32003);

@@ -61,7 +61,7 @@ detail = "icstudio://status returns a JSON body with capabilities and truth"
 [[case]]
 name = "tools_list_answers"
 passed = true
-detail = "37 tools listed, first Some(\"capability.report\")"
+detail = "38 tools listed, first Some(\"capability.report\")"
 
 [[case]]
 name = "tools_call_answers"
@@ -191,7 +191,7 @@ detail = "resource Some(-32003), tool Some(-32003)"
 [[case]]
 name = "mutating_tool_inventory_matches_permission_model"
 passed = true
-detail = "tools with readOnlyHint=false: [\"agent.recipe\", \"branch.create\", \"job.cancel\", \"layout.create\", \"layout.export\", \"layout.import\", \"layout.patch\", \"review.package\", \"schematic.create\", \"schematic.import\", \"schematic.patch\"]"
+detail = "tools with readOnlyHint=false: [\"agent.recipe\", \"branch.create\", \"job.cancel\", \"layout.create\", \"layout.export\", \"layout.import\", \"layout.patch\", \"review.package\", \"schematic.create\", \"schematic.export\", \"schematic.import\", \"schematic.patch\"]"
 
 [[case]]
 name = "no_read_escapes_the_active_project_root"

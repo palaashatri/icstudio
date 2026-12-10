@@ -802,6 +802,7 @@ pub fn authorization() -> Report {
         "layout.patch",
         "review.package",
         "schematic.create",
+        "schematic.export",
         "schematic.import",
         "schematic.patch",
     ];

@@ -188,6 +188,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"schematic.import\",\"title\":\"Import schematics from CDL or Spectre netlist\",\
 \"description\":\"Read a project-relative CDL or Spectre netlist file (absolute paths and '..' are rejected), convert every circuit to a stored schematic and save each at revision 1, refusing to write anything if any destination name already exists. Returns a schematics list of name and revision entries, bounded to 64 entries.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Input path relative to the active project, e.g. netlists/chip.cdl ('..' and absolute paths are rejected)\"},\"format\":{\"type\":\"string\",\"enum\":[\"cdl\",\"spectre\"],\"description\":\"Import format\"}},\"required\":[\"path\",\"format\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"schematic.export\",\"title\":\"Export stored schematic as CDL or Spectre netlist\",\
+\"description\":\"Export a stored schematic, flattened (subcircuit boundaries lost, schematic parameters substituted into the generated devices, no graphical data carried), to a project-relative CDL or Spectre file, creating parent directories and truncating/replacing any existing file. Returns {name, format, path, bytes, top, devices} with bytes the written text length, top the flattened top circuit name, and devices the total flattened instance count.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"format\":{\"type\":\"string\",\"enum\":[\"cdl\",\"spectre\"],\"description\":\"Export format\"},\"path\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. netlists/top.cdl ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}\
 ]}";
 
@@ -549,6 +553,7 @@ impl McpServer {
             "schematic.create"
             | "schematic.inspect"
             | "schematic.import"
+            | "schematic.export"
             | "schematic.patch"
             | "simulate"
             | "drc.run"
@@ -582,6 +587,7 @@ impl McpServer {
                     "schematic.create" => self.schematic_create_tool(id, &arguments),
                     "schematic.inspect" => self.schematic_inspect_tool(id, &arguments),
                     "schematic.import" => self.schematic_import_tool(id, &arguments),
+                    "schematic.export" => self.schematic_export_tool(id, &arguments),
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),

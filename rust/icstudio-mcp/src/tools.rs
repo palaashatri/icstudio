@@ -245,6 +245,156 @@ impl McpServer {
         tool_result(id, &format!("{{\"schematics\":[{}]}}", shown.join(",")))
     }
 
+    /// `schematic.export`: serialize a stored schematic to a
+    /// project-relative CDL or Spectre netlist file, mirroring the CLI
+    /// `schematic export` semantics.
+    ///
+    /// Missing or mistyped `name`/`format`/`path` fields, an unknown
+    /// format (only `"cdl"` and `"spectre"` are accepted; the error names
+    /// `cdl|spectre`), and absolute paths or any `..` component are
+    /// invalid parameters (`-32602`). With no active project the tool
+    /// reports `-32003`. An unknown schematic is a named execution
+    /// failure (`-32001`, listing what exists, as the CLI `schematic
+    /// show`/`export` error does) and writes nothing; flattening,
+    /// serialization, and write failures are likewise `-32001`.
+    ///
+    /// Flattened bounds (the CLI export contract): the library is built
+    /// with the same shared [`schematic_library`] helper the CLI
+    /// simulate/LVS/PEX/export paths use (every stored schematic keyed by
+    /// name), and the hierarchy is flattened via
+    /// [`netlist`](icstudio_schematic::netlist) before serialization, so
+    /// subcircuit boundaries are lost, the netlister's substitution of
+    /// every schematic parameter into the generated device text means no
+    /// `.param`/`*.PARAM`/`parameters` survive from the schematic
+    /// scopes, and no graphical data (positions, wires, labels) is
+    /// carried into the netlist file. Serialization uses the canonical
+    /// CDL/Spectre writers. Parent directories are created when needed
+    /// and an existing destination is truncated and replaced via
+    /// `std::fs::write` (the documented CLI `schematic export` /
+    /// `layout export` overwrite policy); the stored schematic is not
+    /// modified. The structured result is
+    /// `{name, format, path, bytes, top, devices}`: the CLI summary
+    /// fields with `path` (the MCP argument name, echoed as given)
+    /// instead of the CLI's `output`, where `bytes` is the exported text
+    /// length, `top` is the flattened netlist's top circuit name, and
+    /// `devices` is the total instance count across the flattened
+    /// circuits (the single top circuit, so its device count).
+    pub(crate) fn schematic_export_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let format_text = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let export_format = match SchematicExportFormat::parse(&format_text) {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_schematic_export_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // Same named error as the CLI `schematic export` (via
+        // `schematic show`): name the missing schematic and list what
+        // exists; nothing is written on that path.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let schematic = match SchematicStore::open(active, &name) {
+            Ok(schematic) => schematic,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // The same library construction the CLI export (and the
+        // simulate/LVS/PEX paths) use: every stored schematic in the
+        // project, keyed by name.
+        let library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let flattened = match netlist(&schematic, &library) {
+            Ok(flattened) => flattened,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let text = match export_format.write(&flattened) {
+            Ok(text) => text,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "cannot export schematic '{name}' as {}: {}",
+                        export_format.as_str(),
+                        error.0
+                    ),
+                );
+            }
+        };
+        // Overwrite policy: like the CLI `schematic export` and
+        // `layout.export`, the destination is written with
+        // `std::fs::write`, which truncates and replaces any existing
+        // file; parent directories are created first. There is no
+        // existence check, so re-exporting replaces the old file.
+        let destination = active.join(Path::new(&path));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "cannot write {} schematic '{path}': {error}",
+                    export_format.as_str()
+                ),
+            );
+        }
+        if let Err(error) = std::fs::write(&destination, &text) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "cannot write {} schematic '{path}': {error}",
+                    export_format.as_str()
+                ),
+            );
+        }
+        let devices: usize = flattened
+            .circuits()
+            .values()
+            .map(|circuit| circuit.instances().len())
+            .sum();
+        tool_result(
+            id,
+            &format!(
+                "{{\"name\":{},\"format\":{},\"path\":{},\"bytes\":{},\"top\":{},\"devices\":{devices}}}",
+                json_string(schematic.name()),
+                json_string(export_format.as_str()),
+                json_string(&path),
+                text.len(),
+                json_string(flattened.top())
+            ),
+        )
+    }
+
     pub(crate) fn schematic_patch_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -1067,6 +1217,47 @@ impl SchematicImportFormat {
     }
 }
 
+/// Netlist interchange format selected by `format` for
+/// `schematic.export` (the CDL/Spectre canonical writers of
+/// `icstudio-netlist`), mirroring the CLI `SchematicExportFormat` and
+/// [`SchematicImportFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchematicExportFormat {
+    Cdl,
+    Spectre,
+}
+
+impl SchematicExportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicExportFormat::Cdl => "cdl",
+            SchematicExportFormat::Spectre => "spectre",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "cdl" => Ok(SchematicExportFormat::Cdl),
+            "spectre" => Ok(SchematicExportFormat::Spectre),
+            other => Err(format!(
+                "unknown schematic export format '{other}'; expected 'cdl|spectre'"
+            )),
+        }
+    }
+
+    fn write(
+        self,
+        netlist: &icstudio_netlist::Netlist,
+    ) -> Result<String, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicExportFormat::Cdl => icstudio_netlist::cdl::CdlWriter::canonical_text(netlist),
+            SchematicExportFormat::Spectre => {
+                icstudio_netlist::spectre::SpectreWriter::canonical_text(netlist)
+            }
+        }
+    }
+}
+
 /// Converts one netlist circuit into a structural schematic: the circuit
 /// name and ordered ports become the schematic name and ports, circuit
 /// parameters become schematic parameters, and every instance keeps its
@@ -1333,6 +1524,45 @@ fn validate_schematic_import_path(value: &str) -> Result<(), String> {
     if !has_normal {
         return Err(format!(
             "schematic import path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `schematic.export` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+/// Mirrors `validate_schematic_import_path` above and
+/// `validate_layout_path` in `layout.rs`.
+fn validate_schematic_export_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("schematic export path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "schematic export path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "schematic export path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "schematic export path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "schematic export path '{value}' must name a file under the active project"
         ));
     }
     Ok(())
