@@ -55,7 +55,7 @@ Commands:\n\
 \x20 layout show --path PATH --name NAME\n\
 \x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
 \x20 layout export --path PATH --name NAME --output FILE --format oasis|gds|def\n\
-\x20 layout import --path PATH --name NAME --input FILE --format oasis|gds\n\
+\x20 layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
@@ -1466,16 +1466,20 @@ const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
 /// Interchange format selected by `--format` for `layout export` and
 /// `layout import` (the OASIS/GDS subsets of `icstudio-project`, plus
-/// DEF export).
+/// DEF in both directions).
 ///
-/// [`LayoutFormat::Def`] is export-only: `layout export --format def`
-/// converts the stored layout with
-/// [`icstudio_project::DefDesign::from_layout`] and writes it with
-/// [`icstudio_project::write_def`]. DEF import is not offered — converting
-/// a DEF design to a layout needs a LEF library
-/// ([`icstudio_project::DefDesign::to_layout`] takes one), and this
-/// command has no `--lef` input — so `layout import --format def` is a
-/// named usage error (see [`LayoutFormat::parse_import`]).
+/// DEF export: `layout export --format def` converts the stored layout
+/// with [`icstudio_project::DefDesign::from_layout`] and writes it with
+/// [`icstudio_project::write_def`].
+///
+/// DEF import: `layout import --format def --lef FILE` (the `--lef`
+/// option is required for `def` and rejected for `oasis|gds` in the
+/// `layout import` arm) parses the DEF with
+/// [`icstudio_project::parse_def`], the LEF with
+/// [`icstudio_project::parse_lef`], and converts with
+/// [`icstudio_project::DefDesign::to_layout`], which needs the LEF
+/// library. See the `layout import` arm for exactly what `to_layout`
+/// produces and what renaming the layout to `--name` changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutFormat {
     Oasis,
@@ -1504,21 +1508,16 @@ impl LayoutFormat {
         }
     }
 
-    /// Parse a `layout import --format` value: `oasis|gds` only. `def`
-    /// gets its own named usage error rather than the unknown-format
-    /// message, because it is a real format that this direction does not
-    /// offer.
+    /// Parse a `layout import --format` value: `oasis|gds|def`. `def`
+    /// is accepted here; the `layout import` arm additionally requires
+    /// `--lef` for it (and rejects `--lef` for the other formats).
     fn parse_import(text: &str) -> Result<Self, CliError> {
         match text {
             "oasis" => Ok(LayoutFormat::Oasis),
             "gds" => Ok(LayoutFormat::Gds),
-            "def" => Err(usage(
-                "layout import --format def is not supported: DEF import needs a LEF library \
-                 (DefDesign::to_layout requires a LefLibrary) and is not offered; \
-                 use --format oasis|gds",
-            )),
+            "def" => Ok(LayoutFormat::Def),
             other => Err(usage(format!(
-                "unknown layout format '{other}'; expected 'oasis|gds'"
+                "unknown layout format '{other}'; expected 'oasis|gds|def'"
             ))),
         }
     }
@@ -1565,15 +1564,47 @@ impl LayoutFormat {
         }
     }
 
+    /// Bytes-only reader for `oasis|gds` import. DEF import does not go
+    /// through this reader: it needs the parsed LEF library, so the
+    /// `layout import` arm handles `def` via [`def_layout_from_texts`].
+    /// The `Def` arm is therefore unreachable from CLI dispatch and
+    /// stays an error rather than a silent mis-read.
     fn read(self, bytes: &[u8]) -> Result<icstudio_project::Layout, icstudio_project::LayoutError> {
         match self {
             LayoutFormat::Oasis => icstudio_project::read_oasis(bytes),
             LayoutFormat::Gds => icstudio_project::read_gds(bytes),
             LayoutFormat::Def => Err(icstudio_project::LayoutError(
-                "DEF layout import needs a LEF library and is not offered".to_string(),
+                "DEF layout import needs a LEF library and is handled by \
+                 `layout import --format def --lef FILE`, not by the bytes reader"
+                    .to_string(),
             )),
         }
     }
+}
+
+/// Converts DEF text against LEF text for `layout import --format def`.
+///
+/// Parse failures name the file as given (`invalid def layout '<input>'`
+/// / `invalid lef library '<lef>'`); a conversion failure (unknown
+/// macro, layer, or via in the DEF against the LEF, per
+/// [`icstudio_project::DefDesign::to_layout`]) names both files and
+/// carries the conversion error verbatim. Nothing is written by this
+/// helper: the caller stores only on success.
+fn def_layout_from_texts(
+    def_text: &str,
+    lef_text: &str,
+    input: &str,
+    lef: &str,
+) -> Result<icstudio_project::Layout, CliError> {
+    let design = icstudio_project::parse_def(def_text)
+        .map_err(|error| CliError::Failure(format!("invalid def layout '{input}': {error}")))?;
+    let library = icstudio_project::parse_lef(lef_text)
+        .map_err(|error| CliError::Failure(format!("invalid lef library '{lef}': {error}")))?;
+    design.to_layout(&library).map_err(|error| {
+        CliError::Failure(format!(
+            "invalid def layout '{input}': cannot convert using lef library '{lef}': {error}"
+        ))
+    })
 }
 
 /// `layout list|show|create|export|import|patch --path PATH ...`.
@@ -1742,26 +1773,69 @@ fn layout_command(
                 .ok_or_else(|| usage("layout import requires --name"))?;
             let input = take_option(args, "--input")?
                 .ok_or_else(|| usage("layout import requires --input"))?;
-            // `parse_import` rejects `def` with a named usage error
-            // before the input is read or anything is stored: DEF
-            // import would need a LEF library and is not offered.
             let layout_format = take_option(args, "--format")?
                 .map(|text| LayoutFormat::parse_import(&text))
                 .transpose()?
                 .ok_or_else(|| usage("layout import requires --format"))?;
+            let lef = take_option(args, "--lef")?;
             require_empty(args)?;
-            let bytes = read_input_bytes(root, &path, &input, "layout")?;
-            let mut layout = layout_format.read(&bytes).map_err(|error| {
-                CliError::Failure(format!(
-                    "invalid {} layout '{input}': {}",
-                    layout_format.as_str(),
-                    error.0
-                ))
-            })?;
-            // The destination `--name` wins: the parsed layout is renamed
-            // to it before storing (the source library name in the file is
-            // discarded; for OASIS the reader names the layout after its
-            // top cell). The top cell is unchanged.
+            // `--lef` discipline, checked before any input is read or
+            // anything is stored: DEF import REQUIRES `--lef` (the LEF
+            // library `DefDesign::to_layout` converts against), and
+            // `--lef` with `oasis|gds` is a usage error rather than a
+            // silent ignore.
+            match (layout_format, &lef) {
+                (LayoutFormat::Def, None) => {
+                    return Err(usage("layout import --format def requires --lef"));
+                }
+                (LayoutFormat::Oasis | LayoutFormat::Gds, Some(_)) => {
+                    return Err(usage("layout import --lef requires --format def"));
+                }
+                _ => {}
+            }
+            let mut layout = match layout_format {
+                LayoutFormat::Def => {
+                    // The discipline check above guarantees `lef` is
+                    // `Some` here; keep the usage error (not a panic)
+                    // as the guard.
+                    let lef_display = lef
+                        .as_deref()
+                        .ok_or_else(|| usage("layout import --format def requires --lef"))?;
+                    // Read order per the command contract: DEF first
+                    // (`cannot read layout '<input>': ...`), then the
+                    // LEF (`cannot read lef library '<lef>': ...`),
+                    // then parse/convert in `def_layout_from_texts`
+                    // (`invalid def layout '<input>': ...` /
+                    // `invalid lef library '<lef>': ...`).
+                    let def_text = read_input_text(root, &path, &input, "layout")?;
+                    let lef_text = read_input_text(root, &path, lef_display, "lef library")?;
+                    def_layout_from_texts(&def_text, &lef_text, &input, lef_display)?
+                }
+                LayoutFormat::Oasis | LayoutFormat::Gds => {
+                    let bytes = read_input_bytes(root, &path, &input, "layout")?;
+                    layout_format.read(&bytes).map_err(|error| {
+                        CliError::Failure(format!(
+                            "invalid {} layout '{input}': {}",
+                            layout_format.as_str(),
+                            error.0
+                        ))
+                    })?
+                }
+            };
+            // The destination `--name` wins: `layout.name` is renamed to
+            // it before storing and nothing else is renamed. For
+            // OASIS/GDS the source library name in the file is
+            // discarded (for OASIS the reader names the layout after
+            // its top cell) and the top cell is unchanged. For DEF,
+            // `DefDesign::to_layout` produces a layout whose `name` and
+            // `top` are both the DEF design name, with one cell per LEF
+            // macro (its OBS rectangles) plus a top cell named after
+            // the design holding the component instances and the
+            // routed-net path shapes; renaming here therefore changes
+            // only `layout.name` to `--name`, leaving `layout.top`
+            // (the DEF design name), every cell name, and every
+            // instance's cell reference unchanged, so the stored
+            // layout name may differ from its top cell name.
             layout.name = name.clone();
             // Validate here so a bad name is a named CLI error before
             // anything is written, as in `layout create`.
@@ -3248,7 +3322,7 @@ mod tests {
             "layout show --path PATH --name NAME",
             "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
             "layout export --path PATH --name NAME --output FILE --format oasis|gds|def",
-            "layout import --path PATH --name NAME --input FILE --format oasis|gds",
+            "layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]",
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N]",
@@ -6092,8 +6166,8 @@ mod tests {
             );
         }
 
-        // An unknown format is a usage error listing oasis|gds and stores
-        // nothing (it is rejected before the input is read).
+        // An unknown format is a usage error listing oasis|gds|def and
+        // stores nothing (it is rejected before the input is read).
         let (status, out, err) = run_capture(&[
             "layout",
             "import",
@@ -6109,7 +6183,7 @@ mod tests {
         assert_eq!(status, 1);
         assert!(out.is_empty());
         assert!(err.contains("unknown layout format 'lef'"), "{err}");
-        assert!(err.contains("oasis|gds"), "{err}");
+        assert!(err.contains("expected 'oasis|gds|def'"), "{err}");
         assert_eq!(
             icstudio_project::LayoutStore::list(&root).unwrap(),
             only_alpha
@@ -6180,7 +6254,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_export_def_and_import_def_is_rejected() {
+    fn layout_export_def_and_import_def_requires_lef() {
         let root = new_commands_project("layoutdef");
         let path = root.to_string_lossy().to_string();
         icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
@@ -6289,9 +6363,8 @@ mod tests {
         .expect("parse re-exported DEF");
         assert_eq!(reparsed, expected_def);
 
-        // DEF import is not offered: even the file just exported is a
-        // named usage error (DEF import needs a LEF library), and
-        // nothing is stored.
+        // DEF import requires `--lef`: even the file just exported is a
+        // usage error without it, and nothing is stored.
         let (status, out, err) = run_capture(&[
             "layout",
             "import",
@@ -6307,11 +6380,9 @@ mod tests {
         assert_eq!(status, 1);
         assert!(out.is_empty());
         assert!(
-            err.starts_with("icstudio: layout import --format def is not supported:"),
+            err.starts_with("icstudio: layout import --format def requires --lef\n"),
             "{err}"
         );
-        assert!(err.contains("DEF import needs a LEF library"), "{err}");
-        assert!(err.contains("not offered"), "{err}");
         assert_eq!(
             icstudio_project::LayoutStore::list(&root).unwrap(),
             vec!["alpha".to_string()]
@@ -6346,11 +6417,549 @@ mod tests {
         assert_eq!(status, 1);
         assert!(out.is_empty());
         assert!(err.contains("unknown layout format 'lef'"), "{err}");
-        assert!(err.contains("expected 'oasis|gds'"), "{err}");
+        assert!(err.contains("expected 'oasis|gds|def'"), "{err}");
         assert_eq!(
             icstudio_project::LayoutStore::list(&root).unwrap(),
             vec!["alpha".to_string()]
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// One-macro LEF fixture for DEF import: `metal1`/`metal2` routing,
+    /// `via1` cut, `VIA12`, and macro `INVX1` with one OBS rectangle on
+    /// `metal1`. Grammar shapes copied from the `icstudio-project`
+    /// LEF/DEF tests.
+    const DEF_IMPORT_LEF: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal2
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+END via1
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+MACRO INVX1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  ORIGIN 0 0 ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+  END
+END INVX1
+END LIBRARY
+"#;
+
+    /// Matching DEF fixture: design `top`, one `INVX1` component, and
+    /// one routed net whose `metal1` run reaches `VIA12` at
+    /// `(3000, 2000)` before continuing on `metal2`.
+    const DEF_IMPORT_DEF: &str = r#"VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+COMPONENTS 1 ;
+  - U1 INVX1 + PLACED ( 1000 2000 ) N ;
+END COMPONENTS
+NETS 1 ;
+  - n1 ( U1 A ) ( U1 Y ) + ROUTED metal1 ( 1000 2000 ) ( 3000 2000 ) VIA12 ( 3000 2000 ) metal2 ( 3000 2000 ) ( 3000 4000 ) ;
+END NETS
+END DESIGN
+"#;
+
+    #[test]
+    fn layout_import_def_with_lef_stores_converted_layout() {
+        let root = new_commands_project("layoutdefimport");
+        let path = root.to_string_lossy().to_string();
+        let lef_file = root.join("design.lef");
+        let def_file = root.join("design.def");
+        std::fs::write(&lef_file, DEF_IMPORT_LEF).expect("write LEF fixture");
+        std::fs::write(&def_file, DEF_IMPORT_DEF).expect("write DEF fixture");
+        let lef_text = lef_file.to_string_lossy().to_string();
+        let def_text = def_file.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.lines().count(), 1);
+        let imported = summary(&out);
+        // `--name` wins for the layout name; `to_layout` named the top
+        // cell (and `top`) after the DEF design `top`, unchanged.
+        assert_eq!(
+            imported.get("name").and_then(|value| value.as_str()),
+            Some("imported-def")
+        );
+        assert_eq!(
+            imported.get("top").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            imported.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let cells = imported
+            .get("cells")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(cells.len(), 2);
+        assert_eq!(
+            cells[0].get("name").and_then(|value| value.as_str()),
+            Some("INVX1")
+        );
+        assert_eq!(
+            cells[0].get("shapes").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            cells[0].get("instances").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            cells[1].get("name").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            cells[1].get("shapes").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            cells[1].get("instances").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+
+        // The import summary is byte-identical to `layout show`.
+        let (status, show_out, err) =
+            run_capture(&["layout", "show", "--path", &path, "--name", "imported-def"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(show_out, out);
+
+        // Reopened layout: macro cell OBS shapes, top instances, and
+        // routed path shapes from `DefDesign::to_layout`.
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&root, "imported-def").expect("reopen import");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.name, "imported-def");
+        assert_eq!(layout.top, "top");
+        assert!((layout.dbu_in_meters - 1e-9).abs() < 1e-18);
+
+        let macro_cell = &layout.cells["INVX1"];
+        assert_eq!(macro_cell.instances.len(), 0);
+        assert_eq!(macro_cell.shapes.len(), 1);
+        assert_eq!(macro_cell.shapes[0].layer, 1);
+        assert_eq!(macro_cell.shapes[0].datatype, 0);
+        assert_eq!(
+            macro_cell.shapes[0].geometry,
+            icstudio_project::Geometry::Rectangle(
+                icstudio_project::Rect::new(100, 100, 900, 300).unwrap()
+            )
+        );
+
+        let top = &layout.cells["top"];
+        assert_eq!(top.instances.len(), 1);
+        assert_eq!(top.instances[0].name, "U1");
+        assert_eq!(top.instances[0].cell, "INVX1");
+        assert_eq!(top.instances[0].origin, (1000, 2000));
+        assert_eq!(top.instances[0].transform, icstudio_project::Transform::R0);
+        assert_eq!(top.shapes.len(), 2);
+        assert_eq!(
+            top.shapes[0].geometry,
+            icstudio_project::Geometry::Path {
+                points: vec![(1000, 2000), (3000, 2000)],
+                width: 200,
+            }
+        );
+        assert_eq!(top.shapes[0].layer, 1);
+        assert_eq!(top.shapes[0].datatype, 0);
+        assert_eq!(
+            top.shapes[1].geometry,
+            icstudio_project::Geometry::Path {
+                points: vec![(3000, 2000), (3000, 4000)],
+                width: 200,
+            }
+        );
+        assert_eq!(top.shapes[1].layer, 2);
+        assert_eq!(top.shapes[1].datatype, 1);
+
+        // A duplicate destination name is refused and leaves the
+        // stored layout byte-for-byte unchanged at revision 1.
+        let stored_file =
+            icstudio_project::LayoutStore::path(&root, "imported-def").expect("layout path");
+        let before = std::fs::read(&stored_file).expect("stored layout bytes");
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("layout 'imported-def' already exists"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&stored_file).unwrap(), before);
+        assert_eq!(
+            icstudio_project::LayoutStore::revision(&root, "imported-def").unwrap(),
+            1
+        );
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            vec!["imported-def".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_def_round_trip_from_exported_def() {
+        let root = new_commands_project("layoutdefexportseed");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
+        let exported = root.join("alpha.def");
+        let exported_text = exported.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--output",
+            &exported_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(!out.is_empty());
+
+        // Import the exported DEF back, under a new name in a fresh
+        // project, with a LEF declaring the exported component's
+        // macro `SUB`.
+        let fresh = new_commands_project("layoutdefroundtrip");
+        let fresh_path = fresh.to_string_lossy().to_string();
+        let lef_file = fresh.join("sub.lef");
+        std::fs::write(
+            &lef_file,
+            "VERSION 5.8 ;\n\
+             UNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n  TYPE ROUTING ;\n  WIDTH 0.20 ;\nEND metal1\n\
+             MACRO SUB\n  CLASS CORE ;\n  SIZE 1.0 BY 1.0 ;\n  ORIGIN 0 0 ;\n\
+             OBS\n    LAYER metal1 ;\n    RECT 0.0 0.0 1.0 1.0 ;\n  END\n\
+             END SUB\nEND LIBRARY\n",
+        )
+        .expect("write round-trip LEF");
+        let lef_text = lef_file.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &fresh_path,
+            "--name",
+            "restored",
+            "--input",
+            &exported_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let restored_summary = summary(&out);
+        assert_eq!(
+            restored_summary
+                .get("name")
+                .and_then(|value| value.as_str()),
+            Some("restored")
+        );
+        // The exported DEF design is the seeded layout name `alpha`,
+        // which `to_layout` uses for `top`; `--name` renames only the
+        // layout name.
+        assert_eq!(
+            restored_summary.get("top").and_then(|value| value.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(
+            restored_summary
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+
+        let (status, show_out, err) = run_capture(&[
+            "layout",
+            "show",
+            "--path",
+            &fresh_path,
+            "--name",
+            "restored",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(show_out, out);
+
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&fresh, "restored").expect("reopen restored");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.name, "restored");
+        assert_eq!(layout.top, "alpha");
+        let top = &layout.cells["alpha"];
+        assert_eq!(top.instances.len(), 1);
+        assert_eq!(top.instances[0].name, "U1");
+        assert_eq!(top.instances[0].cell, "SUB");
+        assert_eq!(top.instances[0].origin, (0, 0));
+        assert_eq!(top.instances[0].transform, icstudio_project::Transform::R0);
+        let sub = &layout.cells["SUB"];
+        assert_eq!(sub.shapes.len(), 1);
+        assert_eq!(
+            sub.shapes[0].geometry,
+            icstudio_project::Geometry::Rectangle(
+                icstudio_project::Rect::new(0, 0, 1000, 1000).unwrap()
+            )
+        );
+        let _ = std::fs::remove_dir_all(fresh);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_def_discipline_and_named_failures_store_nothing() {
+        let root = new_commands_project("layoutdeffailures");
+        let path = root.to_string_lossy().to_string();
+        let lef_file = root.join("design.lef");
+        let def_file = root.join("design.def");
+        std::fs::write(&lef_file, DEF_IMPORT_LEF).expect("write LEF fixture");
+        std::fs::write(&def_file, DEF_IMPORT_DEF).expect("write DEF fixture");
+        let lef_text = lef_file.to_string_lossy().to_string();
+        let def_text = def_file.to_string_lossy().to_string();
+        let nothing_stored = |err: &str| {
+            assert!(
+                icstudio_project::LayoutStore::list(&root)
+                    .unwrap()
+                    .is_empty(),
+                "failure stored a layout: {err}"
+            );
+        };
+
+        // Missing `--lef` for `--format def` is a usage error.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: layout import --format def requires --lef\n"),
+            "{err}"
+        );
+        nothing_stored(&err);
+
+        // `--lef` with a non-DEF format is a usage error, not ignored.
+        for format in ["gds", "oasis"] {
+            let (status, out, err) = run_capture(&[
+                "layout", "import", "--path", &path, "--name", "imported", "--input", &def_text,
+                "--format", format, "--lef", &lef_text,
+            ]);
+            assert_eq!(status, 1, "{format}");
+            assert!(out.is_empty(), "{format}");
+            assert!(
+                err.starts_with("icstudio: layout import --lef requires --format def\n"),
+                "{format}: {err}"
+            );
+            nothing_stored(&err);
+        }
+
+        // A missing DEF input names the input as given.
+        let missing_def = root.join("missing.def");
+        let missing_def_text = missing_def.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &missing_def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("cannot read layout '{missing_def_text}':")),
+            "{err}"
+        );
+        nothing_stored(&err);
+
+        // A missing LEF names the LEF path as given.
+        let missing_lef = root.join("missing.lef");
+        let missing_lef_text = missing_lef.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+            "--lef",
+            &missing_lef_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("cannot read lef library '{missing_lef_text}':")),
+            "{err}"
+        );
+        nothing_stored(&err);
+
+        // Malformed DEF is a named invalid-def error carrying the
+        // parser's line-numbered message.
+        let bad_def = root.join("bad.def");
+        std::fs::write(
+            &bad_def,
+            "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( xx 10 ) ;\nEND DESIGN\n",
+        )
+        .expect("write malformed DEF");
+        let bad_def_text = bad_def.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &bad_def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid def layout '{bad_def_text}':")),
+            "{err}"
+        );
+        assert!(err.contains("invalid integer 'xx'"), "{err}");
+        nothing_stored(&err);
+
+        // Malformed LEF is a named invalid-lef error carrying the
+        // parser's line-numbered message.
+        let bad_lef = root.join("bad.lef");
+        std::fs::write(
+            &bad_lef,
+            "LAYER metal1\n TYPE ROUTING ;\n WIDTH abc ;\nEND metal1\n",
+        )
+        .expect("write malformed LEF");
+        let bad_lef_text = bad_lef.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+            "--lef",
+            &bad_lef_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid lef library '{bad_lef_text}':")),
+            "{err}"
+        );
+        assert!(err.contains("invalid number 'abc'"), "{err}");
+        nothing_stored(&err);
+
+        // An unknown macro parses as DEF but fails `to_layout` naming
+        // the macro and component, and stores nothing.
+        let ghost_def = root.join("ghost.def");
+        std::fs::write(
+            &ghost_def,
+            "DESIGN top ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n\
+             - U9 GHOST + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n",
+        )
+        .expect("write unknown-macro DEF");
+        let ghost_def_text = ghost_def.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &ghost_def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid def layout '{ghost_def_text}':")),
+            "{err}"
+        );
+        assert!(err.contains("unknown macro 'GHOST'"), "{err}");
+        assert!(err.contains("component 'U9'"), "{err}");
+        nothing_stored(&err);
         let _ = std::fs::remove_dir_all(root);
     }
 
