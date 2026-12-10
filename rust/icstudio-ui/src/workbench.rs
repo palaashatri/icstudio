@@ -10,7 +10,7 @@ use crate::markers::{
     Marker, MarkerAnchor, MarkerDb, MarkerFilter, MarkerGeometry, MarkerId, MarkerSource,
     RunProvenance, Severity,
 };
-use gpui_kit::base::Disableable;
+use gpui_kit::base::{A11yDisabledExt, Disableable};
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::label::Label;
@@ -41,7 +41,7 @@ use icstudio_schematic::{
     SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError,
     SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire,
 };
-use icstudio_spice::{SimulationRequest, SimulationSummary};
+use icstudio_spice::{SimulationRequest, SimulationSummary, SolverKind};
 
 use crate::design_system::{
     self as ds, LIGHT_PALETTE as palette, METRICS as metrics, RADII as radii, SPACING as space,
@@ -217,6 +217,137 @@ impl StoredKind {
     }
 }
 
+/// Fixed-step size of the transient analysis offered by the Simulation
+/// section, in seconds (the documented workbench default).
+const TRAN_TIME_STEP: f64 = 1e-11;
+/// Stop time of the transient analysis offered by the Simulation section,
+/// in seconds (the documented workbench default).
+const TRAN_STOP_TIME: f64 = 1e-9;
+
+/// Analysis chosen in the inspector Simulation section.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SimulationAnalysisChoice {
+    /// DC operating point (the default, exactly the pre-controls behaviour).
+    #[default]
+    Op,
+    /// Fixed-step transient at [`TRAN_TIME_STEP`] to [`TRAN_STOP_TIME`],
+    /// optionally with adaptive LTE step control.
+    Tran,
+}
+
+impl SimulationAnalysisChoice {
+    /// Analyses in chip order.
+    const ALL: [SimulationAnalysisChoice; 2] =
+        [SimulationAnalysisChoice::Op, SimulationAnalysisChoice::Tran];
+
+    /// Visible chip text.
+    fn label(self) -> &'static str {
+        match self {
+            SimulationAnalysisChoice::Op => "Op",
+            SimulationAnalysisChoice::Tran => "Tran",
+        }
+    }
+
+    /// Stable element id of the chip.
+    fn id(self) -> &'static str {
+        match self {
+            SimulationAnalysisChoice::Op => "inspector-simulate-analysis-op",
+            SimulationAnalysisChoice::Tran => "inspector-simulate-analysis-tran",
+        }
+    }
+
+    /// Whether this is the transient analysis (the only one adaptive step
+    /// control applies to).
+    fn is_tran(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Tran)
+    }
+}
+
+/// Solver and adaptive choices of the Simulation section.
+///
+/// The default is the historical workbench behaviour: operating point,
+/// dense solver, fixed step. Adaptive step control is only ever effective
+/// for a transient analysis: selecting Op clears it, toggling it under Op
+/// is a no-op, and [`Self::request`] never builds an adaptive Op request,
+/// so an adaptive flag can never be silently applied to (or rejected by)
+/// the shared runner from this state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SimulationControls {
+    /// Chosen analysis.
+    analysis: SimulationAnalysisChoice,
+    /// Real linear solver of the Newton loop.
+    solver: SolverKind,
+    /// Adaptive LTE step control (transient only; see the type docs).
+    adaptive: bool,
+}
+
+impl Default for SimulationControls {
+    fn default() -> Self {
+        SimulationControls {
+            analysis: SimulationAnalysisChoice::Op,
+            solver: SolverKind::Dense,
+            adaptive: false,
+        }
+    }
+}
+
+impl SimulationControls {
+    /// Solvers in chip order.
+    const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
+
+    /// Selects an analysis. Switching to Op clears adaptive step control:
+    /// it is disabled (with a hint) there, never carried silently into an
+    /// operating-point request.
+    fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
+        self.analysis = analysis;
+        if !analysis.is_tran() {
+            self.adaptive = false;
+        }
+    }
+
+    /// Selects a linear solver.
+    fn set_solver(&mut self, solver: SolverKind) {
+        self.solver = solver;
+    }
+
+    /// Toggles adaptive step control. A no-op unless the analysis is Tran,
+    /// matching the disabled toggle shown for Op.
+    fn toggle_adaptive(&mut self) {
+        if self.analysis.is_tran() {
+            self.adaptive = !self.adaptive;
+        }
+    }
+
+    /// Whether adaptive step control is available (Tran only).
+    fn adaptive_available(&self) -> bool {
+        self.analysis.is_tran()
+    }
+
+    /// The effective adaptive flag: only a transient run can be adaptive.
+    fn adaptive_enabled(&self) -> bool {
+        self.adaptive && self.adaptive_available()
+    }
+
+    /// The shared [`SimulationRequest`] for a stored schematic, through the
+    /// same defaults every surface uses plus the chosen solver/adaptive.
+    fn request(&self, schematic_name: &str) -> SimulationRequest {
+        let request = match self.analysis {
+            SimulationAnalysisChoice::Op => SimulationRequest::op(schematic_name),
+            SimulationAnalysisChoice::Tran => {
+                SimulationRequest::tran(schematic_name, TRAN_TIME_STEP, TRAN_STOP_TIME)
+            }
+        };
+        request
+            .with_solver(self.solver)
+            .with_adaptive(self.adaptive_enabled())
+    }
+
+    /// Inspector text naming the transient defaults in use.
+    fn tran_defaults_text() -> String {
+        format!("tran: step {TRAN_TIME_STEP:e} s, stop {TRAN_STOP_TIME:e} s")
+    }
+}
+
 /// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
@@ -234,6 +365,8 @@ struct SchematicCanvas {
     ephemeral: Option<Schematic>,
     /// Last simulation summary, kept for the inspector and pin annotations.
     simulation: Option<SimulationSummary>,
+    /// Analysis/solver/adaptive choices of the Simulation section.
+    simulation_controls: SimulationControls,
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
@@ -1086,7 +1219,7 @@ impl MenuAction {
             MenuAction::PresetVerification => "Verification activity",
             MenuAction::PresetWaveform => "Waveform activity",
             MenuAction::ResetLayout => "Reset panel layout",
-            MenuAction::Simulate => "Run operating point",
+            MenuAction::Simulate => "Run simulation",
             MenuAction::ShowHelp => "Keyboard shortcuts",
         }
     }
@@ -1171,7 +1304,9 @@ impl MenuAction {
             MenuAction::PresetVerification => "workspace layout panel dock preset markers check",
             MenuAction::PresetWaveform => "workspace layout panel dock preset signals plot",
             MenuAction::ResetLayout => "workspace layout panel dock default restore",
-            MenuAction::Simulate => "run spice operating point analysis",
+            MenuAction::Simulate => {
+                "run spice operating point tran transient analysis solver dense sparse adaptive"
+            }
             MenuAction::ShowHelp => "keys bindings cheat sheet overlay",
         }
     }
@@ -2456,6 +2591,7 @@ impl Workbench {
             session: None,
             ephemeral: Some(schematic),
             simulation: None,
+            simulation_controls: SimulationControls::default(),
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
@@ -2517,6 +2653,7 @@ impl Workbench {
                 }),
                 ephemeral: None,
                 simulation: None,
+                simulation_controls: SimulationControls::default(),
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
@@ -5783,30 +5920,63 @@ impl Workbench {
             .unwrap_or_default()
     }
 
-    /// Runs the opened schematic with a fixed operating-point analysis.
+    /// Selects the analysis of the Simulation section (Op, or Tran at the
+    /// documented defaults). Selecting Op clears adaptive step control.
+    fn set_simulation_analysis(&mut self, analysis: SimulationAnalysisChoice) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_controls.set_analysis(analysis);
+        }
+    }
+
+    /// Selects the linear solver of the Simulation section.
+    fn set_simulation_solver(&mut self, solver: SolverKind) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_controls.set_solver(solver);
+        }
+    }
+
+    /// Toggles adaptive step control; a no-op unless Tran is selected.
+    fn toggle_simulation_adaptive(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_controls.toggle_adaptive();
+        }
+    }
+
+    /// Runs the opened schematic with the analysis, solver, and adaptive
+    /// choices of the Simulation section.
     ///
     /// The workbench uses the shared defaults (structural `sky130_style`,
     /// compact `open_demo_level1`) and does not persist the result set: the
     /// summary lives in the canvas for the inspector and pin annotations. The
-    /// run id is still the deterministic shared identity, so it matches what
-    /// the CLI and MCP gateway would report for the same request.
+    /// run goes through the shared [`icstudio_spice::run_simulation`] path
+    /// (no parallel simulator), so the run id is still the deterministic
+    /// shared identity and matches what the CLI and MCP gateway would report
+    /// for the same request. The defaults (Op, Dense, adaptive off) keep
+    /// exactly the historical operating-point behaviour, pin annotations
+    /// included; a transient summary carries no operating-point node
+    /// voltages, so it leaves existing annotations untouched.
     fn simulate_open_schematic(&mut self) {
-        let Some(session) = self
-            .schematic
-            .as_ref()
-            .and_then(|canvas| canvas.session.as_ref())
-        else {
+        let Some((root, name, controls)) = self.schematic.as_ref().and_then(|canvas| {
+            canvas.session.as_ref().map(|session| {
+                (
+                    session.root.clone(),
+                    session.name.clone(),
+                    canvas.simulation_controls,
+                )
+            })
+        }) else {
             self.last_error = Some("no editable schematic is open".to_string());
             return;
         };
-        let root = session.root.clone();
-        let request = SimulationRequest::op(&session.name);
+        let request = controls.request(&name);
         match icstudio_spice::run_simulation(&root, &request) {
             Ok(summary) => {
                 let voltages: BTreeMap<String, f64> =
                     summary.node_voltages().iter().cloned().collect();
                 if let Some(canvas) = self.schematic.as_mut() {
-                    canvas.scene = canvas.scene.with_net_voltages(&voltages);
+                    if !voltages.is_empty() {
+                        canvas.scene = canvas.scene.with_net_voltages(&voltages);
+                    }
                     canvas.simulation = Some(summary);
                 }
                 self.last_error = None;
@@ -9897,7 +10067,7 @@ fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
             ),
             "Undo / redo",
         ),
-        (command_shortcut("\u{21A9}"), "Run operating point"),
+        (command_shortcut("\u{21A9}"), "Run simulation"),
         (
             "a / b / x / s".to_string(),
             "Waveform cursor A / B, shared X, snap",
@@ -16792,6 +16962,70 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     // --- Simulation ---
     let mut simulation = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
     let mut has_simulation = false;
+    // Analysis/solver/adaptive controls for an editable schematic. The
+    // section is present before any run so the choices (and, for Tran, the
+    // documented step/stop defaults) are visible and changeable.
+    if let Some(canvas) = schematic.as_ref()
+        && canvas.session.is_some()
+    {
+        has_simulation = true;
+        let controls = canvas.simulation_controls;
+        let mut analysis_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+        for choice in SimulationAnalysisChoice::ALL {
+            analysis_row = analysis_row.child(simulation_chip(
+                choice.id(),
+                choice.label(),
+                controls.analysis == choice,
+                false,
+                false,
+                cx,
+                move |workbench| workbench.set_simulation_analysis(choice),
+            ));
+        }
+        simulation = simulation.child(analysis_row);
+        let mut solver_row = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+        for solver in SimulationControls::SOLVERS {
+            let (id, label) = match solver {
+                SolverKind::Dense => ("inspector-simulate-solver-dense", "Dense"),
+                SolverKind::Sparse => ("inspector-simulate-solver-sparse", "Sparse"),
+            };
+            solver_row = solver_row.child(simulation_chip(
+                id,
+                label,
+                controls.solver == solver,
+                false,
+                false,
+                cx,
+                move |workbench| workbench.set_simulation_solver(solver),
+            ));
+        }
+        simulation = simulation.child(solver_row);
+        // Adaptive step control is Tran-only: the toggle is disabled with a
+        // hint under Op (and the controls state clears it there), enabled
+        // under Tran.
+        simulation = simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
+            simulation_chip(
+                "inspector-simulate-adaptive-toggle",
+                "Adaptive",
+                controls.adaptive_enabled(),
+                !controls.adaptive_available(),
+                true,
+                cx,
+                |workbench| workbench.toggle_simulation_adaptive(),
+            ),
+        ));
+        if controls.analysis.is_tran() {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-tran-defaults",
+                SimulationControls::tran_defaults_text(),
+            ));
+        } else {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-adaptive-hint",
+                "adaptive: tran only",
+            ));
+        }
+    }
     if let Some(canvas) = schematic.as_ref()
         && let Some(summary) = canvas.simulation.as_ref()
     {
@@ -16804,7 +17038,20 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             .child(info_row(
                 "inspector-simulate-analysis",
                 format!("analysis: {}", summary.analysis()),
+            ))
+            .child(info_row(
+                "inspector-simulate-solver",
+                format!("solver: {}", summary.solver().name()),
             ));
+        if let Some(adaptive) = summary.adaptive() {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-adaptive",
+                format!(
+                    "adaptive: accepted {}, rejected {}",
+                    adaptive.accepted, adaptive.rejected
+                ),
+            ));
+        }
         for (net, voltage) in summary.node_voltages() {
             simulation = simulation.child(info_row(
                 format!("inspector-net-{net}"),
@@ -17499,6 +17746,71 @@ fn multi_edit_panel(
     section
 }
 
+/// One chip of the Simulation section, in the `waveform_chip` pattern: a
+/// compact button whose `aria-selected` state is the current choice
+/// (`toggle` additionally exposes `aria-toggled`, for the Adaptive chip).
+/// A disabled chip is marked disabled for assistive technology and test
+/// support, and its handler (`toggle_simulation_adaptive`) is a no-op for
+/// Adaptive under Op.
+fn simulation_chip(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    disabled: bool,
+    toggle: bool,
+    cx: &mut Context<Workbench>,
+    handler: impl Fn(&mut Workbench) + 'static,
+) -> impl IntoElement {
+    let mut chip = div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_selected(selected)
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.row_height_compact))
+        .px(gpui_kit::px(space.sm))
+        .rounded(gpui_kit::px(radii.sm))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if disabled {
+            palette.border
+        } else if selected {
+            palette.accent
+        } else {
+            palette.border_strong
+        }))
+        .bg(ink(if selected && !disabled {
+            palette.accent_soft
+        } else {
+            palette.panel_raised
+        }))
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(if disabled {
+            palette.faint
+        } else if selected {
+            palette.accent
+        } else {
+            palette.text
+        }));
+    if toggle {
+        chip = chip.aria_toggled(if selected {
+            Toggled::True
+        } else {
+            Toggled::False
+        });
+    }
+    chip.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+        handler(this);
+        this.focus_shell(window, cx);
+        cx.notify();
+    }))
+    .child(label)
+    .a11y_disabled(disabled)
+}
+
 /// One metadata line in the inspector.
 fn info_row(id: impl Into<gpui_kit::ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
     Label::new(text)
@@ -17572,8 +17884,9 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
         );
     }
     section = section.child(
-        // Fixed operating-point analysis with the shared default packages;
-        // the summary is kept in the canvas, not persisted to the store.
+        // The chosen analysis/solver/adaptive controls (Simulation section)
+        // with the shared default packages; the summary is kept in the
+        // canvas, not persisted to the store.
         Button::new("simulate-schematic")
             .label("Simulate")
             .on_click(cx.listener(
@@ -20114,6 +20427,113 @@ mod tests {
             .expect("add R2")
     }
 
+    /// The stored CMOS inverter: VDD/VIN sources, a PMOS/NMOS pair driven
+    /// together, and a 1 pF load on `out` (the spice solver/adaptive
+    /// fixture, at the workbench's documented transient defaults).
+    fn inverter_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("inverter")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .expect("VDD"),
+            )
+            .expect("add VDD")
+            .with_instance(
+                Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0.9")
+                    .expect("VIN"),
+            )
+            .expect("add VIN")
+            .with_instance(
+                Instance::primitive(
+                    "MP",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .expect("MP"),
+            )
+            .expect("add MP")
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "0", "0"]),
+                    "nmos",
+                )
+                .expect("MN"),
+            )
+            .expect("add MN")
+            .with_instance(
+                Instance::primitive("CL", DeviceKind::Capacitor, nets(&["out", "0"]), "1p")
+                    .expect("CL"),
+            )
+            .expect("add CL")
+    }
+
+    /// Temp project holding the stored inverter, opened in a workbench.
+    fn inverter_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &inverter_fixture()).expect("save inverter");
+        let workbench = Workbench::open_schematic(root.path(), "inverter").expect("open inverter");
+        let (window, _content) = open_workbench(cx, workbench);
+        (root, window)
+    }
+
+    #[test]
+    fn simulation_controls_default_to_dense_op_and_gate_adaptive_to_tran() {
+        // Defaults are exactly the historical behaviour.
+        let mut controls = SimulationControls::default();
+        let request = controls.request("inverter");
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.analysis, SimulationRequest::op("inverter").analysis);
+        // Toggling adaptive under Op never enables it, in state or request.
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.request("inverter").adaptive);
+        // Tran enables the toggle; the request carries the documented
+        // defaults and the adaptive flag.
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        let request = controls
+            .request("inverter")
+            .with_solver(SimulationControls::SOLVERS[1]);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Tran {
+                time_step: TRAN_TIME_STEP,
+                stop_time: TRAN_STOP_TIME,
+            }
+        );
+        assert!(request.adaptive);
+        assert_eq!(TRAN_TIME_STEP, 1e-11);
+        assert_eq!(TRAN_STOP_TIME, 1e-9);
+        assert_eq!(
+            SimulationControls::tran_defaults_text(),
+            "tran: step 1e-11 s, stop 1e-9 s"
+        );
+        // Back to Op: adaptive is cleared, not silently carried along.
+        controls.set_analysis(SimulationAnalysisChoice::Op);
+        assert!(!controls.adaptive);
+        assert!(!controls.request("inverter").adaptive);
+    }
+
     #[gpui_kit::test]
     fn simulate_action_runs_op_and_annotates_the_canvas(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -20158,6 +20578,258 @@ mod tests {
                 window.find("schematic-pin-annotation-V1-0").value(),
                 Some("in 1.000")
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sparse_op_on_the_inverter_differs_from_dense_and_matches(cx: &mut TestAppContext) {
+        let (_root, window) = inverter_workbench(cx, "simulate-inverter-sparse");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Defaults: Op + Dense selected, Adaptive disabled with its hint.
+            assert_eq!(
+                window.find("inspector-simulate-analysis-op").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-dense").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparse").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+
+            window.click("simulate-schematic", cx);
+            let dense_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("dense run label")
+                .to_string();
+            assert!(dense_run.starts_with("run: inverter-op-"), "{dense_run}");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: op")
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: dense")
+            );
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+            let dense_out = window
+                .find("inspector-net-out")
+                .value()
+                .expect("dense out")
+                .to_string();
+            // Default Op still annotates the canvas (VIN drives `in` at 0.9 V).
+            assert_eq!(
+                window.find("schematic-pin-annotation-VIN-0").value(),
+                Some("in 0.900")
+            );
+
+            window.click("inspector-simulate-solver-sparse", cx);
+            assert_eq!(
+                window.find("inspector-simulate-solver-sparse").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver-dense").selected(),
+                Some(false)
+            );
+            window.click("simulate-schematic", cx);
+
+            let sparse_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("sparse run label")
+                .to_string();
+            assert!(sparse_run.starts_with("run: inverter-op-"), "{sparse_run}");
+            assert_ne!(sparse_run, dense_run);
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: sparse")
+            );
+            // Same voltages as the dense run.
+            assert_eq!(
+                window
+                    .find("inspector-net-out")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(dense_out)
+            );
+            assert_eq!(
+                window.find("schematic-pin-annotation-VIN-0").value(),
+                Some("in 0.900")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_tran_adaptive_on_the_inverter_shows_counts(cx: &mut TestAppContext) {
+        let (_root, window) = inverter_workbench(cx, "simulate-inverter-tran");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("inspector-simulate-analysis-tran", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-op").selected(),
+                Some(false)
+            );
+            // The documented transient defaults are shown, and Adaptive is
+            // now enabled (no longer disabled, no hint).
+            assert_eq!(
+                window.find("inspector-simulate-tran-defaults").value(),
+                Some("tran: step 1e-11 s, stop 1e-9 s")
+            );
+            assert_ne!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-adaptive-hint")
+                    .is_none()
+            );
+
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(run.starts_with("run: inverter-tran-"), "{run}");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: tran")
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: dense")
+            );
+            let counts = window
+                .find("inspector-simulate-adaptive")
+                .value()
+                .expect("adaptive counts")
+                .to_string();
+            assert!(counts.starts_with("adaptive: accepted "), "{counts}");
+            assert!(counts.contains(", rejected "), "{counts}");
+            let accepted: usize = counts
+                .strip_prefix("adaptive: accepted ")
+                .expect("accepted prefix")
+                .split(',')
+                .next()
+                .expect("accepted count")
+                .trim()
+                .parse()
+                .expect("accepted parses");
+            assert!(accepted > 0, "accepted count in {counts}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_adaptive_with_op_is_disabled_and_never_applied(cx: &mut TestAppContext) {
+        let (root, window) = inverter_workbench(cx, "simulate-inverter-adaptive-op");
+        // The shared default Op run: if an adaptive flag were silently
+        // applied, the workbench run would not carry this identity (the
+        // shared runner rejects adaptive+Op outright).
+        let expected = icstudio_spice::run_simulation(
+            root.path(),
+            &SimulationRequest::op("inverter").with_solver(SolverKind::Dense),
+        )
+        .expect("shared default op");
+        assert_eq!(expected.solver(), SolverKind::Dense);
+        assert!(expected.adaptive().is_none());
+        let expected_run = format!("run: {}", expected.run_id());
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Enable adaptive under Tran, then return to Op: the UI state
+            // disables and clears it (documented on SimulationControls).
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-analysis-op", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-op").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            // Clicking the disabled toggle changes nothing.
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+
+            window.click("simulate-schematic", cx);
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(run.starts_with("run: inverter-op-"), "{run}");
+            assert_eq!(run, expected_run);
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: op")
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: dense")
+            );
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+            assert!(window.try_find("inspector-error").is_none());
         })
         .unwrap();
     }
@@ -22008,7 +22680,9 @@ mod tests {
             .expect("open schematic")
             .with_symbol(root.path(), "inv_sym")
             .expect("open symbol");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Tall window: the inspector column (Simulation controls included,
+        // above the symbol editor) is taller than the default test window.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -22050,7 +22724,7 @@ mod tests {
             .expect("open schematic")
             .with_symbol(root.path(), "inv_sym")
             .expect("open symbol");
-        let (window, _content) = open_workbench(cx, workbench);
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
