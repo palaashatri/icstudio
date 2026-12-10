@@ -54,6 +54,8 @@ const DEFAULT_EXPORT_PNG_HEIGHT: usize = 600;
 const MAX_EXPORT_PNG_DIMENSION: usize = 4096;
 /// Maximum values swept by one `experiment.corners` call (the CLI bound).
 const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
+/// Maximum samples drawn by one `experiment.montecarlo` call (the CLI bound).
+const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
 impl McpServer {
     /// `schematic.create`: persist a new empty schematic at revision 1,
@@ -1144,6 +1146,286 @@ impl McpServer {
                 &schematic_name,
                 &parameter,
                 &measure,
+                &results,
+                summary.as_ref(),
+                failed,
+            ),
+        )
+    }
+
+    /// `experiment.montecarlo`: draw deterministic Monte Carlo samples for
+    /// one stored schematic and summarise the measured node voltage,
+    /// mirroring the CLI `experiment montecarlo` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners` and `simulate`): `schematic` and
+    /// `measure` are required non-empty strings, `seed` is a required
+    /// unsigned 64-bit integer, `samples` is a required integer between 1
+    /// and [`MAX_EXPERIMENT_MONTECARLO_SAMPLES`], and `variations` is a
+    /// required non-empty array of variation objects. Each variation is
+    /// exactly `{parameter, uniform:{low,high}}` or
+    /// `{parameter, normal:{mean,stddev}}` — one distribution object with
+    /// finite numbers and no other fields — and a parameter may be varied
+    /// only once (see [`montecarlo_variations`]). With no active project
+    /// the tool reports `-32003`. An unknown schematic is a named `-32001`
+    /// (`unknown schematic '<name>'; available: ...`, the CLI
+    /// `open_stored_schematic` wording) before any simulation, and an
+    /// undeclared varied parameter is a `-32602` naming the parameter, the
+    /// schematic, and the declared parameters, as the CLI does.
+    ///
+    /// Draws come from [`icstudio_experiment::MonteCarlo::samples`] (seed,
+    /// count, and variations in order). Per sample, the measure closure
+    /// mirrors the CLI exactly: overridden copy via
+    /// [`Schematic::with_overridden_parameters`] with each drawn `f64`
+    /// formatted by `Display` in ABSOLUTE base units (no suffix scaling,
+    /// so `uniform` 1000..3000 for a resistor draws ohms), flattened over
+    /// the project library with the named schematic replaced by its
+    /// overridden copy, MOSFET model checks against the default device and
+    /// model packages, operating point via
+    /// `run_netlist_simulation_with_solver` at [`AccuracyMode::Moderate`]
+    /// with the dense solver and no persistence (the CLI consistency
+    /// choice; this slice has no `accuracy`/`solver`/`persist` arguments,
+    /// so nothing is stored and the stored schematic is never modified),
+    /// and node-voltage extraction with per-sample errors naming the
+    /// measure node and the available nodes. Samples are iterated manually
+    /// over the draws rather than through synthesized corners: a Monte
+    /// Carlo sample carries no temperature/supply corner state, and
+    /// iterating the draws directly keeps each draw beside its `Result`
+    /// for the output. Every sample is attempted, in order; a failing
+    /// sample is reported in its own slot and does not abort the run.
+    ///
+    /// On success (including total per-sample failure, the CLI's exit-0
+    /// choice) the structured result has the CLI-identical keys
+    /// `{schematic,measure,seed,algorithm,samples,summary,failed}`: each
+    /// sample is `{index,parameters,value,error}` with exactly one of
+    /// `value`/`error` null and `parameters` its drawn values as numbers,
+    /// `algorithm` is
+    /// [`icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION`], `summary`
+    /// is the [`icstudio_experiment::Summary`] over the successful values
+    /// only and `null` when none succeed, and `failed` counts the failed
+    /// samples.
+    pub(crate) fn experiment_montecarlo_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let seed = match required_seed(arguments, "seed") {
+            Ok(seed) => seed,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let samples_count = match required_usize(arguments, "samples") {
+            Ok(samples) => samples,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let variations = match montecarlo_variations(arguments) {
+            Ok(variations) => variations,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.montecarlo requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.montecarlo requires a non-empty 'measure' value",
+            );
+        }
+        if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.montecarlo 'samples' must be between 1 and \
+                     {MAX_EXPERIMENT_MONTECARLO_SAMPLES}; got {samples_count}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for variation in &variations {
+            if !stored.parameters().contains_key(&variation.parameter) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.montecarlo variation '{}' is not declared on schematic \
+                         '{schematic_name}'; declared parameters: {}",
+                        variation.parameter,
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        let experiment = icstudio_experiment::MonteCarlo {
+            seed,
+            samples: samples_count,
+            variations,
+        };
+        let draws = experiment.samples();
+        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // Measure one sample, mirroring the per-corner closure of
+        // `experiment_corners_tool` exactly (see the CLI
+        // `experiment_montecarlo_command`): the overridden copy, flattened
+        // over the project library with the named schematic replaced by
+        // its overridden copy, at an operating point (Moderate accuracy,
+        // dense solver, no persistence), with the measure node's voltage
+        // read from the summary.
+        let measure_sample = |overrides: &BTreeMap<String, String>| -> Result<f64, String> {
+            let top = stored
+                .with_overridden_parameters(overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = run_netlist_simulation_with_solver(
+                active,
+                &flattened,
+                &schematic_name,
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                false,
+                SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                Some((_, voltage)) => Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                )),
+                None => Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                )),
+            }
+        };
+        // Manual checked iteration (see the method docs): every sample is
+        // attempted in draw order; a per-sample failure is kept in its
+        // slot and does not abort the run.
+        let mut results: Vec<MonteCarloSampleOutcome> = Vec::with_capacity(draws.len());
+        for draw in &draws {
+            // Drawn values are absolute base units: the `{}` Display text
+            // is the override string (no suffix scaling).
+            let overrides: BTreeMap<String, String> = draw
+                .iter()
+                .map(|(name, value)| (name.clone(), format!("{value}")))
+                .collect();
+            results.push(MonteCarloSampleOutcome {
+                parameters: draw.clone(),
+                result: measure_sample(&overrides),
+            });
+        }
+        let successful: Vec<f64> = results
+            .iter()
+            .filter_map(|sample| sample.result.as_ref().ok().copied())
+            .collect();
+        let failed = results
+            .iter()
+            .filter(|sample| sample.result.is_err())
+            .count();
+        // Summary over the successful samples only; null when none succeed.
+        // The tool still succeeds (see the method docs): the per-sample
+        // errors in the JSON carry what failed.
+        let summary = if successful.is_empty() {
+            None
+        } else {
+            match icstudio_experiment::Summary::from_measurements(&successful) {
+                Ok(summary) => Some(summary),
+                Err(error) => return error_response(id, -32001, &error),
+            }
+        };
+        tool_result(
+            id,
+            &experiment_montecarlo_json(
+                &schematic_name,
+                &measure,
+                seed,
                 &results,
                 summary.as_ref(),
                 failed,
@@ -2584,6 +2866,194 @@ fn experiment_corner_number(value: f64) -> String {
         "0".to_string()
     } else {
         format!("{value}")
+    }
+}
+
+/// One measured Monte Carlo sample: its drawn parameters beside its
+/// measurement `Result` (the unit of the manual checked iteration in
+/// `experiment_montecarlo_tool`).
+struct MonteCarloSampleOutcome {
+    parameters: BTreeMap<String, f64>,
+    result: Result<f64, String>,
+}
+
+/// The bounded JSON body of `experiment.montecarlo`, with the
+/// CLI-identical keys
+/// `{schematic,measure,seed,algorithm,samples,summary,failed}` (see the
+/// CLI `experiment montecarlo` output).
+fn experiment_montecarlo_json(
+    schematic_name: &str,
+    measure: &str,
+    seed: u64,
+    results: &[MonteCarloSampleOutcome],
+    summary: Option<&icstudio_experiment::Summary>,
+    failed: usize,
+) -> String {
+    let samples = results
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| {
+            let parameters = sample
+                .parameters
+                .iter()
+                .map(|(name, value)| {
+                    format!(
+                        "{}:{}",
+                        json_string(name),
+                        experiment_corner_number(*value)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            match &sample.result {
+                Ok(value) => format!(
+                    "{{\"index\":{index},\"parameters\":{{{parameters}}},\"value\":{},\"error\":null}}",
+                    experiment_corner_number(*value)
+                ),
+                Err(error) => format!(
+                    "{{\"index\":{index},\"parameters\":{{{parameters}}},\"value\":null,\"error\":{}}}",
+                    json_string(error)
+                ),
+            }
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"algorithm\":{},\"samples\":[{}],\"summary\":{},\"failed\":{failed}}}",
+        json_string(schematic_name),
+        json_string(measure),
+        json_string(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION),
+        samples.join(","),
+        experiment_summary_json(summary)
+    )
+}
+
+/// The `summary` member shared by `experiment.corners` and
+/// `experiment.montecarlo`: the [`icstudio_experiment::Summary`] fields,
+/// or `null` when there are no successful measurements.
+fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> String {
+    match summary {
+        Some(summary) => format!(
+            "{{\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+            summary.count,
+            experiment_corner_number(summary.mean),
+            experiment_corner_number(summary.stddev),
+            experiment_corner_number(summary.min),
+            experiment_corner_number(summary.max),
+            experiment_corner_number(summary.p05),
+            experiment_corner_number(summary.p50),
+            experiment_corner_number(summary.p95)
+        ),
+        None => "null".to_string(),
+    }
+}
+
+/// Reads a required unsigned 64-bit integer member (the
+/// `experiment.montecarlo` `seed`).
+///
+/// Unlike [`required_u64`], which routes through `i64`, the seed is
+/// parsed from the number's exact source text as a `u64`, so the full
+/// unsigned range the CLI accepts (`--seed` is a `u64`) is honoured;
+/// floats, exponents, and negatives are refused.
+fn required_seed(object: &JsonValue, key: &str) -> Result<u64, String> {
+    match object.get(key) {
+        Some(JsonValue::Number(raw)) => raw
+            .parse::<u64>()
+            .map_err(|_| format!("field '{key}' must be an unsigned 64-bit integer")),
+        Some(_) => Err("JSON value is not an integer".to_string()),
+        None => Err(format!("missing JSON integer field '{key}'")),
+    }
+}
+
+/// Parses the `experiment.montecarlo` `variations` array.
+///
+/// The chosen shape (documented in the tool schema) is one object per
+/// varied parameter: `{parameter, uniform:{low,high}}` or
+/// `{parameter, normal:{mean,stddev}}`, with exactly one distribution
+/// object and finite numbers in absolute base units. Unknown fields
+/// (including a flat `kind` discriminator or an unknown distribution
+/// key), a missing or empty `parameter`, both/neither distributions,
+/// missing or non-finite distribution numbers, and a duplicate
+/// parameter are all refused; a parameter may be varied only once,
+/// because two distributions for one parameter would make the draw
+/// order ambiguous to the caller. Degenerate-but-finite arguments
+/// (reversed uniform bounds, a negative standard deviation) are
+/// accepted; [`icstudio_experiment::MonteCarlo`] defines their
+/// semantics, mirroring the CLI `--variation` grammar.
+fn montecarlo_variations(
+    arguments: &JsonValue,
+) -> Result<Vec<icstudio_experiment::Variation>, String> {
+    let member = arguments
+        .get("variations")
+        .ok_or_else(|| "missing JSON array field 'variations'".to_string())?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    if items.is_empty() {
+        return Err(
+            "experiment.montecarlo 'variations' requires at least one variation".to_string(),
+        );
+    }
+    let mut variations: Vec<icstudio_experiment::Variation> = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let context = format!("variation {index}");
+        reject_unknown_fields(item, &["parameter", "normal", "uniform"], &context)?;
+        let parameter = required_string(item, "parameter")?;
+        if parameter.is_empty() {
+            return Err(format!("{context}: 'parameter' must be a non-empty string"));
+        }
+        let distribution = match (item.get("normal"), item.get("uniform")) {
+            (Some(normal), None) => {
+                let dist_context = format!("{context}.normal");
+                reject_unknown_fields(normal, &["mean", "stddev"], &dist_context)?;
+                icstudio_experiment::Distribution::Normal {
+                    mean: finite_variation_number(normal, "mean", &dist_context)?,
+                    stddev: finite_variation_number(normal, "stddev", &dist_context)?,
+                }
+            }
+            (None, Some(uniform)) => {
+                let dist_context = format!("{context}.uniform");
+                reject_unknown_fields(uniform, &["low", "high"], &dist_context)?;
+                icstudio_experiment::Distribution::Uniform {
+                    low: finite_variation_number(uniform, "low", &dist_context)?,
+                    high: finite_variation_number(uniform, "high", &dist_context)?,
+                }
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "{context}: exactly one of 'normal' or 'uniform' is required; got both"
+                ));
+            }
+            (None, None) => {
+                return Err(format!(
+                    "{context}: exactly one of 'normal' or 'uniform' is required; got neither"
+                ));
+            }
+        };
+        if variations
+            .iter()
+            .any(|variation| variation.parameter == parameter)
+        {
+            return Err(format!(
+                "duplicate variation parameter '{parameter}' in {context}; \
+                 each parameter may be varied only once"
+            ));
+        }
+        variations.push(icstudio_experiment::Variation {
+            parameter,
+            distribution,
+        });
+    }
+    Ok(variations)
+}
+
+/// Reads one required finite number of a variation distribution.
+fn finite_variation_number(object: &JsonValue, key: &str, context: &str) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("{context}: '{key}' must be a finite number")),
+        None => Err(format!("missing JSON number field '{key}'")),
     }
 }
 
