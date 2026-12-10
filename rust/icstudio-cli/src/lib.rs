@@ -54,7 +54,7 @@ Commands:\n\
 \x20 layout list --path PATH\n\
 \x20 layout show --path PATH --name NAME\n\
 \x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
-\x20 layout export --path PATH --name NAME --output FILE --format oasis|gds\n\
+\x20 layout export --path PATH --name NAME --output FILE --format oasis|gds|def\n\
 \x20 layout import --path PATH --name NAME --input FILE --format oasis|gds\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
@@ -112,6 +112,12 @@ impl From<icstudio_schematic::SchematicError> for CliError {
 
 impl From<icstudio_project::LayoutStoreError> for CliError {
     fn from(error: icstudio_project::LayoutStoreError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_project::LefDefError> for CliError {
+    fn from(error: icstudio_project::LefDefError) -> Self {
         CliError::Failure(error.to_string())
     }
 }
@@ -1458,14 +1464,23 @@ fn parameters_json(parameters: &std::collections::BTreeMap<String, String>) -> S
 /// `--dbu` is given.
 const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
-/// OASIS/GDS interchange format selected by `--format` for `layout
-/// export` and `layout import` (the OASIS/GDS subsets of
-/// `icstudio-project`; LEF/DEF writers exist at library level but there is
-/// no Layout↔DefDesign/LefLibrary mapping, so they are not offered).
+/// Interchange format selected by `--format` for `layout export` and
+/// `layout import` (the OASIS/GDS subsets of `icstudio-project`, plus
+/// DEF export).
+///
+/// [`LayoutFormat::Def`] is export-only: `layout export --format def`
+/// converts the stored layout with
+/// [`icstudio_project::DefDesign::from_layout`] and writes it with
+/// [`icstudio_project::write_def`]. DEF import is not offered — converting
+/// a DEF design to a layout needs a LEF library
+/// ([`icstudio_project::DefDesign::to_layout`] takes one), and this
+/// command has no `--lef` input — so `layout import --format def` is a
+/// named usage error (see [`LayoutFormat::parse_import`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutFormat {
     Oasis,
     Gds,
+    Def,
 }
 
 impl LayoutFormat {
@@ -1473,26 +1488,80 @@ impl LayoutFormat {
         match self {
             LayoutFormat::Oasis => "oasis",
             LayoutFormat::Gds => "gds",
+            LayoutFormat::Def => "def",
         }
     }
 
-    fn parse(text: &str) -> Result<Self, CliError> {
+    /// Parse a `layout export --format` value: `oasis|gds|def`.
+    fn parse_export(text: &str) -> Result<Self, CliError> {
         match text {
             "oasis" => Ok(LayoutFormat::Oasis),
             "gds" => Ok(LayoutFormat::Gds),
+            "def" => Ok(LayoutFormat::Def),
+            other => Err(usage(format!(
+                "unknown layout format '{other}'; expected 'oasis|gds|def'"
+            ))),
+        }
+    }
+
+    /// Parse a `layout import --format` value: `oasis|gds` only. `def`
+    /// gets its own named usage error rather than the unknown-format
+    /// message, because it is a real format that this direction does not
+    /// offer.
+    fn parse_import(text: &str) -> Result<Self, CliError> {
+        match text {
+            "oasis" => Ok(LayoutFormat::Oasis),
+            "gds" => Ok(LayoutFormat::Gds),
+            "def" => Err(usage(
+                "layout import --format def is not supported: DEF import needs a LEF library \
+                 (DefDesign::to_layout requires a LefLibrary) and is not offered; \
+                 use --format oasis|gds",
+            )),
             other => Err(usage(format!(
                 "unknown layout format '{other}'; expected 'oasis|gds'"
             ))),
         }
     }
 
-    fn write(
+    /// Serialize `layout` for `layout export`, naming the layout in any
+    /// failure. DEF goes through the reverse mapping
+    /// ([`icstudio_project::DefDesign::from_layout`]) and
+    /// [`icstudio_project::write_def`]; its text is the export bytes.
+    fn export_bytes(
         self,
         layout: &icstudio_project::Layout,
-    ) -> Result<Vec<u8>, icstudio_project::LayoutError> {
+        name: &str,
+    ) -> Result<Vec<u8>, CliError> {
         match self {
-            LayoutFormat::Oasis => icstudio_project::write_oasis(layout),
-            LayoutFormat::Gds => icstudio_project::write_gds(layout),
+            LayoutFormat::Oasis => icstudio_project::write_oasis(layout).map_err(|error| {
+                CliError::Failure(format!(
+                    "cannot export layout '{name}' as {}: {}",
+                    self.as_str(),
+                    error.0
+                ))
+            }),
+            LayoutFormat::Gds => icstudio_project::write_gds(layout).map_err(|error| {
+                CliError::Failure(format!(
+                    "cannot export layout '{name}' as {}: {}",
+                    self.as_str(),
+                    error.0
+                ))
+            }),
+            LayoutFormat::Def => {
+                let design = icstudio_project::DefDesign::from_layout(layout).map_err(|error| {
+                    CliError::Failure(format!(
+                        "cannot export layout '{name}' as {}: {error}",
+                        self.as_str()
+                    ))
+                })?;
+                let text = icstudio_project::write_def(&design).map_err(|error| {
+                    CliError::Failure(format!(
+                        "cannot export layout '{name}' as {}: {error}",
+                        self.as_str()
+                    ))
+                })?;
+                Ok(text.into_bytes())
+            }
         }
     }
 
@@ -1500,6 +1569,9 @@ impl LayoutFormat {
         match self {
             LayoutFormat::Oasis => icstudio_project::read_oasis(bytes),
             LayoutFormat::Gds => icstudio_project::read_gds(bytes),
+            LayoutFormat::Def => Err(icstudio_project::LayoutError(
+                "DEF layout import needs a LEF library and is not offered".to_string(),
+            )),
         }
     }
 }
@@ -1607,7 +1679,7 @@ fn layout_command(
             let output = take_option(args, "--output")?
                 .ok_or_else(|| usage("layout export requires --output"))?;
             let layout_format = take_option(args, "--format")?
-                .map(|text| LayoutFormat::parse(&text))
+                .map(|text| LayoutFormat::parse_export(&text))
                 .transpose()?
                 .ok_or_else(|| usage("layout export requires --format"))?;
             require_empty(args)?;
@@ -1620,13 +1692,10 @@ fn layout_command(
                 )));
             }
             let (layout, revision) = icstudio_project::LayoutStore::open(&path, &name)?;
-            let bytes = layout_format.write(&layout).map_err(|error| {
-                CliError::Failure(format!(
-                    "cannot export layout '{name}' as {}: {}",
-                    layout_format.as_str(),
-                    error.0
-                ))
-            })?;
+            // `def` exports go through `DefDesign::from_layout` +
+            // `write_def` inside `export_bytes`; the write below (parent
+            // creation, truncate/replace, bounded summary) is shared.
+            let bytes = layout_format.export_bytes(&layout, &name)?;
             // Overwrite policy: like `results export`, the destination is
             // `resolve(root, --output)` written with `std::fs::write`,
             // which truncates and replaces any existing file (parent
@@ -1650,7 +1719,7 @@ fn layout_command(
                 ))
             })?;
             // Success output: one bounded JSON line
-            // {"name":...,"format":"oasis"|"gds","output":<as given>,
+            // {"name":...,"format":"oasis"|"gds"|"def","output":<as given>,
             //  "bytes":N,"top":...,"revision":N,
             //  "cells":[{"name":...,"shapes":N,"instances":N},...]}
             // reusing the `layout_summary_json` fields (name/top/revision/
@@ -1673,8 +1742,11 @@ fn layout_command(
                 .ok_or_else(|| usage("layout import requires --name"))?;
             let input = take_option(args, "--input")?
                 .ok_or_else(|| usage("layout import requires --input"))?;
+            // `parse_import` rejects `def` with a named usage error
+            // before the input is read or anything is stored: DEF
+            // import would need a LEF library and is not offered.
             let layout_format = take_option(args, "--format")?
-                .map(|text| LayoutFormat::parse(&text))
+                .map(|text| LayoutFormat::parse_import(&text))
                 .transpose()?
                 .ok_or_else(|| usage("layout import requires --format"))?;
             require_empty(args)?;
@@ -3175,7 +3247,7 @@ mod tests {
             "layout list --path PATH",
             "layout show --path PATH --name NAME",
             "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
-            "layout export --path PATH --name NAME --output FILE --format oasis|gds",
+            "layout export --path PATH --name NAME --output FILE --format oasis|gds|def",
             "layout import --path PATH --name NAME --input FILE --format oasis|gds",
             "results list --path PATH",
             "results show --path PATH --run ID",
@@ -6103,6 +6175,181 @@ mod tests {
         assert_eq!(
             icstudio_project::LayoutStore::list(&root).unwrap(),
             only_alpha
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_export_def_and_import_def_is_rejected() {
+        let root = new_commands_project("layoutdef");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
+        let (stored, stored_revision) =
+            icstudio_project::LayoutStore::open(&root, "alpha").expect("reopen stored layout");
+        assert_eq!(stored_revision, 1);
+        let expected_def =
+            icstudio_project::DefDesign::from_layout(&stored).expect("stored layout to DEF");
+        assert_eq!(expected_def.design, "alpha");
+        assert_eq!(expected_def.dbu_per_micron, 1000);
+        assert_eq!(
+            expected_def.die_area,
+            icstudio_project::Rect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 10,
+                max_y: 10,
+            }
+        );
+        assert_eq!(
+            expected_def.components,
+            vec![icstudio_project::DefComponent {
+                name: "U1".to_string(),
+                macro_name: "SUB".to_string(),
+                origin: (0, 0),
+                orientation: icstudio_project::Transform::R0,
+            }]
+        );
+        assert!(expected_def.nets.is_empty());
+
+        // Export as DEF into a not-yet-existing parent directory: the
+        // shared export path creates it and writes the DEF text.
+        let output = root.join("nested").join("alpha.def");
+        let output_text = output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--output",
+            &output_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.lines().count(), 1);
+        let exported = summary(&out);
+        assert_eq!(
+            exported.get("name").and_then(|value| value.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(
+            exported.get("format").and_then(|value| value.as_str()),
+            Some("def")
+        );
+        assert_eq!(
+            exported.get("output").and_then(|value| value.as_str()),
+            Some(output_text.as_str())
+        );
+        assert_eq!(
+            exported.get("top").and_then(|value| value.as_str()),
+            Some("TOP")
+        );
+        assert_eq!(
+            exported.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let bytes = std::fs::read(&output).expect("read exported DEF");
+        assert_eq!(
+            exported.get("bytes").and_then(|value| value.as_i64()),
+            Some(bytes.len() as i64)
+        );
+        let cells = exported
+            .get("cells")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(cells.len(), 2);
+        // The file parses back to exactly the `from_layout` model of the
+        // stored layout.
+        let parsed = icstudio_project::parse_def(&String::from_utf8(bytes.clone()).unwrap())
+            .expect("parse exported DEF");
+        assert_eq!(parsed, expected_def);
+
+        // Re-exporting replaces an existing file, like oasis|gds.
+        std::fs::write(&output, b"junk").expect("clobber DEF output");
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--output",
+            &output_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(!out.is_empty());
+        let reparsed = icstudio_project::parse_def(
+            &std::fs::read_to_string(&output).expect("read re-exported DEF"),
+        )
+        .expect("parse re-exported DEF");
+        assert_eq!(reparsed, expected_def);
+
+        // DEF import is not offered: even the file just exported is a
+        // named usage error (DEF import needs a LEF library), and
+        // nothing is stored.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &output_text,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: layout import --format def is not supported:"),
+            "{err}"
+        );
+        assert!(err.contains("DEF import needs a LEF library"), "{err}");
+        assert!(err.contains("not offered"), "{err}");
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            vec!["alpha".to_string()]
+        );
+
+        // Unknown formats are still usage errors in both directions,
+        // listing each direction's formats, and write/store nothing.
+        let bad_output = root.join("bad.def");
+        let bad_text = bad_output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout", "export", "--path", &path, "--name", "alpha", "--output", &bad_text,
+            "--format", "lef",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout format 'lef'"), "{err}");
+        assert!(err.contains("expected 'oasis|gds|def'"), "{err}");
+        assert!(!bad_output.exists());
+
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported",
+            "--input",
+            &output_text,
+            "--format",
+            "lef",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout format 'lef'"), "{err}");
+        assert!(err.contains("expected 'oasis|gds'"), "{err}");
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            vec!["alpha".to_string()]
         );
         let _ = std::fs::remove_dir_all(root);
     }

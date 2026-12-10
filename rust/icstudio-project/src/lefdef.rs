@@ -168,6 +168,16 @@
 //! conversion. The die area is retained on [`DefDesign`] and is not emitted
 //! as a shape (the layout model has no die-boundary layer in this subset).
 //! Unknown macros, layers and vias are errors naming them.
+//!
+//! The reverse mapping is [`DefDesign::from_layout`]: the layout is
+//! validated, the design name is the layout name, and `dbu_per_micron` must
+//! be the exact integer number of DBU per micrometre (see that method for
+//! the `f64` rounding rule). Components are the instances of the top cell
+//! only, so nested instances below the top cell are not emitted; nets are
+//! empty because layouts carry no connectivity. The die area is the
+//! flattened bounds of the shapes reachable from the top cell, with
+//! instance transforms applied recursively, or `(0, 0)-(0, 0)` when no
+//! reachable shape contributes a bound.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2389,6 +2399,137 @@ fn microns_rect_to_dbu(
         .map_err(|error| LefDefError::new(format!("invalid rectangle for {context}: {error}")))
 }
 
+/// The GDS transform: reflect about the X axis (when mirrored), then
+/// rotate counterclockwise, in exact quarter turns. This mirrors the
+/// transform semantics documented on [`Transform`] in `crate::layout`;
+/// there is no reusable transform-point helper in this crate.
+fn apply_layout_transform(transform: Transform, x: i128, y: i128) -> (i128, i128) {
+    let (x, y) = match transform {
+        Transform::MX | Transform::MY | Transform::MXR90 | Transform::MYR90 => (x, -y),
+        Transform::R0 | Transform::R90 | Transform::R180 | Transform::R270 => (x, y),
+    };
+    match transform {
+        Transform::R90 | Transform::MXR90 => (-y, x),
+        Transform::R180 | Transform::MY => (-x, -y),
+        Transform::R270 | Transform::MYR90 => (y, -x),
+        Transform::R0 | Transform::MX => (x, y),
+    }
+}
+
+/// Map one point through an instance chain, innermost instance first
+/// (the chain is ordered outermost to innermost, as collected while
+/// descending from the top cell).
+fn map_layout_point(point: (i64, i64), chain: &[(Transform, (i64, i64))]) -> (i128, i128) {
+    let (mut x, mut y) = (i128::from(point.0), i128::from(point.1));
+    for (transform, origin) in chain.iter().rev() {
+        (x, y) = apply_layout_transform(*transform, x, y);
+        x += i128::from(origin.0);
+        y += i128::from(origin.1);
+    }
+    (x, y)
+}
+
+fn include_layout_bounds(
+    bounds: &mut Option<(i128, i128, i128, i128)>,
+    min_x: i128,
+    min_y: i128,
+    max_x: i128,
+    max_y: i128,
+) {
+    *bounds = Some(match *bounds {
+        Some((a, b, c, d)) => (a.min(min_x), b.min(min_y), c.max(max_x), d.max(max_y)),
+        None => (min_x, min_y, max_x, max_y),
+    });
+}
+
+/// Collect the flattened bounds of every shape reachable from `cell_name`,
+/// applying the instance chain accumulated while descending from the top
+/// cell. Rectangle corners, polygon vertices and path centreline points
+/// contribute their mapped coordinates; a path point additionally expands
+/// by `ceil(width / 2)` on every side, the conservative stroke bound (the
+/// layout model records no cap style for a path).
+fn collect_layout_bounds(
+    layout: &Layout,
+    cell_name: &str,
+    chain: &mut Vec<(Transform, (i64, i64))>,
+    bounds: &mut Option<(i128, i128, i128, i128)>,
+) -> Result<(), LefDefError> {
+    let cell = layout.cells.get(cell_name).ok_or_else(|| {
+        LefDefError::new(format!(
+            "layout '{}' hierarchy references missing cell '{cell_name}'",
+            layout.name
+        ))
+    })?;
+    for shape in &cell.shapes {
+        match &shape.geometry {
+            Geometry::Rectangle(rect) => {
+                let corners = [
+                    (rect.min_x, rect.min_y),
+                    (rect.max_x, rect.min_y),
+                    (rect.max_x, rect.max_y),
+                    (rect.min_x, rect.max_y),
+                ];
+                for corner in corners {
+                    let (x, y) = map_layout_point(corner, chain);
+                    include_layout_bounds(bounds, x, y, x, y);
+                }
+            }
+            Geometry::Polygon(points) => {
+                for point in points {
+                    let (x, y) = map_layout_point(*point, chain);
+                    include_layout_bounds(bounds, x, y, x, y);
+                }
+            }
+            Geometry::Path { points, width } => {
+                let half = i128::from(*width).div_euclid(2) + i128::from(*width).rem_euclid(2);
+                for point in points {
+                    let (x, y) = map_layout_point(*point, chain);
+                    include_layout_bounds(bounds, x - half, y - half, x + half, y + half);
+                }
+            }
+        }
+    }
+    for instance in &cell.instances {
+        chain.push((instance.transform, instance.origin));
+        let result = collect_layout_bounds(layout, &instance.cell, chain, bounds);
+        chain.pop();
+        result?;
+    }
+    Ok(())
+}
+
+fn layout_bound_to_i64(value: i128, axis: &str, layout_name: &str) -> Result<i64, LefDefError> {
+    i64::try_from(value).map_err(|_| {
+        LefDefError::new(format!(
+            "flattened layout bounds for DEF design '{layout_name}' exceed signed 64-bit database units: {axis} coordinate {value} does not fit"
+        ))
+    })
+}
+
+/// Exact DEF `dbu_per_micron` for a layout: `1e-6 / dbu_in_meters` must be
+/// a positive integer that is exactly representable as an `f64` (and fits
+/// `i64`). Binary floating-point division is not exact for the usual
+/// decimal units — `1e-6 / 1e-9` is `999.9999999999999`, not `1000` — so
+/// the quotient must lie within a relative `1e-12` of the nearest integer;
+/// anything further away (for example `333.333...` for a `3e-9` database
+/// unit) is rejected with a named error rather than silently rounded.
+fn exact_dbu_per_micron(layout: &Layout) -> Result<i64, LefDefError> {
+    let quotient = 1e-6 / layout.dbu_in_meters;
+    let rounded = quotient.round();
+    let valid = quotient.is_finite()
+        && quotient > 0.0
+        && (1.0..9_223_372_036_854_775_808.0).contains(&rounded)
+        && rounded as i64 as f64 == rounded
+        && (quotient - rounded).abs() <= quotient.abs() * 1e-12;
+    if !valid {
+        return Err(LefDefError::new(format!(
+            "cannot convert layout '{}' to DEF: dbu_in_meters {} does not give an exact positive integer dbu_per_micron (1e-6 / dbu_in_meters = {quotient}); DEF UNITS require an integer number of database units per micron",
+            layout.name, layout.dbu_in_meters
+        )));
+    }
+    Ok(rounded as i64)
+}
+
 impl DefDesign {
     /// Convert this DEF design against a LEF library into a validated
     /// [`Layout`]; see the module documentation for the exact rules.
@@ -2579,6 +2720,95 @@ impl DefDesign {
             .validate()
             .map_err(|error| LefDefError::new(format!("converted layout is invalid: {error}")))?;
         Ok(layout)
+    }
+
+    /// Convert a validated [`Layout`] into a DEF design; the reverse of
+    /// [`DefDesign::to_layout`] for the component placements it carries.
+    ///
+    /// - `design` is the layout name and `dbu_per_micron` is derived from
+    ///   `layout.dbu_in_meters` by [`exact_dbu_per_micron`]: the quotient
+    ///   `1e-6 / dbu_in_meters` must be a positive integer exactly
+    ///   representable as an `f64`, else a named error.
+    /// - `die_area` is the flattened bounds in DBU of every shape
+    ///   reachable from the top cell, with instance transforms applied
+    ///   recursively (rectangle corners, polygon vertices, and path
+    ///   centreline points expanded by `ceil(width / 2)`). Shapes in
+    ///   cells that are not reachable from the top cell have no flattened
+    ///   placement and do not contribute. When no reachable shape
+    ///   contributes a bound, the die area is `(0, 0)-(0, 0)`.
+    /// - `components` are the instances of the top cell only, in stored
+    ///   order: name, `macro_name` is the instance's cell, origin, and
+    ///   orientation is the instance transform directly. Nested
+    ///   instances below the top cell are not emitted, because DEF
+    ///   component placements are a flat design list.
+    /// - `nets` is empty: layouts carry no connectivity.
+    ///
+    /// The layout is validated with [`Layout::validate`] first, so
+    /// duplicate instance names in the top cell are already rejected
+    /// there; component-name duplicates are nevertheless checked again
+    /// here, as are the die-area invariants, before the design is
+    /// returned. Token-level writer invariants (names containing
+    /// whitespace, for example) remain [`write_def`]'s to enforce.
+    pub fn from_layout(layout: &Layout) -> Result<DefDesign, LefDefError> {
+        layout.validate().map_err(|error| {
+            LefDefError::new(format!(
+                "invalid layout '{}' for DEF conversion: {error}",
+                layout.name
+            ))
+        })?;
+        let dbu_per_micron = exact_dbu_per_micron(layout)?;
+        let top = layout.cells.get(&layout.top).ok_or_else(|| {
+            LefDefError::new(format!(
+                "top cell '{}' is not defined in layout '{}'",
+                layout.top, layout.name
+            ))
+        })?;
+        let mut components: Vec<DefComponent> = Vec::new();
+        let mut seen_components: BTreeSet<&str> = BTreeSet::new();
+        for instance in &top.instances {
+            if !seen_components.insert(instance.name.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "duplicate DEF component '{}' derived from layout '{}'",
+                    instance.name, layout.name
+                )));
+            }
+            components.push(DefComponent {
+                name: instance.name.clone(),
+                macro_name: instance.cell.clone(),
+                origin: instance.origin,
+                orientation: instance.transform,
+            });
+        }
+        let mut chain: Vec<(Transform, (i64, i64))> = Vec::new();
+        let mut bounds: Option<(i128, i128, i128, i128)> = None;
+        collect_layout_bounds(layout, &layout.top, &mut chain, &mut bounds)?;
+        let die_area = match bounds {
+            None => Rect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 0,
+                max_y: 0,
+            },
+            Some((min_x, min_y, max_x, max_y)) => Rect {
+                min_x: layout_bound_to_i64(min_x, "X", &layout.name)?,
+                min_y: layout_bound_to_i64(min_y, "Y", &layout.name)?,
+                max_x: layout_bound_to_i64(max_x, "X", &layout.name)?,
+                max_y: layout_bound_to_i64(max_y, "Y", &layout.name)?,
+            },
+        };
+        die_area.validate().map_err(|error| {
+            LefDefError::new(format!(
+                "invalid DEF die area derived from layout '{}': {error}",
+                layout.name
+            ))
+        })?;
+        Ok(DefDesign {
+            design: layout.name.clone(),
+            dbu_per_micron,
+            die_area,
+            components,
+            nets: Vec::new(),
+        })
     }
 }
 
@@ -2860,6 +3090,213 @@ END DESIGN
                 width: 200
             }
         );
+    }
+
+    /// Nested fixture for the reverse mapping: TOP instances MID under
+    /// `R90` and LEAF under `MX`, and MID instances LEAF under `MX`.
+    /// LEAF carries a rectangle, a width-6 path and a polygon, so the
+    /// die area exercises corner, vertex and stroke bounds.
+    fn layout_for_def() -> Layout {
+        let mut cells: BTreeMap<String, LayoutCell> = BTreeMap::new();
+        cells.insert(
+            "LEAF".to_string(),
+            LayoutCell {
+                name: "LEAF".to_string(),
+                shapes: vec![
+                    LayoutShape {
+                        layer: 1,
+                        datatype: 0,
+                        geometry: Geometry::Rectangle(Rect::new(0, 0, 10, 30).unwrap()),
+                    },
+                    LayoutShape {
+                        layer: 1,
+                        datatype: 0,
+                        geometry: Geometry::Path {
+                            points: vec![(0, 0), (20, 10)],
+                            width: 6,
+                        },
+                    },
+                    LayoutShape {
+                        layer: 2,
+                        datatype: 0,
+                        geometry: Geometry::Polygon(vec![(5, 5), (15, 5), (5, 25)]),
+                    },
+                ],
+                instances: Vec::new(),
+            },
+        );
+        cells.insert(
+            "MID".to_string(),
+            LayoutCell {
+                name: "MID".to_string(),
+                shapes: vec![LayoutShape {
+                    layer: 1,
+                    datatype: 0,
+                    geometry: Geometry::Rectangle(Rect::new(100, 100, 110, 120).unwrap()),
+                }],
+                instances: vec![Instance {
+                    name: "leaf_inst".to_string(),
+                    cell: "LEAF".to_string(),
+                    origin: (5, 7),
+                    transform: Transform::MX,
+                }],
+            },
+        );
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: vec![
+                    LayoutShape {
+                        layer: 1,
+                        datatype: 0,
+                        geometry: Geometry::Rectangle(Rect::new(0, 0, 50, 60).unwrap()),
+                    },
+                    LayoutShape {
+                        layer: 2,
+                        datatype: 0,
+                        geometry: Geometry::Polygon(vec![(200, 0), (260, 0), (200, 40)]),
+                    },
+                ],
+                instances: vec![
+                    Instance {
+                        name: "mid_inst".to_string(),
+                        cell: "MID".to_string(),
+                        origin: (1000, 2000),
+                        transform: Transform::R90,
+                    },
+                    Instance {
+                        name: "leaf_top".to_string(),
+                        cell: "LEAF".to_string(),
+                        origin: (-500, 300),
+                        transform: Transform::MX,
+                    },
+                ],
+            },
+        );
+        Layout {
+            name: "mydesign".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[test]
+    fn def_from_layout_components_die_area_and_dbu_are_exact() {
+        let layout = layout_for_def();
+        layout.validate().unwrap();
+        let def = DefDesign::from_layout(&layout).unwrap();
+        assert_eq!(def.design, "mydesign");
+        assert_eq!(def.dbu_per_micron, 1000);
+        // Hand-computed flattened bounds: LEAF's local bound is
+        // (-3,-3)..(23,30) (the width-6 path expands its points by 3);
+        // under MX at (5,7) inside MID it is (2,-23)..(28,10), so MID's
+        // subtree bound is (2,-23)..(110,120); under R90 at (1000,2000)
+        // in TOP that is (880,2002)..(1023,2110). TOP's own shapes reach
+        // (0,0)..(260,60), and the direct LEAF instance under MX at
+        // (-500,300) reaches (-503,270)..(-477,303).
+        assert_eq!(
+            def.die_area,
+            Rect {
+                min_x: -503,
+                min_y: 0,
+                max_x: 1023,
+                max_y: 2110,
+            }
+        );
+        // Only the top cell's instances become components, in stored
+        // order, with the instance transform as the orientation; the
+        // nested `leaf_inst` inside MID is not emitted.
+        assert_eq!(
+            def.components,
+            vec![
+                DefComponent {
+                    name: "mid_inst".to_string(),
+                    macro_name: "MID".to_string(),
+                    origin: (1000, 2000),
+                    orientation: Transform::R90,
+                },
+                DefComponent {
+                    name: "leaf_top".to_string(),
+                    macro_name: "LEAF".to_string(),
+                    origin: (-500, 300),
+                    orientation: Transform::MX,
+                },
+            ]
+        );
+        assert!(def.nets.is_empty());
+        // The written DEF re-parses to the identical model.
+        let text = write_def(&def).unwrap();
+        assert_eq!(parse_def(&text).unwrap(), def);
+    }
+
+    #[test]
+    fn def_from_layout_empty_layout_has_zero_die_area() {
+        let mut cells: BTreeMap<String, LayoutCell> = BTreeMap::new();
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: Vec::new(),
+                instances: Vec::new(),
+            },
+        );
+        let layout = Layout {
+            name: "empty".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        };
+        let def = DefDesign::from_layout(&layout).unwrap();
+        assert_eq!(def.design, "empty");
+        assert_eq!(def.dbu_per_micron, 1000);
+        assert_eq!(
+            def.die_area,
+            Rect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 0,
+                max_y: 0,
+            }
+        );
+        assert!(def.components.is_empty());
+        assert!(def.nets.is_empty());
+        assert_eq!(parse_def(&write_def(&def).unwrap()).unwrap(), def);
+    }
+
+    #[test]
+    fn def_from_layout_rejects_non_integer_dbu_per_micron() {
+        // 1e-6 / 3e-9 = 333.333... is not an integer number of DBU/um.
+        let mut layout = layout_for_def();
+        layout.dbu_in_meters = 3e-9;
+        let error = DefDesign::from_layout(&layout).unwrap_err().to_string();
+        assert!(error.contains("mydesign"), "{error}");
+        assert!(error.contains("dbu_in_meters"), "{error}");
+        assert!(
+            error.contains("exact positive integer dbu_per_micron"),
+            "{error}"
+        );
+        assert!(error.contains("333."), "{error}");
+
+        // A database unit larger than a micrometre gives a quotient
+        // below 1, which is likewise not a positive integer.
+        let mut layout = layout_for_def();
+        layout.dbu_in_meters = 4e-6;
+        let error = DefDesign::from_layout(&layout).unwrap_err().to_string();
+        assert!(
+            error.contains("exact positive integer dbu_per_micron"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn def_from_layout_validates_the_layout_first() {
+        let mut layout = layout_for_def();
+        layout.top = "MISSING".to_string();
+        let error = DefDesign::from_layout(&layout).unwrap_err().to_string();
+        assert!(error.contains("invalid layout 'mydesign'"), "{error}");
+        assert!(error.contains("top cell 'MISSING'"), "{error}");
     }
 
     #[test]
