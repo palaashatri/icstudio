@@ -50,6 +50,7 @@ Commands:\n\
 \x20 schematic show --path PATH --name NAME\n\
 \x20 schematic create --path PATH --name NAME [--port P ...]\n\
 \x20 schematic import --path PATH --input FILE --format cdl|spectre\n\
+\x20 schematic export --path PATH --name NAME --output FILE --format cdl|spectre\n\
 \x20 layout list --path PATH\n\
 \x20 layout show --path PATH --name NAME\n\
 \x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
@@ -1055,7 +1056,7 @@ fn json_string(value: &str) -> String {
     format!("\"{}\"", escape(value))
 }
 
-/// `schematic list|show|create|import --path PATH ...`.
+/// `schematic list|show|create|import|export --path PATH ...`.
 fn schematic_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1187,6 +1188,82 @@ fn schematic_command(
             writeln!(out, "{{\"schematics\":[{}]}}", shown.join(","))?;
             Ok(())
         }
+        "export" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("schematic export requires --name"))?;
+            let output = take_option(args, "--output")?
+                .ok_or_else(|| usage("schematic export requires --output"))?;
+            let export_format = take_option(args, "--format")?
+                .map(|text| SchematicExportFormat::parse(&text))
+                .transpose()?
+                .ok_or_else(|| usage("schematic export requires --format"))?;
+            require_empty(args)?;
+            // Same named error as `schematic show` for an unknown schematic
+            // (nothing is written on that path). The hierarchy is FLATTENED
+            // before serialization: subcircuit boundaries are lost, the
+            // netlister has already substituted every parameter into the
+            // generated device text (no `.param`/`*.PARAM`/`parameters`
+            // survive from the schematic scopes), and no graphical data
+            // (positions, wires, labels) is carried into the netlist file.
+            let schematic = open_stored_schematic(&path, &name)?;
+            // The same library construction the simulate/LVS/PEX paths use:
+            // every stored schematic in the project, keyed by name.
+            let library = icstudio_spice::schematic_library(&path)?;
+            let flattened = icstudio_schematic::netlist(&schematic, &library)?;
+            let text = export_format.write(&flattened).map_err(|error| {
+                CliError::Failure(format!(
+                    "cannot export schematic '{name}' as {}: {}",
+                    export_format.as_str(),
+                    error.0
+                ))
+            })?;
+            // Overwrite policy: like `layout export` and `results export`,
+            // the destination is `resolve(root, --output)` written with
+            // `std::fs::write`, which truncates and replaces any existing
+            // file (parent directories are created first). There is
+            // deliberately no existence check, so re-exporting replaces
+            // the old file.
+            let destination = resolve(root, &output);
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    CliError::Failure(format!(
+                        "cannot write {} schematic '{output}': {error}",
+                        export_format.as_str()
+                    ))
+                })?;
+            }
+            std::fs::write(&destination, &text).map_err(|error| {
+                CliError::Failure(format!(
+                    "cannot write {} schematic '{output}': {error}",
+                    export_format.as_str()
+                ))
+            })?;
+            // Success output: one bounded JSON line
+            // {"name":...,"format":"cdl"|"spectre","output":<as given>,
+            //  "bytes":N,"top":...,"devices":N}
+            // where `bytes` is the exported text length, `top` is the
+            // flattened netlist's top circuit name, and `devices` is the
+            // total instance count across the flattened circuits (the
+            // flattened netlist has the single top circuit, so this is its
+            // device count), as `layout export` reports output/bytes.
+            let devices: usize = flattened
+                .circuits()
+                .values()
+                .map(|circuit| circuit.instances().len())
+                .sum();
+            writeln!(
+                out,
+                "{{\"name\":{},\"format\":{},\"output\":{},\"bytes\":{},\"top\":{},\"devices\":{devices}}}",
+                json_string(schematic.name()),
+                json_string(export_format.as_str()),
+                json_string(&output),
+                text.len(),
+                json_string(flattened.top())
+            )?;
+            Ok(())
+        }
         "patch" => schematic_patch_command(root, &path, args, out),
         other => Err(usage(format!("unknown schematic command '{other}'"))),
     }
@@ -1225,6 +1302,46 @@ impl SchematicImportFormat {
         match self {
             SchematicImportFormat::Cdl => icstudio_netlist::cdl::parse(text),
             SchematicImportFormat::Spectre => icstudio_netlist::spectre::parse(text),
+        }
+    }
+}
+
+/// Netlist interchange format selected by `--format` for
+/// `schematic export` (the CDL/Spectre canonical writers of
+/// `icstudio-netlist`, mirroring [`SchematicImportFormat`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchematicExportFormat {
+    Cdl,
+    Spectre,
+}
+
+impl SchematicExportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicExportFormat::Cdl => "cdl",
+            SchematicExportFormat::Spectre => "spectre",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CliError> {
+        match text {
+            "cdl" => Ok(SchematicExportFormat::Cdl),
+            "spectre" => Ok(SchematicExportFormat::Spectre),
+            other => Err(usage(format!(
+                "unknown schematic export format '{other}'; expected 'cdl|spectre'"
+            ))),
+        }
+    }
+
+    fn write(
+        self,
+        netlist: &icstudio_netlist::Netlist,
+    ) -> Result<String, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicExportFormat::Cdl => icstudio_netlist::cdl::CdlWriter::canonical_text(netlist),
+            SchematicExportFormat::Spectre => {
+                icstudio_netlist::spectre::SpectreWriter::canonical_text(netlist)
+            }
         }
     }
 }
@@ -3054,6 +3171,7 @@ mod tests {
             "schematic show --path PATH --name NAME",
             "schematic create --path PATH --name NAME [--port P ...]",
             "schematic import --path PATH --input FILE --format cdl|spectre",
+            "schematic export --path PATH --name NAME --output FILE --format cdl|spectre",
             "layout list --path PATH",
             "layout show --path PATH --name NAME",
             "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
@@ -4771,6 +4889,454 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A project root holding a two-level hierarchy: `top` instantiates the
+    /// child schematic `stage` (instance `X1`) and adds its own resistor.
+    /// `stage` declares the parameter `rval=1k` and uses it as `R1`'s
+    /// model-or-value, so flattening must substitute `1k` (no parameter
+    /// reference survives into the exported text).
+    fn schematic_export_project(label: &str) -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        let root = new_commands_project(label);
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let stage = Schematic::new("stage")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("vss")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .unwrap()
+                .with_parameter("w", "2u")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["out", "vss"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &stage).expect("save child schematic");
+        let top = Schematic::new("top")
+            .unwrap()
+            .with_port("a")
+            .unwrap()
+            .with_port("y")
+            .unwrap()
+            .with_port("vdd")
+            .unwrap()
+            .with_port("vss")
+            .unwrap()
+            .with_instance(
+                Instance::subcircuit("X1", "stage", nets(&["a", "y", "vdd", "vss"])).unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["y", "vss"]), "2k").unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&root, 0, &top).expect("save top schematic");
+        root
+    }
+
+    /// `(kind, terminals, model-or-value)` of every device, in the
+    /// name-sorted order of the IR instance maps.
+    fn netlist_devices(
+        netlist: &icstudio_netlist::Netlist,
+    ) -> Vec<(icstudio_netlist::DeviceKind, Vec<String>, String)> {
+        netlist
+            .circuits()
+            .values()
+            .flat_map(|circuit| circuit.instances().values())
+            .map(|instance| {
+                (
+                    instance.kind,
+                    instance.terminals.clone(),
+                    instance.model_or_value.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The exported `text` parses back (in `format`) to exactly the
+    /// flattened netlist of the stored `top` schematic, and the export is
+    /// flattened: one circuit, no subcircuit instance of the child `stage`
+    /// (the child name and an `X` instance are absent from the text), and
+    /// the substituted parameter value (`1k`, not `rval`) is what survives.
+    fn assert_export_matches_flattened(root: &Path, format: &str, text: &str) {
+        let top = icstudio_schematic::SchematicStore::open(root, "top").unwrap();
+        let library = icstudio_spice::schematic_library(root).unwrap();
+        let flattened = icstudio_schematic::netlist(&top, &library).unwrap();
+        let parsed = if format == "cdl" {
+            icstudio_netlist::cdl::parse(text).expect("parse exported CDL")
+        } else {
+            icstudio_netlist::spectre::parse(text).expect("parse exported Spectre")
+        };
+        assert_eq!(parsed.top(), flattened.top(), "{format}");
+        assert_eq!(parsed.circuits().len(), 1, "{format}");
+        assert!(!parsed.circuits().contains_key("stage"), "{format}");
+        assert_eq!(
+            netlist_devices(&parsed),
+            netlist_devices(&flattened),
+            "{format}"
+        );
+        // Flattening asserted on the text itself: no subcircuit instance
+        // of the child remains and no parameter reference survives.
+        assert!(!text.contains("stage"), "{format}: {text}");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.starts_with("X1 ") || line.starts_with("X1 (")),
+            "{format}: {text}"
+        );
+        assert!(!text.contains("rval"), "{format}: {text}");
+        assert!(text.contains("1k"), "{format}: {text}");
+        assert!(
+            parsed
+                .circuits()
+                .values()
+                .flat_map(|circuit| circuit.instances().values())
+                .all(|instance| instance.kind != icstudio_netlist::DeviceKind::Subcircuit),
+            "{format}"
+        );
+    }
+
+    #[test]
+    fn schematic_export_cdl_parses_back_to_the_flattened_netlist() {
+        let root = schematic_export_project("schematicexportcdl");
+        let path = root.to_string_lossy().to_string();
+        // A nested output exercises parent-directory creation, and the
+        // pre-existing sentinel exercises the truncate/replace policy
+        // (mirroring `layout export`/`results export`).
+        let output = root.join("nested").join("top.cdl");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, "sentinel-to-be-replaced").unwrap();
+        let output_text = output.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "top",
+            "--output",
+            &output_text,
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let exported = summary(&out);
+        assert_eq!(
+            exported.get("name").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            exported.get("format").and_then(|value| value.as_str()),
+            Some("cdl")
+        );
+        assert_eq!(
+            exported.get("output").and_then(|value| value.as_str()),
+            Some(output_text.as_str())
+        );
+        assert_eq!(
+            exported.get("top").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        // Two devices from `stage` (M1, R1) plus `top`'s own R2.
+        assert_eq!(
+            exported.get("devices").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let text = std::fs::read_to_string(&output).expect("read exported CDL");
+        assert_ne!(text, "sentinel-to-be-replaced");
+        assert_eq!(
+            exported.get("bytes").and_then(|value| value.as_i64()),
+            Some(text.len() as i64)
+        );
+        assert_export_matches_flattened(&root, "cdl", &text);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_export_spectre_parses_back_to_the_flattened_netlist() {
+        let root = schematic_export_project("schematicexportspectre");
+        let path = root.to_string_lossy().to_string();
+        let output = root.join("top.spectre");
+        let output_text = output.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "top",
+            "--output",
+            &output_text,
+            "--format",
+            "spectre",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let exported = summary(&out);
+        assert_eq!(
+            exported.get("name").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            exported.get("format").and_then(|value| value.as_str()),
+            Some("spectre")
+        );
+        assert_eq!(
+            exported.get("output").and_then(|value| value.as_str()),
+            Some(output_text.as_str())
+        );
+        assert_eq!(
+            exported.get("top").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            exported.get("devices").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let text = std::fs::read_to_string(&output).expect("read exported Spectre");
+        assert_eq!(
+            exported.get("bytes").and_then(|value| value.as_i64()),
+            Some(text.len() as i64)
+        );
+        assert_export_matches_flattened(&root, "spectre", &text);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_export_unknown_schematic_format_and_missing_options_write_nothing() {
+        let root = schematic_export_project("schematicexportusage");
+        let path = root.to_string_lossy().to_string();
+
+        // An unknown schematic names the missing schematic, lists what
+        // exists (the same error as `schematic show`), and writes nothing.
+        let missing_output = root.join("missing.cdl");
+        let missing_text = missing_output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "missing",
+            "--output",
+            &missing_text,
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown schematic 'missing'"), "{err}");
+        assert!(err.contains("stage"), "{err}");
+        assert!(err.contains("top"), "{err}");
+        assert!(!missing_output.exists());
+
+        // An unknown format is a usage error listing cdl|spectre and
+        // writes nothing.
+        let bad_output = root.join("top.v");
+        let bad_text = bad_output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "top",
+            "--output",
+            &bad_text,
+            "--format",
+            "verilog",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("unknown schematic export format 'verilog'"),
+            "{err}"
+        );
+        assert!(err.contains("expected 'cdl|spectre'"), "{err}");
+        assert!(!bad_output.exists());
+
+        // Missing --name/--output/--format are usage errors in sibling style.
+        let output = root.join("top.cdl");
+        let output_text = output.to_string_lossy().to_string();
+        for (arguments, needle) in [
+            (
+                vec![
+                    "schematic",
+                    "export",
+                    "--path",
+                    &path,
+                    "--output",
+                    &output_text,
+                    "--format",
+                    "cdl",
+                ],
+                "icstudio: schematic export requires --name\n",
+            ),
+            (
+                vec![
+                    "schematic",
+                    "export",
+                    "--path",
+                    &path,
+                    "--name",
+                    "top",
+                    "--format",
+                    "cdl",
+                ],
+                "icstudio: schematic export requires --output\n",
+            ),
+            (
+                vec![
+                    "schematic",
+                    "export",
+                    "--path",
+                    &path,
+                    "--name",
+                    "top",
+                    "--output",
+                    &output_text,
+                ],
+                "icstudio: schematic export requires --format\n",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}");
+            assert!(err.starts_with(needle), "{err}");
+        }
+        assert!(!output.exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_export_cdl_reimports_into_a_fresh_project() {
+        let root = schematic_export_project("schematicexportrt");
+        let path = root.to_string_lossy().to_string();
+        let output = root.join("top.cdl");
+        let output_text = output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "top",
+            "--output",
+            &output_text,
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("devices")
+                .and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        // The flattened reference the re-imported schematic must convert to.
+        let top = icstudio_schematic::SchematicStore::open(&root, "top").unwrap();
+        let library = icstudio_spice::schematic_library(&root).unwrap();
+        let flattened = icstudio_schematic::netlist(&top, &library).unwrap();
+
+        // Round-trip through both commands: import the exported CDL into a
+        // fresh project root.
+        let fresh = new_commands_project("schematicexportrtfresh");
+        let fresh_path = fresh.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "import",
+            "--path",
+            &fresh_path,
+            "--input",
+            &output_text,
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let created = summary(&out);
+        let entries = created
+            .get("schematics")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].get("name").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            entries[0].get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            icstudio_schematic::SchematicStore::list(&fresh).unwrap(),
+            ["top"]
+        );
+
+        // The conversion is the flattened circuit: the same ports and the
+        // same primitive devices (name/kind/terminals/model), with no
+        // subcircuit master for the child `stage`.
+        let imported = icstudio_schematic::SchematicStore::open(&fresh, "top").unwrap();
+        assert_eq!(imported.ports(), ["a", "y", "vdd", "vss"]);
+        let primitive = |instance: &icstudio_schematic::Instance| match instance.master() {
+            icstudio_schematic::Master::Primitive(kind) => *kind,
+            icstudio_schematic::Master::Subcircuit(name) => {
+                panic!("unexpected subcircuit master '{name}'")
+            }
+        };
+        let imported_devices: Vec<(String, icstudio_netlist::DeviceKind, Vec<String>, String)> =
+            imported
+                .instances()
+                .values()
+                .map(|instance| {
+                    (
+                        instance.name().to_string(),
+                        primitive(instance),
+                        instance.terminals().to_vec(),
+                        instance.model_or_value().to_string(),
+                    )
+                })
+                .collect();
+        let flattened_devices: Vec<(String, icstudio_netlist::DeviceKind, Vec<String>, String)> =
+            flattened
+                .circuits()
+                .values()
+                .flat_map(|circuit| circuit.instances().values())
+                .map(|instance| {
+                    (
+                        instance.name.clone(),
+                        instance.kind,
+                        instance.terminals.clone(),
+                        instance.model_or_value.clone(),
+                    )
+                })
+                .collect();
+        assert_eq!(imported_devices, flattened_devices);
+        let _ = std::fs::remove_dir_all(fresh);
         let _ = std::fs::remove_dir_all(root);
     }
 
