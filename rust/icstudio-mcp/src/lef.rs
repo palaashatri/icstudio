@@ -27,12 +27,13 @@ use crate::{McpServer, error_response};
 /// `MAX_SUMMARY_ENTRIES` cap).
 pub(crate) const MAX_LEF_SUMMARY_ENTRIES: usize = 64;
 
-/// Validates a `lef.inspect` / `lef.technology` `path` and a `lef.emit`
-/// `path` / `output` argument: a non-empty path relative to the active
-/// project, with no
+/// Validates a `lef.inspect` / `lef.technology` `path`, a `lef.emit`
+/// `path` / `output`, and a `technology.import` `path` / `technology.export`
+/// `output` argument (see `technology.rs`): a non-empty path relative to
+/// the active project, with no
 /// `..` component escaping it. Mirrors `validate_layout_path` in
 /// `layout.rs`.
-fn validate_lef_path(value: &str) -> Result<(), String> {
+pub(crate) fn validate_lef_path(value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err("lef path must not be empty".to_string());
     }
@@ -72,7 +73,7 @@ fn validate_lef_path(value: &str) -> Result<(), String> {
 /// `invalid lef library '<path>': ...`). The complete message is returned
 /// for the caller, which reports it as the `-32001` message; nothing has
 /// been written when this helper fails.
-fn load_lef_library(active: &Path, path: &str) -> Result<LefLibrary, String> {
+pub(crate) fn load_lef_library(active: &Path, path: &str) -> Result<LefLibrary, String> {
     let file = active.join(Path::new(path));
     let text = std::fs::read_to_string(&file)
         .map_err(|error| format!("cannot read lef library '{path}': {error}"))?;
@@ -90,7 +91,7 @@ fn load_lef_library(active: &Path, path: &str) -> Result<LefLibrary, String> {
 /// capped at [`MAX_LEF_SUMMARY_ENTRIES`] entries; the counts are always
 /// exact, so truncation is visible by comparing a count with its list
 /// length.
-fn lef_summary_json(library: &LefLibrary) -> String {
+pub(crate) fn lef_summary_json(library: &LefLibrary) -> String {
     let layers = library
         .layers
         .iter()

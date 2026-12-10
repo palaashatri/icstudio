@@ -24,6 +24,7 @@ mod reliability;
 pub mod request;
 mod results;
 mod tapeout;
+mod technology;
 mod thermal;
 mod tools;
 
@@ -209,7 +210,23 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"lef.technology\",\"title\":\"Convert LEF library to technology\",\
 \"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected), convert it in memory to the local lefdef Technology view (not icstudio_pdk::Technology), and return the same bounded summary as the CLI lef technology: name (default 'lef'), dbuPerMicron, layerCount and at most 64 layers with name, purpose, gdsLayer, gdsDatatype and type, with exact counts. Read-only conversion: nothing is stored or attached to the project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"},\"name\":{\"type\":\"string\",\"default\":\"lef\",\"description\":\"Technology name (default 'lef'; an empty string is rejected)\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"technology.list\",\"title\":\"List stored technologies\",\
+\"description\":\"Return the sorted names of the technologies stored under the active project (.icstudio/technology/<name>.lef) as {technologies:[{name}...]}. Storage only: nothing is attached to a library or cell and there is no revisioning.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"technology.show\",\"title\":\"Show stored technology\",\
+\"description\":\"Open the stored technology name under the active project and return the same bounded summary as lef.inspect (version, busbitchars, dividerchar, dbuPerMicron, layerCount and at most 64 layers, viaCount and at most 64 vias, and macroCount and at most 64 macros, with exact counts); an unknown name is a named error. Storage only: nothing is attached to a library or cell and there is no revisioning.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored technology name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"technology.import\",\"title\":\"Import LEF as stored technology\",\
+\"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected) and store it as a new technology name under the active project (.icstudio/technology/<name>.lef), create-only: an existing technology of the same name is refused and nothing is written. The stored bytes are the canonical LEF re-emission, not the original file text. Storage only: nothing is attached to a library or cell and there is no revisioning. Returns {name, layers, vias, macros, dbuPerMicron} with the exact counts of the stored library.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New stored technology name\"},\"path\":{\"type\":\"string\",\"description\":\"Input LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"technology.export\",\"title\":\"Export stored technology as LEF\",\
+\"description\":\"Open the stored technology name under the active project, serialize it with the LEF writer before writing anything, and write it to a project-relative output path (absolute paths and '..' are rejected), creating parent directories and truncating/replacing any existing file. Returns {name, output, bytes, layers, vias, macros} with bytes the written text length and the exact layer, via, and macro counts. Storage only: the stored technology is not modified, attached to a library or cell, or revisioned.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored technology name\"},\"output\":{\"type\":\"string\",\"description\":\"Output LEF path relative to the active project, e.g. tech/exported.lef ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"output\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -599,7 +616,11 @@ impl McpServer {
             | "waveform.export"
             | "lef.inspect"
             | "lef.emit"
-            | "lef.technology" => {
+            | "lef.technology"
+            | "technology.list"
+            | "technology.show"
+            | "technology.import"
+            | "technology.export" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -637,6 +658,10 @@ impl McpServer {
                     "lef.inspect" => self.lef_inspect_tool(id, &arguments),
                     "lef.emit" => self.lef_emit_tool(id, &arguments),
                     "lef.technology" => self.lef_technology_tool(id, &arguments),
+                    "technology.list" => self.technology_list_tool(id, &arguments),
+                    "technology.show" => self.technology_show_tool(id, &arguments),
+                    "technology.import" => self.technology_import_tool(id, &arguments),
+                    "technology.export" => self.technology_export_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

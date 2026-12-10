@@ -806,6 +806,8 @@ pub fn authorization() -> Report {
         "schematic.export",
         "schematic.import",
         "schematic.patch",
+        "technology.export",
+        "technology.import",
     ];
     report.record(
         "mutating_tool_inventory_matches_permission_model",
