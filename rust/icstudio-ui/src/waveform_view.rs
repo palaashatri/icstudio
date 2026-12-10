@@ -22,6 +22,23 @@
 //! a uniquified `#2`, `#3`, … name so the stored signal is never shadowed.
 //! Derived values are materialized snapshots: removing an operand derived
 //! signal afterwards does not re-evaluate dependents.
+//!
+//! ## Family (multiple-run overlay) plots
+//!
+//! [`WaveformView::add_family_run`] collects additional result runs
+//! ([`FamilyRun`]) alongside the primary result set the view wraps, and
+//! [`WaveformView::family_series`] returns, per signal, one trace per
+//! *visible* family run containing that signal: values normalized over the
+//! union min/max of that signal across all visible family runs (overlay
+//! semantics, so runs with different ranges share one scale) and resampled
+//! onto the primary run's axis by linear interpolation with clamping
+//! outside each run's own axis range. Family state is session-only view
+//! state, like derived signals: it is never written into the primary
+//! result set or the result store. Family rendering is Overlay+Linear
+//! only — with Strips layout, log scale, or the eye, phase, histogram, or
+//! Smith overlays active, the plot falls back to the primary run alone
+//! (see [`WaveformView::in_family_mode`]); cursors and measurements always
+//! operate on the primary run regardless.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,6 +110,14 @@ pub const SMITH_RESISTANCES: [f64; 4] = [0.5, 1.0, 2.0, 5.0];
 /// Normalized constant-reactance values `x` whose arcs the Smith grid draws
 /// (load/normalized impedance `z = 1 + jx`; see [`smith_grid`]).
 pub const SMITH_REACTANCES: [f64; 6] = [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0];
+
+/// Maximum number of runs collected in one waveform family.
+///
+/// [`WaveformView::add_family_run`] accepts at most this many family runs
+/// (a snapshot of the primary run added under its own manifest id counts
+/// as one); further adds are rejected with an error and no state change,
+/// so a family overlay stays bounded however many runs a sweep produces.
+pub const MAX_FAMILY_RUNS: usize = 16;
 
 /// Angular steps per full Smith-grid circle (the unit circle and each
 /// constant-resistance circle); constant-reactance arcs use half as many
@@ -361,6 +386,24 @@ pub struct DerivedSignal {
     pub signal: Signal,
 }
 
+/// One additional result run collected for a family (multiple-run overlay)
+/// plot: a caller-chosen id plus the run's own result set.
+///
+/// The id is the key the workbench lists, toggles, and removes by. The
+/// workbench's "Add to family" button uses the result set's manifest run
+/// id as the family id; pure callers may use any non-empty id. Family runs
+/// are session-only view state held alongside the primary result set —
+/// they are never written into it or the result store. Per-run visibility
+/// is view state ([`WaveformView::toggle_family_run`]), not part of this
+/// struct, so a run stays exactly `{ id, results }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FamilyRun {
+    /// Caller-chosen run id (unique within the family).
+    pub id: String,
+    /// The run's result set, overlaid by [`WaveformView::family_series`].
+    pub results: ResultSet,
+}
+
 /// Visibility, selection, cursor, and plotting state over one result set.
 #[derive(Debug, Clone)]
 pub struct WaveformView {
@@ -397,6 +440,11 @@ pub struct WaveformView {
     /// `histogram` so toggling Smith mode off restores the previous
     /// rendering exactly.
     smith: bool,
+    /// Additional runs collected for family overlay plots, in insertion
+    /// order, alongside (never inside) the primary `results`.
+    families: Vec<FamilyRun>,
+    /// Family run ids currently hidden (per-run show/hide toggles).
+    hidden_family_runs: BTreeSet<String>,
     /// Pair base fixed as the Smith target when Smith mode was entered.
     smith_base: Option<String>,
 }
@@ -423,6 +471,8 @@ impl WaveformView {
             histogram_signal: None,
             smith: false,
             smith_base: None,
+            families: Vec::new(),
+            hidden_family_runs: BTreeSet::new(),
         };
         if let Some((min, max)) = view.x_range() {
             view.cursors.set_x(CursorId::A, min + 0.5 * (max - min));
@@ -662,6 +712,209 @@ impl WaveformView {
             self.smith_base = None;
         }
         true
+    }
+
+    // -- Family (multiple-run overlay) plots ------------------------------
+
+    /// Adds `results` to the family overlay under `id`, visible by default.
+    ///
+    /// At most [`MAX_FAMILY_RUNS`] family runs are collected. A duplicate
+    /// `id` (an existing family entry with the same id) or an empty id is
+    /// rejected, as is an add beyond the cap; on any error the family is
+    /// left completely unchanged. The primary run's own manifest id is
+    /// *not* a duplicate: the workbench "Add to family" button adds a
+    /// snapshot of the currently open (primary) result set under that id
+    /// so the primary participates in the overlay when another run is
+    /// added after it. Family runs are session-only view state: they are
+    /// never written into [`Self::results`], the result store, or any
+    /// export, and cursors and measurements keep operating on the primary
+    /// run alone.
+    pub fn add_family_run(
+        &mut self,
+        id: impl Into<String>,
+        results: ResultSet,
+    ) -> Result<(), WaveformError> {
+        let id = id.into();
+        if id.trim().is_empty() {
+            return Err(WaveformError("family run id must not be empty".to_string()));
+        }
+        if self.families.iter().any(|run| run.id == id) {
+            return Err(WaveformError(format!(
+                "duplicate family run id '{id}': a run with this id is already in the family"
+            )));
+        }
+        if self.families.len() >= MAX_FAMILY_RUNS {
+            return Err(WaveformError(format!(
+                "too many family runs: the family is capped at {MAX_FAMILY_RUNS} runs"
+            )));
+        }
+        self.families.push(FamilyRun { id, results });
+        Ok(())
+    }
+
+    /// Removes the family run `id`; returns whether one was removed.
+    ///
+    /// Also forgets the run's hidden state, so re-adding the same id later
+    /// starts visible. Removing the entry that matches the primary run's
+    /// manifest id (the snapshot the "Add to family" button adds for the
+    /// currently open result set) removes only that snapshot — the
+    /// primary run itself remains the base trace — and when no second
+    /// visible family run remains the overlay falls back to single-run
+    /// mode (the primary plot alone; see [`Self::in_family_mode`]).
+    /// Unknown ids are a no-op.
+    pub fn remove_family_run(&mut self, id: &str) -> bool {
+        let Some(index) = self.families.iter().position(|run| run.id == id) else {
+            return false;
+        };
+        self.families.remove(index);
+        self.hidden_family_runs.remove(id);
+        true
+    }
+
+    /// Every family run, in insertion order (the order they were added,
+    /// not sorted by id). Hidden runs are included; use
+    /// [`Self::visible_family_runs`] for the shown subset.
+    pub fn family_runs(&self) -> &[FamilyRun] {
+        &self.families
+    }
+
+    /// The family run `id`, if one is collected.
+    pub fn family_run(&self, id: &str) -> Option<&FamilyRun> {
+        self.families.iter().find(|run| run.id == id)
+    }
+
+    /// Whether the family run `id` exists and is not hidden. Unknown ids
+    /// report `false`.
+    pub fn is_family_run_visible(&self, id: &str) -> bool {
+        self.family_run(id).is_some() && !self.hidden_family_runs.contains(id)
+    }
+
+    /// Shows or hides the family run `id`; returns whether such a run
+    /// exists. Unknown ids change nothing. Hiding a run only affects
+    /// family overlay rendering: signal visibility, cursors, and
+    /// measurements (all primary-run state) are untouched.
+    pub fn set_family_run_visible(&mut self, id: &str, visible: bool) -> bool {
+        if self.family_run(id).is_none() {
+            return false;
+        }
+        if visible {
+            self.hidden_family_runs.remove(id);
+        } else {
+            self.hidden_family_runs.insert(id.to_string());
+        }
+        true
+    }
+
+    /// Flips the visibility of the family run `id` and returns its new
+    /// visibility (`false` for an unknown id, which changes nothing).
+    pub fn toggle_family_run(&mut self, id: &str) -> bool {
+        if self.family_run(id).is_none() {
+            return false;
+        }
+        let visible = !self.hidden_family_runs.contains(id);
+        self.set_family_run_visible(id, !visible);
+        !visible
+    }
+
+    /// Visible family runs, in insertion order.
+    pub fn visible_family_runs(&self) -> Vec<&FamilyRun> {
+        self.families
+            .iter()
+            .filter(|run| !self.hidden_family_runs.contains(&run.id))
+            .collect()
+    }
+
+    /// Whether family overlay rendering is active: at least two visible
+    /// family runs collected, in Overlay layout with Linear scale, and no
+    /// eye, phase, histogram, or Smith overlay on.
+    ///
+    /// Family mode is Overlay+Linear only. With Strips layout, the log
+    /// (dB) scale, or any overlay mode active this returns `false` and
+    /// the plot falls back to the primary run alone (the family runs stay
+    /// collected and resume overlaying when the other mode is left).
+    /// Cursors and measurements always operate on the primary run, in
+    /// family mode included.
+    pub fn in_family_mode(&self) -> bool {
+        self.layout == LayoutMode::Overlay
+            && self.scale == ScaleMode::Linear
+            && !self.eye
+            && !self.phase
+            && !self.histogram
+            && !self.smith
+            && self.visible_family_runs().len() >= 2
+    }
+
+    /// Alias of [`Self::in_family_mode`].
+    pub fn family_mode_active(&self) -> bool {
+        self.in_family_mode()
+    }
+
+    /// Family traces of `signal`: one `(run_id, points)` series per
+    /// visible family run containing a signal of that name, in family
+    /// insertion order.
+    ///
+    /// Each point is `(x, normalized_y)`: `x` is a sample of the primary
+    /// run's axis for that signal (the resampling axis — when the primary
+    /// has no signal of that name, the first visible containing family
+    /// run's axis is used instead), and `normalized_y` is the linearly
+    /// interpolated value at `x` normalized over the union min/max of the
+    /// signal across all visible family runs containing it (finite
+    /// samples only; a degenerate union maps to 0.5, as [`normalize`]
+    /// does). Interpolation clamps outside each run's own axis range to
+    /// its endpoint values, mirroring
+    /// [`icstudio_waveform::value_at`]. Runs without the signal, runs
+    /// whose signal has no samples, and hidden runs are skipped; an
+    /// unknown signal (or an empty resampling axis) yields an empty vec.
+    ///
+    /// The primary run is not itself a series here: it participates in
+    /// the overlay through its own snapshot when one is in the family
+    /// (the workbench "Add to family" button adds exactly that), and its
+    /// normal trace is painted by the primary plot otherwise. Callers
+    /// paint these series only in [`Self::in_family_mode`]; in every other
+    /// mode rendering falls back to the primary run alone.
+    pub fn family_series(&self, signal: &str) -> Vec<(String, Vec<(f64, f64)>)> {
+        let mut containing: Vec<&FamilyRun> = Vec::new();
+        for run in self.visible_family_runs() {
+            match run.results.signals().get(signal) {
+                Some(stored) if !stored.axis.is_empty() => containing.push(run),
+                _ => continue,
+            }
+        }
+        if containing.is_empty() {
+            return Vec::new();
+        }
+        // Resampling axis: the primary run's axis for this signal when it
+        // has one (stored or derived), else the first containing run's.
+        let base_axis: &[f64] = match self.signal(signal) {
+            Some(primary) if !primary.axis.is_empty() => &primary.axis,
+            _ => &containing[0].results.signals()[signal].axis,
+        };
+        if base_axis.is_empty() {
+            return Vec::new();
+        }
+        // Union value range across every visible run containing the signal.
+        let mut union: Option<(f64, f64)> = None;
+        for run in &containing {
+            let stored = &run.results.signals()[signal];
+            if let Some((low, high)) = finite_range(stored) {
+                union = Some(match union {
+                    Some((min, max)) => (min.min(low), high.max(max)),
+                    None => (low, high),
+                });
+            }
+        }
+        let (y_min, y_max) = union.unwrap_or((0.0, 0.0));
+        containing
+            .iter()
+            .map(|run| {
+                let stored = &run.results.signals()[signal];
+                let points = base_axis
+                    .iter()
+                    .map(|&x| (x, normalize(interpolated_value(stored, x), y_min, y_max)))
+                    .collect();
+                (run.id.clone(), points)
+            })
+            .collect()
     }
 
     /// Min/max/mean/rms over a signal's samples, or `None` for an unknown or
@@ -4177,5 +4430,250 @@ mod tests {
             view.signal(&second).expect("second values").values,
             vec![0.0, 4.0, 12.0]
         );
+    }
+
+    // -- Family plots -------------------------------------------------------
+
+    fn run_results(run_id: &str, signals: impl IntoIterator<Item = Signal>) -> ResultSet {
+        let mut manifest = manifest();
+        manifest.run_id = run_id.to_string();
+        ResultSet::new(manifest, signals).expect("valid fixture")
+    }
+
+    fn sig(name: &str, axis: Vec<f64>, values: Vec<f64>) -> Signal {
+        Signal {
+            name: name.to_string(),
+            unit: "V".to_string(),
+            axis,
+            values,
+        }
+    }
+
+    /// Primary `v(out)` on axis 0,10,20 (the resampling base axis).
+    fn family_primary() -> WaveformView {
+        WaveformView::new(run_results(
+            "run-a",
+            [sig("v(out)", vec![0.0, 10.0, 20.0], vec![0.0, 5.0, 10.0])],
+        ))
+    }
+
+    #[test]
+    fn family_series_normalizes_over_the_union_and_resamples_onto_the_primary_axis() {
+        let mut view = family_primary();
+        // Run B spans 0..40 on a coarser axis; run C is constant 20 and a
+        // third run has no `v(out)` at all (skipped).
+        view.add_family_run(
+            "run-b",
+            run_results("run-b", [sig("v(out)", vec![0.0, 20.0], vec![0.0, 40.0])]),
+        )
+        .expect("add run-b");
+        view.add_family_run(
+            "run-c",
+            run_results(
+                "run-c",
+                [sig("v(out)", vec![0.0, 10.0, 20.0], vec![20.0, 20.0, 20.0])],
+            ),
+        )
+        .expect("add run-c");
+        view.add_family_run(
+            "run-d",
+            run_results("run-d", [sig("v(other)", vec![0.0, 1.0], vec![1.0, 2.0])]),
+        )
+        .expect("add run-d");
+
+        let series = view.family_series("v(out)");
+        let ids: Vec<&str> = series.iter().map(|(id, _)| id.as_str()).collect();
+        // Insertion order; the run without the signal is skipped.
+        assert_eq!(ids, ["run-b", "run-c"]);
+        // Resampled onto the primary axis (0, 10, 20) by linear interpolation.
+        let b_points = &series[0].1;
+        assert_eq!(
+            b_points.iter().map(|point| point.0).collect::<Vec<_>>(),
+            vec![0.0, 10.0, 20.0]
+        );
+        // Union range is 0..40 across both runs: B interpolates to
+        // 0, 20, 40 and normalizes to 0, 0.5, 1; C stays at 20 -> 0.5.
+        assert_eq!(b_points, &vec![(0.0, 0.0), (10.0, 0.5), (20.0, 1.0)]);
+        assert_eq!(series[1].1, vec![(0.0, 0.5), (10.0, 0.5), (20.0, 0.5)]);
+        // Unknown signals and the empty family yield nothing.
+        assert!(view.family_series("missing").is_empty());
+        assert!(family_primary().family_series("v(out)").is_empty());
+    }
+
+    #[test]
+    fn family_series_clamps_outside_each_runs_axis() {
+        let mut view = family_primary();
+        // Run B only covers 5..15: primary samples outside clamp to its
+        // endpoint values (0 below 5, 10 above 15).
+        view.add_family_run(
+            "run-b",
+            run_results("run-b", [sig("v(out)", vec![5.0, 15.0], vec![0.0, 10.0])]),
+        )
+        .expect("add run-b");
+        view.add_family_run(
+            "run-c",
+            run_results("run-c", [sig("v(out)", vec![0.0, 20.0], vec![0.0, 20.0])]),
+        )
+        .expect("add run-c");
+        // Union is 0..20, so B's clamped values 0, 5, 10 -> 0, 0.25, 0.5.
+        let series = view.family_series("v(out)");
+        assert_eq!(series[0].1, vec![(0.0, 0.0), (10.0, 0.25), (20.0, 0.5)]);
+    }
+
+    #[test]
+    fn family_add_rejects_duplicates_and_the_cap_without_changing_state() {
+        let mut view = family_primary();
+        let run_b = || run_results("run-b", [sig("v(out)", vec![0.0, 1.0], vec![0.0, 1.0])]);
+        // The primary's own manifest id is allowed: it is the snapshot the
+        // workbench "Add to family" button collects for the open run.
+        view.add_family_run("run-a", view.results().clone())
+            .expect("primary snapshot");
+        view.add_family_run("run-b", run_b()).expect("add run-b");
+        let error = view.add_family_run("run-b", run_b()).unwrap_err();
+        assert!(
+            error.0.contains("duplicate family run id 'run-b'"),
+            "{error}"
+        );
+        assert_eq!(view.family_runs().len(), 2, "duplicate add changed state");
+        // Empty ids are rejected too.
+        assert!(view.add_family_run("", run_b()).is_err());
+        assert_eq!(view.family_runs().len(), 2);
+
+        // Fill to the documented cap, then one more is rejected whole.
+        for index in 2..MAX_FAMILY_RUNS {
+            view.add_family_run(format!("run-{index}"), run_b())
+                .expect("add below cap");
+        }
+        assert_eq!(view.family_runs().len(), MAX_FAMILY_RUNS);
+        let error = view.add_family_run("run-overflow", run_b()).unwrap_err();
+        assert!(
+            error.0.contains("MAX_FAMILY_RUNS") || error.0.contains("16"),
+            "{error}"
+        );
+        assert!(error.0.contains("16"), "{error}");
+        assert_eq!(view.family_runs().len(), MAX_FAMILY_RUNS);
+        assert!(view.family_run("run-overflow").is_none());
+    }
+
+    #[test]
+    fn family_visibility_toggles_filter_series_and_runs_keep_insertion_order() {
+        let mut view = family_primary();
+        view.add_family_run(
+            "run-z",
+            run_results("run-z", [sig("v(out)", vec![0.0, 20.0], vec![0.0, 4.0])]),
+        )
+        .expect("add run-z");
+        view.add_family_run(
+            "run-m",
+            run_results("run-m", [sig("v(out)", vec![0.0, 20.0], vec![0.0, 8.0])]),
+        )
+        .expect("add run-m");
+        // Insertion order, not sorted order (run-z before run-m).
+        let ids: Vec<&str> = view
+            .family_runs()
+            .iter()
+            .map(|run| run.id.as_str())
+            .collect();
+        assert_eq!(ids, ["run-z", "run-m"]);
+        assert!(view.is_family_run_visible("run-z"));
+        assert!(!view.is_family_run_visible("missing"));
+
+        assert!(
+            !view.toggle_family_run("run-z"),
+            "toggle returns new visibility"
+        );
+        assert!(!view.is_family_run_visible("run-z"));
+        let series = view.family_series("v(out)");
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].0, "run-m");
+        // With run-z hidden the union is run-m alone: its max is 1.0.
+        close(series[0].1[2].1, 1.0);
+
+        assert!(view.toggle_family_run("run-z"));
+        assert_eq!(view.family_series("v(out)").len(), 2);
+        assert!(view.set_family_run_visible("run-m", false));
+        assert_eq!(
+            view.visible_family_runs()
+                .iter()
+                .map(|run| run.id.as_str())
+                .collect::<Vec<_>>(),
+            ["run-z"]
+        );
+        // Unknown ids are no-ops reporting false.
+        assert!(!view.toggle_family_run("missing"));
+        assert!(!view.set_family_run_visible("missing", true));
+    }
+
+    #[test]
+    fn family_removal_of_the_primary_snapshot_falls_back_to_single_run() {
+        let mut view = family_primary();
+        // Snapshot of the primary (its manifest id) plus one other run:
+        // two visible runs, so family mode is active.
+        view.add_family_run("run-a", view.results().clone())
+            .expect("primary snapshot");
+        view.add_family_run(
+            "run-b",
+            run_results("run-b", [sig("v(out)", vec![0.0, 20.0], vec![0.0, 9.0])]),
+        )
+        .expect("add run-b");
+        assert!(view.in_family_mode());
+
+        // Removing the primary's matching run leaves one visible family
+        // run: single-run fallback, primary plot alone.
+        assert!(view.remove_family_run("run-a"));
+        assert!(!view.in_family_mode());
+        assert_eq!(view.family_runs().len(), 1);
+        assert!(
+            !view.remove_family_run("run-a"),
+            "second removal is a no-op"
+        );
+        assert!(!view.remove_family_run("missing"));
+
+        // Removing the last run empties the family; a re-added id starts
+        // visible (its hidden state was forgotten with the removal).
+        view.set_family_run_visible("run-b", false);
+        assert!(view.remove_family_run("run-b"));
+        assert!(view.family_runs().is_empty());
+        view.add_family_run(
+            "run-b",
+            run_results("run-b", [sig("v(out)", vec![0.0, 20.0], vec![0.0, 9.0])]),
+        )
+        .expect("re-add run-b");
+        assert!(view.is_family_run_visible("run-b"));
+    }
+
+    #[test]
+    fn family_mode_is_overlay_linear_only_and_falls_back_in_other_modes() {
+        let mut view = family_primary();
+        for id in ["run-a", "run-b"] {
+            view.add_family_run(
+                id,
+                run_results(id, [sig("v(out)", vec![0.0, 20.0], vec![0.0, 3.0])]),
+            )
+            .expect("add family run");
+        }
+        assert!(view.in_family_mode(), "overlay + linear + 2 visible runs");
+
+        // Strips layout falls back to the primary run.
+        view.set_layout_mode(LayoutMode::Strips);
+        assert!(!view.in_family_mode());
+        view.set_layout_mode(LayoutMode::Overlay);
+        assert!(view.in_family_mode());
+
+        // Log scale falls back to the primary run.
+        view.set_scale_mode(ScaleMode::LogDb);
+        assert!(!view.in_family_mode());
+        view.set_scale_mode(ScaleMode::Linear);
+        assert!(view.in_family_mode());
+
+        // Histogram overlay falls back to the primary run.
+        assert_eq!(view.toggle_histogram_mode(), Ok(true));
+        assert!(!view.in_family_mode());
+        assert_eq!(view.toggle_histogram_mode(), Ok(false));
+        assert!(view.in_family_mode());
+
+        // One visible run is never family mode.
+        view.toggle_family_run("run-b");
+        assert!(!view.in_family_mode());
     }
 }

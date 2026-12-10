@@ -78,7 +78,7 @@ use crate::symbol_scene::{
 use crate::waveform_measure::{MeasurementTemplate, preview as measurement_preview};
 use crate::waveform_view::{
     CursorId, CursorSnap, LayoutMode, PLOT_PADDING, ScaleMode, StripRange, WaveformPoint,
-    WaveformView, smith_grid,
+    WaveformView, normalize, smith_grid,
 };
 use crate::workspace::{Activity, Dock, PanelKind, Workspace, WorkspaceFile};
 
@@ -1915,6 +1915,10 @@ pub struct Workbench {
     /// Last expression error, rendered as `error: <message>` under the
     /// expression controls; cleared by the next successful Add.
     waveform_expr_error: Option<String>,
+    /// Last family-add error (duplicate id, family cap), rendered as
+    /// `error: <message>` under the Families controls; cleared by the
+    /// next successful family add. Failed adds change no family state.
+    waveform_family_error: Option<String>,
     /// Typed VCD path in the Signals panel, created on first render.
     vcd_path_input: Option<Entity<InputState>>,
     /// Typed VCD path in the centre waveform panel, created on first render.
@@ -2402,6 +2406,7 @@ impl Workbench {
             waveform_error: None,
             waveform_expr_input: None,
             waveform_expr_error: None,
+            waveform_family_error: None,
             vcd_path_input: None,
             waveform_vcd_path_input: None,
             vcd_export_path_input: None,
@@ -3030,8 +3035,40 @@ impl Workbench {
     }
 
     /// Shows a result set on the waveform canvas and activates its browser.
+    ///
+    /// Any family runs collected on the previous waveform view are carried
+    /// over (ids, order, and per-run visibility) onto the new primary run:
+    /// that is what lets a user collect one run with "Add to family", open
+    /// the next stored run, and add it too, ending with an overlay of both
+    /// resampled onto the newest primary run's axis. Cursors, selections,
+    /// derived signals, and plot modes still start fresh for the new run.
     fn open_results(&mut self, results: ResultSet) {
-        self.waveform = Some(WaveformView::new(results));
+        let previous_families: Vec<(String, ResultSet, bool)> = self
+            .waveform
+            .as_ref()
+            .map(|view| {
+                view.family_runs()
+                    .iter()
+                    .map(|run| {
+                        (
+                            run.id.clone(),
+                            run.results.clone(),
+                            view.is_family_run_visible(&run.id),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut view = WaveformView::new(results);
+        for (id, run_results, visible) in previous_families {
+            // Re-adding cannot fail (ids were unique and within the cap in
+            // the previous view); visibility is reapplied afterwards.
+            let _ = view.add_family_run(id.clone(), run_results);
+            if !visible {
+                view.set_family_run_visible(&id, false);
+            }
+        }
+        self.waveform = Some(view);
         self.workspace.activate(PanelKind::Signals);
     }
 
@@ -8924,6 +8961,77 @@ impl Workbench {
             .is_some_and(|view| view.remove_derived(name))
     }
 
+    /// Adds `results` to the waveform family overlay under its manifest
+    /// run id (see [`WaveformView::add_family_run`]).
+    ///
+    /// On success any stale family error is cleared. On error (duplicate
+    /// id, family cap reached) the message is recorded in
+    /// `waveform_family_error` — rendered as `error: <message>` under the
+    /// Families controls — returned as `Err`, and the family is left
+    /// completely unchanged.
+    pub fn add_waveform_family_run(&mut self, results: ResultSet) -> Result<(), String> {
+        let id = results.manifest().run_id.clone();
+        let result = match self.waveform.as_mut() {
+            Some(view) => view.add_family_run(id, results).map_err(|error| error.0),
+            None => Err("no waveform results for a family run".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                self.waveform_family_error = None;
+                Ok(())
+            }
+            Err(message) => {
+                self.waveform_family_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Adds the currently open (primary) result set to the waveform
+    /// family under its manifest run id: the "Add to family" button.
+    ///
+    /// The primary run participates in family overlays through this
+    /// snapshot, so the building flow is: open a run, click "Add to
+    /// family", open the next run (collected families carry over, see
+    /// [`Self::open_results`]), click "Add to family" again — with two or
+    /// more visible runs the plot overlays them (see
+    /// [`WaveformView::in_family_mode`]). Clicking it when the open run
+    /// is already in the family is the duplicate-id error case: shown as
+    /// `error: <message>` with no state change.
+    pub fn add_current_waveform_to_family(&mut self) -> Result<(), String> {
+        let Some(current) = self.waveform.as_ref().map(|view| view.results().clone()) else {
+            let message = "no waveform results to add to a family".to_string();
+            self.waveform_family_error = Some(message.clone());
+            return Err(message);
+        };
+        self.add_waveform_family_run(current)
+    }
+
+    /// Applies the "Add to family" button: adds the currently open result
+    /// set through [`Self::add_current_waveform_to_family`] (which records
+    /// the outcome in `waveform_family_error`).
+    fn apply_waveform_add_to_family(&mut self, cx: &mut Context<Self>) {
+        let _ = self.add_current_waveform_to_family();
+        cx.notify();
+    }
+
+    /// Removes the family run `id` from the waveform overlay; returns
+    /// whether one was removed. Removing the run matching the primary
+    /// leaves the primary plot alone (single-run fallback when no second
+    /// visible run remains; see [`WaveformView::remove_family_run`]).
+    pub fn remove_waveform_family_run(&mut self, id: &str) -> bool {
+        self.waveform
+            .as_mut()
+            .is_some_and(|view| view.remove_family_run(id))
+    }
+
+    /// Toggles the visibility of the family run `id` in the overlay.
+    pub fn toggle_waveform_family_run(&mut self, id: &str) {
+        if let Some(view) = self.waveform.as_mut() {
+            view.toggle_family_run(id);
+        }
+    }
+
     /// Applies the expression field: an empty field is an error, otherwise
     /// the text is evaluated through [`Self::add_waveform_expression`]
     /// (which records the outcome in `waveform_expr_error`).
@@ -9785,6 +9893,7 @@ impl Render for Workbench {
                         .as_deref(),
                     waveform_expr_input: self.waveform_expr_input.as_ref(),
                     waveform_expr_error: self.waveform_expr_error.as_deref(),
+                    waveform_family_error: self.waveform_family_error.as_deref(),
                     project_open: self.project_root.is_some(),
                     wire_drag: self.wire_drag.clone(),
                     wire_creation_preview: self.pending_wire_preview(),
@@ -11725,6 +11834,191 @@ fn vcd_export_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id(source.error_id())
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// "Add to family" button and the Families list for the centre waveform
+/// panel: collected runs with per-run show/hide toggles and remove
+/// buttons.
+///
+/// "Add to family" adds the currently open result set under its manifest
+/// run id through [`Workbench::add_current_waveform_to_family`]; the open
+/// run participates in the overlay through that snapshot, so collecting a
+/// second run (open it, then add it too — collected families carry over
+/// [`Workbench::open_results`]) overlays both. Each row shows the run's
+/// colour swatch, its id, a Show/Hide toggle, and Remove. Colours follow
+/// the documented per-run cycle ([`waveform_family_color`]). Duplicate
+/// ids and the family cap render as `error: <message>` here and change
+/// no state.
+fn waveform_family_controls(
+    view: &WaveformView,
+    family_error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    // Colour index of each visible run, matching the plot's per-run cycle;
+    // hidden runs keep their insertion index for the swatch.
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Families"))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Button::new("waveform-add-to-family")
+                        .label("Add to family")
+                        .compact()
+                        .tooltip("Add the currently open result set to the family overlay")
+                        .accessibility_label("Add to family")
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             window: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                this.apply_waveform_add_to_family(cx);
+                                this.focus_shell(window, cx);
+                            },
+                        )),
+                )
+                .child(
+                    Label::new("overlay needs 2+ visible runs \u{00b7} Overlay/Linear only")
+                        .id("waveform-family-hint")
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.faint)),
+                ),
+        );
+    let visible_index: std::collections::BTreeMap<&str, usize> = view
+        .visible_family_runs()
+        .iter()
+        .enumerate()
+        .map(|(index, run)| (run.id.as_str(), index))
+        .collect();
+    for (insertion_index, run) in view.family_runs().iter().enumerate() {
+        let id = run.id.clone();
+        let visible = view.is_family_run_visible(&id);
+        let color_index = visible_index
+            .get(id.as_str())
+            .copied()
+            .unwrap_or(insertion_index);
+        let color = waveform_family_color(color_index);
+        let toggle_id = id.clone();
+        let remove_id = id.clone();
+        controls = controls.child(
+            div()
+                .id(format!("waveform-family-row-{id}"))
+                .test_support()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(gpui_kit::px(space.sm))
+                .child(
+                    div()
+                        .id(format!("waveform-family-color-{id}"))
+                        .test_support()
+                        .w(gpui_kit::px(space.md))
+                        .h(gpui_kit::px(space.hairline * metrics.stroke_strong))
+                        .bg(ink(color)),
+                )
+                .child(
+                    Label::new(id.clone())
+                        .id(format!("waveform-family-{id}"))
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(if visible { palette.text } else { palette.muted })),
+                )
+                .child(
+                    div()
+                        .id(format!("waveform-family-toggle-{id}"))
+                        .test_support()
+                        .role(Role::CheckBox)
+                        .aria_label(format!("toggle family run {id}"))
+                        .aria_toggled(if visible {
+                            Toggled::True
+                        } else {
+                            Toggled::False
+                        })
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .h(gpui_kit::px(metrics.row_height_compact))
+                        .px(gpui_kit::px(space.xs))
+                        .rounded(gpui_kit::px(radii.sm))
+                        .border(gpui_kit::px(space.hairline))
+                        .border_color(ink(if visible {
+                            palette.accent
+                        } else {
+                            palette.border_strong
+                        }))
+                        .bg(ink(if visible {
+                            palette.accent_soft
+                        } else {
+                            palette.panel_raised
+                        }))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(if visible {
+                            palette.accent
+                        } else {
+                            palette.text
+                        }))
+                        .on_click(cx.listener(
+                            move |this: &mut Workbench,
+                                  _: &ClickEvent,
+                                  window: &mut Window,
+                                  cx: &mut Context<Workbench>| {
+                                this.toggle_waveform_family_run(&toggle_id);
+                                this.focus_shell(window, cx);
+                                cx.notify();
+                            },
+                        ))
+                        .child(
+                            Label::new(if visible { "Hide" } else { "Show" })
+                                .id(format!("waveform-family-toggle-{id}-text")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(format!("waveform-family-remove-{id}"))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(format!("remove family run {id}"))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .h(gpui_kit::px(metrics.row_height_compact))
+                        .px(gpui_kit::px(space.xs))
+                        .rounded(gpui_kit::px(radii.sm))
+                        .border(gpui_kit::px(space.hairline))
+                        .border_color(ink(palette.border_strong))
+                        .bg(ink(palette.panel_raised))
+                        .text_size(gpui_kit::px(type_.caption))
+                        .text_color(ink(palette.muted))
+                        .on_click(cx.listener(
+                            move |this: &mut Workbench,
+                                  _: &ClickEvent,
+                                  window: &mut Window,
+                                  cx: &mut Context<Workbench>| {
+                                this.remove_waveform_family_run(&remove_id);
+                                this.focus_shell(window, cx);
+                                cx.notify();
+                            },
+                        ))
+                        .child(
+                            Label::new("Remove").id(format!("waveform-family-remove-{id}-text")),
+                        ),
+                ),
+        );
+    }
+    if let Some(error) = family_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("waveform-family-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -14123,6 +14417,8 @@ struct CanvasPanels<'a> {
     waveform_expr_input: Option<&'a Entity<InputState>>,
     /// Last expression error, rendered under the expression controls.
     waveform_expr_error: Option<&'a str>,
+    /// Last family-add error, rendered under the Families controls.
+    waveform_family_error: Option<&'a str>,
     /// Whether a project root is open (automatic VCD persist applies).
     project_open: bool,
     /// Press-drag-release wire gesture in progress, for its preview.
@@ -14174,6 +14470,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_png_export_confirmation,
         waveform_expr_input,
         waveform_expr_error,
+        waveform_family_error,
         project_open,
         wire_drag,
         wire_creation_preview,
@@ -14522,6 +14819,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 png_export_confirmation: waveform_png_export_confirmation,
                 expr_input: waveform_expr_input,
                 expr_error: waveform_expr_error,
+                family_error: waveform_family_error,
                 project_open,
             },
             cx,
@@ -15712,6 +16010,18 @@ fn waveform_color(index: usize) -> u32 {
     ds::WAVEFORM_COLORS[index % ds::WAVEFORM_COLORS.len()]
 }
 
+/// Per-run colour cycle for family overlays: [`ds::WAVEFORM_COLORS`]
+/// cycled by a run's index among the visible family runs (insertion
+/// order), so the first visible run takes the first colour, the second
+/// the next, wrapping after the palette. The same index colours the
+/// run's traces in the plot and its swatch in the Families list.
+fn waveform_family_color(index: usize) -> u32 {
+    waveform_color(index)
+}
+
+/// Per-signal family traces for the plot, keyed by signal name.
+type FamilySeriesBySignal = BTreeMap<String, Vec<(String, Vec<(f64, f64)>)>>;
+
 /// Symbol editor canvas: clickable pin stubs and shapes painted from the pure
 /// [`SymbolScene`].
 fn symbol_canvas(canvas: &SymbolCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
@@ -15949,6 +16259,7 @@ struct WaveformPanels<'a> {
     png_export_confirmation: Option<&'a str>,
     expr_input: Option<&'a Entity<InputState>>,
     expr_error: Option<&'a str>,
+    family_error: Option<&'a str>,
     project_open: bool,
 }
 
@@ -15969,6 +16280,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         png_export_confirmation,
         expr_input,
         expr_error,
+        family_error,
         project_open,
     } = panels;
     div()
@@ -15979,6 +16291,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         .child(waveform_plot(view, cx))
         .child(waveform_cursor_strip(view))
         .child(waveform_controls(view, cx))
+        .child(waveform_family_controls(view, family_error, cx))
         .child(waveform_expression_controls(expr_input, expr_error, cx))
         .child(waveform_csv_png_export_controls(
             csv_export_path,
@@ -16380,6 +16693,17 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
 /// diagram but not over histogram mode; toggling it off restores the
 /// previous rendering exactly, with cursors hidden and inert while it is
 /// on, exactly as in the other overlay modes.
+///
+/// In family mode ([`WaveformView::in_family_mode`]: Overlay+Linear, at
+/// least two visible family runs, no eye/phase/histogram/Smith overlay)
+/// the normal trace of a signal that family runs contain is replaced by
+/// one staircase trace per visible family run from
+/// [`WaveformView::family_series`] — union-normalized across runs and
+/// resampled onto the primary axis — coloured by the per-run cycle
+/// ([`waveform_family_color`]); signals no family run contains keep
+/// their primary trace. In every other mode (Strips, log scale, or any
+/// overlay) family rendering falls back to the primary run alone, and
+/// cursors and measurements always operate on the primary run.
 fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
     let width = metrics.waveform_width;
     let height = metrics.waveform_height;
@@ -16422,6 +16746,19 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         BTreeMap::new()
     } else {
         view.plot_rect(width, height)
+    };
+    // Family overlay (Overlay+Linear only; see `in_family_mode`): the
+    // per-signal family series replace the primary trace of any signal a
+    // visible family run contains. Signals without family traces keep
+    // their primary trace below.
+    let family_active = view.in_family_mode();
+    let family_by_signal: FamilySeriesBySignal = if family_active {
+        view.visible()
+            .iter()
+            .map(|name| (name.to_string(), view.family_series(name)))
+            .collect()
+    } else {
+        BTreeMap::new()
     };
     let mut plot = div()
         .id("waveform-plot")
@@ -16571,6 +16908,16 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
     }
 
     for (signal_index, (name, points)) in plotted.iter().enumerate() {
+        // In family mode the run traces below replace this signal's
+        // primary trace (painting both would double-draw the primary
+        // snapshot the family contains).
+        if family_active
+            && family_by_signal
+                .get(name)
+                .is_some_and(|series| !series.is_empty())
+        {
+            continue;
+        }
         let color = waveform_color(signal_index);
         if let [point] = points.as_slice() {
             plot = plot.child(waveform_dot(name, *point, color));
@@ -16600,6 +16947,78 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                         .h(gpui_kit::px(space.hairline))
                         .bg(ink(color)),
                 );
+        }
+    }
+
+    // Family mode: one staircase polyline per visible family run and
+    // signal, in the run's cycle colour, at the primary axis x positions
+    // with union-normalized y (see `WaveformView::family_series`).
+    if family_active && let Some((x_min, x_max)) = view.x_range() {
+        let inner_width = (width - 2.0 * PLOT_PADDING).max(0.0);
+        let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
+        let run_color_index: BTreeMap<&str, usize> = view
+            .visible_family_runs()
+            .iter()
+            .enumerate()
+            .map(|(index, run)| (run.id.as_str(), index))
+            .collect();
+        let screen = |x: f64, normalized_y: f64| WaveformPoint {
+            x: PLOT_PADDING + normalize(x, x_min, x_max) as f32 * inner_width,
+            y: PLOT_PADDING + (1.0 - normalized_y as f32) * inner_height,
+        };
+        for signal in view.visible() {
+            let Some(series) = family_by_signal.get(signal) else {
+                continue;
+            };
+            for (run_id, points) in series {
+                let color = waveform_family_color(
+                    run_color_index.get(run_id.as_str()).copied().unwrap_or(0),
+                );
+                let screen_points: Vec<WaveformPoint> = points
+                    .iter()
+                    .map(|point| screen(point.0, point.1))
+                    .collect();
+                if let [point] = screen_points.as_slice() {
+                    plot = plot.child(
+                        div()
+                            .id(format!("waveform-family-dot-{run_id}-{signal}-0"))
+                            .test_support()
+                            .absolute()
+                            .left(gpui_kit::px(point.x - space.hairline))
+                            .top(gpui_kit::px(point.y - space.hairline))
+                            .w(gpui_kit::px(space.half))
+                            .h(gpui_kit::px(space.half))
+                            .rounded(gpui_kit::px(radii.full))
+                            .bg(ink(color)),
+                    );
+                }
+                for (index, pair) in screen_points.windows(2).enumerate() {
+                    let (a, b) = (pair[0], pair[1]);
+                    plot = plot
+                        .child(
+                            div()
+                                .id(format!("waveform-family-segment-{run_id}-{signal}-{index}"))
+                                .test_support()
+                                .absolute()
+                                .left(gpui_kit::px(a.x))
+                                .top(gpui_kit::px(a.y.min(b.y)))
+                                .w(gpui_kit::px(space.half + space.hairline / 2.0))
+                                .h(gpui_kit::px((b.y - a.y).abs().max(space.hairline)))
+                                .bg(ink(color)),
+                        )
+                        .child(
+                            div()
+                                .id(format!("waveform-family-join-{run_id}-{signal}-{index}"))
+                                .test_support()
+                                .absolute()
+                                .left(gpui_kit::px(a.x.min(b.x)))
+                                .top(gpui_kit::px(b.y))
+                                .w(gpui_kit::px((b.x - a.x).abs().max(space.hairline)))
+                                .h(gpui_kit::px(space.hairline))
+                                .bg(ink(color)),
+                        );
+                }
+            }
         }
     }
 
@@ -21361,6 +21780,258 @@ mod tests {
                 window.find("waveform-measure-value").value(),
                 Some("max = 2 V")
             );
+        })
+        .unwrap();
+    }
+
+    /// One `v(in)` signal on axis 0..n under a manifest with id `run_id`.
+    fn family_run_results(run_id: &str, values: Vec<f64>) -> icstudio_results::ResultSet {
+        let mut manifest = waveform_manifest();
+        manifest.run_id = run_id.to_string();
+        let axis: Vec<f64> = (0..values.len()).map(|index| index as f64).collect();
+        icstudio_results::ResultSet::new(
+            manifest,
+            [icstudio_results::Signal {
+                name: "v(in)".to_string(),
+                unit: "V".to_string(),
+                axis,
+                values,
+            }],
+        )
+        .expect("fixture family results")
+    }
+
+    #[test]
+    fn waveform_family_api_adds_current_and_reports_errors_without_state_change() {
+        let mut workbench = Workbench::new(None, None)
+            .with_results(family_run_results("run-a", vec![0.0, 1.0, 2.0]));
+
+        // The button backend: the open run joins the family under its
+        // manifest id.
+        workbench
+            .add_current_waveform_to_family()
+            .expect("add current");
+        assert_eq!(workbench.waveform_family_error, None);
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        assert_eq!(view.family_runs().len(), 1);
+        assert_eq!(view.family_runs()[0].id, "run-a");
+        assert!(!view.in_family_mode(), "one family run is still single-run");
+
+        // Adding the same open run again is the duplicate-id error: shown,
+        // returned, and nothing changes.
+        let error = workbench.add_current_waveform_to_family().unwrap_err();
+        assert!(error.contains("duplicate family run id 'run-a'"), "{error}");
+        assert_eq!(
+            workbench.waveform_family_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert_eq!(
+            workbench
+                .waveform
+                .as_ref()
+                .expect("view")
+                .family_runs()
+                .len(),
+            1
+        );
+
+        // A second distinct run activates the overlay and clears the error.
+        workbench
+            .add_waveform_family_run(family_run_results("run-b", vec![0.0, 5.0, 2.0]))
+            .expect("add run-b");
+        assert_eq!(workbench.waveform_family_error, None);
+        assert!(workbench.waveform.as_ref().expect("view").in_family_mode());
+
+        // Removing the primary's matching run restores single-run mode.
+        assert!(workbench.remove_waveform_family_run("run-a"));
+        assert!(!workbench.waveform.as_ref().expect("view").in_family_mode());
+        assert!(!workbench.remove_waveform_family_run("run-a"));
+    }
+
+    #[gpui_kit::test]
+    fn waveform_add_to_family_button_collects_the_open_run(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) =
+            open_waveform_window(cx, family_run_results("run-a", vec![0.0, 1.0, 0.5, 2.0]));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("waveform-add-to-family").visible());
+            assert!(window.try_find("waveform-family-run-a").is_none());
+            let primary_before = window.find("waveform-segment-v(in)-0").bounds();
+
+            // Add to family: the open run is collected under its manifest
+            // id, listed with its toggle; one family run alone changes no
+            // painting (still the single primary trace).
+            window.click("waveform-add-to-family", cx);
+            assert_eq!(window.find("waveform-family-run-a").value(), Some("run-a"));
+            assert_eq!(
+                window.find("waveform-family-toggle-run-a").checked(),
+                Some(true)
+            );
+            assert!(window.try_find("waveform-family-error").is_none());
+            let after_add = window.find("waveform-segment-v(in)-0").bounds();
+            // The plot itself is unchanged (the panel recentres by a
+            // sub-pixel when the new Families row appears).
+            assert_eq!(after_add.origin.x, primary_before.origin.x);
+            assert!(
+                (f32::from(after_add.origin.y) - f32::from(primary_before.origin.y)).abs() <= 1.0,
+                "primary trace moved: {primary_before:?} vs {after_add:?}"
+            );
+            assert_eq!(after_add.size, primary_before.size);
+
+            // Clicking again is the duplicate error, shown as
+            // `error: <message>` with the plot untouched.
+            window.click("waveform-add-to-family", cx);
+            let error = window
+                .find("waveform-family-error")
+                .value()
+                .expect("family error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: duplicate family run id 'run-a'"),
+                "{error}"
+            );
+            let after_error = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(after_error.origin.x, primary_before.origin.x);
+            assert!(
+                (f32::from(after_error.origin.y) - f32::from(primary_before.origin.y)).abs() <= 1.0,
+                "primary trace moved after error: {primary_before:?} vs {after_error:?}"
+            );
+
+            // Remove from the Families list: row gone, primary remains.
+            window.click("waveform-family-remove-run-a", cx);
+            assert!(window.try_find("waveform-family-run-a").is_none());
+            assert!(window.find("waveform-segment-v(in)-0").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_family_overlay_paints_both_runs_then_hide_and_remove_restore_primary(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let run_a = family_run_results("run-a", vec![0.0, 1.0, 0.5, 2.0]);
+        let run_a_snapshot = run_a.clone();
+        let run_b = family_run_results("run-b", vec![0.0, 20.0, 10.0, 0.0]);
+        let (window, _content) = cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::WIDE.0), px(ds::window::WIDE.1)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| {
+                    cx.new(|_| {
+                        let mut workbench = Workbench::new(None, None).with_results(run_a);
+                        workbench
+                            .add_waveform_family_run(run_a_snapshot)
+                            .expect("collect the primary snapshot");
+                        workbench
+                            .add_waveform_family_run(run_b)
+                            .expect("collect the second run");
+                        workbench
+                    })
+                },
+            )
+            .expect("open test window")
+        });
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+
+            // Two visible family runs in Overlay/Linear: both run traces
+            // are painted and the primary trace is replaced (the primary
+            // participates through its run-a snapshot).
+            assert_eq!(window.find("waveform-family-run-a").value(), Some("run-a"));
+            assert_eq!(window.find("waveform-family-run-b").value(), Some("run-b"));
+            assert!(
+                window
+                    .try_find("waveform-family-segment-run-a-v(in)-0")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("waveform-family-segment-run-b-v(in)-0")
+                    .is_some()
+            );
+            assert!(window.try_find("waveform-segment-v(in)-0").is_none());
+            // Union-normalized over 0..20: run-b's 0 -> 20 rise spans the
+            // full height while run-a's 0 -> 1 rise stays near the bottom,
+            // so their segment bounds are distinct.
+            let a_segment = window
+                .find("waveform-family-segment-run-a-v(in)-0")
+                .bounds();
+            let b_segment = window
+                .find("waveform-family-segment-run-b-v(in)-0")
+                .bounds();
+            assert!(
+                b_segment.origin.y < a_segment.origin.y,
+                "run-b paints above run-a: {a_segment:?} vs {b_segment:?}"
+            );
+            assert!(b_segment.size.height > a_segment.size.height);
+
+            // Hide run-b: only the primary remains (single-run plot).
+            window.click("waveform-family-toggle-run-b", cx);
+            assert_eq!(
+                window.find("waveform-family-toggle-run-b").checked(),
+                Some(false)
+            );
+            assert!(
+                window
+                    .try_find("waveform-family-segment-run-b-v(in)-0")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("waveform-family-segment-run-a-v(in)-0")
+                    .is_none()
+            );
+            assert!(window.find("waveform-segment-v(in)-0").visible());
+            let primary_only = window.find("waveform-segment-v(in)-0").bounds();
+
+            // Show run-b again: the overlay returns at the same bounds.
+            window.click("waveform-family-toggle-run-b", cx);
+            assert_eq!(
+                window.find("waveform-family-toggle-run-b").checked(),
+                Some(true)
+            );
+            assert!(window.try_find("waveform-segment-v(in)-0").is_none());
+            assert_eq!(
+                window
+                    .find("waveform-family-segment-run-a-v(in)-0")
+                    .bounds()
+                    .origin,
+                a_segment.origin
+            );
+            assert_eq!(
+                window
+                    .find("waveform-family-segment-run-b-v(in)-0")
+                    .bounds()
+                    .origin,
+                b_segment.origin
+            );
+
+            // Remove run-b: the single-run primary view is restored.
+            window.click("waveform-family-remove-run-b", cx);
+            assert!(window.try_find("waveform-family-run-b").is_none());
+            assert!(
+                window
+                    .try_find("waveform-family-segment-run-b-v(in)-0")
+                    .is_none()
+            );
+            assert!(window.find("waveform-segment-v(in)-0").visible());
+            // Same primary trace as in the hidden state (the panel
+            // recentres by a sub-pixel when the removed row leaves).
+            let restored = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(restored.origin.x, primary_only.origin.x);
+            assert!(
+                (f32::from(restored.origin.y) - f32::from(primary_only.origin.y)).abs() <= 1.0,
+                "primary trace moved after remove: {primary_only:?} vs {restored:?}"
+            );
+            assert_eq!(restored.size, primary_only.size);
         })
         .unwrap();
     }
