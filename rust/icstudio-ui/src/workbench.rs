@@ -49,8 +49,9 @@ use crate::design_system::{
 };
 use crate::draw_list::{FLIGHT_LINE_WIDTH, layer_color_with_display, layer_display_name};
 use crate::layout_edit::{
-    LayoutOperation, apply_layout_operation as edit_layout, path_shape, pcell_top_bounds,
-    polygon_shape, rectangle_shape, snap_dbu, via_shape,
+    ChopAxis, LayoutOperation, StretchEdge, apply_layout_operation as edit_layout,
+    first_touching_neighbor, path_shape, pcell_top_bounds, polygon_shape, rectangle_center,
+    rectangle_of, rectangle_shape, snap_dbu, snap_point, via_shape,
 };
 use crate::layout_scene::{
     LayoutScene, MAX_DEPTH, Point as LayoutPoint, Rect as CanvasRect, SceneGeometry, ShapeKey,
@@ -4957,6 +4958,120 @@ impl Workbench {
             instance_path: key.instance_path().to_vec(),
             shape_index: key.shape_index(),
         });
+    }
+
+    /// Selected rectangle for a stretch/chop/merge action: its key, the
+    /// name of the cell defining it, and its rectangle.
+    ///
+    /// The error names why the action is unavailable (no selection, no
+    /// editable layout, or a non-rectangle selection), so the inspector
+    /// can show it verbatim and no commit is attempted.
+    fn selected_rectangle_for_shape_op(&self) -> Result<(ShapeKey, String, LayoutRect), String> {
+        let key = self.selected_shape_key().ok_or_else(|| {
+            "no shape selected: stretch/chop/merge requires a selected rectangle shape".to_string()
+        })?;
+        let layout = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| &session.layout)
+            .ok_or_else(|| "no editable layout is open".to_string())?;
+        let cell = crate::layout_edit::cell_name_at(layout, key.instance_path())
+            .ok_or_else(|| format!("owning cell of shape {} does not exist", key.shape_index()))?;
+        let shape = crate::layout_edit::shape_at(layout, &key)
+            .ok_or_else(|| format!("selected shape {} no longer exists", key.shape_index()))?;
+        let rect = rectangle_of(&shape.geometry).ok_or_else(|| {
+            format!(
+                "stretch/chop/merge unavailable: selected {} shape is not a rectangle",
+                crate::layout_edit::geometry_kind(&shape.geometry)
+            )
+        })?;
+        Ok((key, cell, rect))
+    }
+
+    /// Stretches the selected rectangle's `edge` by `delta` (already
+    /// grid-snapped by the caller) through the revision-checked store:
+    /// exactly one revision on success; a rejected stretch (a degenerate
+    /// result, say) leaves memory and disk untouched and shows the error.
+    fn stretch_selected_shape(&mut self, edge: StretchEdge, delta: i64) -> Result<(), String> {
+        let (key, cell, _rect) = match self.selected_rectangle_for_shape_op() {
+            Ok(selected) => selected,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.commit_layout_operation(LayoutOperation::StretchShape {
+            cell,
+            index: key.shape_index(),
+            edge,
+            delta,
+        })
+    }
+
+    /// Chops the selected rectangle along `axis` at its grid-snapped
+    /// centre through the revision-checked store: exactly one revision
+    /// on success, and an error with no change when the snapped centre
+    /// does not lie strictly inside the rectangle.
+    fn chop_selected_shape(&mut self, axis: ChopAxis) -> Result<(), String> {
+        let (key, cell, rect) = match self.selected_rectangle_for_shape_op() {
+            Ok(selected) => selected,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let at = snap_point(rectangle_center(&rect), ds::draw::SNAP_DBU);
+        self.commit_layout_operation(LayoutOperation::ChopShape {
+            cell,
+            index: key.shape_index(),
+            axis,
+            at,
+        })
+    }
+
+    /// Merges the selected rectangle with the first touching rectangle in
+    /// its cell (in shape order) through the revision-checked store:
+    /// exactly one revision on success. With no touching neighbour, or a
+    /// neighbour whose union is not a rectangle, nothing is committed and
+    /// the error is shown. On success the selection follows the union to
+    /// the lower of the two merged indices.
+    fn merge_selected_shape(&mut self) -> Result<(), String> {
+        let (key, cell, _rect) = match self.selected_rectangle_for_shape_op() {
+            Ok(selected) => selected,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let second = {
+            let layout = self
+                .layout
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .map(|session| &session.layout);
+            layout.and_then(|layout| first_touching_neighbor(layout, &cell, key.shape_index()))
+        };
+        let Some(second) = second else {
+            let message = format!(
+                "cannot merge shape {} in cell '{cell}': no touching rectangle neighbor",
+                key.shape_index()
+            );
+            self.last_error = Some(message.clone());
+            return Err(message);
+        };
+        let union_key = ShapeKey::new(key.instance_path().to_vec(), key.shape_index().min(second));
+        self.commit_layout_operation(LayoutOperation::MergeShapes {
+            cell,
+            first: key.shape_index(),
+            second,
+        })?;
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.selected = Some(LayoutSelection::Shape(union_key.clone()));
+            canvas.secondary.clear();
+        }
+        self.probe_layout_shape(&union_key);
+        Ok(())
     }
 
     /// Adds an instance through the semantic patch path and saves it.
@@ -16749,7 +16864,51 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
     section
 }
 
-/// Editing controls for the opened layout: add rectangle, move, remove.
+/// Availability of the stretch/chop/merge actions for the layout
+/// selection: whether they are enabled, and the status text explaining
+/// why not (no selection, a stale selection, or a non-rectangle shape).
+/// For a rectangle the text names the first touching neighbour in shape
+/// order (the merge target), or says there is none.
+fn layout_shape_op_status(canvas: &LayoutCanvas) -> (bool, String) {
+    let Some(session) = canvas.session.as_ref() else {
+        return (false, "no editable layout is open".to_string());
+    };
+    let Some(key) = canvas.selected.as_ref().and_then(LayoutSelection::shape) else {
+        return (
+            false,
+            "Stretch/chop/merge unavailable: no shape selected".to_string(),
+        );
+    };
+    let Some(shape) = crate::layout_edit::shape_at(&session.layout, key) else {
+        return (
+            false,
+            "Stretch/chop/merge unavailable: selected shape no longer exists".to_string(),
+        );
+    };
+    match &shape.geometry {
+        Geometry::Rectangle(_) => {
+            let neighbor = crate::layout_edit::cell_name_at(&session.layout, key.instance_path())
+                .and_then(|cell| {
+                    first_touching_neighbor(&session.layout, &cell, key.shape_index())
+                });
+            let text = match neighbor {
+                Some(neighbor) => format!("rectangle selected \u{00b7} touching: shape {neighbor}"),
+                None => "rectangle selected \u{00b7} no touching neighbor".to_string(),
+            };
+            (true, text)
+        }
+        geometry => (
+            false,
+            format!(
+                "Stretch/chop/merge unavailable: {} shape is not a rectangle",
+                crate::layout_edit::geometry_kind(geometry)
+            ),
+        ),
+    }
+}
+
+/// Editing controls for the opened layout: add rectangle, move,
+/// stretch/chop/merge the selected rectangle, remove.
 ///
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
 /// [`InputState`]s; every button reads them and runs the corresponding
@@ -16776,6 +16935,7 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
         return section;
     };
     let top = session.layout.top.clone();
+    let (shape_ops_enabled, shape_ops_status) = layout_shape_op_status(canvas);
 
     section
         .child(
@@ -16888,6 +17048,162 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
                         cx.notify();
                     },
                 )),
+        )
+        .child(
+            Label::new(shape_ops_status)
+                .id("shape-ops-status")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Label::new("Stretch")
+                        .id("shape-ops-stretch-label")
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.muted)),
+                )
+                .child(
+                    Button::new("stretch-minus-x")
+                        .label("-x")
+                        .compact()
+                        .tooltip("Stretch -x: left edge out by one grid step")
+                        .disabled(!shape_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.stretch_selected_shape(
+                                    StretchEdge::Left,
+                                    -ds::draw::SNAP_DBU,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("stretch-plus-x")
+                        .label("+x")
+                        .compact()
+                        .tooltip("Stretch +x: right edge out by one grid step")
+                        .disabled(!shape_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.stretch_selected_shape(
+                                    StretchEdge::Right,
+                                    ds::draw::SNAP_DBU,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("stretch-minus-y")
+                        .label("-y")
+                        .compact()
+                        .tooltip("Stretch -y: bottom edge out by one grid step")
+                        .disabled(!shape_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.stretch_selected_shape(
+                                    StretchEdge::Bottom,
+                                    -ds::draw::SNAP_DBU,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("stretch-plus-y")
+                        .label("+y")
+                        .compact()
+                        .tooltip("Stretch +y: top edge out by one grid step")
+                        .disabled(!shape_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.stretch_selected_shape(
+                                    StretchEdge::Top,
+                                    ds::draw::SNAP_DBU,
+                                );
+                                cx.notify();
+                            },
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Label::new("Chop")
+                        .id("shape-ops-chop-label")
+                        .text_size(gpui_kit::px(type_.label))
+                        .text_color(ink(palette.muted)),
+                )
+                .child(
+                    Button::new("chop-vertical")
+                        .label("Vertical")
+                        .compact()
+                        .tooltip("Chop vertically at the snapped centre")
+                        .disabled(!shape_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.chop_selected_shape(ChopAxis::Vertical);
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("chop-horizontal")
+                        .label("Horizontal")
+                        .compact()
+                        .tooltip("Chop horizontally at the snapped centre")
+                        .disabled(!shape_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.chop_selected_shape(ChopAxis::Horizontal);
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("merge-selected-shape")
+                        .label("Merge")
+                        .compact()
+                        .tooltip("Merge with first touching neighbor")
+                        .disabled(!shape_ops_enabled)
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        let _ = this.merge_selected_shape();
+                        cx.notify();
+                    },
+                )),
+                )
         )
         .child(
             Button::new("remove-selected-shape")
@@ -19381,6 +19697,178 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn stretch_chop_and_merge_the_selected_rectangle(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Select the TOP rectangle (100,100)-(300,200) and stretch its
+            // right edge out by one grid step (+50 dbu): one revision,
+            // verified from disk.
+            window.click("layout-shape-0", cx);
+            let status = window
+                .find("shape-ops-status")
+                .value()
+                .expect("shape ops status")
+                .to_string();
+            assert!(status.contains("rectangle selected"), "{status}");
+            assert_ne!(window.find("stretch-plus-x").disabled(), Some(true));
+            assert_ne!(window.find("chop-vertical").disabled(), Some(true));
+            assert_ne!(window.find("merge-selected-shape").disabled(), Some(true));
+
+            window.click("stretch-plus-x", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            let stretched = stored_layout(root.path(), 2);
+            assert_eq!(
+                stretched.cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(100, 100, 350, 200).unwrap()),
+                "right edge stretched by one 50 dbu grid step"
+            );
+
+            // Chop vertically at the snapped centre: the centre x=225 snaps
+            // to 250, splitting the rectangle into two pieces in one more
+            // revision.
+            window.click("chop-vertical", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 3")
+            );
+            assert!(window.find("layout-shape-4").visible());
+            let chopped = stored_layout(root.path(), 3);
+            assert_eq!(chopped.cells["TOP"].shapes.len(), 4);
+            assert_eq!(
+                chopped.cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(100, 100, 250, 200).unwrap())
+            );
+            assert_eq!(
+                chopped.cells["TOP"].shapes[1].geometry,
+                Geometry::Rectangle(LayoutRect::new(250, 100, 350, 200).unwrap())
+            );
+            let status = window
+                .find("shape-ops-status")
+                .value()
+                .expect("shape ops status after chop")
+                .to_string();
+            assert!(status.contains("touching: shape 1"), "{status}");
+
+            // Merge with the first touching neighbor (the other piece):
+            // back to the single stretched rectangle, one more revision.
+            window.click("merge-selected-shape", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 4")
+            );
+            assert!(window.try_find("layout-shape-4").is_none());
+            let merged = stored_layout(root.path(), 4);
+            assert_eq!(merged.cells["TOP"].shapes.len(), 3);
+            assert_eq!(
+                merged.cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(100, 100, 350, 200).unwrap()),
+                "the chopped pieces recombine into the stretched rectangle"
+            );
+        })
+        .unwrap();
+
+        // The final state on disk is exactly the merged rectangle.
+        let reopened = stored_layout(root.path(), 4);
+        assert_eq!(reopened.cells["TOP"].shapes.len(), 3);
+    }
+
+    #[gpui_kit::test]
+    fn shape_ops_are_unavailable_for_a_non_rectangle_selection(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The TOP path shape: stretch/chop/merge explain why they are
+            // unavailable and stay disabled, with no revision spent.
+            window.click("layout-shape-1", cx);
+            let status = window
+                .find("shape-ops-status")
+                .value()
+                .expect("shape ops status")
+                .to_string();
+            assert!(status.contains("path"), "{status}");
+            assert!(status.contains("not a rectangle"), "{status}");
+            for id in [
+                "stretch-minus-x",
+                "stretch-plus-x",
+                "stretch-minus-y",
+                "stretch-plus-y",
+                "chop-vertical",
+                "chop-horizontal",
+                "merge-selected-shape",
+            ] {
+                assert_eq!(window.find(id).disabled(), Some(true), "{id}");
+            }
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        stored_layout(root.path(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_chop_that_snaps_onto_the_edge_is_rejected_without_a_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The LEAF rectangle is 60x40 dbu: its centre y=20 snaps to 0,
+            // which is its bottom edge, so the horizontal chop is rejected
+            // and both memory (revision) and disk stay untouched.
+            window.click("layout-shape-3", cx);
+            window.click("chop-horizontal", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("strictly inside"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        let on_disk = stored_layout(root.path(), 1);
+        assert_eq!(
+            on_disk.cells["LEAF"].shapes[0].geometry,
+            Geometry::Rectangle(LayoutRect::new(0, 0, 60, 40).unwrap()),
+            "the rejected chop must not reach the disk"
+        );
     }
 
     #[gpui_kit::test]

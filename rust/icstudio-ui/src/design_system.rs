@@ -431,8 +431,9 @@ pub mod window {
     pub const MEDIUM: (f32, f32) = (1200.0, 800.0);
     /// Waveform plot plus signal list.
     pub const WIDE: (f32, f32) = (1400.0, 900.0);
-    /// Full editor: canvas, inspector forms, and status bar.
-    pub const EDITOR: (f32, f32) = (1400.0, 1000.0);
+    /// Full editor: canvas, inspector forms (including the layout
+    /// stretch/chop/merge controls), and status bar.
+    pub const EDITOR: (f32, f32) = (1400.0, 1100.0);
 }
 
 /// A complete theme: every token family the workbench consumes.

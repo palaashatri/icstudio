@@ -8,6 +8,57 @@
 
 use icstudio_project::{Geometry, Instance, Layout, LayoutError, LayoutShape, Rect, Transform};
 
+/// Edge of a rectangle moved by [`LayoutOperation::StretchShape`].
+///
+/// `Bottom` is the rectangle's `min_y` edge and `Top` its `max_y` edge, in
+/// database coordinates (y grows upward), matching [`Rect`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StretchEdge {
+    /// The `min_x` edge.
+    Left,
+    /// The `max_x` edge.
+    Right,
+    /// The `min_y` edge.
+    Bottom,
+    /// The `max_y` edge.
+    Top,
+}
+
+impl StretchEdge {
+    /// Short name used in history descriptions and errors.
+    pub fn label(self) -> &'static str {
+        match self {
+            StretchEdge::Left => "left",
+            StretchEdge::Right => "right",
+            StretchEdge::Bottom => "bottom",
+            StretchEdge::Top => "top",
+        }
+    }
+}
+
+/// Axis of the cut made by [`LayoutOperation::ChopShape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChopAxis {
+    /// A vertical cut: the line `x = at.0` from the bottom edge to the top
+    /// edge, splitting the rectangle into left and right pieces. Only
+    /// `at.0` is used.
+    Vertical,
+    /// A horizontal cut: the line `y = at.1` from the left edge to the
+    /// right edge, splitting the rectangle into bottom and top pieces.
+    /// Only `at.1` is used.
+    Horizontal,
+}
+
+impl ChopAxis {
+    /// Short name used in history descriptions and errors.
+    pub fn label(self) -> &'static str {
+        match self {
+            ChopAxis::Vertical => "vertical",
+            ChopAxis::Horizontal => "horizontal",
+        }
+    }
+}
+
 /// One edit to apply to a layout.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LayoutOperation {
@@ -51,6 +102,57 @@ pub enum LayoutOperation {
         /// Instance origin in the target layout's database units.
         origin: (i64, i64),
     },
+    /// Move one edge of a rectangle shape by `delta` database units.
+    ///
+    /// `delta` is already grid-snapped by the caller (see [`snap_dbu`]);
+    /// this operation only validates and applies it, with checked
+    /// arithmetic. Non-rectangle shapes and results whose width or height
+    /// would be zero or negative are rejected.
+    StretchShape {
+        /// Name of the cell defining the shape.
+        cell: String,
+        /// Shape index inside `cell`.
+        index: usize,
+        /// Edge to move.
+        edge: StretchEdge,
+        /// Signed displacement of that edge, in database units.
+        delta: i64,
+    },
+    /// Split a rectangle shape into two rectangles along a straight cut.
+    ///
+    /// The cut is the vertical line through `at.0` for
+    /// [`ChopAxis::Vertical`] or the horizontal line through `at.1` for
+    /// [`ChopAxis::Horizontal`]; the other coordinate of `at` is ignored.
+    /// The cut must lie strictly inside the rectangle, so both pieces
+    /// keep a positive width and height, and the pieces together cover
+    /// exactly the original rectangle. Both pieces replace the original
+    /// at its index, keeping its layer/datatype.
+    ChopShape {
+        /// Name of the cell defining the shape.
+        cell: String,
+        /// Shape index inside `cell`.
+        index: usize,
+        /// Direction of the cut.
+        axis: ChopAxis,
+        /// Point on the cut (see the variant docs for which coordinate
+        /// is used), in database units.
+        at: (i64, i64),
+    },
+    /// Replace two rectangle shapes by their union rectangle.
+    ///
+    /// The rectangles must share a full edge with equal perpendicular
+    /// extent (side-by-side with equal y extents, or stacked with equal
+    /// x extents) and the same layer/datatype, so the union is exactly
+    /// one rectangle; any other pair is rejected with a named error.
+    /// The union takes the lower of the two indices.
+    MergeShapes {
+        /// Name of the cell defining both shapes.
+        cell: String,
+        /// Index of the first shape inside `cell`.
+        first: usize,
+        /// Index of the second shape inside `cell`.
+        second: usize,
+    },
 }
 
 impl LayoutOperation {
@@ -90,6 +192,31 @@ impl LayoutOperation {
                 "insert PCell {} as instance {instance_name} at ({},{})",
                 fragment.top, origin.0, origin.1
             ),
+            LayoutOperation::StretchShape {
+                cell,
+                index,
+                edge,
+                delta,
+            } => format!(
+                "stretch shape {index} in {cell}: {} edge by {delta}",
+                edge.label()
+            ),
+            LayoutOperation::ChopShape {
+                cell,
+                index,
+                axis,
+                at,
+            } => format!(
+                "chop shape {index} in {cell}: {} cut at ({},{})",
+                axis.label(),
+                at.0,
+                at.1
+            ),
+            LayoutOperation::MergeShapes {
+                cell,
+                first,
+                second,
+            } => format!("merge shapes {first} and {second} in {cell}"),
         }
     }
 }
@@ -106,6 +233,129 @@ pub fn shape_at<'a>(
 ) -> Option<&'a LayoutShape> {
     let cell = cell_name_at(layout, key.instance_path())?;
     layout.cells.get(&cell)?.shapes.get(key.shape_index())
+}
+
+/// The rectangle of a shape, when it is a rectangle.
+pub fn rectangle_of(geometry: &Geometry) -> Option<Rect> {
+    match geometry {
+        Geometry::Rectangle(rect) => Some(*rect),
+        _ => None,
+    }
+}
+
+/// Short kind name of a shape's geometry (`rectangle`, `path`, `polygon`).
+pub fn geometry_kind(geometry: &Geometry) -> &'static str {
+    match geometry {
+        Geometry::Rectangle(_) => "rectangle",
+        Geometry::Path { .. } => "path",
+        Geometry::Polygon(_) => "polygon",
+    }
+}
+
+/// Centre of a rectangle in database units: `min + (max - min) / 2` per
+/// axis, computed in `i128` (floored, never overflowing) and clamped back
+/// to `i64`. Callers snap it with [`snap_dbu`] before chopping.
+pub fn rectangle_center(rect: &Rect) -> (i64, i64) {
+    fn midpoint(min: i64, max: i64) -> i64 {
+        let midpoint = i128::from(min) + (i128::from(max) - i128::from(min)).div_euclid(2);
+        midpoint.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+    (
+        midpoint(rect.min_x, rect.max_x),
+        midpoint(rect.min_y, rect.max_y),
+    )
+}
+
+/// Whether two rectangles share a boundary segment of positive length.
+///
+/// Touching means side-by-side or stacked with overlapping perpendicular
+/// extent (a corner-only contact has zero shared length and does not
+/// count). Overlapping interiors do not count either: the rectangles must
+/// meet at an edge. Touching is weaker than mergeable — see
+/// [`merged_rectangle`].
+pub fn rectangles_touch(a: &Rect, b: &Rect) -> bool {
+    let overlap_x = i128::from(a.max_x.min(b.max_x)) - i128::from(a.min_x.max(b.min_x));
+    let overlap_y = i128::from(a.max_y.min(b.max_y)) - i128::from(a.min_y.max(b.min_y));
+    (a.max_x == b.min_x || b.max_x == a.min_x) && overlap_y > 0
+        || (a.max_y == b.min_y || b.max_y == a.min_y) && overlap_x > 0
+}
+
+/// First rectangle shape in `cell` (in shape order) that touches the
+/// rectangle at `index`, for the inspector's merge affordance.
+///
+/// The scan is deterministic: shapes are visited in their stored order and
+/// the first touching rectangle wins, regardless of distance. Non-rectangle
+/// shapes and the shape itself are skipped. `None` when the cell or index
+/// does not resolve, the shape is not a rectangle, or nothing touches it.
+/// Note the neighbour is merely *touching*: a partial-edge touch is found
+/// here and then rejected by [`LayoutOperation::MergeShapes`].
+pub fn first_touching_neighbor(layout: &Layout, cell: &str, index: usize) -> Option<usize> {
+    let cell = layout.cells.get(cell)?;
+    let selected = rectangle_of(&cell.shapes.get(index)?.geometry)?;
+    (0..cell.shapes.len()).find(|&candidate| {
+        candidate != index
+            && rectangle_of(&cell.shapes[candidate].geometry)
+                .is_some_and(|rect| rectangles_touch(&selected, &rect))
+    })
+}
+
+/// Union of two rectangles when it is exactly one rectangle: they must be
+/// side-by-side with equal y extents, or stacked with equal x extents, and
+/// both must have positive width and height. Otherwise a named error says
+/// the union is not a rectangle.
+pub fn merged_rectangle(a: &Rect, b: &Rect) -> Result<Rect, LayoutError> {
+    for rect in [a, b] {
+        positive_extent(rect).map_err(|message| {
+            LayoutError(format!(
+                "degenerate rectangle [{},{}]..[{},{}]: {message}",
+                rect.min_x, rect.min_y, rect.max_x, rect.max_y
+            ))
+        })?;
+    }
+    let side_by_side =
+        (a.max_x == b.min_x || b.max_x == a.min_x) && a.min_y == b.min_y && a.max_y == b.max_y;
+    let stacked =
+        (a.max_y == b.min_y || b.max_y == a.min_y) && a.min_x == b.min_x && a.max_x == b.max_x;
+    if !side_by_side && !stacked {
+        return Err(LayoutError(
+            "union is not a rectangle: rectangles do not share a full edge with equal perpendicular extent"
+                .to_string(),
+        ));
+    }
+    let union = Rect {
+        min_x: a.min_x.min(b.min_x),
+        min_y: a.min_y.min(b.min_y),
+        max_x: a.max_x.max(b.max_x),
+        max_y: a.max_y.max(b.max_y),
+    };
+    positive_extent(&union).map_err(|message| {
+        LayoutError(format!(
+            "union is not a rectangle: merged rectangle would be degenerate: {message}"
+        ))
+    })?;
+    Ok(union)
+}
+
+/// Error message when a rectangle has no positive area extent.
+fn positive_extent(rect: &Rect) -> Result<(), String> {
+    let width = i128::from(rect.max_x) - i128::from(rect.min_x);
+    let height = i128::from(rect.max_y) - i128::from(rect.min_y);
+    if width <= 0 {
+        return Err(format!("width {width} is not positive"));
+    }
+    if height <= 0 {
+        return Err(format!("height {height} is not positive"));
+    }
+    Ok(())
+}
+
+/// Checked coordinate displacement with a named context for overflow.
+fn checked_coordinate(value: i64, delta: i64, what: &str) -> Result<i64, LayoutError> {
+    value.checked_add(delta).ok_or_else(|| {
+        LayoutError(format!(
+            "coordinate overflow: {what}={value} cannot move by {delta}"
+        ))
+    })
 }
 
 /// Applies one operation, returning the edited layout and leaving the input
@@ -167,6 +417,216 @@ pub fn apply_layout_operation(
                 ))
             })?;
             shape.geometry = translate(&shape.geometry, *dx, *dy)?;
+            Ok(next)
+        }
+        LayoutOperation::StretchShape {
+            cell,
+            index,
+            edge,
+            delta,
+        } => {
+            let mut next = layout.clone();
+            let target = next.cells.get_mut(cell).ok_or_else(|| {
+                LayoutError(format!(
+                    "cell '{cell}' does not exist in layout '{}'",
+                    next.name
+                ))
+            })?;
+            let count = target.shapes.len();
+            let shape = target.shapes.get_mut(*index).ok_or_else(|| {
+                LayoutError(format!(
+                    "shape index {index} does not exist in cell '{cell}' ({count} shapes)"
+                ))
+            })?;
+            let rect = rectangle_of(&shape.geometry).ok_or_else(|| {
+                LayoutError(format!(
+                    "stretch requires a rectangle shape, found {} shape {index} in cell '{cell}'",
+                    geometry_kind(&shape.geometry)
+                ))
+            })?;
+            let mut stretched = rect;
+            match edge {
+                StretchEdge::Left => {
+                    stretched.min_x = checked_coordinate(rect.min_x, *delta, "left edge")?;
+                }
+                StretchEdge::Right => {
+                    stretched.max_x = checked_coordinate(rect.max_x, *delta, "right edge")?;
+                }
+                StretchEdge::Bottom => {
+                    stretched.min_y = checked_coordinate(rect.min_y, *delta, "bottom edge")?;
+                }
+                StretchEdge::Top => {
+                    stretched.max_y = checked_coordinate(rect.max_y, *delta, "top edge")?;
+                }
+            }
+            if let Err(message) = positive_extent(&stretched) {
+                return Err(LayoutError(format!(
+                    "stretch shape {index} in cell '{cell}' by {delta} would be degenerate: {message}"
+                )));
+            }
+            shape.geometry = Geometry::Rectangle(stretched);
+            shape.validate()?;
+            Ok(next)
+        }
+        LayoutOperation::ChopShape {
+            cell,
+            index,
+            axis,
+            at,
+        } => {
+            let mut next = layout.clone();
+            let target = next.cells.get_mut(cell).ok_or_else(|| {
+                LayoutError(format!(
+                    "cell '{cell}' does not exist in layout '{}'",
+                    next.name
+                ))
+            })?;
+            let count = target.shapes.len();
+            let (layer, datatype, rect) = {
+                let shape = target.shapes.get(*index).ok_or_else(|| {
+                    LayoutError(format!(
+                        "shape index {index} does not exist in cell '{cell}' ({count} shapes)"
+                    ))
+                })?;
+                let rect = rectangle_of(&shape.geometry).ok_or_else(|| {
+                    LayoutError(format!(
+                        "chop requires a rectangle shape, found {} shape {index} in cell '{cell}'",
+                        geometry_kind(&shape.geometry)
+                    ))
+                })?;
+                (shape.layer, shape.datatype, rect)
+            };
+            let (first_rect, second_rect) = match axis {
+                ChopAxis::Vertical => {
+                    let cut = at.0;
+                    if cut <= rect.min_x || cut >= rect.max_x {
+                        return Err(LayoutError(format!(
+                            "chop vertical cut at x={cut} must lie strictly inside rectangle [{},{}]..[{},{}] in cell '{cell}'",
+                            rect.min_x, rect.min_y, rect.max_x, rect.max_y
+                        )));
+                    }
+                    (
+                        Rect {
+                            min_x: rect.min_x,
+                            min_y: rect.min_y,
+                            max_x: cut,
+                            max_y: rect.max_y,
+                        },
+                        Rect {
+                            min_x: cut,
+                            min_y: rect.min_y,
+                            max_x: rect.max_x,
+                            max_y: rect.max_y,
+                        },
+                    )
+                }
+                ChopAxis::Horizontal => {
+                    let cut = at.1;
+                    if cut <= rect.min_y || cut >= rect.max_y {
+                        return Err(LayoutError(format!(
+                            "chop horizontal cut at y={cut} must lie strictly inside rectangle [{},{}]..[{},{}] in cell '{cell}'",
+                            rect.min_x, rect.min_y, rect.max_x, rect.max_y
+                        )));
+                    }
+                    (
+                        Rect {
+                            min_x: rect.min_x,
+                            min_y: rect.min_y,
+                            max_x: rect.max_x,
+                            max_y: cut,
+                        },
+                        Rect {
+                            min_x: rect.min_x,
+                            min_y: cut,
+                            max_x: rect.max_x,
+                            max_y: rect.max_y,
+                        },
+                    )
+                }
+            };
+            for piece in [&first_rect, &second_rect] {
+                if let Err(message) = positive_extent(piece) {
+                    return Err(LayoutError(format!(
+                        "chop shape {index} in cell '{cell}' would create a degenerate piece: {message}"
+                    )));
+                }
+            }
+            let shapes = &mut target.shapes;
+            shapes[*index] = LayoutShape {
+                layer,
+                datatype,
+                geometry: Geometry::Rectangle(first_rect),
+            };
+            shapes.insert(
+                *index + 1,
+                LayoutShape {
+                    layer,
+                    datatype,
+                    geometry: Geometry::Rectangle(second_rect),
+                },
+            );
+            Ok(next)
+        }
+        LayoutOperation::MergeShapes {
+            cell,
+            first,
+            second,
+        } => {
+            if first == second {
+                return Err(LayoutError(format!(
+                    "cannot merge shape {first} with itself in cell '{cell}'"
+                )));
+            }
+            let mut next = layout.clone();
+            let target = next.cells.get_mut(cell).ok_or_else(|| {
+                LayoutError(format!(
+                    "cell '{cell}' does not exist in layout '{}'",
+                    next.name
+                ))
+            })?;
+            let count = target.shapes.len();
+            let (first_shape, second_shape) = {
+                let at = |index: usize| -> Result<(u16, u16, Rect), LayoutError> {
+                    let shape = target.shapes.get(index).ok_or_else(|| {
+                        LayoutError(format!(
+                            "shape index {index} does not exist in cell '{cell}' ({count} shapes)"
+                        ))
+                    })?;
+                    let rect = rectangle_of(&shape.geometry).ok_or_else(|| {
+                        LayoutError(format!(
+                            "merge requires rectangle shapes, found {} shape {index} in cell '{cell}'",
+                            geometry_kind(&shape.geometry)
+                        ))
+                    })?;
+                    Ok((shape.layer, shape.datatype, rect))
+                };
+                (at(*first)?, at(*second)?)
+            };
+            let (layer, datatype, first_rect) = first_shape;
+            let (second_layer, second_datatype, second_rect) = second_shape;
+            if (layer, datatype) != (second_layer, second_datatype) {
+                return Err(LayoutError(format!(
+                    "cannot merge shapes {first} and {second} in cell '{cell}': layer/datatype mismatch ({layer}/{datatype} versus {second_layer}/{second_datatype})"
+                )));
+            }
+            let union = merged_rectangle(&first_rect, &second_rect).map_err(|error| {
+                LayoutError(format!(
+                    "cannot merge shapes {first} and {second} in cell '{cell}': {}",
+                    error.0
+                ))
+            })?;
+            let (keep, drop) = if first < second {
+                (*first, *second)
+            } else {
+                (*second, *first)
+            };
+            let shapes = &mut target.shapes;
+            shapes[keep] = LayoutShape {
+                layer,
+                datatype,
+                geometry: Geometry::Rectangle(union),
+            };
+            shapes.remove(drop);
             Ok(next)
         }
         LayoutOperation::InsertPcell {
@@ -889,6 +1349,443 @@ mod tests {
                 )]),
             })
             .is_none()
+        );
+    }
+
+    fn area(rect: &Rect) -> i128 {
+        (i128::from(rect.max_x) - i128::from(rect.min_x))
+            * (i128::from(rect.max_y) - i128::from(rect.min_y))
+    }
+
+    fn layout_with_top_shapes(shapes: Vec<LayoutShape>) -> Layout {
+        let mut layout = fixture();
+        layout.cells.get_mut("TOP").unwrap().shapes = shapes;
+        layout
+    }
+
+    #[test]
+    fn stretch_moves_each_edge_and_preserves_the_other_bounds() {
+        let layout = fixture();
+        let cases = [
+            (StretchEdge::Left, -10, (90, 100, 200, 200)),
+            (StretchEdge::Left, 10, (110, 100, 200, 200)),
+            (StretchEdge::Right, 10, (100, 100, 210, 200)),
+            (StretchEdge::Right, -10, (100, 100, 190, 200)),
+            (StretchEdge::Bottom, -10, (100, 90, 200, 200)),
+            (StretchEdge::Bottom, 10, (100, 110, 200, 200)),
+            (StretchEdge::Top, 10, (100, 100, 200, 210)),
+            (StretchEdge::Top, -10, (100, 100, 200, 190)),
+        ];
+        for (edge, delta, expected) in cases {
+            let stretched = apply_layout_operation(
+                &layout,
+                &LayoutOperation::StretchShape {
+                    cell: "TOP".to_string(),
+                    index: 0,
+                    edge,
+                    delta,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                stretched.cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(
+                    Rect::new(expected.0, expected.1, expected.2, expected.3).unwrap()
+                ),
+                "{edge:?} by {delta}"
+            );
+            assert_eq!(
+                stretched.cells["TOP"].shapes[0].layer, 1,
+                "layer is preserved"
+            );
+        }
+        assert_eq!(
+            layout.cells["TOP"].shapes[0].geometry,
+            Geometry::Rectangle(Rect::new(100, 100, 200, 200).unwrap()),
+            "input is untouched"
+        );
+        assert!(
+            LayoutOperation::StretchShape {
+                cell: "TOP".to_string(),
+                index: 0,
+                edge: StretchEdge::Right,
+                delta: 50,
+            }
+            .describe()
+            .contains("right edge by 50")
+        );
+    }
+
+    #[test]
+    fn stretch_rejects_degenerate_results_and_non_rectangles() {
+        let layout = fixture();
+        // Collapsing a width or a height to zero (or through it) is rejected.
+        for (edge, delta) in [
+            (StretchEdge::Left, 100),
+            (StretchEdge::Left, 101),
+            (StretchEdge::Right, -100),
+            (StretchEdge::Bottom, 100),
+            (StretchEdge::Top, -101),
+        ] {
+            let error = apply_layout_operation(
+                &layout,
+                &LayoutOperation::StretchShape {
+                    cell: "TOP".to_string(),
+                    index: 0,
+                    edge,
+                    delta,
+                },
+            )
+            .unwrap_err();
+            assert!(error.0.contains("degenerate"), "{edge:?} {delta}: {error}");
+        }
+
+        let mut path_layout = fixture();
+        path_layout.cells.get_mut("TOP").unwrap().shapes[0].geometry = Geometry::Path {
+            points: vec![(0, 0), (10, 10)],
+            width: 4,
+        };
+        let error = apply_layout_operation(
+            &path_layout,
+            &LayoutOperation::StretchShape {
+                cell: "TOP".to_string(),
+                index: 0,
+                edge: StretchEdge::Right,
+                delta: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("rectangle"), "{error}");
+        assert!(error.0.contains("path"), "{error}");
+
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::StretchShape {
+                cell: "GHOST".to_string(),
+                index: 0,
+                edge: StretchEdge::Right,
+                delta: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("GHOST"), "{error}");
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::StretchShape {
+                cell: "TOP".to_string(),
+                index: 9,
+                edge: StretchEdge::Right,
+                delta: 10,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("shape index 9"), "{error}");
+    }
+
+    #[test]
+    fn chop_splits_a_rectangle_into_pieces_covering_the_original() {
+        let layout = layout_with_top_shapes(vec![
+            rectangle(0, 0, 100, 200),
+            rectangle(100, 100, 200, 200),
+            rectangle(300, 300, 400, 400),
+        ]);
+        let original_area = area(&rectangle_of(&layout.cells["TOP"].shapes[1].geometry).unwrap());
+
+        let vertical = apply_layout_operation(
+            &layout,
+            &LayoutOperation::ChopShape {
+                cell: "TOP".to_string(),
+                index: 1,
+                axis: ChopAxis::Vertical,
+                at: (160, 0),
+            },
+        )
+        .unwrap();
+        let shapes = &vertical.cells["TOP"].shapes;
+        assert_eq!(shapes.len(), 4, "one shape becomes two");
+        assert_eq!(
+            shapes[1].geometry,
+            Geometry::Rectangle(Rect::new(100, 100, 160, 200).unwrap())
+        );
+        assert_eq!(
+            shapes[2].geometry,
+            Geometry::Rectangle(Rect::new(160, 100, 200, 200).unwrap())
+        );
+        assert_eq!(
+            shapes[3].geometry,
+            Geometry::Rectangle(Rect::new(300, 300, 400, 400).unwrap()),
+            "the following shape shifts by one, unchanged"
+        );
+        let piece_area: i128 = shapes[1..3]
+            .iter()
+            .map(|shape| area(&rectangle_of(&shape.geometry).unwrap()))
+            .sum();
+        assert_eq!(piece_area, original_area, "total area is preserved");
+        assert_eq!(layout.cells["TOP"].shapes.len(), 3, "input is untouched");
+
+        let horizontal = apply_layout_operation(
+            &layout,
+            &LayoutOperation::ChopShape {
+                cell: "TOP".to_string(),
+                index: 1,
+                axis: ChopAxis::Horizontal,
+                at: (0, 140),
+            },
+        )
+        .unwrap();
+        let shapes = &horizontal.cells["TOP"].shapes;
+        assert_eq!(
+            shapes[1].geometry,
+            Geometry::Rectangle(Rect::new(100, 100, 200, 140).unwrap())
+        );
+        assert_eq!(
+            shapes[2].geometry,
+            Geometry::Rectangle(Rect::new(100, 140, 200, 200).unwrap())
+        );
+        let piece_area: i128 = shapes[1..3]
+            .iter()
+            .map(|shape| area(&rectangle_of(&shape.geometry).unwrap()))
+            .sum();
+        assert_eq!(piece_area, original_area, "total area is preserved");
+
+        assert!(
+            LayoutOperation::ChopShape {
+                cell: "TOP".to_string(),
+                index: 1,
+                axis: ChopAxis::Vertical,
+                at: (150, 150),
+            }
+            .describe()
+            .contains("vertical")
+        );
+    }
+
+    #[test]
+    fn chop_rejects_cuts_at_or_outside_the_bounds_and_non_rectangles() {
+        let layout = fixture();
+        for (axis, at) in [
+            (ChopAxis::Vertical, (100, 150)),
+            (ChopAxis::Vertical, (200, 150)),
+            (ChopAxis::Vertical, (99, 150)),
+            (ChopAxis::Vertical, (201, 150)),
+            (ChopAxis::Horizontal, (150, 100)),
+            (ChopAxis::Horizontal, (150, 200)),
+            (ChopAxis::Horizontal, (150, 99)),
+            (ChopAxis::Horizontal, (150, 201)),
+        ] {
+            let error = apply_layout_operation(
+                &layout,
+                &LayoutOperation::ChopShape {
+                    cell: "TOP".to_string(),
+                    index: 0,
+                    axis,
+                    at,
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.0.contains("strictly inside"),
+                "{axis:?} {at:?}: {error}"
+            );
+        }
+
+        let mut polygon_layout = fixture();
+        polygon_layout.cells.get_mut("TOP").unwrap().shapes[0].geometry =
+            Geometry::Polygon(vec![(0, 0), (10, 0), (5, 5)]);
+        let error = apply_layout_operation(
+            &polygon_layout,
+            &LayoutOperation::ChopShape {
+                cell: "TOP".to_string(),
+                index: 0,
+                axis: ChopAxis::Vertical,
+                at: (150, 150),
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("rectangle"), "{error}");
+        assert!(error.0.contains("polygon"), "{error}");
+    }
+
+    #[test]
+    fn merge_combines_side_by_side_and_stacked_rectangles() {
+        // Side-by-side with equal y extents.
+        let layout = layout_with_top_shapes(vec![
+            rectangle(0, 0, 10, 10),
+            rectangle(10, 0, 20, 10),
+            rectangle(100, 100, 110, 110),
+        ]);
+        for (first, second) in [(0, 1), (1, 0)] {
+            let merged = apply_layout_operation(
+                &layout,
+                &LayoutOperation::MergeShapes {
+                    cell: "TOP".to_string(),
+                    first,
+                    second,
+                },
+            )
+            .unwrap();
+            let shapes = &merged.cells["TOP"].shapes;
+            assert_eq!(shapes.len(), 2);
+            assert_eq!(
+                shapes[0].geometry,
+                Geometry::Rectangle(Rect::new(0, 0, 20, 10).unwrap()),
+                "union at the lower index, either operand order"
+            );
+            assert_eq!(
+                shapes[1].geometry,
+                Geometry::Rectangle(Rect::new(100, 100, 110, 110).unwrap()),
+                "the remaining shape is unchanged"
+            );
+        }
+        assert_eq!(layout.cells["TOP"].shapes.len(), 3, "input is untouched");
+
+        // Stacked with equal x extents.
+        let layout =
+            layout_with_top_shapes(vec![rectangle(0, 10, 10, 25), rectangle(0, 0, 10, 10)]);
+        let merged = apply_layout_operation(
+            &layout,
+            &LayoutOperation::MergeShapes {
+                cell: "TOP".to_string(),
+                first: 0,
+                second: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(merged.cells["TOP"].shapes.len(), 1);
+        assert_eq!(
+            merged.cells["TOP"].shapes[0].geometry,
+            Geometry::Rectangle(Rect::new(0, 0, 10, 25).unwrap())
+        );
+        assert!(
+            LayoutOperation::MergeShapes {
+                cell: "TOP".to_string(),
+                first: 0,
+                second: 1,
+            }
+            .describe()
+            .contains("merge shapes 0 and 1")
+        );
+    }
+
+    #[test]
+    fn merge_rejects_unions_that_are_not_rectangles() {
+        // Partial-edge side-by-side touch and partial-edge stack, a disjoint
+        // pair, an overlapping pair, and a corner-only touch.
+        let pairs = [
+            (rectangle(0, 0, 10, 10), rectangle(10, 5, 20, 15)),
+            (rectangle(0, 0, 10, 10), rectangle(5, 10, 15, 20)),
+            (rectangle(0, 0, 10, 10), rectangle(20, 0, 30, 10)),
+            (rectangle(0, 0, 20, 20), rectangle(10, 0, 30, 20)),
+            (rectangle(0, 0, 10, 10), rectangle(10, 10, 20, 20)),
+        ];
+        for (a, b) in pairs {
+            let layout = layout_with_top_shapes(vec![a, b]);
+            let error = apply_layout_operation(
+                &layout,
+                &LayoutOperation::MergeShapes {
+                    cell: "TOP".to_string(),
+                    first: 0,
+                    second: 1,
+                },
+            )
+            .unwrap_err();
+            assert!(error.0.contains("not a rectangle"), "{error}");
+            assert_eq!(layout.cells["TOP"].shapes.len(), 2, "input is untouched");
+        }
+
+        // Merging a shape with itself, with a non-rectangle, and across
+        // layers are all rejected by name.
+        let layout = layout_with_top_shapes(vec![rectangle(0, 0, 10, 10)]);
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::MergeShapes {
+                cell: "TOP".to_string(),
+                first: 0,
+                second: 0,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("itself"), "{error}");
+
+        let mut mixed = layout_with_top_shapes(vec![
+            rectangle(0, 0, 10, 10),
+            LayoutShape {
+                layer: 2,
+                datatype: 0,
+                geometry: Geometry::Path {
+                    points: vec![(10, 0), (20, 10)],
+                    width: 2,
+                },
+            },
+        ]);
+        let error = apply_layout_operation(
+            &mixed,
+            &LayoutOperation::MergeShapes {
+                cell: "TOP".to_string(),
+                first: 0,
+                second: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("rectangle"), "{error}");
+
+        mixed.cells.get_mut("TOP").unwrap().shapes[1] = LayoutShape {
+            layer: 9,
+            datatype: 0,
+            geometry: Geometry::Rectangle(Rect::new(10, 0, 20, 10).unwrap()),
+        };
+        let error = apply_layout_operation(
+            &mixed,
+            &LayoutOperation::MergeShapes {
+                cell: "TOP".to_string(),
+                first: 0,
+                second: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("layer/datatype mismatch"), "{error}");
+    }
+
+    #[test]
+    fn touching_neighbor_is_the_first_touching_rectangle_in_shape_order() {
+        let layout = layout_with_top_shapes(vec![
+            rectangle(0, 0, 10, 10),
+            rectangle(50, 50, 60, 60),
+            rectangle(10, 20, 20, 30),
+            rectangle(10, 0, 20, 10),
+            rectangle(0, 10, 10, 20),
+        ]);
+        // Shape 2 is disjoint, shape 3 is the first that touches shape 0
+        // (shape 4 touches too, but later in shape order).
+        assert_eq!(first_touching_neighbor(&layout, "TOP", 0), Some(3));
+        // A corner-only contact is not touching.
+        assert_eq!(first_touching_neighbor(&layout, "TOP", 1), None);
+        // Missing cells, indices and non-rectangles yield no neighbour.
+        assert_eq!(first_touching_neighbor(&layout, "GHOST", 0), None);
+        assert_eq!(first_touching_neighbor(&layout, "TOP", 99), None);
+        let mut path_layout = layout;
+        path_layout.cells.get_mut("TOP").unwrap().shapes[0].geometry = Geometry::Path {
+            points: vec![(0, 0), (10, 10)],
+            width: 2,
+        };
+        assert_eq!(first_touching_neighbor(&path_layout, "TOP", 0), None);
+    }
+
+    #[test]
+    fn rectangle_center_is_the_midpoint_without_overflow() {
+        assert_eq!(
+            rectangle_center(&Rect::new(100, 100, 300, 200).unwrap()),
+            (200, 150)
+        );
+        assert_eq!(
+            rectangle_center(&Rect::new(-101, -1, 0, 0).unwrap()),
+            (-51, -1),
+            "floored midpoint of an odd, negative span"
+        );
+        assert_eq!(
+            rectangle_center(&Rect::new(i64::MIN, 0, i64::MAX, 10).unwrap()),
+            (-1, 5),
+            "extreme spans do not overflow"
         );
     }
 
