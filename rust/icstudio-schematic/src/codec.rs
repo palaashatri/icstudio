@@ -24,9 +24,21 @@
 //!
 //! ```text
 //! pos<TAB>INSTANCE<TAB>X<TAB>Y
-//! wire<TAB>FROM_INSTANCE<TAB>FROM_PIN<TAB>TO_INSTANCE<TAB>TO_PIN
+//! wire<TAB>FROM_INSTANCE<TAB>FROM_PIN<TAB>TO_INSTANCE<TAB>TO_PIN[<TAB>X,Y;X,Y,...]
 //! label<TAB>NET<TAB>X<TAB>Y
 //! ```
+//!
+//! The optional trailing wire field is the v2 via extension: editable
+//! via points as `x,y` pairs joined by `;` (e.g. `100,50;200,50`). It is
+//! emitted only when the wire carries via points, so a wire without via
+//! points -- and therefore every v1 file and every graphical-data-free
+//! v2 file -- serializes byte-for-byte exactly as before this extension.
+//! The frozen schematic schema (`schemas/`) is unchanged; the extension
+//! is documented here and in `ir::Wire`. The reader accepts both wire
+//! spellings and rejects a malformed via list (empty field or point,
+//! missing/extra commas, non-integer, off-grid, out-of-bounds, or more
+//! than [`MAX_WIRE_VIA_POINTS`](crate::MAX_WIRE_VIA_POINTS) points) with
+//! a line error.
 //!
 //! Serialization emits version 1 whenever the schematic carries no
 //! positions, wires, or labels, and version 2 otherwise; a v1 file
@@ -49,7 +61,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::SchematicError;
-use crate::ir::{Instance, Master, NetLabel, PinRef, Schematic, Wire};
+use crate::ir::{Instance, Master, NetLabel, PinRef, Schematic, Wire, validate_via_list};
 
 /// Durable schematic text codec (format versions 1 and 2; see the
 /// module documentation for the version rule).
@@ -141,14 +153,33 @@ impl SchematicCodec {
                 );
             }
             for wire in schematic.wires() {
-                let _ = writeln!(
-                    output,
-                    "wire\t{}\t{}\t{}\t{}",
-                    escape(&wire.from.instance),
-                    wire.from.pin,
-                    escape(&wire.to.instance),
-                    wire.to.pin
-                );
+                if wire.via.is_empty() {
+                    // Historical spelling: byte-identical to pre-via v2.
+                    let _ = writeln!(
+                        output,
+                        "wire\t{}\t{}\t{}\t{}",
+                        escape(&wire.from.instance),
+                        wire.from.pin,
+                        escape(&wire.to.instance),
+                        wire.to.pin
+                    );
+                } else {
+                    let via = wire
+                        .via
+                        .iter()
+                        .map(|(x, y)| format!("{x},{y}"))
+                        .collect::<Vec<_>>()
+                        .join(";");
+                    let _ = writeln!(
+                        output,
+                        "wire\t{}\t{}\t{}\t{}\t{}",
+                        escape(&wire.from.instance),
+                        wire.from.pin,
+                        escape(&wire.to.instance),
+                        wire.to.pin,
+                        via
+                    );
+                }
             }
             for label in schematic.labels() {
                 let _ = writeln!(
@@ -300,7 +331,20 @@ impl SchematicCodec {
                             positions.push((line_number, instance, position));
                         }
                         "wire" => {
-                            expect_fields(line_number, &fields, 5)?;
+                            if fields.len() != 5 && fields.len() != 6 {
+                                return Err(invalid(
+                                    line_number,
+                                    &format!(
+                                        "record 'wire' has {} fields, expected 5 or 6",
+                                        fields.len()
+                                    ),
+                                ));
+                            }
+                            let via = if fields.len() == 6 {
+                                parse_via_field(line_number, fields[5])?
+                            } else {
+                                Vec::new()
+                            };
                             let wire = Wire {
                                 from: PinRef {
                                     instance: unescape(fields[1])?,
@@ -310,6 +354,7 @@ impl SchematicCodec {
                                     instance: unescape(fields[3])?,
                                     pin: parse_pin(line_number, fields[4])?,
                                 },
+                                via,
                             };
                             if wires.iter().any(|(_, seen)| seen.same_wire(&wire)) {
                                 return Err(invalid(line_number, "duplicate wire record"));
@@ -380,6 +425,54 @@ fn parse_coordinate(line_number: usize, field: &str) -> Result<i64, SchematicErr
     field
         .parse::<i64>()
         .map_err(|_| invalid(line_number, &format!("invalid coordinate '{field}'")))
+}
+
+/// Parses the optional v2 wire via field (`x,y;x,y`, see the module
+/// docs), rejecting malformed lists with a line error. Semantic checks
+/// (count, grid, bounds) reuse the IR via validation so the reader and
+/// the builders agree exactly.
+fn parse_via_field(line_number: usize, field: &str) -> Result<Vec<(i64, i64)>, SchematicError> {
+    if field.is_empty() {
+        return Err(invalid(line_number, "malformed wire via list: empty field"));
+    }
+    let mut via = Vec::new();
+    for point in field.split(';') {
+        if point.is_empty() {
+            return Err(invalid(
+                line_number,
+                &format!("malformed wire via list '{field}': empty point"),
+            ));
+        }
+        let mut coordinates = point.split(',');
+        let x = coordinates.next().unwrap_or_default();
+        let Some(y) = coordinates.next() else {
+            return Err(invalid(
+                line_number,
+                &format!("malformed wire via point '{point}': expected 'x,y'"),
+            ));
+        };
+        if coordinates.next().is_some() {
+            return Err(invalid(
+                line_number,
+                &format!("malformed wire via point '{point}': expected 'x,y'"),
+            ));
+        }
+        let x = x.parse::<i64>().map_err(|_| {
+            invalid(
+                line_number,
+                &format!("malformed wire via point '{point}': invalid x coordinate '{x}'"),
+            )
+        })?;
+        let y = y.parse::<i64>().map_err(|_| {
+            invalid(
+                line_number,
+                &format!("malformed wire via point '{point}': invalid y coordinate '{y}'"),
+            )
+        })?;
+        via.push((x, y));
+    }
+    validate_via_list(&via).map_err(|error| invalid(line_number, &error.0))?;
+    Ok(via)
 }
 
 fn parse_pin(line_number: usize, field: &str) -> Result<usize, SchematicError> {

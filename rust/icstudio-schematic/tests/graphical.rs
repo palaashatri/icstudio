@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use icstudio_connectivity::Terminal;
 use icstudio_netlist::{DeviceKind, SpiceParser, SpiceWriter};
 use icstudio_schematic::{
-    Instance, NetLabel, PatchOp, PinRef, Schematic, SchematicCodec, SchematicPatch, Wire, netlist,
+    Instance, MAX_WIRE_VIA_POINTS, NetLabel, PatchOp, PinRef, Schematic, SchematicCodec,
+    SchematicPatch, Wire, netlist,
 };
 
 fn nets(names: &[&str]) -> Vec<String> {
@@ -39,6 +40,7 @@ fn wire_divider() -> Schematic {
         .with_wire(Wire {
             from: pin("R1", 1),
             to: pin("R2", 0),
+            via: Vec::new(),
         })
         .unwrap()
 }
@@ -60,6 +62,7 @@ fn graphical_sample() -> Schematic {
         .with_wire(Wire {
             from: pin("R1", 1),
             to: pin("R2", 0),
+            via: Vec::new(),
         })
         .unwrap()
         .with_label(NetLabel {
@@ -232,6 +235,7 @@ fn wire_joining_named_terminals_uses_first_terminal_name() {
         .with_wire(Wire {
             from: pin("R1", 1),
             to: pin("R2", 0),
+            via: Vec::new(),
         })
         .unwrap();
     let library = BTreeMap::new();
@@ -291,6 +295,7 @@ fn dangling_wire_endpoints_are_errors() {
         .with_wire(Wire {
             from: pin("R1", 0),
             to: pin("NOPE", 0),
+            via: Vec::new(),
         })
         .unwrap();
     let error = schematic.validate().unwrap_err();
@@ -303,6 +308,7 @@ fn dangling_wire_endpoints_are_errors() {
         .with_wire(Wire {
             from: pin("R1", 9),
             to: pin("R1", 0),
+            via: Vec::new(),
         })
         .unwrap();
     let error = schematic.validate().unwrap_err();
@@ -315,10 +321,12 @@ fn duplicate_wires_are_rejected_including_reversed() {
     let wire = Wire {
         from: pin("R1", 0),
         to: pin("R2", 0),
+        via: Vec::new(),
     };
     let reversed = Wire {
         from: pin("R2", 0),
         to: pin("R1", 0),
+        via: Vec::new(),
     };
     let schematic = Schematic::new("s")
         .unwrap()
@@ -334,6 +342,7 @@ fn duplicate_wires_are_rejected_including_reversed() {
     let patch = SchematicPatch::new(vec![PatchOp::AddWire(Wire {
         from: pin("R2", 0),
         to: pin("R1", 0),
+        via: Vec::new(),
     })]);
     let error = patch.apply(&schematic).unwrap_err();
     assert!(error.0.contains("duplicate wire"), "{error}");
@@ -428,6 +437,7 @@ fn graphical_patch_ops_apply_and_remove() {
     let wire = Wire {
         from: pin("R1", 1),
         to: pin("R2", 0),
+        via: Vec::new(),
     };
     let label = NetLabel {
         net: "out".to_string(),
@@ -458,6 +468,7 @@ fn graphical_patch_ops_apply_and_remove() {
         PatchOp::remove_wire(Wire {
             from: pin("R2", 0),
             to: pin("R1", 1),
+            via: Vec::new(),
         })
         .unwrap(),
         PatchOp::remove_label(label.clone()).unwrap(),
@@ -477,6 +488,7 @@ fn graphical_patch_ops_apply_and_remove() {
         PatchOp::remove_wire(Wire {
             from: pin("R1", 0),
             to: pin("R2", 1),
+            via: Vec::new(),
         })
         .unwrap(),
     ]);
@@ -500,6 +512,7 @@ fn graphical_patch_ops_apply_and_remove() {
         PatchOp::add_wire(Wire {
             from: pin("R1", 0),
             to: pin("NOPE", 0),
+            via: Vec::new(),
         })
         .unwrap(),
     ]);
@@ -540,6 +553,7 @@ fn empty_subcircuit_terminal_binds_through_its_wire() {
         .with_wire(Wire {
             from: pin("RS", 1),
             to: pin("X1", 0),
+            via: Vec::new(),
         })
         .unwrap();
     let flattened = netlist(&top, &library).unwrap();
@@ -578,11 +592,13 @@ fn wire_connected_inverter_end_to_end() {
         .with_wire(Wire {
             from: pin("MP", 0),
             to: pin("MN", 0),
+            via: Vec::new(),
         })
         .unwrap()
         .with_wire(Wire {
             from: pin("MP", 1),
             to: pin("MN", 1),
+            via: Vec::new(),
         })
         .unwrap()
         .with_label(NetLabel {
@@ -639,4 +655,212 @@ fn wire_connected_inverter_end_to_end() {
     let encoded = SchematicCodec::serialize(&schematic).unwrap();
     assert!(encoded.starts_with("ICSTUDIO_SCHEMATIC\t2\n"), "{encoded}");
     assert_eq!(SchematicCodec::deserialize(&encoded).unwrap(), schematic);
+}
+
+// --- Editable wire via points (v2 extension, presentational only) ---
+
+/// `wire_divider` with explicit via points on its only wire.
+fn wire_divider_with_via(via: Vec<(i64, i64)>) -> Schematic {
+    Schematic::new("divider")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", ""], "1k"))
+        .unwrap()
+        .with_instance(resistor("R2", &["", "out"], "2k"))
+        .unwrap()
+        .with_wire(Wire::with_via_points(pin("R1", 1), pin("R2", 0), via).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn wire_via_validation_rejects_off_grid_overlong_and_out_of_bounds() {
+    let from = pin("R1", 1);
+    let to = pin("R2", 0);
+    // Off the 50-unit grid.
+    let error = Wire::with_via_points(from.clone(), to.clone(), vec![(10, 50)]).unwrap_err();
+    assert!(error.0.contains("grid"), "{error}");
+    // More than the cap.
+    let many = vec![(0, 0); MAX_WIRE_VIA_POINTS + 1];
+    let error = Wire::with_via_points(from.clone(), to.clone(), many).unwrap_err();
+    assert!(error.0.contains("via points"), "{error}");
+    // Exactly at the cap is accepted.
+    assert!(
+        Wire::with_via_points(from.clone(), to.clone(), vec![(0, 0); MAX_WIRE_VIA_POINTS]).is_ok()
+    );
+    // Outside coordinate bounds (on-grid but too large).
+    let error =
+        Wire::with_via_points(from.clone(), to.clone(), vec![(1_000_000_050, 0)]).unwrap_err();
+    assert!(error.0.contains("outside"), "{error}");
+    // Builder via `with_wire` with a literal also validates, and the
+    // empty-via wire (the default) is unaffected.
+    let base = Schematic::new("s")
+        .unwrap()
+        .with_instance(resistor("R1", &["a", "b"], "1k"))
+        .unwrap()
+        .with_instance(resistor("R2", &["c", "d"], "2k"))
+        .unwrap();
+    let bad = Wire {
+        from: pin("R1", 1),
+        to: pin("R2", 0),
+        via: vec![(25, 0)],
+    };
+    assert!(base.clone().with_wire(bad).is_err());
+    assert!(Wire::new(from.clone(), to).unwrap().via.is_empty());
+    // Patch-builder rejection for an off-grid set_wire_via.
+    assert!(PatchOp::set_wire_via(0, vec![(10, 0)]).is_err());
+}
+
+#[test]
+fn v2_codec_round_trips_wire_via_points_and_keeps_empty_via_byte_identical() {
+    let with_via = wire_divider_with_via(vec![(100, 50), (200, 50)]);
+    let text = SchematicCodec::serialize(&with_via).unwrap();
+    assert!(text.starts_with("ICSTUDIO_SCHEMATIC\t2\n"), "{text}");
+    assert!(
+        text.contains("wire\tR1\t1\tR2\t0\t100,50;200,50\n"),
+        "{text}"
+    );
+    let decoded = SchematicCodec::deserialize(&text).unwrap();
+    assert_eq!(decoded, with_via);
+    assert_eq!(decoded.wires()[0].via, [(100, 50), (200, 50)]);
+    assert_eq!(SchematicCodec::serialize(&decoded).unwrap(), text);
+
+    // The hand-written historical spelling (no trailing field) decodes
+    // to an empty via and re-emits byte-identically (no trailing field).
+    let historical = text.replacen("\t100,50;200,50", "", 1);
+    let decoded = SchematicCodec::deserialize(&historical).unwrap();
+    assert!(decoded.wires()[0].via.is_empty());
+    assert_eq!(decoded.wires()[0].from, pin("R1", 1));
+    assert_eq!(decoded.wires()[0].to, pin("R2", 0));
+    assert_eq!(SchematicCodec::serialize(&decoded).unwrap(), historical);
+
+    // An empty-via wire built in code emits the historical spelling.
+    let plain = wire_divider();
+    let plain_text = SchematicCodec::serialize(&plain).unwrap();
+    assert!(plain_text.contains("wire\tR1\t1\tR2\t0\n"), "{plain_text}");
+    assert!(!plain_text.contains("wire\tR1\t1\tR2\t0\t"), "{plain_text}");
+}
+
+#[test]
+fn v2_codec_rejects_malformed_wire_via_lists_with_line_errors() {
+    let head = "ICSTUDIO_SCHEMATIC\t2\nschematic\ts\t0\n\
+                instance\tR1\tprimitive:resistor\ta,b\t1k\t\n\
+                instance\tR2\tprimitive:resistor\tc,d\t2k\t\n";
+    let cases: Vec<String> = vec![
+        format!("{head}wire\tR1\t1\tR2\t0\t\n"),        // empty field
+        format!("{head}wire\tR1\t1\tR2\t0\t100,50;\n"), // empty point
+        format!("{head}wire\tR1\t1\tR2\t0\t100\n"),     // missing comma
+        format!("{head}wire\tR1\t1\tR2\t0\t100,50,25\n"), // extra comma
+        format!("{head}wire\tR1\t1\tR2\t0\tx,50\n"),    // non-integer
+        format!("{head}wire\tR1\t1\tR2\t0\t10,50\n"),   // off grid
+        format!("{head}wire\tR1\t1\tR2\t0\t1000000050,0\n"), // out of bounds
+        format!(
+            "{head}wire\tR1\t1\tR2\t0\t{}\n",
+            vec!["0,0"; MAX_WIRE_VIA_POINTS + 1].join(";")
+        ), // over the cap
+        format!("{head}wire\tR1\t1\tR2\t0\t100,50\t999,999\n"), // too many fields
+    ];
+    for bad in &cases {
+        let error = SchematicCodec::deserialize(bad).unwrap_err();
+        assert!(error.0.contains("line 5"), "{error} in {bad:?}");
+    }
+}
+
+#[test]
+fn wire_via_points_do_not_change_connectivity_or_net_names() {
+    let library = BTreeMap::new();
+    let plain = wire_divider();
+    let routed = wire_divider_with_via(vec![(100, 50), (200, 50), (200, 150)]);
+    for device in ["R_R1", "R_R2"] {
+        assert_eq!(
+            flattened_terminals(&plain, &library, device),
+            flattened_terminals(&routed, &library, device),
+            "{device}"
+        );
+    }
+    // The whole flattened netlists are identical.
+    let plain_flat = netlist(&plain, &library).unwrap();
+    let routed_flat = netlist(&routed, &library).unwrap();
+    assert_eq!(
+        SpiceWriter::canonical_text(&plain_flat).unwrap(),
+        SpiceWriter::canonical_text(&routed_flat).unwrap()
+    );
+    // Connectivity agrees too: same named nets, same connected pairs.
+    let plain_nets = plain.connectivity(&[]).unwrap();
+    let routed_nets = routed.connectivity(&[]).unwrap();
+    assert_eq!(
+        plain_nets
+            .iter()
+            .map(|net| net.name.clone())
+            .collect::<Vec<_>>(),
+        routed_nets
+            .iter()
+            .map(|net| net.name.clone())
+            .collect::<Vec<_>>()
+    );
+    let empty1 = Terminal {
+        instance: "R1".to_string(),
+        pin: "1".to_string(),
+    };
+    let empty2 = Terminal {
+        instance: "R2".to_string(),
+        pin: "0".to_string(),
+    };
+    assert!(routed.are_connected(&[], &empty1, &empty2).unwrap());
+}
+
+#[test]
+fn set_wire_via_patch_replaces_one_wire_all_or_nothing() {
+    let base = wire_divider();
+    let patch = SchematicPatch::new(vec![
+        PatchOp::set_wire_via(0, vec![(100, 50), (200, 50)]).unwrap(),
+    ]);
+    assert_eq!(patch.describe(), "1 operations: set_wire_via x1");
+    let patched = patch.apply(&base).unwrap();
+    // Input untouched, endpoints unchanged, revision not advanced.
+    assert!(base.wires()[0].via.is_empty());
+    assert_eq!(patched.revision(), 0);
+    assert_eq!(patched.wires()[0].from, pin("R1", 1));
+    assert_eq!(patched.wires()[0].to, pin("R2", 0));
+    assert_eq!(patched.wires()[0].via, [(100, 50), (200, 50)]);
+    // Clearing the via list restores the plain wire.
+    let cleared = SchematicPatch::new(vec![PatchOp::set_wire_via(0, Vec::new()).unwrap()])
+        .apply(&patched)
+        .unwrap();
+    assert_eq!(cleared.wires(), base.wires());
+    // Builder support for adding a wire that already carries vias.
+    let no_wires = Schematic::new("divider")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", ""], "1k"))
+        .unwrap()
+        .with_instance(resistor("R2", &["", "out"], "2k"))
+        .unwrap();
+    let added = SchematicPatch::new(vec![
+        PatchOp::add_wire_with_via(pin("R1", 1), pin("R2", 0), vec![(50, 50)]).unwrap(),
+    ])
+    .apply(&no_wires)
+    .unwrap();
+    assert_eq!(added.wires()[0].via, [(50, 50)]);
+
+    // Out-of-range index fails the whole patch (a valid first op is
+    // discarded with it), and a literal bypassing the builder is
+    // re-validated at apply time.
+    let atomic = SchematicPatch::new(vec![
+        PatchOp::set_wire_via(0, vec![(100, 50)]).unwrap(),
+        PatchOp::set_wire_via(9, vec![(100, 50)]).unwrap(),
+    ]);
+    let error = atomic.apply(&base).unwrap_err();
+    assert!(error.0.contains("out of range"), "{error}");
+    assert!(base.wires()[0].via.is_empty());
+    let literal = SchematicPatch::new(vec![PatchOp::SetWireVia {
+        index: 0,
+        via: vec![(10, 0)],
+    }]);
+    assert!(literal.apply(&base).is_err());
 }

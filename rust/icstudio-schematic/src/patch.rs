@@ -9,8 +9,9 @@ use std::collections::BTreeMap;
 
 use crate::SchematicError;
 use crate::ir::{
-    Instance, Master, NetLabel, Schematic, Wire, validate_instance_position, validate_label,
-    validate_name, validate_net_ref, validate_value, validate_wire,
+    Instance, Master, NetLabel, PinRef, Schematic, Wire, validate_instance_position,
+    validate_label, validate_name, validate_net_ref, validate_value, validate_via_list,
+    validate_wire,
 };
 
 /// One semantic schematic edit.
@@ -36,6 +37,10 @@ pub enum PatchOp {
     },
     AddWire(Wire),
     RemoveWire(Wire),
+    SetWireVia {
+        index: usize,
+        via: Vec<(i64, i64)>,
+    },
     AddLabel(NetLabel),
     RemoveLabel(NetLabel),
 }
@@ -134,12 +139,35 @@ impl PatchOp {
         Ok(PatchOp::AddWire(wire))
     }
 
+    /// Adds a graphical wire joining two pins and carrying editable via
+    /// points. Endpoint and via syntax are checked here; endpoint
+    /// existence, pin range, and duplication are checked when the patch
+    /// applies.
+    pub fn add_wire_with_via(
+        from: PinRef,
+        to: PinRef,
+        via: Vec<(i64, i64)>,
+    ) -> Result<Self, SchematicError> {
+        let wire = Wire::with_via_points(from, to, via)?;
+        Ok(PatchOp::AddWire(wire))
+    }
+
     /// Removes the wire joining two pins (endpoint order ignored),
     /// erroring at apply time when no such wire exists.
     pub fn remove_wire(wire: impl Into<Wire>) -> Result<Self, SchematicError> {
         let wire = wire.into();
         validate_wire(&wire)?;
         Ok(PatchOp::RemoveWire(wire))
+    }
+
+    /// Replaces the via list of the wire at `index` (insertion order in
+    /// the schematic being patched), leaving its endpoints unchanged.
+    /// The via list is checked here (count, grid, bounds); the index
+    /// range is checked when the patch applies, all-or-nothing like
+    /// every other operation.
+    pub fn set_wire_via(index: usize, via: Vec<(i64, i64)>) -> Result<Self, SchematicError> {
+        validate_via_list(&via)?;
+        Ok(PatchOp::SetWireVia { index, via })
     }
 
     /// Adds a net label. The net reference and bounded position are
@@ -174,6 +202,7 @@ impl PatchOp {
             PatchOp::SetPosition { .. } => "set_position",
             PatchOp::AddWire(_) => "add_wire",
             PatchOp::RemoveWire(_) => "remove_wire",
+            PatchOp::SetWireVia { .. } => "set_wire_via",
             PatchOp::AddLabel(_) => "add_label",
             PatchOp::RemoveLabel(_) => "remove_label",
         }
@@ -217,6 +246,10 @@ impl PatchOp {
             }
             PatchOp::RemoveWire(wire) => {
                 schematic.remove_wire(wire)?;
+                Ok(schematic)
+            }
+            PatchOp::SetWireVia { index, via } => {
+                schematic.set_wire_via(*index, via.clone())?;
                 Ok(schematic)
             }
             PatchOp::AddLabel(label) => {

@@ -12,7 +12,8 @@
 //! netlisting.
 //!
 //! A schematic may also carry optional graphical data: instance
-//! `positions` on the [`SCHEMATIC_GRID`], pin-to-pin `wires`, and
+//! `positions` on the [`SCHEMATIC_GRID`], pin-to-pin `wires` (each wire
+//! may carry editable via points, presentational only), and
 //! `labels` naming nets. An instance terminal stored as `""` is
 //! connected only through wires (and, through them, a label or another
 //! named terminal); every field defaults to empty, so a schematic
@@ -117,6 +118,12 @@ pub const SCHEMATIC_GRID: i64 = 50;
 /// symbol editor bound so geometry arithmetic cannot overflow.
 pub const MAX_GRAPHICAL_COORDINATE: i64 = 1_000_000_000;
 
+/// Maximum number of editable via points on one graphical wire.
+///
+/// Via points are presentational only (see [`Wire::via`]); the cap keeps a
+/// stored wire bounded exactly like the other graphical collections.
+pub const MAX_WIRE_VIA_POINTS: usize = 64;
+
 /// A reference to one instance terminal (pin), by instance name and
 /// zero-based pin index into that instance's terminals.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,21 +150,56 @@ impl PinRef {
 /// so a wire and its reversal are the same wire for duplicate detection
 /// and removal (see [`Schematic::validate`]). The stored endpoint order
 /// is preserved as written.
+///
+/// `via` holds editable intermediate routing points in IR database units
+/// (on the [`SCHEMATIC_GRID`], at most [`MAX_WIRE_VIA_POINTS`]). Via
+/// points are presentational only: connectivity, net naming, and
+/// netlisting ignore them, so a wire with via points joins exactly the
+/// same pins as the same wire with an empty `via`. An empty `via` (the
+/// default) keeps the plain endpoint-only wire and its historical
+/// encoding unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Wire {
     /// First joined pin.
     pub from: PinRef,
     /// Second joined pin.
     pub to: PinRef,
+    /// Editable via (bend) points between the endpoints, in stored order.
+    pub via: Vec<(i64, i64)>,
 }
 
 impl Wire {
-    /// A validated wire (both endpoint instance names must be valid;
-    /// existence and pin range are schematic-wide checks made later).
+    /// A validated wire with no via points (both endpoint instance names
+    /// must be valid; existence and pin range are schematic-wide checks
+    /// made later).
     pub fn new(from: PinRef, to: PinRef) -> Result<Self, SchematicError> {
         validate_pin_ref(&from)?;
         validate_pin_ref(&to)?;
-        Ok(Wire { from, to })
+        Ok(Wire {
+            from,
+            to,
+            via: Vec::new(),
+        })
+    }
+
+    /// A validated wire carrying editable via points. The via list is
+    /// checked exactly as [`validate_wire`] checks it (count, grid, and
+    /// bounds); endpoint existence is a schematic-wide check made later.
+    pub fn with_via_points(
+        from: PinRef,
+        to: PinRef,
+        via: Vec<(i64, i64)>,
+    ) -> Result<Self, SchematicError> {
+        let wire = Wire { from, to, via };
+        validate_wire(&wire)?;
+        Ok(wire)
+    }
+
+    /// Returns this wire with its via list replaced (validated).
+    pub fn with_via(mut self, via: Vec<(i64, i64)>) -> Result<Self, SchematicError> {
+        validate_via_points(&via, &self.from, &self.to)?;
+        self.via = via;
+        Ok(self)
     }
 
     /// The endpoint-order-independent identity of this wire.
@@ -177,7 +219,11 @@ impl Wire {
 
 impl From<(PinRef, PinRef)> for Wire {
     fn from((from, to): (PinRef, PinRef)) -> Self {
-        Wire { from, to }
+        Wire {
+            from,
+            to,
+            via: Vec::new(),
+        }
     }
 }
 
@@ -244,11 +290,52 @@ pub(crate) fn validate_pin_ref(pin_ref: &PinRef) -> Result<(), SchematicError> {
     validate_name("instance", &pin_ref.instance)
 }
 
-/// Validates a wire's endpoint-name syntax (existence is checked against
-/// a schematic, not here).
+/// Validates a wire's endpoint-name syntax and its via list (existence
+/// of the endpoints is checked against a schematic, not here).
 pub(crate) fn validate_wire(wire: &Wire) -> Result<(), SchematicError> {
     validate_pin_ref(&wire.from)?;
-    validate_pin_ref(&wire.to)
+    validate_pin_ref(&wire.to)?;
+    validate_via_points(&wire.via, &wire.from, &wire.to)
+}
+
+/// Validates one wire's via list: at most [`MAX_WIRE_VIA_POINTS`] points,
+/// every point on the [`SCHEMATIC_GRID`] and within
+/// [`MAX_GRAPHICAL_COORDINATE`] on both axes. The endpoints naming the
+/// wire in the error are only context; the endpoints themselves are
+/// unchanged by via validation.
+pub(crate) fn validate_via_points(
+    via: &[(i64, i64)],
+    from: &PinRef,
+    to: &PinRef,
+) -> Result<(), SchematicError> {
+    validate_via_list(via).map_err(|error| {
+        SchematicError(format!(
+            "wire between '{}' pin {} and '{}' pin {}: {}",
+            from.instance, from.pin, to.instance, to.pin, error.0
+        ))
+    })
+}
+
+/// Validates a via list without endpoint context (used by the
+/// index-addressed `set_wire_via` patch builder, where the endpoints are
+/// only known at apply time).
+pub(crate) fn validate_via_list(via: &[(i64, i64)]) -> Result<(), SchematicError> {
+    if via.len() > MAX_WIRE_VIA_POINTS {
+        return Err(SchematicError(format!(
+            "wire has {} via points, at most {MAX_WIRE_VIA_POINTS} are allowed",
+            via.len()
+        )));
+    }
+    for point in via {
+        validate_bounded_coordinate("wire via point", &format!("{point:?}"), *point)?;
+        if point.0 % SCHEMATIC_GRID != 0 || point.1 % SCHEMATIC_GRID != 0 {
+            return Err(SchematicError(format!(
+                "wire via point ({}, {}) is off the {SCHEMATIC_GRID}-unit grid",
+                point.0, point.1
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates a label's intrinsic invariants: a valid net reference and a
@@ -844,7 +931,19 @@ impl Schematic {
 
     /// Appends a wire joining two pin references given directly.
     pub fn with_wire_between(self, from: PinRef, to: PinRef) -> Result<Self, SchematicError> {
-        self.with_wire(Wire { from, to })
+        self.with_wire(Wire::new(from, to)?)
+    }
+
+    /// Appends a wire joining two pin references and carrying editable
+    /// via points (validated here; endpoint existence deferred to
+    /// [`validate`](Schematic::validate) as for [`with_wire`](Schematic::with_wire)).
+    pub fn with_wire_between_via(
+        self,
+        from: PinRef,
+        to: PinRef,
+        via: Vec<(i64, i64)>,
+    ) -> Result<Self, SchematicError> {
+        self.with_wire(Wire::with_via_points(from, to, via)?)
     }
 
     /// Appends a net label; an identical label (same canonical net and
@@ -952,6 +1051,26 @@ impl Schematic {
         self.check_pin_ref(&wire.from, "wire endpoint")?;
         self.check_pin_ref(&wire.to, "wire endpoint")?;
         self.insert_wire(wire)
+    }
+
+    /// Replaces the via list of the wire at `index` (insertion order),
+    /// erroring when the index is out of range (patch semantics; the
+    /// endpoints are unchanged and the whole patch re-validates).
+    pub(crate) fn set_wire_via(
+        &mut self,
+        index: usize,
+        via: Vec<(i64, i64)>,
+    ) -> Result<(), SchematicError> {
+        let Some(wire) = self.wires.get(index) else {
+            return Err(SchematicError(format!(
+                "wire index {index} is out of range in schematic '{}' ({} wire(s))",
+                self.name,
+                self.wires.len()
+            )));
+        };
+        validate_via_points(&via, &wire.from, &wire.to)?;
+        self.wires[index].via = via;
+        Ok(())
     }
 
     /// Removes the wire joining the same two pins (in either order),

@@ -928,6 +928,7 @@ mod tests {
             .with_wire(Wire {
                 from: pin("R1", 1),
                 to: pin("R2", 0),
+                via: Vec::new(),
             })
             .expect("wire")
             .with_label(NetLabel {

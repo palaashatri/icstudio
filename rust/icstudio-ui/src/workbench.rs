@@ -65,8 +65,8 @@ use crate::review::{
 };
 use crate::schematic_scene::{
     PIN_RADIUS, PinSide, Point as ScenePoint, SceneBusGlyph, SceneInstance, SceneLabel, ScenePin,
-    SchematicScene, SymbolShape as DeviceShape, WireSegment, canvas_position_to_ir,
-    ir_position_to_canvas, orthogonal_wire_points, voltage_text,
+    SchematicScene, SymbolShape as DeviceShape, VIA_POINT_RADIUS, WireSegment,
+    canvas_position_to_ir, ir_position_to_canvas, orthogonal_wire_points, voltage_text,
 };
 use crate::staged::{CommonField, FieldKind, StagedEdit, common_field, infer_kind};
 use crate::symbol_scene::{
@@ -378,6 +378,17 @@ struct SchematicCanvas {
     /// that single pin. Instance and label selection clear it, and it
     /// clears them, so at most one selection kind is active.
     selected_pins: Vec<(String, usize)>,
+    /// Wire-mode selected graphical wire, as an index into the IR
+    /// schematic's wire list (insertion order). Selecting a wire clears
+    /// instance/pin/label selection, and those clear it, so at most one
+    /// selection kind is active.
+    selected_wire: Option<usize>,
+    /// Individually selected via point of [`Self::selected_wire`]
+    /// (index into that wire's IR via list), if any. Wire-segment
+    /// clicks clear it; via-point clicks/drags and via insertion set
+    /// it. Delete removes this via point when set, else the wire's
+    /// last via point (documented in `Workbench::remove_selected_via`).
+    selected_via: Option<usize>,
     /// Parent schematics while editing in place inside a descended
     /// subcircuit master, outermost first. Commits inside the descended
     /// schematic never touch this stack.
@@ -412,6 +423,52 @@ impl SchematicCanvas {
     /// Adds or removes one instance from the selection (shift-click).
     fn toggle_selected(&mut self, name: &str) {
         self.selected.toggle(name);
+    }
+
+    /// Clears the Wire-mode wire/via selection, if any.
+    fn clear_wire_selection(&mut self) {
+        self.selected_wire = None;
+        self.selected_via = None;
+    }
+
+    /// Drops the wire selection when its IR index (or its selected via
+    /// index) no longer exists in `schematic` (after a commit/rebuild).
+    fn retain_wire_selection(&mut self, schematic: &Schematic) {
+        let Some(index) = self.selected_wire else {
+            return;
+        };
+        match schematic.wires().get(index) {
+            Some(wire) => {
+                if self
+                    .selected_via
+                    .is_some_and(|via_index| via_index >= wire.via.len())
+                {
+                    self.selected_via = None;
+                }
+            }
+            None => self.clear_wire_selection(),
+        }
+    }
+
+    /// Inspector text for the wire selection: the wire's endpoints, its
+    /// via count, and the individually selected via when there is one.
+    fn wire_selection_text(&self, schematic: &Schematic) -> Option<String> {
+        let wire = schematic.wires().get(self.selected_wire?)?;
+        let mut text = format!(
+            "wire {} pin {} \u{2192} {} pin {} ({} via)",
+            wire.from.instance,
+            wire.from.pin,
+            wire.to.instance,
+            wire.to.pin,
+            wire.via.len()
+        );
+        if let Some(via_index) = self.selected_via
+            && let Some((x, y)) = wire.via.get(via_index)
+        {
+            text.push_str(&format!(" via {via_index} ({x}, {y})"));
+        }
+        text.push_str(" (Delete removes a via)");
+        Some(text)
     }
 
     /// Whether the pin `(instance, index)` is pin-selected.
@@ -638,6 +695,30 @@ struct WireDrag {
     start: (f32, f32),
     /// Latest pointer scene position.
     current: (f32, f32),
+}
+
+/// An in-progress Wire-mode via-point drag, in scene coordinates.
+///
+/// Mirrors [`DragMove`]: the preview repaints from an in-memory copy of
+/// the schematic with the via moved (nothing is committed), release
+/// commits exactly one `set_wire_via` patch, and Esc cancels back to
+/// the committed schematic.
+#[derive(Debug, Clone, PartialEq)]
+struct WireViaDrag {
+    /// IR wire index being edited.
+    wire_index: usize,
+    /// Via index within that wire being dragged.
+    via_index: usize,
+    /// The wire's via list as committed when the drag started.
+    original_via: Vec<(i64, i64)>,
+    /// Latest preview via list (the dragged point snapped to IR).
+    preview_via: Vec<(i64, i64)>,
+    /// Pointer scene position when the drag started.
+    start: (f32, f32),
+    /// Pointer scene position at the latest move.
+    current: (f32, f32),
+    /// Whether the pointer moved past the click jitter threshold.
+    moved: bool,
 }
 
 /// Inline net-label editor opened by double-clicking empty canvas.
@@ -1480,7 +1561,9 @@ impl CanvasMode {
         match self {
             CanvasMode::Select => "click selects, drag bands, double-click labels",
             CanvasMode::Move => "drag the instance, or arrows nudge it",
-            CanvasMode::Wire => "click or drag from a pin to a second pin",
+            CanvasMode::Wire => {
+                "click or drag from a pin to a second pin; click a wire, then empty canvas to add a via"
+            }
             CanvasMode::Measure => "click two points to measure",
             CanvasMode::Probe => "click a net to highlight it; 0-7 picks the group",
             CanvasMode::Draw => {
@@ -1874,6 +1957,8 @@ pub struct Workbench {
     drag_move: Option<DragMove>,
     /// Wire-mode press-drag-release gesture in progress, if any.
     wire_drag: Option<WireDrag>,
+    /// Wire-mode via-point drag in progress, if any.
+    via_drag: Option<WireViaDrag>,
     /// Pin whose synthesised click event must be ignored because a
     /// press-drag-release wire gesture already consumed it.
     suppress_next_pin_click: Option<(String, usize)>,
@@ -2291,6 +2376,7 @@ impl Workbench {
             pending_merge: None,
             drag_move: None,
             wire_drag: None,
+            via_drag: None,
             suppress_next_pin_click: None,
             label_edit: None,
             label_input: None,
@@ -2581,6 +2667,7 @@ impl Workbench {
     pub fn with_schematic(mut self, schematic: Schematic) -> Self {
         self.drag_move = None;
         self.wire_drag = None;
+        self.via_drag = None;
         self.label_edit = None;
         let scene = SchematicScene::layout(&schematic);
         self.last_error = scene.warnings().first().cloned();
@@ -2595,6 +2682,8 @@ impl Workbench {
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
+            selected_wire: None,
+            selected_via: None,
             descend_stack: Vec::new(),
         });
         self.needs_fit = true;
@@ -2615,6 +2704,7 @@ impl Workbench {
     fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
         self.drag_move = None;
         self.wire_drag = None;
+        self.via_drag = None;
         self.label_edit = None;
         let (canvas, warning) = Self::schematic_canvas_for(root, name, schematic);
         self.schematic = Some(canvas);
@@ -2657,6 +2747,8 @@ impl Workbench {
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
+                selected_wire: None,
+                selected_via: None,
                 descend_stack: Vec::new(),
             },
             placement_error.or(scene_warning),
@@ -4645,6 +4737,7 @@ impl Workbench {
         let (canvas, warning) = Self::schematic_canvas_for(&root, &master_name, schematic);
         self.drag_move = None;
         self.wire_drag = None;
+        self.via_drag = None;
         self.label_edit = None;
         self.pending_pin = None;
         self.pending_merge = None;
@@ -4681,6 +4774,7 @@ impl Workbench {
         let mut child = self.schematic.take().expect("descended canvas present");
         self.drag_move = None;
         self.wire_drag = None;
+        self.via_drag = None;
         self.label_edit = None;
         self.pending_pin = None;
         self.pending_merge = None;
@@ -5891,6 +5985,7 @@ impl Workbench {
                     .instance(&pin.0)
                     .is_some_and(|instance| pin.1 < instance.pins().len())
             });
+            canvas.retain_wire_selection(&saved);
             if let Some(session) = canvas.session.as_mut() {
                 session.revision = saved.revision();
                 session.schematic = saved;
@@ -6185,6 +6280,7 @@ impl Workbench {
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.selected_label = None;
             canvas.selected_pins.clear();
+            canvas.clear_wire_selection();
             if shift {
                 canvas.toggle_selected(name);
             } else {
@@ -6204,6 +6300,7 @@ impl Workbench {
             canvas.selected_pins = vec![(instance.to_string(), index)];
             canvas.selected.clear();
             canvas.selected_label = None;
+            canvas.clear_wire_selection();
         }
     }
 
@@ -6226,6 +6323,7 @@ impl Workbench {
                 .collect();
             canvas.selected.clear();
             canvas.selected_label = None;
+            canvas.clear_wire_selection();
         }
     }
 
@@ -6439,10 +6537,17 @@ impl Workbench {
         self.pending_merge = None;
     }
 
-    /// Delete key: the selected net label, else the selected layout
-    /// shape, else every selected instance.
+    /// Delete key: in Wire mode on the schematic, one via point of the
+    /// selected wire (see `remove_selected_via`); else the selected net
+    /// label, else the selected layout shape, else every selected
+    /// instance.
     fn delete_selection(&mut self) {
-        if self.selected_label_index().is_some()
+        if self.mode() == CanvasMode::Wire
+            && self.active_canvas() == ActiveCanvas::Schematic
+            && self.selected_wire_index().is_some()
+        {
+            self.remove_selected_via();
+        } else if self.selected_label_index().is_some()
             && matches!(self.active_canvas(), ActiveCanvas::Schematic)
         {
             self.remove_selected_label();
@@ -6618,6 +6723,7 @@ impl Workbench {
                     .instance(&pin.0)
                     .is_some_and(|instance| pin.1 < instance.pins().len())
             });
+            canvas.retain_wire_selection(&source);
         }
     }
 
@@ -6851,6 +6957,276 @@ impl Workbench {
         self.wire_drag = None;
     }
 
+    // --- Wire-mode via-point editing ---
+    //
+    // A graphical wire is selected by clicking one of its segments (the
+    // segment divs are the hit areas; the scene tolerance
+    // `WIRE_HIT_TOLERANCE` also guards the empty-canvas insert below).
+    // While a wire is selected, clicking empty canvas inserts a via
+    // point at the snapped position on the nearest segment, dragging a
+    // via point moves it, and Delete removes a via point: the
+    // individually selected via point when one is selected (by clicking
+    // or dragging a via point, or by inserting it), otherwise the
+    // selected wire's last via point. Every commit is one
+    // `set_wire_via` patch through the revision-checked store save, or
+    // the in-memory patch for an ephemeral schematic -- exactly the
+    // paths wire creation (`add_wire_between`) uses.
+
+    /// IR index of the Wire-mode selected wire, if any.
+    fn selected_wire_index(&self) -> Option<usize> {
+        self.schematic
+            .as_ref()
+            .and_then(|canvas| canvas.selected_wire)
+    }
+
+    /// Clears the Wire-mode wire/via selection.
+    fn clear_selected_wire(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.clear_wire_selection();
+        }
+    }
+
+    /// Selects the graphical wire at IR `source_index` (a segment
+    /// click), clearing instance/pin/label selection and any
+    /// individually selected via point.
+    fn select_wire(&mut self, source_index: usize) {
+        self.last_error = None;
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_wire = Some(source_index);
+            canvas.selected_via = None;
+            canvas.selected.clear();
+            canvas.selected_pins.clear();
+            canvas.selected_label = None;
+        }
+    }
+
+    /// Selects one via point of the wire at IR `source_index` (a
+    /// via-point click or drag start).
+    fn select_wire_via(&mut self, source_index: usize, via_index: usize) {
+        self.last_error = None;
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_wire = Some(source_index);
+            canvas.selected_via = Some(via_index);
+            canvas.selected.clear();
+            canvas.selected_pins.clear();
+            canvas.selected_label = None;
+        }
+    }
+
+    /// Commits one `set_wire_via` patch for the wire at `index`:
+    /// revision-checked store save for a store-backed schematic,
+    /// in-memory patch for an ephemeral one (mirroring
+    /// `add_wire_between`).
+    fn commit_wire_via(
+        &mut self,
+        index: usize,
+        via: Vec<(i64, i64)>,
+    ) -> Result<(), SchematicError> {
+        let operation = PatchOp::set_wire_via(index, via)?;
+        if self.schematic_in_session().is_some() {
+            return self.apply_patch(vec![operation]);
+        }
+        let Some(source) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.ephemeral.clone())
+        else {
+            return Err(record_error(&mut self.last_error, no_schematic()));
+        };
+        match SchematicPatch::new(vec![operation]).apply(&source) {
+            Ok(next) => {
+                let scene = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
+                    self.last_error = scene.warnings().first().cloned();
+                    canvas.scene = scene;
+                    canvas.retain_wire_selection(&next);
+                    canvas.ephemeral = Some(next);
+                }
+                Ok(())
+            }
+            Err(error) => Err(record_error(&mut self.last_error, error)),
+        }
+    }
+
+    /// Inserts a via point into the selected wire at the nearest
+    /// segment to `scene`, at the position snapped to the schematic
+    /// grid, in one commit. The inserted point becomes the individually
+    /// selected via point.
+    fn insert_via_point(&mut self, scene: ScenePoint) {
+        let Some(wire_index) = self.selected_wire_index() else {
+            return;
+        };
+        let Some(source) = self.schematic_source() else {
+            self.last_error = Some(no_schematic().to_string());
+            return;
+        };
+        let Some(wire) = source.wires().get(wire_index) else {
+            self.clear_selected_wire();
+            self.last_error = Some("selected wire is not in the schematic".to_string());
+            return;
+        };
+        let insertion = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| {
+                canvas
+                    .scene
+                    .graphical_wires()
+                    .iter()
+                    .find(|candidate| candidate.source_index() == wire_index)
+            })
+            .map(|scene_wire| scene_wire.via_insertion_index(scene))
+            .unwrap_or_else(|| wire.via.len());
+        let mut via = wire.via.clone();
+        via.insert(insertion.min(via.len()), canvas_position_to_ir(scene));
+        if self.commit_wire_via(wire_index, via).is_ok()
+            && let Some(canvas) = self.schematic.as_mut()
+        {
+            canvas.selected_via = Some(insertion);
+        }
+    }
+
+    /// Removes one via point from the selected wire in one commit: the
+    /// individually selected via point when one is selected, otherwise
+    /// the wire's last via point. The individual selection is cleared
+    /// afterwards, so a further Delete removes the new last point. A
+    /// selected wire with no via points records an error.
+    fn remove_selected_via(&mut self) {
+        let Some(wire_index) = self.selected_wire_index() else {
+            return;
+        };
+        let Some(source) = self.schematic_source() else {
+            self.last_error = Some(no_schematic().to_string());
+            return;
+        };
+        let Some(wire) = source.wires().get(wire_index) else {
+            self.clear_selected_wire();
+            return;
+        };
+        let selected = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.selected_via)
+            .filter(|index| *index < wire.via.len());
+        let Some(via_index) = selected.or_else(|| wire.via.len().checked_sub(1)) else {
+            self.last_error = Some("selected wire has no via point to delete".to_string());
+            return;
+        };
+        let mut via = wire.via.clone();
+        via.remove(via_index);
+        if self.commit_wire_via(wire_index, via).is_ok()
+            && let Some(canvas) = self.schematic.as_mut()
+        {
+            canvas.selected_via = None;
+        }
+    }
+
+    /// Starts a via-point drag at a window position (Wire mode press on
+    /// a via point), selecting that via point.
+    fn begin_via_drag(
+        &mut self,
+        wire_index: usize,
+        via_index: usize,
+        position: gpui_kit::Point<gpui_kit::Pixels>,
+    ) {
+        let Some(source) = self.schematic_source() else {
+            return;
+        };
+        let Some(wire) = source.wires().get(wire_index) else {
+            return;
+        };
+        if via_index >= wire.via.len() {
+            return;
+        }
+        let original_via = wire.via.clone();
+        let scene = self.canvas_to_scene(position);
+        self.select_wire_via(wire_index, via_index);
+        self.via_drag = Some(WireViaDrag {
+            wire_index,
+            via_index,
+            original_via: original_via.clone(),
+            preview_via: original_via,
+            start: scene,
+            current: scene,
+            moved: false,
+        });
+    }
+
+    /// Tracks a via drag: repaints an in-memory preview schematic with
+    /// the dragged point snapped to the grid; commits nothing.
+    fn update_via_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        let scene = self.canvas_to_scene(position);
+        let Some(source) = self.schematic_source() else {
+            return;
+        };
+        let Some(drag) = self.via_drag.as_mut() else {
+            return;
+        };
+        drag.current = scene;
+        let dx = scene.0 - drag.start.0;
+        let dy = scene.1 - drag.start.1;
+        if dx * dx + dy * dy > 4.0 {
+            drag.moved = true;
+        }
+        if !drag.moved {
+            return;
+        }
+        let mut preview_via = drag.original_via.clone();
+        preview_via[drag.via_index] = canvas_position_to_ir(ScenePoint::new(scene.0, scene.1));
+        if preview_via == drag.preview_via {
+            return;
+        }
+        let Ok(operation) = PatchOp::set_wire_via(drag.wire_index, preview_via.clone()) else {
+            return;
+        };
+        let Ok(preview) = SchematicPatch::new(vec![operation]).apply(&source) else {
+            return;
+        };
+        drag.preview_via = preview_via;
+        let placements = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.scene = SchematicScene::layout_with_positions(&preview, &placements);
+        }
+    }
+
+    /// Releases a via drag at a window position: a moved drag commits
+    /// exactly one `set_wire_via` patch; an unmoved press commits
+    /// nothing (the click that follows still just selects the point).
+    fn finish_via_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        if self.via_drag.is_none() {
+            return;
+        }
+        self.update_via_drag(position);
+        let Some(drag) = self.via_drag.take() else {
+            return;
+        };
+        if !drag.moved || drag.preview_via == drag.original_via {
+            self.rebuild_schematic_scene();
+            return;
+        }
+        if self
+            .commit_wire_via(drag.wire_index, drag.preview_via)
+            .is_err()
+        {
+            self.rebuild_schematic_scene();
+        }
+    }
+
+    /// Cancels a via drag, repainting the committed schematic. The
+    /// wire (and via point) selection is kept.
+    fn cancel_via_drag(&mut self) {
+        if self.via_drag.take().is_some() {
+            self.rebuild_schematic_scene();
+        }
+    }
+
     /// Creates the inline label text field on first use.
     fn ensure_label_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.label_input.is_none() {
@@ -6989,6 +7365,7 @@ impl Workbench {
             canvas.selected_label = Some(index);
             canvas.selected.clear();
             canvas.selected_pins.clear();
+            canvas.clear_wire_selection();
         }
     }
 
@@ -7416,6 +7793,11 @@ impl Workbench {
                     self.cancel_drag_move();
                 } else if self.wire_drag.is_some() {
                     self.cancel_wire_drag();
+                } else if self.via_drag.is_some() {
+                    // Esc cancels the via drag (preview reverts, the
+                    // wire/via selection is kept); a second Esc then
+                    // clears the wire selection below.
+                    self.cancel_via_drag();
                 } else if self.pending_merge.is_some() {
                     self.pending_merge = None;
                 } else if self.pending_pin.is_some() {
@@ -7440,6 +7822,10 @@ impl Workbench {
                     if let Some(canvas) = self.schematic.as_mut() {
                         canvas.selected_pins.clear();
                     }
+                } else if self.selected_wire_index().is_some() {
+                    // Esc clears the wire selection before unwinding
+                    // out of Wire mode (one level at a time).
+                    self.clear_selected_wire();
                 } else if self.mode() != CanvasMode::Select {
                     self.set_mode(CanvasMode::Select);
                 } else if self.ascend_active_context() {
@@ -7561,6 +7947,10 @@ impl Workbench {
         self.pending_merge = None;
         self.cancel_drag_move();
         self.cancel_wire_drag();
+        self.cancel_via_drag();
+        if mode != CanvasMode::Wire {
+            self.clear_selected_wire();
+        }
         self.cancel_draw_gesture();
         self.suppress_next_pin_click = None;
         self.cancel_label_edit();
@@ -12344,6 +12734,10 @@ fn dock_content(
                         .schematic
                         .as_ref()
                         .and_then(|canvas| canvas.pin_selection_text()),
+                    selected_wire: workbench.schematic.as_ref().and_then(|canvas| {
+                        let source = workbench.schematic_source()?;
+                        canvas.wire_selection_text(&source)
+                    }),
                 },
                 cx,
             ));
@@ -13274,6 +13668,35 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     if active == ActiveCanvas::Layout && this.layout_place_active() {
                         this.begin_layout_pcell(event.position, event.click_count, cx);
                     }
+                    // Wire mode with a wire selected: a press on empty
+                    // canvas inserts a via point at the snapped
+                    // position on the nearest segment (one revision).
+                    // Presses on a pin, an instance, a bus glyph, a via
+                    // point, any wire segment (within the scene hit
+                    // tolerance), or a net label are not empty-canvas
+                    // presses and keep their own meanings.
+                    if active == ActiveCanvas::Schematic
+                        && this.mode() == CanvasMode::Wire
+                        && this.selected_wire_index().is_some()
+                    {
+                        let scene = this.canvas_to_scene(event.position);
+                        let empty = this.schematic.as_ref().is_some_and(|canvas| {
+                            canvas.scene.hit_test(scene.0, scene.1).is_none()
+                                && canvas.scene.bus_glyph_at(scene.0, scene.1).is_none()
+                                && canvas.scene.wire_segment_at(scene.0, scene.1).is_none()
+                                && canvas.scene.via_point_at(scene.0, scene.1).is_none()
+                                && !canvas.scene.labels().iter().any(|label| {
+                                    let anchor = label.position();
+                                    scene.0 >= anchor.x
+                                        && scene.0 <= anchor.x + label.net().len() as f32 * 8.0
+                                        && scene.1 >= anchor.y - 2.0
+                                        && scene.1 <= anchor.y + 16.0
+                                })
+                        }) && this.pin_at_scene(scene).is_none();
+                        if empty {
+                            this.insert_via_point(ScenePoint::new(scene.0, scene.1));
+                        }
+                    }
                     cx.notify();
                 },
             ),
@@ -13291,6 +13714,9 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     cx.notify();
                 } else if this.wire_drag.is_some() {
                     this.update_wire_drag(event.position);
+                    cx.notify();
+                } else if this.via_drag.is_some() {
+                    this.update_via_drag(event.position);
                     cx.notify();
                 } else if (this.layout_draw_active() && this.update_layout_draw(event.position))
                     || (this.layout_place_active() && this.update_layout_pcell(event.position))
@@ -13313,6 +13739,10 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     }
                     if this.wire_drag.is_some() {
                         this.finish_wire_drag(event.position);
+                        changed = true;
+                    }
+                    if this.via_drag.is_some() {
+                        this.finish_via_drag(event.position);
                         changed = true;
                     }
                     if this.layout_draw_active()
@@ -13344,6 +13774,10 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     }
                     if this.wire_drag.is_some() {
                         this.finish_wire_drag(event.position);
+                        changed = true;
+                    }
+                    if this.via_drag.is_some() {
+                        this.finish_via_drag(event.position);
                         changed = true;
                     }
                     if this.layout_draw_active()
@@ -13864,7 +14298,11 @@ fn schematic_content(
 ) -> gpui_kit::Div {
     for (index, wire) in schematic.scene.wires().iter().enumerate() {
         let probed = probe.is_some_and(|probe| probe.labels.contains(wire.net()));
-        area = area.child(wire_segment(wire, index, probed, viewport, highlights, cx));
+        let selected = wire.source_wire_index() == schematic.selected_wire
+            && schematic.selected_wire.is_some();
+        area = area.child(wire_segment(
+            wire, index, probed, selected, viewport, highlights, cx,
+        ));
     }
     for instance in schematic.scene.instances() {
         let selected = schematic.is_selected(instance.name());
@@ -13898,6 +14336,25 @@ fn schematic_content(
             highlights,
             cx,
         ));
+    }
+    // Via points paint over boxes and wires (below labels) in Wire
+    // mode, where they are draggable; in other modes they are not
+    // rendered as separate elements and the wire paints as usual.
+    if schematic.mode == CanvasMode::Wire {
+        for wire in schematic.scene.graphical_wires() {
+            for (via_index, via) in wire.via_points().iter().enumerate() {
+                let selected = schematic.selected_wire == Some(wire.source_index())
+                    && schematic.selected_via == Some(via_index);
+                area = area.child(wire_via_point(
+                    wire.source_index(),
+                    via_index,
+                    *via,
+                    selected,
+                    viewport,
+                    cx,
+                ));
+            }
+        }
     }
     // Labels paint last so their text stays readable over boxes and wires.
     // Like wire segments they take cross-probe/highlight colouring from
@@ -15959,12 +16416,88 @@ fn device_symbol_shape(
     }
 }
 
-/// One thin div per orthogonal wire segment; clicking it cross-probes its net,
-/// and in Probe mode pins that net to the active highlight group.
+/// One editable via point of a graphical wire (Wire mode): a dot at the
+/// via's canvas position. Pressing it starts a via drag (release
+/// commits one revision, Esc cancels); clicking it selects that via
+/// point for Delete.
+fn wire_via_point(
+    wire_index: usize,
+    via_index: usize,
+    via: ScenePoint,
+    selected: bool,
+    viewport: CanvasViewport,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let (center_x, center_y) = viewport.map(via.x, via.y);
+    let radius = viewport.map_len(VIA_POINT_RADIUS);
+    div()
+        .id(format!("schematic-wire-via-{wire_index}-{via_index}"))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("wire {wire_index} via {via_index}"))
+        .aria_selected(selected)
+        .cursor_pointer()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(
+                move |this: &mut Workbench,
+                      event: &MouseDownEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Workbench>| {
+                    this.focus_shell(window, cx);
+                    if this.mode() == CanvasMode::Wire {
+                        this.begin_via_drag(wire_index, via_index, event.position);
+                        // The dot sits on its wire's segment element:
+                        // keep the press from also reaching the canvas
+                        // (via insertion) or the segment (wire select).
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                },
+            ),
+        )
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                this.focus_shell(window, cx);
+                if this.mode() == CanvasMode::Wire {
+                    this.select_wire_via(wire_index, via_index);
+                    cx.stop_propagation();
+                }
+                cx.notify();
+            },
+        ))
+        .absolute()
+        .left(gpui_kit::px(center_x - radius))
+        .top(gpui_kit::px(center_y - radius))
+        .w(gpui_kit::px(radius * 2.0))
+        .h(gpui_kit::px(radius * 2.0))
+        .rounded(gpui_kit::px(radii.full))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if selected {
+            palette.selection_border
+        } else {
+            palette.panel_raised
+        }))
+        .bg(ink(if selected {
+            palette.selection_border
+        } else {
+            palette.warning
+        }))
+}
+
+/// One thin div per wire segment; clicking it cross-probes its net, and
+/// in Probe mode pins that net to the active highlight group. In Wire
+/// mode clicking a graphical wire's segment instead selects that wire
+/// for via editing (`Workbench::select_wire`).
+#[allow(clippy::too_many_arguments)]
 fn wire_segment(
     wire: &WireSegment,
     index: usize,
     cross_probed: bool,
+    selected: bool,
     viewport: CanvasViewport,
     highlights: &HighlightGroups,
     cx: &mut Context<Workbench>,
@@ -15974,11 +16507,13 @@ fn wire_segment(
     let (from_x, from_y) = viewport.map(from.x, from.y);
     let (to_x, to_y) = viewport.map(to.x, to.y);
     let net = wire.net().to_string();
+    let source_index = wire.source_wire_index();
     let group = highlights.group_of(wire.net());
     let dimmed = !highlights.is_empty() && group.is_none();
     let color = match group {
         Some(group) => highlights.color(group),
         None if dimmed => palette.border_strong,
+        None if selected => palette.selection_border,
         None if cross_probed => palette.probe,
         None => palette.wire,
     };
@@ -15987,14 +16522,19 @@ fn wire_segment(
         .test_support()
         .role(Role::ListItem)
         .aria_label(format!("wire {}", wire.net()))
-        .aria_selected(cross_probed)
+        .aria_selected(selected || cross_probed)
         .cursor_pointer()
         .on_click(cx.listener(
             move |this: &mut Workbench,
                   _: &ClickEvent,
-                  _: &mut Window,
+                  window: &mut Window,
                   cx: &mut Context<Workbench>| {
-                if this.mode() == CanvasMode::Probe {
+                this.focus_shell(window, cx);
+                if this.mode() == CanvasMode::Wire
+                    && let Some(source_index) = source_index
+                {
+                    this.select_wire(source_index);
+                } else if this.mode() == CanvasMode::Probe {
                     this.probe_net(&net);
                 } else {
                     this.probe_schematic_net(&net);
@@ -16340,6 +16880,9 @@ struct InspectorPanels<'a> {
     /// Pin-selection text of the schematic canvas (a bus glyph or a
     /// single pin), if any pin is selected.
     pin_selection: Option<String>,
+    /// Wire-selection text of the schematic canvas (Wire mode), if a
+    /// graphical wire is selected.
+    selected_wire: Option<String>,
 }
 
 /// Hierarchy labels of a layout canvas's primary selection: a shape's
@@ -16380,6 +16923,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         highlights,
         selected_label,
         pin_selection,
+        selected_wire,
     } = panels;
 
     let mut panel = div()
@@ -16876,6 +17420,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         || pending_pin.is_some()
         || selected_label.is_some()
         || pin_selection.is_some()
+        || selected_wire.is_some()
         || layout.is_some_and(|canvas| canvas.selected.is_some())
     {
         let mut probe = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
@@ -16891,6 +17436,12 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         if let Some(selection) = pin_selection {
             probe = probe.child(info_row(
                 "inspector-selected-pins",
+                format!("selected: {selection}"),
+            ));
+        }
+        if let Some(selection) = selected_wire {
+            probe = probe.child(info_row(
+                "inspector-selected-wire",
                 format!("selected: {selection}"),
             ));
         }
@@ -23461,7 +24012,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert_eq!(window.find("status-mode").value(), Some("mode: Wire"));
             assert_eq!(
                 window.find("status-mode-hint").value(),
-                Some("click or drag from a pin to a second pin")
+                Some(
+                    "click or drag from a pin to a second pin; click a wire, then empty canvas to add a via"
+                )
             );
 
             window.click("mode-measure", cx);
@@ -24063,6 +24616,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                     instance: "R2".to_string(),
                     pin: 0,
                 },
+                via: Vec::new(),
             }]
         );
         assert_eq!(ephemeral.instances()["R1"].terminals()[1], "");
@@ -24373,6 +24927,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                     instance: "R2".to_string(),
                     pin: 0,
                 },
+                via: Vec::new(),
             }]
         );
         // No net rename: both terminals stay empty wire-only connectors.
@@ -24545,10 +25100,232 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                     instance: "R2".to_string(),
                     pin: 0,
                 },
+                via: Vec::new(),
             }]
         );
         assert_eq!(stored.instances()["R1"].terminals()[1], "");
         assert_eq!(stored.instances()["R2"].terminals()[0], "");
+    }
+
+    /// Two resistors joined by a wire between their (empty) first
+    /// terminals, placed so the wire's via polyline is orthogonal:
+    /// down from R1's left pin, across, and up into R2's left pin.
+    fn wire_via_fixture() -> Schematic {
+        Schematic::new("wired")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["".into(), "in".into()],
+                    "1k",
+                )
+                .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive(
+                    "R2",
+                    DeviceKind::Resistor,
+                    vec!["".into(), "out".into()],
+                    "2k",
+                )
+                .expect("R2"),
+            )
+            .expect("add R2")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 0))
+            .expect("position R2")
+            .with_wire(Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+                via: vec![(0, 200), (400, 200)],
+            })
+            .expect("wire with via")
+            .with_label(icstudio_schematic::NetLabel {
+                net: "out".to_string(),
+                position: (500, 50),
+            })
+            .expect("label out")
+    }
+
+    #[gpui_kit::test]
+    fn wire_mode_via_insert_drag_delete_round_trips_through_store(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, wire_via_fixture());
+        let reopen = |revision: u64| {
+            let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(stored.revision(), revision, "durable revision");
+            stored
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(reopen(1).wires()[0].via, [(0, 200), (400, 200)]);
+
+            // Wire mode: clicking a wire segment selects the wire.
+            window.click("mode-wire", cx);
+            window.click("schematic-wire-wire_0-0", cx);
+            assert_eq!(
+                window.find("schematic-wire-wire_0-0").selected(),
+                Some(true)
+            );
+            let row = window.find("inspector-selected-wire");
+            let selected = row.value().expect("wire row");
+            assert!(selected.contains("(2 via)"), "{selected}");
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Clicking empty canvas just off the first leg inserts a
+            // via point at the snapped position on that leg (index 0),
+            // in one revision.
+            let leg = window.find("schematic-wire-wire_0-0").bounds();
+            let near_leg = point(leg.center().x + px(12.0), leg.center().y);
+            mouse_down_at(window, cx, near_leg, 1);
+            mouse_up_at(window, cx, near_leg);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(2);
+            assert_eq!(
+                stored.wires()[0].via.len(),
+                3,
+                "{:?}",
+                stored.wires()[0].via
+            );
+            assert_eq!(stored.wires()[0].via[0].0 % SCHEMATIC_GRID, 0);
+            assert_eq!(stored.wires()[0].via[0].1 % SCHEMATIC_GRID, 0);
+            assert_eq!(
+                stored.wires()[0].via[0].0,
+                0,
+                "snapped onto the first leg's x"
+            );
+            assert_eq!(
+                stored.wires()[0].via[1..],
+                [(0, 200), (400, 200)],
+                "original via points shift after the insertion"
+            );
+            assert_eq!(stored.wires()[0].from.instance, "R1");
+            assert_eq!(stored.wires()[0].to.instance, "R2");
+            let inserted = stored.wires()[0].via[0];
+
+            // Dragging a via point moves it (release commits one
+            // revision); the other via points are untouched.
+            let via_dot = window.find("schematic-wire-via-0-1").bounds();
+            let from = via_dot.center();
+            let to = point(from.x + px(120.0), from.y + px(60.0));
+            window.drag(from, to, cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(3);
+            assert_eq!(stored.wires()[0].via.len(), 3);
+            assert_eq!(stored.wires()[0].via[0], inserted);
+            assert_eq!(stored.wires()[0].via[2], (400, 200));
+            let dragged = stored.wires()[0].via[1];
+            assert_ne!(dragged, (0, 200), "via point moved");
+            assert!(dragged.0 > 0 && dragged.1 > 200, "{dragged:?}");
+            assert_eq!(dragged.0 % SCHEMATIC_GRID, 0);
+            assert_eq!(dragged.1 % SCHEMATIC_GRID, 0);
+
+            // Clicking the dragged via point selects it individually;
+            // Delete removes exactly that point in one revision.
+            window.click("schematic-wire-via-0-1", cx);
+            let row = window.find("inspector-selected-wire");
+            let selected = row.value().expect("wire row");
+            assert!(selected.contains("via 1"), "{selected}");
+            window.press("delete", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(4);
+            assert_eq!(stored.wires()[0].via, [inserted, (400, 200)]);
+
+            // With no via individually selected, Delete removes the
+            // selected wire's last via point.
+            window.press("delete", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(5);
+            assert_eq!(stored.wires()[0].via, [inserted]);
+            let row = window.find("inspector-selected-wire");
+            let selected = row.value().expect("wire row");
+            assert!(selected.contains("(1 via)"), "{selected}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_via_drag_without_a_revision_change(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, wire_via_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let before = window.find("schematic-wire-via-0-0").bounds();
+            let from = before.center();
+            let to = point(from.x + px(150.0), from.y + px(80.0));
+            mouse_down_at(window, cx, from, 1);
+            mouse_move_at(window, cx, to, true);
+            let during = window.find("schematic-wire-via-0-0").bounds();
+            assert!(
+                during.origin.x > before.origin.x,
+                "live via-drag preview moved the point: {before:?} -> {during:?}"
+            );
+
+            // Escape cancels the drag: the preview reverts, the
+            // following release commits nothing, and the wire stays
+            // selected.
+            window.press("escape", cx);
+            assert_eq!(
+                window.find("schematic-wire-via-0-0").bounds().origin,
+                before.origin
+            );
+            assert!(window.find("inspector-selected-wire").visible());
+            mouse_up_at(window, cx, to);
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 1, "no commit happened");
+        assert_eq!(stored.wires()[0].via, [(0, 200), (400, 200)]);
+    }
+
+    #[test]
+    fn wire_via_editing_uses_in_memory_patch_on_ephemeral_schematics() {
+        // No store session: insert/delete apply set_wire_via patches to
+        // the in-memory schematic, like wire creation does.
+        let mut workbench = Workbench::new(None, None).with_schematic(wire_via_fixture());
+        workbench.select_wire(0);
+        // Near the first leg (x = 24 canvas) at scene y 140: the snapped
+        // IR point is (0, 100), inserted at index 0.
+        let near_first_leg = ScenePoint::new(30.0, 140.0);
+        workbench.insert_via_point(near_first_leg);
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(ephemeral.wires()[0].via, [(0, 100), (0, 200), (400, 200)]);
+        assert_eq!(workbench.last_error, None);
+
+        // The inserted point is individually selected, so Delete
+        // removes it; selecting the wire plainly makes Delete remove
+        // the last point instead.
+        workbench.remove_selected_via();
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert_eq!(
+            canvas.ephemeral.as_ref().expect("ephemeral").wires()[0].via,
+            [(0, 200), (400, 200)]
+        );
+        workbench.select_wire(0);
+        workbench.remove_selected_via();
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert_eq!(
+            canvas.ephemeral.as_ref().expect("ephemeral").wires()[0].via,
+            [(0, 200)]
+        );
+        assert_eq!(workbench.last_error, None);
     }
 
     /// Double-clicks empty canvas near the grid's top-left corner, where

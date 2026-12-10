@@ -20,9 +20,18 @@
 //! and reported in [`SchematicScene::warnings`] instead of panicking.
 //! Empty terminals are wire-only connectors, so they never take part in
 //! net routing. Net labels render at their IR anchor positions, mapped
-//! like instance positions. There is no wire/label selection model: wires
-//! and labels only take the cross-probe/highlight colouring the workbench
-//! derives from their net name.
+//! like instance positions. There is no wire/label selection model in
+//! Select mode: wires and labels only take the cross-probe/highlight
+//! colouring the workbench derives from their net name.
+//!
+//! A graphical wire carrying editable via points bypasses routing
+//! entirely: its polyline is the from-anchor, the via points mapped
+//! IR-to-canvas verbatim, and the to-anchor (see
+//! [`SceneWire::via_points`]), even when that crosses an instance.
+//! Wires without via points keep the routing above unchanged. Wire-mode
+//! editing hits a wire segment within [`WIRE_HIT_TOLERANCE`] canvas
+//! units of the segment and a via point within
+//! [`VIA_POINT_HIT_TOLERANCE`] canvas units of its centre.
 //!
 //! Consecutive pins whose terminals parse (via
 //! [`NetRef`](icstudio_schematic::NetRef)) to bit-selects or bus ranges
@@ -63,6 +72,14 @@ pub const MARGIN: f32 = 24.0;
 pub const COLUMNS: usize = 3;
 /// Radius of a terminal pin dot.
 pub const PIN_RADIUS: f32 = 4.0;
+/// Canvas-distance tolerance for hit-testing a wire segment in Wire
+/// mode: a point within this distance of a segment selects that wire.
+pub const WIRE_HIT_TOLERANCE: f32 = 6.0;
+/// Canvas-distance tolerance for hit-testing a via point in Wire mode:
+/// a point within this distance of a via centre grabs that via point.
+pub const VIA_POINT_HIT_TOLERANCE: f32 = 10.0;
+/// Radius of a rendered via point dot.
+pub const VIA_POINT_RADIUS: f32 = 5.0;
 /// Thickness of a bus glyph bar, extending outward from the instance edge
 /// it bundles its bit pins on. Wider than the 1px wire stroke so a bus
 /// reads as a bundle, narrower than a pin spacing so neighbouring glyphs
@@ -138,6 +155,31 @@ pub fn orthogonal_wire_points(from: Point, to: Point) -> Vec<Point> {
     }
     let mid_x = (from.x + to.x) / 2.0;
     vec![from, Point::new(mid_x, from.y), Point::new(mid_x, to.y), to]
+}
+
+/// Polyline of a wire carrying via points: `from`, each via point mapped
+/// IR-to-canvas verbatim, then `to`. No orthogonalisation and no
+/// obstacle avoidance is applied between consecutive points.
+pub fn via_wire_points(from: Point, via: &[(i64, i64)], to: Point) -> Vec<Point> {
+    let mut points = Vec::with_capacity(via.len() + 2);
+    points.push(from);
+    points.extend(via.iter().map(|point| ir_position_to_canvas(*point)));
+    points.push(to);
+    points
+}
+
+/// Distance from `point` to the closed segment `a`-`b` (canvas units).
+fn point_segment_distance(point: Point, a: Point, b: Point) -> f32 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let length_squared = dx * dx + dy * dy;
+    let t = if length_squared == 0.0 {
+        0.0
+    } else {
+        (((point.x - a.x) * dx + (point.y - a.y) * dy) / length_squared).clamp(0.0, 1.0)
+    };
+    let closest = Point::new(a.x + t * dx, a.y + t * dy);
+    ((point.x - closest.x).powi(2) + (point.y - closest.y).powi(2)).sqrt()
 }
 
 /// A point in canvas coordinates (origin at the canvas top-left).
@@ -519,12 +561,22 @@ impl SceneInstance {
     }
 }
 
-/// One orthogonal wire segment of a routed net.
+/// One wire segment: an orthogonal segment of a routed net, or one leg
+/// of a graphical IR wire's polyline (which is orthogonal for a routed
+/// wire and verbatim between anchors/via points for a via wire).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WireSegment {
     net: String,
     from: Point,
     to: Point,
+    /// Index into [`SchematicScene::graphical_wires`] when this segment
+    /// belongs to a graphical wire; `None` for a routed net segment.
+    graphical_index: Option<usize>,
+    /// Index into the schematic's IR wire list when graphical; the
+    /// stable identity Wire-mode via editing patches by.
+    source_index: Option<usize>,
+    /// Leg index within its graphical wire's polyline (0 for routed).
+    segment_index: usize,
 }
 
 impl WireSegment {
@@ -557,6 +609,22 @@ impl WireSegment {
     pub fn length(&self) -> f32 {
         ((self.to.x - self.from.x).powi(2) + (self.to.y - self.from.y).powi(2)).sqrt()
     }
+
+    /// Index into [`SchematicScene::graphical_wires`] for a graphical
+    /// segment, or `None` for a routed net segment.
+    pub fn graphical_wire_index(&self) -> Option<usize> {
+        self.graphical_index
+    }
+
+    /// Index into the schematic's IR wires for a graphical segment.
+    pub fn source_wire_index(&self) -> Option<usize> {
+        self.source_index
+    }
+
+    /// Leg index within the graphical wire's polyline.
+    pub fn segment_index(&self) -> usize {
+        self.segment_index
+    }
 }
 
 /// One graphical IR wire resolved between its two pin anchors.
@@ -565,6 +633,13 @@ pub struct SceneWire {
     from: PinRef,
     to: PinRef,
     points: Vec<Point>,
+    /// Via points in canvas coordinates; empty unless the IR wire
+    /// carries via points (in which case `points` is anchors + these).
+    via: Vec<Point>,
+    /// Index into the schematic's IR wire list (insertion order); the
+    /// identity Wire-mode via editing patches by, unaffected by the
+    /// scene's canonical sort.
+    source_index: usize,
     net: String,
 }
 
@@ -590,6 +665,52 @@ impl SceneWire {
     /// terminals are empty.
     pub fn net(&self) -> &str {
         &self.net
+    }
+
+    /// Via points in canvas coordinates, in IR order; empty when the IR
+    /// wire carries no via points (its `points` then come from routing).
+    pub fn via_points(&self) -> &[Point] {
+        &self.via
+    }
+
+    /// Whether the IR wire carries via points (and therefore bypasses
+    /// routing with a verbatim polyline).
+    pub fn has_via_points(&self) -> bool {
+        !self.via.is_empty()
+    }
+
+    /// Index into the schematic's IR wire list (insertion order).
+    pub fn source_index(&self) -> usize {
+        self.source_index
+    }
+
+    /// Index into the via list at which a new via point nearest this
+    /// canvas point would be inserted: the leg nearest the point maps
+    /// to that insertion position (leg 0 is the from-anchor leg, the
+    /// last leg appends). A wire without via points always inserts at
+    /// 0, its only possible position, whatever its routed legs are.
+    pub fn via_insertion_index(&self, point: Point) -> usize {
+        if self.via.is_empty() {
+            return 0;
+        }
+        let mut best_leg = 0usize;
+        let mut best_distance = f32::MAX;
+        for (leg, pair) in self.points.windows(2).enumerate() {
+            let distance = point_segment_distance(point, pair[0], pair[1]);
+            if distance < best_distance {
+                best_distance = distance;
+                best_leg = leg;
+            }
+        }
+        best_leg.min(self.via.len())
+    }
+
+    /// Distance from a canvas point to this wire's polyline.
+    fn polyline_distance(&self, point: Point) -> f32 {
+        self.points
+            .windows(2)
+            .map(|pair| point_segment_distance(point, pair[0], pair[1]))
+            .fold(f32::MAX, f32::min)
     }
 }
 
@@ -802,12 +923,15 @@ impl SchematicScene {
         let (graphical_wires, graphical_warnings) =
             resolve_graphical_wires(&instances, schematic.wires());
         warnings.extend(graphical_warnings);
-        for wire in &graphical_wires {
-            for pair in wire.points.windows(2) {
+        for (graphical_index, wire) in graphical_wires.iter().enumerate() {
+            for (segment_index, pair) in wire.points.windows(2).enumerate() {
                 wires.push(WireSegment {
                     net: wire.net.clone(),
                     from: pair[0],
                     to: pair[1],
+                    graphical_index: Some(graphical_index),
+                    source_index: Some(wire.source_index),
+                    segment_index,
                 });
             }
         }
@@ -905,6 +1029,61 @@ impl SchematicScene {
             .iter()
             .rev()
             .find(|glyph| glyph.contains(x, y))
+    }
+
+    /// The graphical wire nearest the point, when within
+    /// [`WIRE_HIT_TOLERANCE`] of its polyline: its index into
+    /// [`graphical_wires`](SchematicScene::graphical_wires). Ties keep
+    /// the earliest wire in scene order, so the result is stable.
+    pub fn graphical_wire_at(&self, x: f32, y: f32) -> Option<usize> {
+        let point = Point::new(x, y);
+        let mut best: Option<(usize, f32)> = None;
+        for (index, wire) in self.graphical_wires.iter().enumerate() {
+            let distance = wire.polyline_distance(point);
+            if distance <= WIRE_HIT_TOLERANCE
+                && best.is_none_or(|(_, best_distance)| distance < best_distance)
+            {
+                best = Some((index, distance));
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+
+    /// The wire segment nearest the point, when within
+    /// [`WIRE_HIT_TOLERANCE`]: its index into
+    /// [`wires`](SchematicScene::wires) (routed and graphical segments
+    /// alike). This is the empty-canvas test for Wire-mode via
+    /// insertion: a point on any segment is not empty canvas.
+    pub fn wire_segment_at(&self, x: f32, y: f32) -> Option<usize> {
+        let point = Point::new(x, y);
+        let mut best: Option<(usize, f32)> = None;
+        for (index, segment) in self.wires.iter().enumerate() {
+            let distance = point_segment_distance(point, segment.from, segment.to);
+            if distance <= WIRE_HIT_TOLERANCE
+                && best.is_none_or(|(_, best_distance)| distance < best_distance)
+            {
+                best = Some((index, distance));
+            }
+        }
+        best.map(|(index, _)| index)
+    }
+
+    /// The via point nearest the point, when within
+    /// [`VIA_POINT_HIT_TOLERANCE`] of its centre: `(graphical wire
+    /// index, via index)`.
+    pub fn via_point_at(&self, x: f32, y: f32) -> Option<(usize, usize)> {
+        let mut best: Option<((usize, usize), f32)> = None;
+        for (wire_index, wire) in self.graphical_wires.iter().enumerate() {
+            for (via_index, via) in wire.via.iter().enumerate() {
+                let distance = ((via.x - x).powi(2) + (via.y - y).powi(2)).sqrt();
+                if distance <= VIA_POINT_HIT_TOLERANCE
+                    && best.is_none_or(|(_, best_distance)| distance < best_distance)
+                {
+                    best = Some(((wire_index, via_index), distance));
+                }
+            }
+        }
+        best.map(|(hit, _)| hit)
     }
 
     /// The topmost instance containing the point, by name.
@@ -1231,6 +1410,9 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
                     net: (*net).to_string(),
                     from: pin.position,
                     to: Point::new(trunk_x, pin.position.y),
+                    graphical_index: None,
+                    source_index: None,
+                    segment_index: 0,
                 });
             }
         }
@@ -1239,6 +1421,9 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
                 net: (*net).to_string(),
                 from: Point::new(trunk_x, min_y),
                 to: Point::new(trunk_x, max_y),
+                graphical_index: None,
+                source_index: None,
+                segment_index: 0,
             });
         }
 
@@ -1283,6 +1468,9 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
                     net: (*net).to_string(),
                     from: window[0],
                     to: window[1],
+                    graphical_index: None,
+                    source_index: None,
+                    segment_index: 0,
                 });
             }
         }
@@ -1743,9 +1931,12 @@ fn snap_to_channel(instances: &[SceneInstance], x: f32) -> f32 {
 /// insertion order. The display net name is a non-empty endpoint terminal
 /// (first endpoint preferred), or the synthetic `wire_<index>` name for a
 /// wire joining two empty terminals, in resolved order. Points come from
-/// [`route_between`]: the midpoint stub route when it crosses no inflated
-/// obstacle, otherwise an obstacle-avoiding A* detour, otherwise the stub
-/// route again with a fallback warning.
+/// [`route_between`] for a wire without via points: the midpoint stub
+/// route when it crosses no inflated obstacle, otherwise an
+/// obstacle-avoiding A* detour, otherwise the stub route again with a
+/// fallback warning. A wire with via points bypasses routing entirely:
+/// its points are the anchors plus the verbatim via points
+/// ([`via_wire_points`]) and no routing warning is produced for it.
 fn resolve_graphical_wires(
     instances: &[SceneInstance],
     wires: &[Wire],
@@ -1767,7 +1958,7 @@ fn resolve_graphical_wires(
 
     let mut resolved: Vec<SceneWire> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-    for wire in wires {
+    for (source_index, wire) in wires.iter().enumerate() {
         let from = anchor(&wire.from);
         let to = anchor(&wire.to);
         match (from, to) {
@@ -1783,26 +1974,36 @@ fn resolve_graphical_wires(
                     // Filled in after sorting: the index in resolved order.
                     String::new()
                 };
-                let endpoints: BTreeSet<usize> = [from_index, to_index].into_iter().collect();
-                let context = format!(
-                    "wire '{}' pin {} to '{}' pin {}",
-                    wire.from.instance, wire.from.pin, wire.to.instance, wire.to.pin
-                );
-                let (points, warning) = route_between(
-                    instances,
-                    from_point,
-                    to_point,
-                    &endpoints,
-                    orthogonal_wire_points(from_point, to_point),
-                    &context,
-                );
-                if let Some(warning) = warning {
-                    warnings.push(warning);
-                }
+                let (points, via) = if wire.via.is_empty() {
+                    let endpoints: BTreeSet<usize> = [from_index, to_index].into_iter().collect();
+                    let context = format!(
+                        "wire '{}' pin {} to '{}' pin {}",
+                        wire.from.instance, wire.from.pin, wire.to.instance, wire.to.pin
+                    );
+                    let (points, warning) = route_between(
+                        instances,
+                        from_point,
+                        to_point,
+                        &endpoints,
+                        orthogonal_wire_points(from_point, to_point),
+                        &context,
+                    );
+                    if let Some(warning) = warning {
+                        warnings.push(warning);
+                    }
+                    (points, Vec::new())
+                } else {
+                    // Via points are user-routed: verbatim, bypassing A*.
+                    let points = via_wire_points(from_point, &wire.via, to_point);
+                    let via = points[1..points.len() - 1].to_vec();
+                    (points, via)
+                };
                 resolved.push(SceneWire {
                     from: wire.from.clone(),
                     to: wire.to.clone(),
                     points,
+                    via,
+                    source_index,
                     net,
                 });
             }
@@ -2153,6 +2354,7 @@ mod tests {
             .with_wire(Wire {
                 from: pin_ref("R1", 1),
                 to: pin_ref("R2", 0),
+                via: Vec::new(),
             })
             .expect("wire")
             .with_label(icstudio_schematic::NetLabel {
@@ -2316,16 +2518,19 @@ mod tests {
             .with_wire(Wire {
                 from: pin_ref("R1", 1),
                 to: pin_ref("R2", 0),
+                via: Vec::new(),
             })
             .expect("valid wire")
             .with_wire(Wire {
                 from: pin_ref("NOPE", 0),
                 to: pin_ref("R2", 1),
+                via: Vec::new(),
             })
             .expect("wire to unknown instance")
             .with_wire(Wire {
                 from: pin_ref("R1", 9),
                 to: pin_ref("R2", 1),
+                via: Vec::new(),
             })
             .expect("wire to out-of-range pin");
 
@@ -2426,6 +2631,7 @@ mod tests {
             .with_wire(Wire {
                 from: pin_ref("R1", 1),
                 to: pin_ref("R2", 0),
+                via: Vec::new(),
             })
             .expect("wire")
     }
@@ -2469,6 +2675,124 @@ mod tests {
         let again = SchematicScene::layout(&obstructed_graphical_fixture());
         assert_eq!(scene, again);
         assert_eq!(again.graphical_wires()[0].points(), wire.points());
+    }
+
+    /// The obstructed fixture (R3 between the joined pins) but the wire
+    /// carries via points straight through R3's box.
+    fn via_obstructed_fixture() -> Schematic {
+        Schematic::new("via-obstructed")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["in", ""]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["", "out"]))
+            .expect("add R2")
+            .with_instance(resistor("R3", &["aa", "bb"]))
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (600, 0))
+            .expect("position R2")
+            .with_position("R3", (300, 0))
+            .expect("position R3")
+            .with_wire(Wire {
+                from: pin_ref("R1", 1),
+                to: pin_ref("R2", 0),
+                via: vec![(250, 100), (350, 100)],
+            })
+            .expect("wire with via")
+    }
+
+    #[test]
+    fn wire_with_via_points_uses_them_verbatim_bypassing_astar() {
+        let scene = SchematicScene::layout(&via_obstructed_fixture());
+        assert!(scene.warnings().is_empty(), "{:?}", scene.warnings());
+        let wire = scene.graphical_wires().first().expect("one graphical wire");
+        let from = scene.pin_anchor("R1", 1).expect("R1 pin 1 anchor");
+        let to = scene.pin_anchor("R2", 0).expect("R2 pin 0 anchor");
+        let expected = via_wire_points(from, &[(250, 100), (350, 100)], to);
+        assert_eq!(wire.points(), expected.as_slice());
+        assert_eq!(
+            wire.via_points(),
+            [
+                ir_position_to_canvas((250, 100)),
+                ir_position_to_canvas((350, 100))
+            ]
+            .as_slice()
+        );
+        assert!(wire.has_via_points());
+        assert_eq!(wire.source_index(), 0);
+        // Verbatim even though it crosses R3: the obstacle the empty-via
+        // fixture detours around (see the A* test above) is crossed here.
+        let third = inflated(scene.instance("R3").expect("R3").rect());
+        assert!(polyline_crosses_obstacles(wire.points(), &[third]));
+        // The flat segments are exactly the verbatim legs, tagged with
+        // the graphical wire's scene and source indices.
+        let flat: Vec<(Point, Point)> = scene
+            .wires()
+            .iter()
+            .filter(|segment| segment.graphical_wire_index() == Some(0))
+            .map(|segment| (segment.from(), segment.to()))
+            .collect();
+        let legs: Vec<(Point, Point)> =
+            expected.windows(2).map(|pair| (pair[0], pair[1])).collect();
+        assert_eq!(flat, legs);
+        assert_eq!(
+            scene
+                .wires()
+                .iter()
+                .filter(|segment| segment.graphical_wire_index().is_some())
+                .map(|segment| (segment.source_wire_index(), segment.segment_index()))
+                .collect::<Vec<_>>(),
+            vec![(Some(0), 0), (Some(0), 1), (Some(0), 2)]
+        );
+        // And the empty-via scene keeps its routed (non-verbatim) points.
+        let plain = SchematicScene::layout(&obstructed_graphical_fixture());
+        let plain_wire = plain.graphical_wires().first().expect("plain wire");
+        assert!(!plain_wire.has_via_points());
+        assert!(plain_wire.via_points().is_empty());
+        assert_ne!(plain_wire.points(), expected.as_slice());
+    }
+
+    #[test]
+    fn wire_and_via_hit_testing_respect_tolerances_and_insertion_legs() {
+        let scene = SchematicScene::layout(&via_obstructed_fixture());
+        let wire = scene.graphical_wires().first().expect("one graphical wire");
+        let from = wire.points()[0];
+        let via0 = wire.via_points()[0];
+        let via1 = wire.via_points()[1];
+        let to = *wire.points().last().expect("to anchor");
+        // On the first leg (near its midpoint) hits the wire; far away
+        // does not. The point is built from the leg itself so the
+        // diagonal legs are respected exactly.
+        let near_first_leg = Point::new((from.x + via0.x) / 2.0, (from.y + via0.y) / 2.0);
+        assert_eq!(
+            scene.graphical_wire_at(near_first_leg.x, near_first_leg.y),
+            Some(0)
+        );
+        assert_eq!(scene.graphical_wire_at(from.x, from.y - 100.0), None);
+        assert!(
+            scene
+                .wire_segment_at(near_first_leg.x, near_first_leg.y)
+                .is_some()
+        );
+        assert_eq!(scene.wire_segment_at(from.x, from.y - 100.0), None);
+        // A via centre hits that via; a point a tolerance away still
+        // hits, far away does not.
+        assert_eq!(scene.via_point_at(via0.x, via0.y), Some((0, 0)));
+        assert_eq!(scene.via_point_at(via1.x + 5.0, via1.y), Some((0, 1)));
+        assert_eq!(scene.via_point_at(via0.x, via0.y - 100.0), None);
+        // Insertion follows the nearest leg: from->via0 leg inserts at
+        // 0, via0->via1 at 1, via1->to at 2 (append).
+        assert_eq!(wire.via_insertion_index(near_first_leg), 0);
+        let near_second = Point::new((via0.x + via1.x) / 2.0, (via0.y + via1.y) / 2.0);
+        assert_eq!(wire.via_insertion_index(near_second), 1);
+        let near_last = Point::new((via1.x + to.x) / 2.0, (via1.y + to.y) / 2.0);
+        assert_eq!(wire.via_insertion_index(near_last), 2);
+        // A routed (empty-via) wire always inserts at 0.
+        let plain = SchematicScene::layout(&graphical_fixture());
+        let plain_wire = plain.graphical_wires().first().expect("plain wire");
+        assert_eq!(plain_wire.via_insertion_index(plain_wire.points()[1]), 0);
+        assert_eq!(plain_wire.via_insertion_index(from), 0);
     }
 
     #[test]
@@ -2539,6 +2863,7 @@ mod tests {
             .with_wire(Wire {
                 from: pin_ref("R1", 1),
                 to: pin_ref("R2", 0),
+                via: Vec::new(),
             })
             .expect("wire");
         let mut sidecar = BTreeMap::new();
