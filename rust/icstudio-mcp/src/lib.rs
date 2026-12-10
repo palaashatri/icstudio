@@ -176,7 +176,15 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"waveform.export\",\"title\":\"Export result run as CSV or PNG\",\
 \"description\":\"Export a persisted result run at a project-relative output path (absolute paths and '..' are rejected) as CSV (header row plus one row per axis point of the first signal, other signals resampled onto it by linear interpolation when their axes differ, NaN as an empty field) or as a PNG waveform raster (1px traces over a light background, width/height in pixels, default 800x600, at most 4096 each). Returns {output, format, signals, samples, bytes} with samples the total stored sample count across signals.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"runId\":{\"type\":\"string\",\"description\":\"Persisted result run id under <activeProject>/.icstudio/results\"},\"output\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. waves/export.csv or waves/export.png ('..' and absolute paths are rejected)\"},\"format\":{\"type\":\"string\",\"enum\":[\"csv\",\"png\"],\"description\":\"Export format\"},\"width\":{\"type\":\"integer\",\"default\":800,\"description\":\"PNG width in pixels (1 to 4096; png only)\"},\"height\":{\"type\":\"integer\",\"default\":600,\"description\":\"PNG height in pixels (1 to 4096; png only)\"}},\"required\":[\"runId\",\"output\",\"format\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"layout.export\",\"title\":\"Export stored layout as OASIS or GDS\",\
+\"description\":\"Export a stored layout to a project-relative file (absolute paths and '..' are rejected) as OASIS or GDSII, creating parent directories and truncating/replacing any existing file. Returns {name, format, path, bytes, top, revision} with bytes the written file size.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"format\":{\"type\":\"string\",\"enum\":[\"oasis\",\"gds\"],\"description\":\"Export format\"},\"path\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. layouts/chip.oasis ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"layout.import\",\"title\":\"Import layout from OASIS or GDS\",\
+\"description\":\"Read a project-relative OASIS or GDSII file (absolute paths and '..' are rejected), rename the parsed layout to name (the top cell is unchanged), validate it, and store it at revision 1, refusing to clobber an existing layout of the same name. Returns the same bounded summary as layout.inspect.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New layout name\"},\"format\":{\"type\":\"string\",\"enum\":[\"oasis\",\"gds\"],\"description\":\"Import format\"},\"path\":{\"type\":\"string\",\"description\":\"Input path relative to the active project, e.g. layouts/chip.oasis ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -544,6 +552,8 @@ impl McpServer {
             | "layout.create"
             | "layout.inspect"
             | "layout.patch"
+            | "layout.export"
+            | "layout.import"
             | "rf.sparams"
             | "fastspice.report"
             | "digital.simulate"
@@ -573,6 +583,8 @@ impl McpServer {
                     "layout.create" => self.layout_create_tool(id, &arguments),
                     "layout.inspect" => self.layout_inspect_tool(id, &arguments),
                     "layout.patch" => self.layout_patch_tool(id, &arguments),
+                    "layout.export" => self.layout_export_tool(id, &arguments),
+                    "layout.import" => self.layout_import_tool(id, &arguments),
                     "rf.sparams" => self.rf_sparams_tool(id, &arguments),
                     "fastspice.report" => self.fastspice_report_tool(id, &arguments),
                     "digital.simulate" => self.digital_simulate_tool(id, &arguments),

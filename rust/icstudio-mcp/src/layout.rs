@@ -1,5 +1,5 @@
-//! Layout tools: creation, bounded inspection, and revision-checked
-//! semantic patches.
+//! Layout tools: creation, bounded inspection, revision-checked semantic
+//! patches, and OASIS/GDSII file import and export.
 //!
 //! `layout.create` persists a new empty layout (one top cell) at revision 1
 //! without clobbering an existing layout of the same name. `layout.inspect`
@@ -7,15 +7,24 @@
 //! applies an ordered, all-or-nothing operation list to a clone of the stored
 //! layout and commits it through [`LayoutStore::save_at`], so a stale
 //! `expectedRevision` is rejected before anything is written.
+//! `layout.export` serializes a stored layout to a project-relative OASIS or
+//! GDSII file (creating parent directories and truncating/replacing any
+//! existing file, mirroring the CLI `layout export` / `results export`
+//! overwrite policy). `layout.import` reads such a file, renames the parsed
+//! layout to the requested name (the top cell is unchanged), and stores it
+//! at revision 1 without clobbering an existing layout of the same name,
+//! mirroring the CLI `layout import` semantics.
 //!
 //! Every response is bounded: at most [`MAX_CELLS`] cell rows and
 //! [`MAX_LAYERS`] layer entries are listed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path};
 
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
-    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, Rect,
+    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, Rect, read_gds,
+    read_oasis, write_gds, write_oasis,
 };
 
 use crate::tools::{
@@ -30,6 +39,87 @@ pub(crate) const MAX_CELLS: usize = 64;
 pub(crate) const MAX_LAYERS: usize = 64;
 /// Default database unit for a newly created layout, in meters.
 const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
+
+/// OASIS/GDS interchange format selected by `format` for `layout.export`
+/// and `layout.import` (the OASIS/GDS subsets of `icstudio-project`; LEF/DEF
+/// have parsers only and no writers, so they are not offered), mirroring the
+/// CLI `LayoutFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutFormat {
+    Oasis,
+    Gds,
+}
+
+impl LayoutFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            LayoutFormat::Oasis => "oasis",
+            LayoutFormat::Gds => "gds",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "oasis" => Ok(LayoutFormat::Oasis),
+            "gds" => Ok(LayoutFormat::Gds),
+            other => Err(format!(
+                "unknown layout format '{other}'; expected 'oasis|gds'"
+            )),
+        }
+    }
+
+    fn write(self, layout: &Layout) -> Result<Vec<u8>, icstudio_project::LayoutError> {
+        match self {
+            LayoutFormat::Oasis => write_oasis(layout),
+            LayoutFormat::Gds => write_gds(layout),
+        }
+    }
+
+    fn read(self, bytes: &[u8]) -> Result<Layout, icstudio_project::LayoutError> {
+        match self {
+            LayoutFormat::Oasis => read_oasis(bytes),
+            LayoutFormat::Gds => read_gds(bytes),
+        }
+    }
+}
+
+/// Validates a `layout.export`/`layout.import` `path` argument: a non-empty
+/// path relative to the active project, with no `..` component escaping it.
+/// Mirrors `validate_vcd_path` in `tools.rs`.
+fn validate_layout_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("layout path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "layout path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "layout path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "layout path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "layout path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
 
 /// One semantic layout edit, addressed by cell name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +563,202 @@ impl McpServer {
                 -32004,
                 &format!("revision conflict: expected {expected}, current {current}"),
             ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `layout.export`: serialize a stored layout to a project-relative
+    /// OASIS or GDSII file, mirroring the CLI `layout export` semantics.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `name`/`format`/`path` fields
+    /// and an unknown format (only `"oasis"` and `"gds"` are accepted).
+    /// With no active project the tool reports `-32003`. An unknown layout
+    /// and serialization or write failures are execution failures
+    /// (`-32001`). Parent directories are created when needed and an
+    /// existing destination file is truncated and replaced (the CLI
+    /// `layout export` / `results export` overwrite policy via
+    /// `std::fs::write`); the stored layout is not modified. The structured
+    /// result is `{name, format, path, bytes, top, revision}`: the CLI
+    /// export summary fields minus `cells`, with `path` echoed as given
+    /// (the MCP argument name) instead of the CLI's `output`, and `bytes`
+    /// the written file size.
+    pub(crate) fn layout_export_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let format_text = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let layout_format = match LayoutFormat::parse(&format_text) {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_layout_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // Same named error as the CLI `layout export` for an unknown layout.
+        let available = match LayoutStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        if !available.contains(&name) {
+            return error_response(id, -32001, &format!("unknown layout '{name}'"));
+        }
+        let (layout, revision) = match LayoutStore::open(active, &name) {
+            Ok(opened) => opened,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let bytes = match layout_format.write(&layout) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "cannot export layout '{name}' as {}: {}",
+                        layout_format.as_str(),
+                        error.0
+                    ),
+                );
+            }
+        };
+        // Overwrite policy: like the CLI `layout export` (and `results
+        // export`), the destination is written with `std::fs::write`, which
+        // truncates and replaces any existing file; parent directories are
+        // created first.
+        let destination = active.join(Path::new(&path));
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "cannot write {} layout '{path}': {error}",
+                    layout_format.as_str()
+                ),
+            );
+        }
+        if let Err(error) = std::fs::write(&destination, &bytes) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "cannot write {} layout '{path}': {error}",
+                    layout_format.as_str()
+                ),
+            );
+        }
+        tool_result(
+            id,
+            &format!(
+                "{{\"name\":{},\"format\":{},\"path\":{},\"bytes\":{},\"top\":{},\"revision\":{revision}}}",
+                json_string(&layout.name),
+                json_string(layout_format.as_str()),
+                json_string(&path),
+                bytes.len(),
+                json_string(&layout.top)
+            ),
+        )
+    }
+
+    /// `layout.import`: read a project-relative OASIS or GDSII file, rename
+    /// the parsed layout to `name` (the top cell is unchanged), and store it
+    /// at revision 1, mirroring the CLI `layout import` semantics.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `name`/`format`/`path` fields
+    /// and an unknown format (only `"oasis"` and `"gds"` are accepted).
+    /// With no active project the tool reports `-32003`. A missing file
+    /// (`cannot read layout '<path>': ...`), malformed bytes
+    /// (`invalid <format> layout '<path>': ...`), an invalid layout after
+    /// renaming, and store failures are execution failures (`-32001`);
+    /// nothing is written in those cases. An existing layout of the same
+    /// name is refused by name (`-32001`) and left unchanged. On success
+    /// the response is the same bounded summary `layout.inspect` returns
+    /// for the stored layout.
+    pub(crate) fn layout_import_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let format_text = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let layout_format = match LayoutFormat::parse(&format_text) {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_layout_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let file = active.join(Path::new(&path));
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("cannot read layout '{path}': {error}"),
+                );
+            }
+        };
+        let mut layout = match layout_format.read(&bytes) {
+            Ok(layout) => layout,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "invalid {} layout '{path}': {}",
+                        layout_format.as_str(),
+                        error.0
+                    ),
+                );
+            }
+        };
+        // The destination `name` wins: the parsed layout is renamed to it
+        // before storing (the source library name in the file is discarded;
+        // for OASIS the reader names the layout after its top cell). The
+        // top cell is unchanged.
+        layout.name = name.clone();
+        // Validate here so a bad name is a named execution error before
+        // anything is written, as in `layout.create`.
+        if let Err(error) = layout.validate() {
+            return error_response(id, -32001, &format!("invalid layout '{name}': {}", error.0));
+        }
+        // Refuse to clobber a stored layout of the same name, leaving the
+        // stored layout untouched.
+        let available = match LayoutStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        if available.contains(&name) {
+            return error_response(id, -32001, &format!("layout '{name}' already exists"));
+        }
+        // A new layout is based on expected revision 0; the store assigns
+        // revision 1 to the first save, as `layout.create`.
+        match LayoutStore::save_at(active, 0, &layout) {
+            Ok(revision) => tool_result(id, &layout_summary(&layout, revision)),
             Err(error) => error_response(id, -32001, &error.to_string()),
         }
     }

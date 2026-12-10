@@ -797,6 +797,8 @@ pub fn authorization() -> Report {
         "branch.create",
         "job.cancel",
         "layout.create",
+        "layout.export",
+        "layout.import",
         "layout.patch",
         "review.package",
         "schematic.create",

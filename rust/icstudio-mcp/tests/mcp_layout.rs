@@ -1,6 +1,7 @@
 //! Layout MCP surface: `layout.create`, `layout.inspect`, dry-run and
 //! committed patches through the revision-checked store, stale revisions,
-//! bad operations, and the documented error codes.
+//! bad operations, OASIS/GDSII `layout.export`/`layout.import`, and the
+//! documented error codes.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
-    Geometry, Instance, Layout, LayoutCell, LayoutShape, LayoutStore, ProjectStore, Rect, Transform,
+    Geometry, Instance, Layout, LayoutCell, LayoutShape, LayoutStore, ProjectStore, Rect,
+    Transform, read_gds, read_oasis,
 };
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -550,4 +552,370 @@ fn invalid_layout_create_is_a_named_execution_error_and_never_writes() {
         error_message(&responses[0])
     );
     assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+}
+
+/// Per-cell shape geometry of a layout, for round-trip equality checks.
+fn cell_shapes(layout: &Layout) -> Vec<(String, Vec<LayoutShape>)> {
+    layout
+        .cells
+        .values()
+        .map(|cell| (cell.name.clone(), cell.shapes.clone()))
+        .collect()
+}
+
+#[test]
+fn layout_export_oasis_and_gds_write_parseable_files_and_report_the_documented_shape() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let (stored, stored_revision) = LayoutStore::open(&root, "chip").unwrap();
+    assert_eq!(stored_revision, 1);
+
+    for (format, relativepath) in [
+        ("oasis", "exports/nested/chip.oasis"),
+        ("gds", "exports/nested/chip.gds"),
+    ] {
+        // Pre-seed the destination with longer junk: parent directories do
+        // not exist yet and an existing file is truncated/replaced, not
+        // refused (the CLI `layout export` overwrite policy).
+        let destination = root.join(relativepath);
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        std::fs::write(&destination, vec![b'x'; 10_000]).unwrap();
+        let arguments =
+            format!("{{\"name\":\"chip\",\"format\":\"{format}\",\"path\":\"{relativepath}\"}}");
+        let responses = serve(&server, &[tool_call(40, "layout.export", &arguments)]);
+        let summary = structured(&responses[0]).clone();
+        // Documented shape: {name, format, path, bytes, top, revision} and
+        // nothing else (in particular, no `cells` member).
+        assert_eq!(summary.get("name").unwrap().as_str(), Some("chip"));
+        assert_eq!(summary.get("format").unwrap().as_str(), Some(format));
+        assert_eq!(summary.get("path").unwrap().as_str(), Some(relativepath));
+        assert_eq!(summary.get("top").unwrap().as_str(), Some("TOP"));
+        assert_eq!(summary.get("revision").unwrap().as_i64(), Some(1));
+        assert!(summary.get("cells").is_none(), "{summary:?}");
+
+        let bytes = std::fs::read(&destination).unwrap();
+        assert!(!bytes.is_empty(), "{format}");
+        assert_eq!(
+            summary.get("bytes").unwrap().as_i64(),
+            Some(bytes.len() as i64),
+            "{format}: junk must have been truncated away"
+        );
+
+        // The bytes parse back with the matching reader carrying the same
+        // top cell and shape geometry as the stored layout.
+        let parsed = if format == "oasis" {
+            read_oasis(&bytes).expect("parse exported OASIS")
+        } else {
+            read_gds(&bytes).expect("parse exported GDS")
+        };
+        assert_eq!(parsed.top, stored.top, "{format}");
+        assert_eq!(cell_shapes(&parsed), cell_shapes(&stored), "{format}");
+    }
+
+    // Exporting did not modify the stored layout.
+    let (again, revision) = LayoutStore::open(&root, "chip").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(again, stored);
+}
+
+#[test]
+fn layout_import_of_exported_bytes_stores_at_revision_1_and_inspect_agrees() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let (stored, _) = LayoutStore::open(&root, "chip").unwrap();
+
+    for (format, extension) in [("oasis", "oasis"), ("gds", "gds")] {
+        let relativepath = format!("chip.{extension}");
+        let imported_name = format!("chip-{extension}-import");
+        let export_arguments =
+            format!("{{\"name\":\"chip\",\"format\":\"{format}\",\"path\":\"{relativepath}\"}}");
+        let import_arguments = format!(
+            "{{\"name\":\"{imported_name}\",\"format\":\"{format}\",\"path\":\"{relativepath}\"}}"
+        );
+        let inspect_arguments = format!("{{\"name\":\"{imported_name}\"}}");
+        let responses = serve(
+            &server,
+            &[
+                tool_call(41, "layout.export", &export_arguments),
+                tool_call(42, "layout.import", &import_arguments),
+                tool_call(43, "layout.inspect", &inspect_arguments),
+            ],
+        );
+        let imported = structured(&responses[1]).clone();
+        assert_eq!(
+            imported.get("name").unwrap().as_str(),
+            Some(imported_name.as_str())
+        );
+        assert_eq!(imported.get("revision").unwrap().as_i64(), Some(1));
+        assert_eq!(imported.get("top").unwrap().as_str(), Some("TOP"));
+        assert_eq!(cell_counts(&imported, "LEAF").0, 1);
+        assert_eq!(cell_counts(&imported, "TOP").0, 2);
+        // The import summary is exactly the inspect summary of the stored
+        // layout.
+        assert_eq!(structured(&responses[1]), structured(&responses[2]));
+
+        // The stored geometry equals the original layout's geometry at
+        // revision 1, under the new name with the top cell unchanged.
+        let (reopened, revision) = LayoutStore::open(&root, &imported_name).unwrap();
+        assert_eq!(revision, 1);
+        assert_eq!(reopened.name, imported_name);
+        assert_eq!(reopened.top, stored.top);
+        assert_eq!(cell_shapes(&reopened), cell_shapes(&stored), "{format}");
+        assert!(
+            (reopened.dbu_in_meters - stored.dbu_in_meters).abs() <= stored.dbu_in_meters * 1e-9,
+            "{format}: dbu {} vs {}",
+            reopened.dbu_in_meters,
+            stored.dbu_in_meters
+        );
+        reopened.validate().expect("imported layout is valid");
+    }
+}
+
+#[test]
+fn duplicate_layout_import_is_refused_by_name_and_leaves_the_stored_layout_unchanged() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                44,
+                "layout.export",
+                "{\"name\":\"chip\",\"format\":\"oasis\",\"path\":\"chip.oasis\"}",
+            ),
+            tool_call(
+                45,
+                "layout.import",
+                "{\"name\":\"imported\",\"format\":\"oasis\",\"path\":\"chip.oasis\"}",
+            ),
+        ],
+    );
+    assert_eq!(
+        structured(&responses[1]).get("revision").unwrap().as_i64(),
+        Some(1)
+    );
+    let stored_file = LayoutStore::path(&root, "imported").unwrap();
+    let before = std::fs::read(&stored_file).unwrap();
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            46,
+            "layout.import",
+            "{\"name\":\"imported\",\"format\":\"oasis\",\"path\":\"chip.oasis\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("layout 'imported' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(std::fs::read(&stored_file).unwrap(), before);
+    let (_, revision) = LayoutStore::open(&root, "imported").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(
+        LayoutStore::list(&root).unwrap(),
+        vec!["chip".to_string(), "imported".to_string()]
+    );
+}
+
+#[test]
+fn layout_export_and_import_reject_absolute_and_parent_paths() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let escape = root.parent().unwrap().join("escape-chip.oasis");
+    let _ = std::fs::remove_file(&escape);
+    let mut requests = Vec::new();
+    let mut id = 50;
+    for path in [
+        "/tmp/chip.oasis",
+        "../escape-chip.oasis",
+        "exports/../chip.oasis",
+        "",
+    ] {
+        for tool in ["layout.export", "layout.import"] {
+            let arguments =
+                format!("{{\"name\":\"chip\",\"format\":\"oasis\",\"path\":\"{path}\"}}");
+            requests.push(tool_call(id, tool, &arguments));
+            id += 1;
+        }
+    }
+    let responses = serve(&server, &requests);
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+    }
+    assert!(!escape.exists(), "no file may escape the active project");
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+}
+
+#[test]
+fn layout_export_and_import_reject_unknown_formats_and_bad_arguments() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                60,
+                "layout.export",
+                "{\"name\":\"chip\",\"format\":\"lef\",\"path\":\"chip.lef\"}",
+            ),
+            tool_call(
+                61,
+                "layout.import",
+                "{\"name\":\"imported\",\"format\":\"dxf\",\"path\":\"chip.dxf\"}",
+            ),
+            // Missing fields.
+            tool_call(62, "layout.export", "{}"),
+            tool_call(63, "layout.import", "{}"),
+            tool_call(64, "layout.export", "{\"name\":\"chip\"}"),
+            tool_call(
+                65,
+                "layout.import",
+                "{\"name\":\"imported\",\"format\":\"oasis\"}",
+            ),
+            // Wrong-typed fields.
+            tool_call(
+                66,
+                "layout.export",
+                "{\"name\":42,\"format\":\"oasis\",\"path\":\"chip.oasis\"}",
+            ),
+            tool_call(
+                67,
+                "layout.import",
+                "{\"name\":\"imported\",\"format\":42,\"path\":\"chip.oasis\"}",
+            ),
+            tool_call(
+                68,
+                "layout.export",
+                "{\"name\":\"chip\",\"format\":\"oasis\",\"path\":42}",
+            ),
+        ],
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(error_code(response), -32602, "response {index}");
+    }
+    assert!(
+        error_message(&responses[0]).contains("unknown layout format 'lef'; expected 'oasis|gds'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[1]).contains("unknown layout format 'dxf'; expected 'oasis|gds'"),
+        "{}",
+        error_message(&responses[1])
+    );
+    // None of the rejected calls wrote anything.
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+}
+
+#[test]
+fn unknown_layout_export_and_missing_import_file_are_named_execution_errors() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                70,
+                "layout.export",
+                "{\"name\":\"missing\",\"format\":\"oasis\",\"path\":\"missing.oasis\"}",
+            ),
+            tool_call(
+                71,
+                "layout.import",
+                "{\"name\":\"imported\",\"format\":\"gds\",\"path\":\"nope.gds\"}",
+            ),
+            tool_call(
+                72,
+                "layout.import",
+                "{\"name\":\"imported\",\"format\":\"oasis\",\"path\":\"nope.oasis\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("unknown layout 'missing'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("cannot read layout 'nope.gds':"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert_eq!(error_code(&responses[2]), -32001);
+    assert!(
+        error_message(&responses[2]).contains("cannot read layout 'nope.oasis':"),
+        "{}",
+        error_message(&responses[2])
+    );
+    assert!(!root.join("missing.oasis").exists());
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+}
+
+#[test]
+fn malformed_layout_import_is_refused_and_stores_nothing() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    std::fs::write(root.join("bad.oasis"), b"not an oasis stream at all").unwrap();
+    std::fs::write(root.join("bad.gds"), b"not a gds stream at all").unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                73,
+                "layout.import",
+                "{\"name\":\"bad-oasis\",\"format\":\"oasis\",\"path\":\"bad.oasis\"}",
+            ),
+            tool_call(
+                74,
+                "layout.import",
+                "{\"name\":\"bad-gds\",\"format\":\"gds\",\"path\":\"bad.gds\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid oasis layout 'bad.oasis':"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("invalid gds layout 'bad.gds':"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+    assert!(LayoutStore::open(&root, "bad-oasis").is_err());
+    assert!(LayoutStore::open(&root, "bad-gds").is_err());
+}
+
+#[test]
+fn layout_import_and_export_require_an_active_project() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                75,
+                "layout.export",
+                "{\"name\":\"chip\",\"format\":\"oasis\",\"path\":\"chip.oasis\"}",
+            ),
+            tool_call(
+                76,
+                "layout.import",
+                "{\"name\":\"chip\",\"format\":\"gds\",\"path\":\"chip.gds\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
+    assert_eq!(error_code(&responses[1]), -32003);
 }
