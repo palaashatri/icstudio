@@ -45,6 +45,7 @@ Commands:\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n\
@@ -792,6 +793,7 @@ fn experiment_command(
     match subcommand.as_str() {
         "corners" => experiment_corners_command(root, args, out),
         "montecarlo" => experiment_montecarlo_command(root, args, out),
+        "optimize" => experiment_optimize_command(root, args, out),
         other => Err(usage(format!("unknown experiment command '{other}'"))),
     }
 }
@@ -1453,6 +1455,475 @@ fn experiment_montecarlo_json(
         json_string(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION),
         samples.join(","),
         experiment_summary_json(summary)
+    )
+}
+
+/// Maximum objective-history entries shown by one `experiment optimize`
+/// invocation. The exact history length is always reported separately.
+const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
+
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]`.
+///
+/// Minimizes the squared error between the operating-point voltage of
+/// `--measure NODE` and `--target` over one or more bounded schematic
+/// parameters, using [`icstudio_experiment::minimize`] (projected
+/// steepest descent with an Armijo backtracking line search; see that
+/// crate's module documentation for the algorithm). Every objective
+/// evaluation takes an in-memory copy of the stored schematic with every
+/// optimized parameter overridden by its current (denormalized) value,
+/// flattens it over the project schematics, runs it at an operating point
+/// with the same netlist entry point as `experiment corners`
+/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
+/// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
+/// solver and no persistence, and reads the measure node's voltage from
+/// the run summary. The objective is `(voltage - target)^2`, so a perfect
+/// match scores 0. The stored schematic is never modified and no result is
+/// stored.
+///
+/// # Normalized coordinates
+///
+/// The library minimizer takes raw `-gradient` descent steps (the Armijo
+/// backtracking line search starts at step 1.0 and only halves), so its
+/// steps are in whatever units the parameters carry. In absolute schematic
+/// units that progress is negligible: for a 1k/1k divider targeting 1/3
+/// at the 1000-ohm start, the objective gradient with respect to ohms is
+/// only about -8.3e-5, so steps are ~1e-4 ohms and even the default 1000
+/// iterations move the value by well under an ohm. The CLI therefore runs
+/// the minimizer over normalized unit-box coordinates
+/// `u = (actual - low) / (high - low)` with bounds `(0.0, 1.0)`, converting
+/// each candidate back with `actual = low + u * (high - low)` for the
+/// simulation override, and denormalizing the best values for the output.
+/// The library's semantics and tests are unchanged; only the coordinates
+/// the CLI feeds it differ. `--tolerance` consequently applies in
+/// normalized coordinates (gradient and step sizes over the unit box),
+/// while `objective`, `iterations`, `converged`, and `history` keep their
+/// usual meanings.
+///
+/// `--param` is repeatable and required at least once. Each spec is
+/// `PARAM=LOW:HIGH` or `PARAM=LOW:HIGH:START` with finite `f64` bounds and
+/// start in the ABSOLUTE base units of the parameter: a current value is
+/// formatted with `{}` Display and passed verbatim as the override string,
+/// with no suffix scaling, so `rval=500:3000:1000` searches resistor values
+/// between 500 and 3000 ohms. `START` defaults to the midpoint of the
+/// bounds; a start outside the bounds is clamped into them by
+/// [`icstudio_experiment::minimize`], which only ever evaluates clamped
+/// parameter vectors. Bounds must satisfy `low < high`, enforced through
+/// [`icstudio_experiment::Parameters::validate`]. A parameter may be
+/// optimized only once, so a duplicate parameter in two `--param` specs is
+/// a usage error naming the duplicate. Every optimized parameter must be
+/// declared on the stored schematic: optimizing an undeclared parameter is
+/// a usage-style error naming the parameter and the declared ones,
+/// reported before any simulation, mirroring `experiment corners`.
+///
+/// `--target` is required and must be a finite number. `--max-iterations`
+/// is an optional positive integer (default
+/// [`icstudio_experiment::OptimizeOptions::default`]'s `max_iterations`,
+/// 1000) and `--tolerance` an optional positive finite number (default
+/// likewise, 1e-8, in the normalized coordinates described above). The
+/// finite-difference `step_scale` stays at its default (1.0); there is
+/// deliberately no CLI flag for it in this slice.
+///
+/// Objective failures (for example an unknown or non-finite `--measure`
+/// node, named with the available nodes) stop the minimization following
+/// the library semantics, keeping the accepted parameters and history.
+///
+/// Prints one bounded JSON line:
+/// `{"schematic":NAME,"measure":NODE,"target":NUMBER,"parameters":{PARAM:number,...},"objective":number|null,"iterations":N,"converged":bool,"history":[number,...],"historyLength":N}`
+/// where `parameters` are the best accepted values denormalized back to
+/// the parameters' absolute base units, `objective` is the
+/// squared error at them, `history` shows at most the first
+/// [`MAX_EXPERIMENT_OPTIMIZE_HISTORY`] accepted objective values (the
+/// initial value, then one per accepted step), and `historyLength` is the
+/// exact history length. A totally failed run (the objective errored on
+/// its first evaluation, so the library reports a `NaN` objective) prints
+/// `"objective":null` with `converged:false` and still exits 0: structured
+/// results are the contract, matching the structured-partial choice of
+/// `experiment corners`/`experiment montecarlo`, and automation reads the
+/// outcome from the JSON rather than from the exit status. Usage and
+/// execution failures before the run (missing options, an unknown
+/// schematic, an undeclared `--param`, malformed specs) still exit 1 with
+/// a named error.
+fn experiment_optimize_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment optimize requires --path"))?;
+    let schematic_name = take_option(args, "--schematic")?
+        .ok_or_else(|| usage("experiment optimize requires --schematic"))?;
+    let measure = take_option(args, "--measure")?
+        .ok_or_else(|| usage("experiment optimize requires --measure"))?;
+    let target_text = take_option(args, "--target")?
+        .ok_or_else(|| usage("experiment optimize requires --target"))?;
+    let max_iterations_text = take_option(args, "--max-iterations")?;
+    let tolerance_text = take_option(args, "--tolerance")?;
+    let param_specs = take_all_options(args, "--param")?;
+    require_empty(args)?;
+    if schematic_name.is_empty() {
+        return Err(usage(
+            "experiment optimize requires a non-empty --schematic value",
+        ));
+    }
+    if measure.is_empty() {
+        return Err(usage(
+            "experiment optimize requires a non-empty --measure value",
+        ));
+    }
+    let target: f64 = target_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment optimize --target requires a finite number, found '{target_text}'"
+        ))
+    })?;
+    if !target.is_finite() {
+        return Err(usage(format!(
+            "experiment optimize --target requires a finite number, found '{target_text}'"
+        )));
+    }
+    let defaults = icstudio_experiment::OptimizeOptions::default();
+    let max_iterations = match &max_iterations_text {
+        Some(text) => {
+            let value: usize = text.parse().map_err(|_| {
+                usage(format!(
+                    "experiment optimize --max-iterations requires a positive integer, \
+                     found '{text}'"
+                ))
+            })?;
+            if value == 0 {
+                return Err(usage(format!(
+                    "experiment optimize --max-iterations requires a positive integer, \
+                     found '{text}'"
+                )));
+            }
+            value
+        }
+        None => defaults.max_iterations,
+    };
+    let tolerance = match &tolerance_text {
+        Some(text) => {
+            let value: f64 = text.parse().map_err(|_| {
+                usage(format!(
+                    "experiment optimize --tolerance requires a positive finite number, \
+                     found '{text}'"
+                ))
+            })?;
+            if !value.is_finite() || value <= 0.0 {
+                return Err(usage(format!(
+                    "experiment optimize --tolerance requires a positive finite number, \
+                     found '{text}'"
+                )));
+            }
+            value
+        }
+        None => defaults.tolerance,
+    };
+    if param_specs.is_empty() {
+        return Err(usage(
+            "experiment optimize requires at least one --param \
+             PARAM=LOW:HIGH[:START]",
+        ));
+    }
+    let ExperimentOptimizeParameters {
+        normalized: initial,
+        actual_bounds,
+    } = parse_experiment_optimize_parameters(&param_specs)?;
+    // The existing named error for a missing schematic, before the
+    // declared-parameter check and any simulation.
+    let stored = open_stored_schematic(&path, &schematic_name)?;
+    let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+    for name in actual_bounds.keys() {
+        if !stored.parameters().contains_key(name) {
+            return Err(usage(format!(
+                "experiment optimize --param '{name}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                bounded_names(&declared)
+            )));
+        }
+    }
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            ))
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            ))
+        })?;
+    let base_library = icstudio_spice::schematic_library(&path)?;
+    // The objective: override every optimized parameter on an in-memory
+    // copy, flatten over the project library with the named schematic
+    // replaced by its overridden copy, run one operating point (Moderate
+    // accuracy, dense solver, no persistence), read the measure node's
+    // voltage, and square its error against the target. A missing or
+    // non-finite node is an `Err`, so `minimize` stops the run keeping the
+    // accepted state, exactly as the library documents.
+    let objective = |parameters: &icstudio_experiment::Parameters| -> Result<f64, String> {
+        // The minimizer works in normalized unit-box coordinates (see the
+        // command docs): denormalize each coordinate back to the
+        // parameter's absolute base units, whose `{}` Display text is the
+        // override string (no suffix scaling).
+        let overrides: std::collections::BTreeMap<String, String> = parameters
+            .values
+            .iter()
+            .map(|(name, u)| {
+                let (low, high) = actual_bounds[name];
+                let actual = low + u * (high - low);
+                (name.clone(), format!("{actual}"))
+            })
+            .collect();
+        let top = stored
+            .with_overridden_parameters(&overrides)
+            .map_err(|error| error.to_string())?;
+        let mut library = base_library.clone();
+        library.insert(top.name().to_string(), top.clone());
+        let flattened =
+            icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+        let top_circuit = flattened
+            .circuits()
+            .get(flattened.top())
+            .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+        for instance in top_circuit.instances().values() {
+            if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+                continue;
+            }
+            if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+                return Err(format!(
+                    "unknown MOSFET model '{}' in package '{}'",
+                    instance.model_or_value,
+                    devices.name()
+                ));
+            }
+            if models.device(&instance.model_or_value).is_none() {
+                return Err(format!(
+                    "unknown MOSFET model '{}' in model package '{}'",
+                    instance.model_or_value, models.name
+                ));
+            }
+        }
+        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+            &path,
+            &flattened,
+            &schematic_name,
+            &models,
+            &icstudio_spice::Analysis::Op,
+            icstudio_spice::AccuracyMode::Moderate,
+            false,
+            icstudio_spice::SolverKind::Dense,
+            false,
+        )
+        .map_err(|error| error.message().to_string())?;
+        let voltage = match run_summary
+            .node_voltages()
+            .iter()
+            .find(|(node, _)| node == &measure)
+        {
+            Some((_, voltage)) if voltage.is_finite() => *voltage,
+            Some((_, voltage)) => {
+                return Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                     available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                ));
+            }
+        };
+        let error = voltage - target;
+        Ok(error * error)
+    };
+    // `initial` is the normalized unit-box vector built by the parser;
+    // the library minimizes over it unchanged.
+    let result = icstudio_experiment::minimize(
+        objective,
+        initial,
+        icstudio_experiment::OptimizeOptions {
+            max_iterations,
+            tolerance,
+            // `step_scale` stays at the library default; see the command
+            // docs above.
+            step_scale: defaults.step_scale,
+        },
+    );
+    // A failed run reports a `NaN` objective and still exits 0 (see the
+    // command docs): the structured JSON carries the outcome.
+    writeln!(
+        out,
+        "{}",
+        experiment_optimize_json(&schematic_name, &measure, target, &result, &actual_bounds)
+    )?;
+    Ok(())
+}
+
+/// The parsed `--param` specs of `experiment optimize`: the normalized
+/// unit-box vector the minimizer runs over, plus each parameter's actual
+/// `(low, high)` bounds for denormalizing candidates and the best values.
+struct ExperimentOptimizeParameters {
+    normalized: icstudio_experiment::Parameters,
+    actual_bounds: std::collections::BTreeMap<String, (f64, f64)>,
+}
+
+/// Parses the `--param PARAM=LOW:HIGH[:START]` specs of `experiment optimize`.
+///
+/// Each spec is exactly `PARAM=LOW:HIGH` or `PARAM=LOW:HIGH:START`: the
+/// parameter name before the first `=` must be non-empty, and the bounds
+/// and the optional start are finite `f64`s. `START` defaults to the
+/// midpoint of the bounds. Every parse failure is a usage error echoing
+/// the offending spec. A parameter may be optimized only once: a duplicate
+/// parameter is a usage error naming the parameter and the spec, because
+/// two boxes for one parameter would make the search ambiguous to the
+/// caller. The collected vector is built through
+/// [`icstudio_experiment::Parameters::new`], so `low < high` and finiteness
+/// are enforced by [`icstudio_experiment::Parameters::validate`] and its
+/// error is surfaced; the per-spec `low < high` check below only runs
+/// first so that the usage error can echo the offending spec alongside the
+/// validator's wording.
+///
+/// The returned [`icstudio_experiment::Parameters`] is in the normalized
+/// unit-box coordinates the CLI minimizes over (see
+/// [`experiment_optimize_command`]): each value is
+/// `(start - low) / (high - low)` and each bound is `(0.0, 1.0)`. The
+/// `actual_bounds` field carries the actual `(low, high)` bounds per
+/// parameter, for denormalizing candidates during the run and the best
+/// values for the output.
+fn parse_experiment_optimize_parameters(
+    specs: &[String],
+) -> Result<ExperimentOptimizeParameters, CliError> {
+    let mut values = std::collections::BTreeMap::new();
+    let mut bounds = std::collections::BTreeMap::new();
+    let mut actual_bounds = std::collections::BTreeMap::new();
+    for spec in specs {
+        let invalid = |reason: String| {
+            usage(format!(
+                "invalid --param '{spec}': {reason}; expected \
+                 PARAM=LOW:HIGH[:START]"
+            ))
+        };
+        let finite_arg = |text: &str, what: &str| -> Result<f64, CliError> {
+            let text = text.trim();
+            text.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| invalid(format!("{what} must be a finite number")))
+        };
+        let Some((parameter, range_text)) = spec.split_once('=') else {
+            return Err(invalid("missing '='".to_string()));
+        };
+        if parameter.is_empty() {
+            return Err(invalid("parameter name is empty".to_string()));
+        }
+        let parts: Vec<&str> = range_text.split(':').collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Err(invalid(format!(
+                "expected LOW:HIGH or LOW:HIGH:START, found {} part(s)",
+                parts.len()
+            )));
+        }
+        let low = finite_arg(parts[0], "low bound")?;
+        let high = finite_arg(parts[1], "high bound")?;
+        if low >= high {
+            return Err(invalid(format!(
+                "bounds for {parameter:?} must satisfy low < high, got ({low}, {high})"
+            )));
+        }
+        let start = match parts.get(2) {
+            Some(text) => finite_arg(text, "start value")?,
+            // The documented default start: the midpoint of the bounds
+            // (halved before summing so huge finite bounds cannot overflow).
+            None => low / 2.0 + high / 2.0,
+        };
+        if values.contains_key(parameter) {
+            return Err(usage(format!(
+                "duplicate --param '{parameter}' in '{spec}'; \
+                 each parameter may be optimized only once"
+            )));
+        }
+        // Normalize the start into the unit box; `minimize` clamps it back
+        // into [0, 1] before evaluating, as it clamped the absolute start
+        // into its bounds before this change.
+        let normalized_start = (start - low) / (high - low);
+        values.insert(parameter.to_string(), normalized_start);
+        bounds.insert(parameter.to_string(), (0.0, 1.0));
+        actual_bounds.insert(parameter.to_string(), (low, high));
+    }
+    let normalized = icstudio_experiment::Parameters::new(values, bounds).map_err(|error| {
+        usage(format!(
+            "invalid --param specs for experiment optimize: {error}"
+        ))
+    })?;
+    Ok(ExperimentOptimizeParameters {
+        normalized,
+        actual_bounds,
+    })
+}
+
+/// The one bounded JSON line printed by `experiment optimize` (see
+/// [`experiment_optimize_command`] for the documented shape). The result's
+/// parameters are the minimizer's normalized unit-box coordinates;
+/// `actual_bounds` denormalizes them back to absolute base units for the
+/// output.
+fn experiment_optimize_json(
+    schematic_name: &str,
+    measure: &str,
+    target: f64,
+    result: &icstudio_experiment::OptimizeResult,
+    actual_bounds: &std::collections::BTreeMap<String, (f64, f64)>,
+) -> String {
+    let parameters = result
+        .parameters
+        .values
+        .iter()
+        .map(|(name, u)| {
+            let (low, high) = actual_bounds[name];
+            let actual = low + u * (high - low);
+            format!("{}:{}", json_string(name), json_number(actual))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    // A `NaN` objective (the objective errored before any value was
+    // accepted) has no JSON number spelling, so it prints as `null`, the
+    // same structured-partial convention as the other experiment commands.
+    let objective = if result.objective.is_finite() {
+        json_number(result.objective)
+    } else {
+        "null".to_string()
+    };
+    let history = result
+        .history
+        .iter()
+        .take(MAX_EXPERIMENT_OPTIMIZE_HISTORY)
+        .map(|value| {
+            if value.is_finite() {
+                json_number(*value)
+            } else {
+                "null".to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":{{{parameters}}},\"objective\":{objective},\"iterations\":{},\"converged\":{},\"history\":[{history}],\"historyLength\":{}}}",
+        json_string(schematic_name),
+        json_string(measure),
+        json_number(target),
+        result.iterations,
+        result.converged,
+        result.history.len()
     )
 }
 
@@ -4929,6 +5400,7 @@ mod tests {
             "[--param NAME=VALUE]...",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -6987,6 +7459,496 @@ mod tests {
             );
             assert!(err.contains("Usage: icstudio"), "{option}: {err}");
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `experiment optimize` arguments for `path` and the given run.
+    fn experiment_optimize_args<'a>(
+        path: &'a str,
+        schematic: &'a str,
+        measure: &'a str,
+        target: &'a str,
+        params: &[&'a str],
+        extra: &[&'a str],
+    ) -> Vec<&'a str> {
+        let mut args = vec![
+            "experiment",
+            "optimize",
+            "--path",
+            path,
+            "--schematic",
+            schematic,
+            "--measure",
+            measure,
+            "--target",
+            target,
+        ];
+        for param in params {
+            args.push("--param");
+            args.push(param);
+        }
+        args.extend(extra.iter().copied());
+        args
+    }
+
+    #[test]
+    fn experiment_optimize_reduces_the_divider_objective_toward_the_target() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let schematic_file = root.join(".icstudio/schematics/divider.icsch");
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+
+        // One parameter, `rval` in absolute ohms starting at 1000 against the
+        // fixed 1k `r2val`: the start output is 0.5 and the target 1/3 is met
+        // at rval=2000. The CLI minimizes over normalized unit-box
+        // coordinates (see `experiment_optimize_command`), so this run
+        // converges for real. Measured on this fixture (deterministic): best
+        // rval 1999.9997824785112 (within 0.00022 ohms of 2000), objective
+        // 5.734508514016131e-16, 85 iterations. The assertions below use
+        // those measured values with comfortable margin (0.01-ohm tolerance
+        // on the best value, objective <= 1e-9, iterations < 500), rather
+        // than exact equality.
+        let initial_objective = (0.5f64 - 1.0 / 3.0).powi(2);
+        let args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.3333333333333333",
+            &["rval=500:3000:1000"],
+            &[],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("schematic").and_then(|value| value.as_str()),
+            Some("divider")
+        );
+        assert_eq!(
+            parsed.get("measure").and_then(|value| value.as_str()),
+            Some("out")
+        );
+        let target = parsed
+            .get("target")
+            .and_then(|value| value.as_f64())
+            .expect("target");
+        assert!((target - 1.0 / 3.0).abs() < 1e-12, "target {target}");
+        let parameters = parsed.get("parameters").expect("parameters object");
+        let best = parameters
+            .get("rval")
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        // Measured best 1999.9997824785112: within 0.00022 ohms of the 2000
+        // optimum; asserted here with a 0.01-ohm tolerance.
+        assert!(
+            (best - 2000.0).abs() < 0.01,
+            "best rval {best} vs the 2000 optimum (out: {})",
+            out.trim()
+        );
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("objective");
+        // Measured objective 5.734508514016131e-16.
+        assert!(
+            (0.0..=1e-9).contains(&objective),
+            "objective {objective} (out: {})",
+            out.trim()
+        );
+        assert!(
+            objective < initial_objective,
+            "objective {objective} vs initial {initial_objective}"
+        );
+        // sqrt(objective) is |out - target| at the best parameters: measured
+        // ~2.4e-8, asserted < 1e-4 (and far below the starting error of 1/6).
+        let residual = objective.sqrt();
+        assert!(
+            residual < 1e-4,
+            "residual {residual} vs asserted bound 1e-4"
+        );
+        let iterations = parsed
+            .get("iterations")
+            .and_then(|value| value.as_i64())
+            .expect("iterations");
+        // Measured 85 iterations, converged: far below the default cap of
+        // 1000.
+        assert!(
+            iterations > 0 && iterations < 500,
+            "iterations {iterations} (out: {})",
+            out.trim()
+        );
+        assert_eq!(
+            parsed.get("converged"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "{out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let history_length = parsed
+            .get("historyLength")
+            .and_then(|value| value.as_i64())
+            .expect("historyLength");
+        assert_eq!(
+            history_length,
+            iterations + 1,
+            "historyLength {history_length} vs iterations {iterations}"
+        );
+        // The shown history is capped at the first 64 entries; the exact
+        // length (measured 86 = 85 iterations + the initial value) is in
+        // `historyLength`.
+        assert_eq!(
+            history.len() as i64,
+            history_length.min(MAX_EXPERIMENT_OPTIMIZE_HISTORY as i64),
+            "shown history {} vs historyLength {history_length}",
+            history.len()
+        );
+        let history_values: Vec<f64> = history
+            .iter()
+            .map(|value| value.as_f64().expect("history entry"))
+            .collect();
+        assert!(
+            (history_values[0] - initial_objective).abs() < 1e-9,
+            "history[0] {} vs initial objective {initial_objective}",
+            history_values[0]
+        );
+        assert!(
+            history_values.windows(2).all(|pair| pair[1] <= pair[0]),
+            "history is not non-increasing: {history_values:?}"
+        );
+        // The shown history stops at entry 64 (measured last shown value
+        // 9.151323359570237e-13), before the final accepted objective, so
+        // the objective is at or below the last shown entry by monotonicity.
+        assert!(
+            objective <= history_values.last().copied().unwrap(),
+            "objective {objective} vs last shown history value {}",
+            history_values.last().copied().unwrap()
+        );
+        // No persistence was requested, and the stored schematic is untouched.
+        assert!(!root.join(".icstudio/results").exists());
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
+        let stored =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_converges_immediately_when_the_start_is_already_optimal() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Both resistors start at 1k, so the output is already the target
+        // 0.5: the projected gradient is ~0 and the run converges at the
+        // start with a zero objective.
+        let args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.5",
+            &["rval=500:2000:1000", "r2val=500:2000:1000"],
+            &[],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("converged"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "{out}"
+        );
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("objective");
+        assert!(objective.abs() < 1e-12, "objective {objective}");
+        let iterations = parsed
+            .get("iterations")
+            .and_then(|value| value.as_i64())
+            .expect("iterations");
+        assert_eq!(iterations, 0, "{out}");
+        assert_eq!(
+            parsed.get("historyLength").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let parameters = parsed.get("parameters").expect("parameters object");
+        for name in ["rval", "r2val"] {
+            let best = parameters
+                .get(name)
+                .and_then(|value| value.as_f64())
+                .expect("best parameter");
+            assert!((best - 1000.0).abs() < 1e-9, "{name} {best}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_defaults_the_start_to_the_bounds_midpoint() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // No `:START`: the start defaults to the midpoint of 500:3000, i.e.
+        // 1750 ohms, where the divider output is 1000/(1750+1000) = 4/11.
+        // Targeting exactly that voltage makes the default start optimal,
+        // so the run converges at iteration 0 with the midpoint reported.
+        let args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.36363636363636365",
+            &["rval=500:3000"],
+            &[],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("converged"),
+            Some(&icstudio_platform::json::JsonValue::Bool(true)),
+            "{out}"
+        );
+        let best = parsed
+            .get("parameters")
+            .expect("parameters object")
+            .get("rval")
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!((best - 1750.0).abs() < 1e-9, "best rval {best}");
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("objective");
+        assert!(objective.abs() < 1e-12, "objective {objective}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_rejects_an_undeclared_parameter_before_simulating() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.5",
+            &["rval=500:3000:1000", "nope=1:2"],
+            &[],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "experiment optimize --param 'nope' is not declared on schematic 'divider'"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("rval"), "{err}");
+        assert!(err.contains("r2val"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_bad_param_specs_are_usage_errors() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        for spec in [
+            "rval",
+            "=500:3000",
+            "rval=500",
+            "rval=500:",
+            "rval=:3000",
+            "rval=500:3000:",
+            "rval=500:3000:1000:5",
+            "rval=3000:500",
+            "rval=500:500",
+            "rval=inf:3000",
+            "rval=500:NaN",
+            "rval=500:3000:inf",
+            "rval=abc:3000",
+            "rval=500:xyz",
+            "",
+        ] {
+            let args = experiment_optimize_args(&path, "divider", "out", "0.5", &[spec], &[]);
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{spec}");
+            assert!(out.is_empty(), "{spec}");
+            assert!(err.contains("--param"), "{spec}: {err}");
+            if !spec.is_empty() {
+                assert!(err.contains(spec), "{spec}: {err}");
+            }
+            assert!(err.contains("Usage: icstudio"), "{spec}: {err}");
+        }
+        // `low >= high` surfaces the Parameters::validate wording.
+        let args =
+            experiment_optimize_args(&path, "divider", "out", "0.5", &["rval=3000:500"], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("must satisfy low < high"), "{err}");
+        // A parameter optimized twice is a named usage error.
+        let args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.5",
+            &["rval=500:3000", "rval=600:3000"],
+            &[],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("duplicate --param 'rval'"), "{err}");
+        assert!(err.contains("rval=600:3000"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        // No --param at all is a usage error.
+        let args = experiment_optimize_args(&path, "divider", "out", "0.5", &[], &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("at least one --param"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_target_and_tuning_usage_errors() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // --target must be present and finite.
+        for args in [
+            vec![
+                "experiment",
+                "optimize",
+                "--path",
+                path.as_str(),
+                "--schematic",
+                "divider",
+                "--measure",
+                "out",
+                "--param",
+                "rval=500:3000",
+            ],
+            experiment_optimize_args(&path, "divider", "out", "abc", &["rval=500:3000"], &[]),
+            experiment_optimize_args(&path, "divider", "out", "inf", &["rval=500:3000"], &[]),
+            experiment_optimize_args(&path, "divider", "out", "NaN", &["rval=500:3000"], &[]),
+        ] {
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?}");
+            assert!(err.contains("--target"), "{args:?}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{args:?}: {err}");
+        }
+        // --max-iterations must be a positive integer.
+        for value in ["0", "-1", "1.5", "abc"] {
+            let args = experiment_optimize_args(
+                &path,
+                "divider",
+                "out",
+                "0.5",
+                &["rval=500:3000"],
+                &["--max-iterations", value],
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--max-iterations"), "{value}: {err}");
+            assert!(err.contains(value), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+        // --tolerance must be positive and finite.
+        for value in ["0", "-1", "inf", "abc"] {
+            let args = experiment_optimize_args(
+                &path,
+                "divider",
+                "out",
+                "0.5",
+                &["rval=500:3000"],
+                &["--tolerance", value],
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--tolerance"), "{value}: {err}");
+            assert!(err.contains(value), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_unknown_measure_node_exits_zero_with_a_null_objective() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let schematic_file = root.join(".icstudio/schematics/divider.icsch");
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+
+        // Documented structured-partial choice (see
+        // `experiment_optimize_command`): the first objective evaluation
+        // errors on the unknown node, so the library run fails with a NaN
+        // objective, no history, and the clamped start as the best
+        // parameters; the command prints objective:null and exits 0.
+        let args = experiment_optimize_args(
+            &path,
+            "divider",
+            "missing-node",
+            "0.3333333333333333",
+            &["rval=500:3000:1000"],
+            &[],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("objective"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        assert_eq!(
+            parsed.get("converged"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false))
+        );
+        assert_eq!(
+            parsed.get("iterations").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            parsed.get("historyLength").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        assert!(history.is_empty(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .expect("parameters object")
+            .get("rval")
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!((best - 1000.0).abs() < 1e-9, "best rval {best}");
+        // The stored schematic is untouched.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
