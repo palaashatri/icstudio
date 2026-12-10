@@ -2723,8 +2723,9 @@ pub struct Workbench {
     /// export. Failed exports write nothing.
     schematic_export_error: Option<String>,
     /// LEF input path entry of the Hierarchy panel's "LEF file" controls,
-    /// created on first render. The same typed path feeds both Inspect
-    /// and Emit, mirroring CLI `lef inspect --input` / `lef emit --input`.
+    /// created on first render. The same typed path feeds Inspect,
+    /// Technology, and Emit, mirroring CLI `lef inspect --input` /
+    /// `lef technology --input` / `lef emit --input`.
     lef_input_path: Option<Entity<InputState>>,
     /// LEF output path entry of the "LEF file" Emit controls, created on
     /// first render (CLI `lef emit --output`).
@@ -2742,6 +2743,12 @@ pub struct Workbench {
     /// `lef-emit-error` label; cleared by the next success. Failed emits
     /// write nothing.
     lef_emit_error: Option<String>,
+    /// Last successful LEF technology confirmation, rendered in the
+    /// `lef-technology-confirmation` label; cleared by the next failure.
+    lef_technology_confirmation: Option<String>,
+    /// Last LEF technology failure, rendered as `error: <message>` in the
+    /// `lef-technology-error` label; cleared by the next success.
+    lef_technology_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -3162,6 +3169,8 @@ impl Workbench {
             lef_inspect_error: None,
             lef_emit_confirmation: None,
             lef_emit_error: None,
+            lef_technology_confirmation: None,
+            lef_technology_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -12025,6 +12034,75 @@ impl Workbench {
         ))
     }
 
+    /// Reads and parses the LEF library at `path` and converts it to the
+    /// technology view, mirroring CLI `lef technology` (and MCP
+    /// `lef.technology`) exactly.
+    ///
+    /// Read-only surface, as in [`Workbench::inspect_lef`]: the converted
+    /// technology is built in memory only to report its counts -- nothing
+    /// is stored in a project and no technology is attached or persisted.
+    /// Attaching a LEF library to a project technology remains the
+    /// #29/#36 design work.
+    ///
+    /// The conversion is [`LefLibrary::to_technology`] over the local
+    /// `lefdef` [`icstudio_project::Technology`] view -- deliberately not
+    /// `icstudio_pdk::Technology`, which `icstudio-project` cannot import
+    /// without a cycle (see the CLI `lef_command` documentation). Per
+    /// `to_technology`, routing layers get purpose `"drawing"` and cut
+    /// layers `"cut"`, `MASTERSLICE` layers are excluded, and included
+    /// layers are numbered in LEF file order (`gds_layer` from 1,
+    /// `gds_datatype` the zero-based position among included layers); the
+    /// GUI surfaces only the resulting name, exact layer count, and
+    /// `dbuPerMicron`, never the per-layer purposes or GDS numbering.
+    /// This slice has no name field: the technology name always uses the
+    /// CLI/MCP documented default, `"lef"` (unlike the CLI/MCP `--name`
+    /// option, the GUI does not ask for one yet).
+    ///
+    /// `path` resolution, messages, and state recording mirror
+    /// [`Workbench::inspect_lef`] exactly (see
+    /// [`Workbench::load_typed_lef_library`]): a relative path resolves
+    /// against the project root, failures quote the path as given
+    /// (`enter a lef file path`, `cannot read lef library
+    /// '<path-as-given>': ...`, `invalid lef library '<path-as-given>':
+    /// ...`), and nothing is written. On success the one-line
+    /// confirmation (`converted lef library '<path>' to technology
+    /// '<name>': <n> layers, dbuPerMicron <n>`, with the exact included
+    /// layer count from the converted technology) is recorded in
+    /// `lef_technology_confirmation` -- rendered in the
+    /// `lef-technology-confirmation` label -- and returned. On failure
+    /// the message is recorded in `lef_technology_error` -- rendered as
+    /// `error: <message>` in the `lef-technology-error` label -- the
+    /// confirmation is cleared, and the message is returned as `Err`.
+    pub fn lef_technology(&mut self, path: &Path) -> Result<String, String> {
+        match self.lef_technology_inner(path) {
+            Ok(confirmation) => {
+                self.lef_technology_error = None;
+                self.lef_technology_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.lef_technology_confirmation = None;
+                self.lef_technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Parses `path`, converts it with the default technology name
+    /// `"lef"`, and formats the one-line technology confirmation, in CLI
+    /// order (see [`Workbench::lef_technology`]).
+    fn lef_technology_inner(&self, path: &Path) -> Result<String, String> {
+        let (display, library) = self.load_typed_lef_library(path)?;
+        let technology = library.to_technology("lef");
+        Ok(format!(
+            "converted lef library '{display}' to technology '{}': {} layers, \
+             dbuPerMicron {}",
+            technology.name,
+            technology.layers.len(),
+            technology.dbu_per_micron
+        ))
+    }
+
     /// Reads and parses the LEF library at `input`, serializes it with
     /// [`write_lef`], and writes it to `output`, mirroring CLI
     /// `lef emit` (and MCP `lef.emit`) exactly.
@@ -12154,6 +12232,21 @@ impl Workbench {
     fn apply_lef_inspect(&mut self, cx: &mut Context<Self>) {
         let text = self.lef_input_path_value(cx);
         let _ = self.inspect_lef(Path::new(text.trim()));
+        cx.notify();
+    }
+
+    /// Applies the LEF input path typed into the Hierarchy "LEF file"
+    /// controls to Technology.
+    ///
+    /// The typed text is passed as given (trimmed) so errors quote the
+    /// path as typed; [`Workbench::lef_technology`] resolves it against
+    /// the project root when relative and records the outcome in
+    /// `lef_technology_confirmation`/`lef_technology_error`. The input is
+    /// kept on success and on failure, so the same path can be reused as
+    /// the Inspect/Technology/Emit input. Nothing is stored.
+    fn apply_lef_technology(&mut self, cx: &mut Context<Self>) {
+        let text = self.lef_input_path_value(cx);
+        let _ = self.lef_technology(Path::new(text.trim()));
         cx.notify();
     }
 
@@ -14256,17 +14349,24 @@ struct SchematicFileControls<'a> {
     import_error: Option<&'a str>,
 }
 
-/// Borrowed state the "LEF file" inspect/emit controls render. File-only:
-/// nothing is stored and no `Technology` is built or attached (#29/#36
-/// design work remains; see [`Workbench::inspect_lef`]).
+/// Borrowed state the "LEF file" inspect/technology/emit controls render.
+/// File-only: nothing is stored and no technology is attached (#29/#36
+/// design work remains; see [`Workbench::inspect_lef`] and
+/// [`Workbench::lef_technology`]).
 struct LefFileControls<'a> {
-    /// LEF input path entry (shared by Inspect and Emit).
+    /// LEF input path entry (shared by Inspect, Technology, and Emit).
     input_path: Option<&'a Entity<InputState>>,
     /// Last inspect confirmation, shown in `lef-inspect-confirmation`.
     inspect_confirmation: Option<&'a str>,
     /// Last inspect failure, shown as `error: <message>` in
     /// `lef-inspect-error`.
     inspect_error: Option<&'a str>,
+    /// Last technology confirmation, shown in
+    /// `lef-technology-confirmation`.
+    technology_confirmation: Option<&'a str>,
+    /// Last technology failure, shown as `error: <message>` in
+    /// `lef-technology-error`.
+    technology_error: Option<&'a str>,
     /// LEF output path entry (Emit only).
     output_path: Option<&'a Entity<InputState>>,
     /// Last emit confirmation, shown in `lef-emit-confirmation`.
@@ -15005,24 +15105,31 @@ fn schematic_file_controls(
     controls
 }
 
-/// Typed LEF inspect/emit controls under the "Schematic file" controls
-/// (see [`Workbench::inspect_lef`] and [`Workbench::emit_lef`] for the
+/// Typed LEF inspect/technology/emit controls under the "Schematic file"
+/// controls (see [`Workbench::inspect_lef`],
+/// [`Workbench::lef_technology`], and [`Workbench::emit_lef`] for the
 /// CLI/MCP-mirroring semantics). File-only surface: nothing is stored
-/// and no `Technology` is built or attached (#29/#36 design work
-/// remains).
+/// and no technology is attached (#29/#36 design work remains); the
+/// Technology button converts in memory with the default name `"lef"`
+/// only to report its counts (no name field in this slice).
 ///
 /// Element ids: input path `lef-input-path-input`, Inspect button
 /// `lef-inspect-button`, inspect confirmation `lef-inspect-confirmation`,
-/// inspect error `lef-inspect-error`; output path `lef-output-path-input`,
+/// inspect error `lef-inspect-error`, Technology button
+/// `lef-technology-button`, technology confirmation
+/// `lef-technology-confirmation`, technology error
+/// `lef-technology-error`; output path `lef-output-path-input`,
 /// Emit button `lef-emit-button`, emit confirmation `lef-emit-confirmation`,
 /// emit error `lef-emit-error`. Paths are typed only (no native dialog)
 /// and resolve against the project root when relative. Compactness: one
-/// compact inspect row (input + Inspect) followed by one compact emit
-/// row (output + Emit), with no separate header row -- like the
-/// schematic file controls above, a header row here would push the
-/// Hierarchy panel's fold-sensitive rows (the layout tree below) further
-/// down, and the two field rows are the minimum the surface needs (the
-/// Emit row reads the same typed input as Inspect).
+/// compact input row (input + Inspect + Technology) followed by one
+/// compact emit row (output + Emit), with no separate header or
+/// technology row -- like the schematic file controls above, a header row
+/// here would push the Hierarchy panel's fold-sensitive rows (the layout
+/// tree below) further down, and the two field rows are the minimum the
+/// surface needs (Technology and Emit read the same typed input as
+/// Inspect); only the one-line confirmation/error labels are conditional,
+/// exactly as for Inspect.
 fn lef_file_controls(
     controls_state: LefFileControls<'_>,
     cx: &mut Context<Workbench>,
@@ -15031,13 +15138,16 @@ fn lef_file_controls(
         input_path,
         inspect_confirmation,
         inspect_error,
+        technology_confirmation,
+        technology_error,
         output_path,
         emit_confirmation,
         emit_error,
     } = controls_state;
     let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
 
-    // Inspect row: typed LEF input path, Inspect button.
+    // Inspect row: typed LEF input path, Inspect and Technology buttons
+    // (both read this same typed input).
     let mut inspect_row = div()
         .flex()
         .flex_row()
@@ -15073,6 +15183,28 @@ fn lef_file_controls(
                 },
             )),
     );
+    // Technology shares the Inspect input row (no new row): it reads the
+    // same typed input, converts it in memory with the default name
+    // "lef", and stores nothing (see `Workbench::lef_technology`).
+    inspect_row = inspect_row.child(
+        Button::new("lef-technology-button")
+            .label("Technology")
+            .compact()
+            .tooltip(
+                "Convert the typed LEF library to a technology named 'lef' in memory \
+                 and show its layer count and dbu (nothing is stored)",
+            )
+            .accessibility_label("Convert LEF library to technology")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_lef_technology(cx);
+                    cx.notify();
+                },
+            )),
+    );
     controls = controls.child(inspect_row);
     if let Some(confirmation) = inspect_confirmation {
         controls = controls.child(
@@ -15086,6 +15218,22 @@ fn lef_file_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("lef-inspect-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    if let Some(confirmation) = technology_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("lef-technology-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = technology_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("lef-technology-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -17438,6 +17586,10 @@ fn dock_content(
                             input_path: workbench.lef_input_path.as_ref(),
                             inspect_confirmation: workbench.lef_inspect_confirmation.as_deref(),
                             inspect_error: workbench.lef_inspect_error.as_deref(),
+                            technology_confirmation: workbench
+                                .lef_technology_confirmation
+                                .as_deref(),
+                            technology_error: workbench.lef_technology_error.as_deref(),
                             output_path: workbench.lef_output_path.as_ref(),
                             emit_confirmation: workbench.lef_emit_confirmation.as_deref(),
                             emit_error: workbench.lef_emit_error.as_deref(),
@@ -30638,6 +30790,268 @@ END LIBRARY
         assert!(workbench.lef_emit_confirmation.is_none());
 
         assert!(!root.path().join("emitted.lef").exists());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_technology_shows_exact_counts_for_a_typed_relative_path(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic file controls in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("lef-technology-button").is_some());
+            assert!(window.try_find("lef-technology-confirmation").is_none());
+            assert!(window.try_find("lef-technology-error").is_none());
+
+            // A project-relative typed path resolves against the
+            // project root, but is quoted as typed in the confirmation.
+            // The fixture has 3 LEF layers; converting excludes the
+            // MASTERSLICE layer, so the technology has exactly 2 layers.
+            type_into(window, cx, "lef-input-path-input", "design.lef");
+            window.click("lef-technology-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("lef-technology-error").is_none());
+            let confirmation = window
+                .find("lef-technology-confirmation")
+                .value()
+                .expect("lef-technology confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "converted lef library 'design.lef' to technology 'lef': 2 layers, \
+                 dbuPerMicron 2000"
+            );
+            // Technology is its own surface: it neither sets the inspect
+            // outcome nor writes anything.
+            assert!(window.try_find("lef-inspect-confirmation").is_none());
+            assert!(window.try_find("lef-inspect-error").is_none());
+        })
+        .unwrap();
+
+        // Read-only: converting stored nothing in the project stores.
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty()
+        );
+        assert!(
+            LayoutStore::list(root.path())
+                .expect("list layouts")
+                .is_empty()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_technology_empty_and_malformed_inputs_are_named_errors_and_store_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // Unterminated LAYER, as in the CLI malformed fixture.
+        std::fs::write(
+            root.path().join("bad.lef"),
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        )
+        .expect("write malformed LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic file controls in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Technology with the input untouched (empty) names the path.
+            window.click("lef-technology-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("lef-technology-error")
+                .value()
+                .expect("lef-technology error label")
+                .to_string();
+            assert_eq!(error, "error: enter a lef file path");
+            assert!(window.try_find("lef-technology-confirmation").is_none());
+
+            // A malformed typed input names the path as typed.
+            type_into(window, cx, "lef-input-path-input", "bad.lef");
+            window.click("lef-technology-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("lef-technology-error")
+                .value()
+                .expect("lef-technology error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: invalid lef library 'bad.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("lef-technology-confirmation").is_none());
+        })
+        .unwrap();
+
+        // Read-only: the failures stored nothing in the project stores.
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty()
+        );
+        assert!(
+            LayoutStore::list(root.path())
+                .expect("list layouts")
+                .is_empty()
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_lef_technology_missing_input_is_a_cannot_read_error_and_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the LEF controls sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, and the schematic file controls in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "lef-input-path-input", "absent.lef");
+            window.click("lef-technology-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("lef-technology-error")
+                .value()
+                .expect("lef-technology error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: cannot read lef library 'absent.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("lef-technology-confirmation").is_none());
+        })
+        .unwrap();
+
+        // Read-only: the failure stored nothing in the project stores.
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty()
+        );
+        assert!(
+            LayoutStore::list(root.path())
+                .expect("list layouts")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn lef_technology_matches_direct_to_technology_and_records_errors() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        std::fs::write(
+            root.path().join("bad.lef"),
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        )
+        .expect("write malformed LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        // The programmatic result agrees with converting the parsed
+        // fixture directly: the MASTERSLICE layer is excluded, leaving
+        // the routing and cut layers at the fixture's 2000 dbu/micron.
+        let direct = icstudio_project::parse_lef(LEF_GUI_FIXTURE)
+            .expect("parse fixture LEF")
+            .to_technology("lef");
+        assert_eq!(direct.name, "lef");
+        assert_eq!(direct.layers.len(), 2);
+        assert_eq!(direct.dbu_per_micron, 2000);
+
+        let confirmation = workbench
+            .lef_technology(Path::new("design.lef"))
+            .expect("convert fixture LEF");
+        assert_eq!(
+            confirmation,
+            format!(
+                "converted lef library 'design.lef' to technology '{}': {} layers, \
+                 dbuPerMicron {}",
+                direct.name,
+                direct.layers.len(),
+                direct.dbu_per_micron
+            )
+        );
+        assert_eq!(
+            workbench.lef_technology_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert!(workbench.lef_technology_error.is_none());
+
+        // Missing input records the CLI cannot-read wording, as given.
+        let error = workbench
+            .lef_technology(Path::new("absent.lef"))
+            .unwrap_err();
+        assert!(
+            error.starts_with("cannot read lef library 'absent.lef':"),
+            "{error}"
+        );
+        assert_eq!(
+            workbench.lef_technology_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert!(workbench.lef_technology_confirmation.is_none());
+
+        // Malformed input records the CLI invalid-library wording.
+        let error = workbench.lef_technology(Path::new("bad.lef")).unwrap_err();
+        assert!(
+            error.starts_with("invalid lef library 'bad.lef':"),
+            "{error}"
+        );
+        assert_eq!(
+            workbench.lef_technology_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert!(workbench.lef_technology_confirmation.is_none());
+
+        // Empty/blank paths record the same named error as inspect.
+        for path in [Path::new(""), Path::new("  ")] {
+            let error = workbench.lef_technology(path).unwrap_err();
+            assert_eq!(error, "enter a lef file path");
+            assert_eq!(
+                workbench.lef_technology_error.as_deref(),
+                Some("enter a lef file path")
+            );
+            assert!(workbench.lef_technology_confirmation.is_none());
+        }
+
+        // Read-only throughout: nothing reached the project stores.
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty()
+        );
+        assert!(
+            LayoutStore::list(root.path())
+                .expect("list layouts")
+                .is_empty()
+        );
     }
 
     #[gpui_kit::test]
