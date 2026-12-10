@@ -1,8 +1,9 @@
-//! LEF MCP surface: `lef.inspect` and `lef.emit`, mirroring the CLI
-//! `lef inspect` / `lef emit` shapes and semantics (bounded lists at 64
-//! with exact counts, serialize-before-write, truncate/replace, named
-//! read/invalid/emit/write errors), project-relative path discipline,
-//! and the documented error codes.
+//! LEF MCP surface: `lef.inspect`, `lef.emit`, and `lef.technology`,
+//! mirroring the CLI `lef inspect` / `lef emit` / `lef technology`
+//! shapes and semantics (bounded lists at 64 with exact counts,
+//! serialize-before-write, truncate/replace, named
+//! read/invalid/emit/write errors, read-only technology conversion),
+//! project-relative path discipline, and the documented error codes.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -83,8 +84,9 @@ fn error_message(response: &JsonValue) -> &str {
         .expect("string message")
 }
 
-/// LEF fixture for `lef.inspect`/`lef.emit`, adapted from the CLI
-/// `lef inspect|emit` fixture: routing/cut/masterslice layers, one via,
+/// LEF fixture for `lef.inspect`/`lef.emit`/`lef.technology`, adapted
+/// from the CLI `lef inspect|emit|technology` fixture:
+/// routing/cut/masterslice layers, one via,
 /// a fully described macro, and a bare macro with no class/size/site/OBS.
 /// DBU is 2000 (not the 1000 default) so the inspect summary proves it
 /// was read from the file.
@@ -543,12 +545,24 @@ fn lef_tools_require_an_active_project() {
             // the layout tools.
             tool_call(42, "lef.inspect", "{\"path\":\"../design.lef\"}"),
             tool_call(43, "lef.inspect", "{}"),
+            tool_call(44, "lef.technology", "{\"path\":\"design.lef\"}"),
+            tool_call(45, "lef.technology", "{\"path\":\"../design.lef\"}"),
+            tool_call(
+                46,
+                "lef.technology",
+                "{\"path\":\"design.lef\",\"name\":\"\"}",
+            ),
         ],
     );
     assert_eq!(error_code(&responses[0]), -32003);
     assert_eq!(error_code(&responses[1]), -32003);
     assert_eq!(error_code(&responses[2]), -32602);
     assert_eq!(error_code(&responses[3]), -32602);
+    assert_eq!(error_code(&responses[4]), -32003);
+    // Parameter validation (traversal, empty name) precedes the
+    // active-project check, as for `lef.inspect` above.
+    assert_eq!(error_code(&responses[5]), -32602);
+    assert_eq!(error_code(&responses[6]), -32602);
 }
 
 #[test]
@@ -613,4 +627,330 @@ fn lef_tools_advertise_honest_annotations() {
         .filter_map(JsonValue::as_str)
         .collect();
     assert_eq!(required, ["path", "output"]);
+
+    // `lef.technology` converts in memory only, so it is read-only like
+    // `lef.inspect` (and stays out of the parity mutating-tool inventory);
+    // only `path` is required and `name` defaults to `"lef"`.
+    let technology = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("lef.technology"))
+        .expect("lef.technology tool");
+    let annotations = technology.get("annotations").expect("annotations");
+    assert_eq!(
+        annotations.get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("destructiveHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("idempotentHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("openWorldHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    let schema = technology.get("inputSchema").unwrap();
+    let required: Vec<&str> = schema
+        .get("required")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["path"]);
+    let name = schema
+        .get("properties")
+        .unwrap()
+        .get("name")
+        .expect("name property");
+    assert_eq!(name.get("type").and_then(JsonValue::as_str), Some("string"));
+    assert_eq!(name.get("default").and_then(JsonValue::as_str), Some("lef"));
+}
+
+/// Asserts one `lef.technology` structured value equals a direct
+/// `to_technology(name)` conversion field by field.
+fn assert_technology_matches(converted: &JsonValue, expected: &icstudio_project::Technology) {
+    assert_eq!(
+        converted.get("name").and_then(|value| value.as_str()),
+        Some(expected.name.as_str())
+    );
+    assert_eq!(
+        converted
+            .get("dbuPerMicron")
+            .and_then(|value| value.as_i64()),
+        Some(expected.dbu_per_micron)
+    );
+    assert_eq!(
+        converted.get("layerCount").and_then(|value| value.as_i64()),
+        Some(expected.layers.len() as i64)
+    );
+    let layers = converted
+        .get("layers")
+        .and_then(|value| value.as_array())
+        .unwrap();
+    assert_eq!(layers.len(), expected.layers.len().min(64));
+    for (index, expected_layer) in expected.layers.iter().take(64).enumerate() {
+        let layer = &layers[index];
+        assert_eq!(
+            layer.get("name").and_then(|value| value.as_str()),
+            Some(expected_layer.name.as_str()),
+            "layer {index}"
+        );
+        assert_eq!(
+            layer.get("purpose").and_then(|value| value.as_str()),
+            Some(expected_layer.purpose.as_str()),
+            "layer {index}"
+        );
+        assert_eq!(
+            layer.get("gdsLayer").and_then(|value| value.as_i64()),
+            Some(i64::from(expected_layer.gds_layer)),
+            "layer {index}"
+        );
+        assert_eq!(
+            layer.get("gdsDatatype").and_then(|value| value.as_i64()),
+            Some(i64::from(expected_layer.gds_datatype)),
+            "layer {index}"
+        );
+        assert_eq!(
+            layer.get("type").and_then(|value| value.as_str()),
+            Some(expected_layer.layer_type.as_str()),
+            "layer {index}"
+        );
+    }
+}
+
+#[test]
+fn lef_technology_reports_the_converted_layers() {
+    let root = lef_project();
+    std::fs::write(root.join("design.lef"), LEF_FIXTURE).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Direct conversion is the oracle: the tool output must equal it
+    // field by field. Routing gets purpose "drawing", cut gets "cut",
+    // and the MASTERSLICE layer (OVERLAP) is excluded.
+    let library = parse_lef(LEF_FIXTURE).expect("parse fixture LEF");
+    let expected_default = library.to_technology("lef");
+    assert_eq!(expected_default.dbu_per_micron, 2000);
+    assert_eq!(expected_default.layers.len(), 2);
+    assert!(expected_default.layer("OVERLAP").is_none());
+
+    // Without `name` the technology name defaults to "lef".
+    let responses = serve(
+        &server,
+        &[tool_call(60, "lef.technology", "{\"path\":\"design.lef\"}")],
+    );
+    let converted = structured(&responses[0]).clone();
+    assert_technology_matches(&converted, &expected_default);
+    let layers = converted
+        .get("layers")
+        .and_then(|value| value.as_array())
+        .unwrap();
+    assert!(
+        layers
+            .iter()
+            .all(|layer| layer.get("name").and_then(|value| value.as_str()) != Some("OVERLAP")),
+        "MASTERSLICE layers must be excluded: {converted:?}"
+    );
+    // The fixture's included layers, spelled out: metal1 is routing
+    // (gds 1/0, "drawing") and via1 is cut (gds 2/1, "cut").
+    assert_eq!(
+        layers[0].get("name").and_then(|value| value.as_str()),
+        Some("metal1")
+    );
+    assert_eq!(
+        layers[0].get("purpose").and_then(|value| value.as_str()),
+        Some("drawing")
+    );
+    assert_eq!(
+        layers[0].get("gdsLayer").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        layers[0]
+            .get("gdsDatatype")
+            .and_then(|value| value.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        layers[0].get("type").and_then(|value| value.as_str()),
+        Some("ROUTING")
+    );
+    assert_eq!(
+        layers[1].get("name").and_then(|value| value.as_str()),
+        Some("via1")
+    );
+    assert_eq!(
+        layers[1].get("purpose").and_then(|value| value.as_str()),
+        Some("cut")
+    );
+    assert_eq!(
+        layers[1].get("gdsLayer").and_then(|value| value.as_i64()),
+        Some(2)
+    );
+    assert_eq!(
+        layers[1]
+            .get("gdsDatatype")
+            .and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        layers[1].get("type").and_then(|value| value.as_str()),
+        Some("CUT")
+    );
+
+    // A custom `name` is honoured; everything else still equals the
+    // direct conversion under that name.
+    let expected_named = library.to_technology("demo-tech");
+    let responses = serve(
+        &server,
+        &[tool_call(
+            61,
+            "lef.technology",
+            "{\"path\":\"design.lef\",\"name\":\"demo-tech\"}",
+        )],
+    );
+    assert_technology_matches(structured(&responses[0]), &expected_named);
+
+    // The conversion is read-only: the input file is unchanged.
+    assert_eq!(
+        std::fs::read_to_string(root.join("design.lef")).unwrap(),
+        LEF_FIXTURE
+    );
+}
+
+#[test]
+fn lef_technology_bounds_lists_but_keeps_exact_counts() {
+    let root = lef_project();
+    let mut text = String::from("VERSION 5.8 ;\n");
+    for index in 0..70 {
+        text.push_str(&format!("LAYER L{index}\n  TYPE ROUTING ;\nEND L{index}\n"));
+    }
+    text.push_str("END LIBRARY\n");
+    std::fs::write(root.join("many.lef"), &text).unwrap();
+    let server = McpServer::new(root.clone(), Some(root));
+    let responses = serve(
+        &server,
+        &[tool_call(62, "lef.technology", "{\"path\":\"many.lef\"}")],
+    );
+    let converted = structured(&responses[0]).clone();
+    // The direct conversion is the oracle for the untruncated view.
+    let expected = parse_lef(&text).unwrap().to_technology("lef");
+    assert_technology_matches(&converted, &expected);
+    assert_eq!(
+        converted.get("name").and_then(|value| value.as_str()),
+        Some("lef")
+    );
+    assert_eq!(
+        converted.get("layerCount").and_then(|value| value.as_i64()),
+        Some(70)
+    );
+    let layers = converted
+        .get("layers")
+        .and_then(|value| value.as_array())
+        .unwrap();
+    assert_eq!(layers.len(), 64);
+    assert_eq!(
+        layers[0].get("name").and_then(|value| value.as_str()),
+        Some("L0")
+    );
+    assert_eq!(
+        layers[0].get("gdsLayer").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        layers[0]
+            .get("gdsDatatype")
+            .and_then(|value| value.as_i64()),
+        Some(0)
+    );
+    let last = layers.last().unwrap();
+    assert_eq!(
+        last.get("name").and_then(|value| value.as_str()),
+        Some("L63")
+    );
+    assert_eq!(
+        last.get("gdsLayer").and_then(|value| value.as_i64()),
+        Some(64)
+    );
+    assert_eq!(
+        last.get("gdsDatatype").and_then(|value| value.as_i64()),
+        Some(63)
+    );
+}
+
+#[test]
+fn lef_technology_names_missing_and_malformed_inputs_and_rejects_bad_arguments() {
+    let root = lef_project();
+    std::fs::write(root.join("design.lef"), LEF_FIXTURE).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // A missing input is named with the path as given.
+    let responses = serve(
+        &server,
+        &[tool_call(70, "lef.technology", "{\"path\":\"absent.lef\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("cannot read lef library 'absent.lef':"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    // Malformed LEF (unterminated LAYER) is named.
+    std::fs::write(
+        root.join("malformed.lef"),
+        "LAYER metal1\n  TYPE ROUTING ;\n",
+    )
+    .unwrap();
+    let requests = vec![
+        tool_call(71, "lef.technology", "{\"path\":\"malformed.lef\"}"),
+        // Absolute and `..` paths are invalid parameters.
+        tool_call(72, "lef.technology", "{\"path\":\"/tmp/design.lef\"}"),
+        tool_call(73, "lef.technology", "{\"path\":\"../design.lef\"}"),
+        tool_call(74, "lef.technology", "{\"path\":\"tech/../design.lef\"}"),
+        tool_call(75, "lef.technology", "{\"path\":\"\"}"),
+        // Missing and wrong-typed fields, including an empty `name`
+        // (the CLI `--name requires a non-empty value` usage error).
+        tool_call(76, "lef.technology", "{}"),
+        tool_call(77, "lef.technology", "{\"path\":42}"),
+        tool_call(
+            78,
+            "lef.technology",
+            "{\"path\":\"design.lef\",\"name\":42}",
+        ),
+        tool_call(
+            79,
+            "lef.technology",
+            "{\"path\":\"design.lef\",\"name\":null}",
+        ),
+        tool_call(
+            80,
+            "lef.technology",
+            "{\"path\":\"design.lef\",\"name\":\"\"}",
+        ),
+    ];
+    let responses = serve(&server, &requests);
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid lef library 'malformed.lef':"),
+        "{}",
+        error_message(&responses[0])
+    );
+    for (index, response) in responses[1..].iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {}: {response:?}",
+            index + 1
+        );
+    }
+    // Nothing was written or changed by any rejected call.
+    assert_eq!(
+        std::fs::read_to_string(root.join("design.lef")).unwrap(),
+        LEF_FIXTURE
+    );
 }

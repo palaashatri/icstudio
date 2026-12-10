@@ -205,7 +205,11 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"lef.emit\",\"title\":\"Emit LEF library\",\
 \"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected), serialize it with the LEF writer before writing anything, and write it to a project-relative output path (absolute paths and '..' are rejected), creating parent directories and truncating/replacing any existing file. Returns {output, bytes, layers, vias, macros} with bytes the written text length and the exact layer, via, and macro counts.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Input LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"},\"output\":{\"type\":\"string\",\"description\":\"Output LEF path relative to the active project, e.g. tech/emitted.lef ('..' and absolute paths are rejected)\"}},\"required\":[\"path\",\"output\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"lef.technology\",\"title\":\"Convert LEF library to technology\",\
+\"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected), convert it in memory to the local lefdef Technology view (not icstudio_pdk::Technology), and return the same bounded summary as the CLI lef technology: name (default 'lef'), dbuPerMicron, layerCount and at most 64 layers with name, purpose, gdsLayer, gdsDatatype and type, with exact counts. Read-only conversion: nothing is stored or attached to the project.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"},\"name\":{\"type\":\"string\",\"default\":\"lef\",\"description\":\"Technology name (default 'lef'; an empty string is rejected)\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -594,7 +598,8 @@ impl McpServer {
             | "waveform.export_vcd"
             | "waveform.export"
             | "lef.inspect"
-            | "lef.emit" => {
+            | "lef.emit"
+            | "lef.technology" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -631,6 +636,7 @@ impl McpServer {
                     "waveform.export" => self.waveform_export_tool(id, &arguments),
                     "lef.inspect" => self.lef_inspect_tool(id, &arguments),
                     "lef.emit" => self.lef_emit_tool(id, &arguments),
+                    "lef.technology" => self.lef_technology_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

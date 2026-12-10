@@ -3,6 +3,11 @@
 //! `lef.inspect` reads and parses a project-relative LEF file and returns
 //! the same bounded summary as the CLI `lef inspect` (each list capped at
 //! [`MAX_LEF_SUMMARY_ENTRIES`] entries, counts always exact).
+//! `lef.technology` is the read-only conversion surface mirroring the CLI
+//! `lef technology`: it converts the parsed library in memory to the local
+//! `lefdef` [`icstudio_project::Technology`] view (not the canonical
+//! `icstudio_pdk::Technology`) and returns the same bounded JSON, storing
+//! and attaching nothing.
 //! `lef.emit` reads and parses the input, serializes it with
 //! [`icstudio_project::write_lef`] fully before writing anything, then
 //! creates parent directories and truncates/replaces the destination,
@@ -13,17 +18,18 @@
 use std::path::{Component, Path};
 
 use icstudio_platform::json::JsonValue;
-use icstudio_project::{LefLibrary, parse_lef, write_lef};
+use icstudio_project::{LefLibrary, Technology, parse_lef, write_lef};
 
-use crate::tools::{json_string, required_string, tool_result};
+use crate::tools::{json_string, optional_string, required_string, tool_result};
 use crate::{McpServer, error_response};
 
 /// Maximum entries listed by one bounded LEF inspect summary (the CLI
 /// `MAX_SUMMARY_ENTRIES` cap).
 pub(crate) const MAX_LEF_SUMMARY_ENTRIES: usize = 64;
 
-/// Validates a `lef.inspect` `path` / `lef.emit` `path` and `output`
-/// argument: a non-empty path relative to the active project, with no
+/// Validates a `lef.inspect` / `lef.technology` `path` and a `lef.emit`
+/// `path` / `output` argument: a non-empty path relative to the active
+/// project, with no
 /// `..` component escaping it. Mirrors `validate_layout_path` in
 /// `layout.rs`.
 fn validate_lef_path(value: &str) -> Result<(), String> {
@@ -140,6 +146,44 @@ fn lef_summary_json(library: &LefLibrary) -> String {
     )
 }
 
+/// Bounded LEF technology JSON, the same shape as the CLI
+/// `lef technology` output: `{"name":...,"dbuPerMicron":int,
+/// "layerCount":int,"layers":[{"name":...,"purpose":"drawing"|"cut",
+/// "gdsLayer":int,"gdsDatatype":int,"type":"ROUTING"|"CUT"}...]}` where
+/// `type` is the LEF keyword from [`icstudio_project::LefLayerType::as_str`]
+/// and the view is the local `lefdef` [`Technology`] built by
+/// [`LefLibrary::to_technology`] (not `icstudio_pdk::Technology`): routing
+/// layers carry purpose `"drawing"`, cut layers `"cut"`, `MASTERSLICE`
+/// layers never appear (excluded by `to_technology`), and included layers
+/// are numbered in LEF file order. The `layers` list is capped at
+/// [`MAX_LEF_SUMMARY_ENTRIES`] entries; `layerCount` is always the exact
+/// included-layer count, so truncation is visible by comparing a count
+/// with its list length.
+fn lef_technology_json(technology: &Technology) -> String {
+    let layers = technology
+        .layers
+        .iter()
+        .take(MAX_LEF_SUMMARY_ENTRIES)
+        .map(|layer| {
+            format!(
+                "{{\"name\":{},\"purpose\":{},\"gdsLayer\":{},\"gdsDatatype\":{},\"type\":{}}}",
+                json_string(&layer.name),
+                json_string(&layer.purpose),
+                layer.gds_layer,
+                layer.gds_datatype,
+                json_string(layer.layer_type.as_str())
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":{},\"dbuPerMicron\":{},\"layerCount\":{},\"layers\":[{}]}}",
+        json_string(&technology.name),
+        technology.dbu_per_micron,
+        technology.layers.len(),
+        layers.join(",")
+    )
+}
+
 /// A LEF optional string as a JSON string, or `null` when absent.
 fn lef_optional_string_json(value: Option<&str>) -> String {
     value.map(json_string).unwrap_or_else(|| "null".to_string())
@@ -177,6 +221,60 @@ impl McpServer {
         };
         match load_lef_library(active, &path) {
             Ok(library) => tool_result(id, &lef_summary_json(&library)),
+            Err(message) => error_response(id, -32001, &message),
+        }
+    }
+
+    /// `lef.technology`: read-only conversion of a project-relative LEF
+    /// library to the local `lefdef` [`Technology`] view, mirroring the
+    /// CLI `lef technology` semantics.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `path` fields, a mistyped
+    /// `name`, and an empty `name` (the CLI's
+    /// `lef technology --name requires a non-empty value` usage error).
+    /// `name` is optional and defaults to `"lef"`. With no active project
+    /// the tool reports `-32003`, after parameter validation as in the
+    /// neighbouring LEF tools. A missing file
+    /// (`cannot read lef library '<path>': ...`) and malformed LEF
+    /// (`invalid lef library '<path>': ...`) are execution failures
+    /// (`-32001`).
+    ///
+    /// The conversion is [`LefLibrary::to_technology`] over the local
+    /// `lefdef` [`Technology`] view -- deliberately not
+    /// `icstudio_pdk::Technology`, which `icstudio-project` cannot import
+    /// without a cycle -- and is read-only: nothing is stored in or
+    /// attached to the project, and no file is written. The result is the
+    /// CLI-identical bounded JSON (`name`, `dbuPerMicron`, exact
+    /// `layerCount`, and at most [`MAX_LEF_SUMMARY_ENTRIES`] layers).
+    pub(crate) fn lef_technology_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_lef_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let name = match optional_string(arguments, "name") {
+            Ok(Some(name)) if name.is_empty() => {
+                return error_response(
+                    id,
+                    -32602,
+                    "lef technology --name requires a non-empty value",
+                );
+            }
+            Ok(Some(name)) => name,
+            Ok(None) => "lef".to_string(),
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match load_lef_library(active, &path) {
+            Ok(library) => {
+                let technology = library.to_technology(name);
+                tool_result(id, &lef_technology_json(&technology))
+            }
             Err(message) => error_response(id, -32001, &message),
         }
     }
