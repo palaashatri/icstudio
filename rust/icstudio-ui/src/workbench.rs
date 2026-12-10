@@ -27,7 +27,7 @@ use icstudio_connectivity::{
 use icstudio_drc::DrcReport;
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
-use icstudio_pdk::DevicePackage;
+use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, LinkKind, Rect as LayoutRect,
     ViewLink, ViewLinks,
@@ -47,7 +47,7 @@ use crate::design_system::{
     self as ds, LIGHT_PALETTE as palette, METRICS as metrics, RADII as radii, SPACING as space,
     TYPOGRAPHY as type_, ink, wash,
 };
-use crate::draw_list::{FLIGHT_LINE_WIDTH, layer_color};
+use crate::draw_list::{FLIGHT_LINE_WIDTH, layer_color_with_display, layer_display_name};
 use crate::layout_edit::{
     LayoutOperation, apply_layout_operation as edit_layout, path_shape, pcell_top_bounds,
     polygon_shape, rectangle_shape, snap_dbu, via_shape,
@@ -1685,6 +1685,18 @@ pub struct Workbench {
     workspace_error: Option<String>,
     /// Workspace name input, created on first render.
     workspace_name: Option<Entity<InputState>>,
+    /// Explicitly loaded display resources, when a display file was opened
+    /// successfully. `None` means the token colour cycle plus synthesized
+    /// layer names (see `crate::draw_list::synthesized_display_resources`).
+    display_resources: Option<DisplayResources>,
+    /// Path of the display file above, remembered in the workspace session
+    /// state so reopening the workbench restores it. Kept even when the
+    /// file is currently missing or corrupt, so fixing the file and
+    /// reopening recovers the palette.
+    display_path: Option<PathBuf>,
+    /// Last display-resources load or restore error, rendered as
+    /// `error: <message>` in the LSW and mirrored into `last_error`.
+    display_error: Option<String>,
     /// Zoom/pan of the schematic canvas.
     viewport: CanvasViewport,
     /// Last canvas position in canvas-local pixels; the palette places there.
@@ -2068,6 +2080,9 @@ impl Workbench {
             saved_workspaces: BTreeMap::new(),
             workspace_error: None,
             workspace_name: None,
+            display_resources: None,
+            display_path: None,
+            display_error: None,
             viewport: CanvasViewport::default(),
             last_canvas_position: None,
             pending_pin: None,
@@ -2103,6 +2118,7 @@ impl Workbench {
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
+        workbench.restore_display_from_workspace_file();
         workbench
     }
 
@@ -2481,7 +2497,9 @@ impl Workbench {
                 form: None,
             }),
         });
-        self.last_error = None;
+        // Installing a layout clears stale errors, but a display-resources
+        // restore failure (missing/corrupt remembered file) stays surfaced.
+        self.last_error = self.display_error.clone();
     }
 
     // --- Stored designs ---
@@ -7289,15 +7307,114 @@ impl Workbench {
     fn restore_workspace(&mut self, root: &Path) {
         match crate::workspace::load(root) {
             Ok(Some(file)) => {
+                let display_resources_path = file.display_resources_path;
                 self.workspace = file.current;
                 self.saved_workspaces = file.saved;
                 self.workspace_error = None;
+                self.restore_display_resources(display_resources_path);
             }
-            Ok(None) => {}
+            Ok(None) => self.restore_display_resources(None),
             Err(error) => {
                 self.workspace = Workspace::default_layout();
                 self.workspace_error = Some(error.to_string());
+                self.restore_display_resources(None);
             }
+        }
+    }
+
+    /// Opens a display-resources file and drives the LSW and canvas colours
+    /// from it.
+    ///
+    /// The file is parsed with [`DisplayCodec`]. On success, shapes and LSW
+    /// rows whose `(layer, datatype)` matches an entry take that entry's
+    /// name and `color_rgb`; unmatched pairs keep the synthesized name and
+    /// the design token colour cycle, and the path is remembered in the
+    /// workspace session state so reopening the workbench restores it. On
+    /// any read or parse failure the error is shown as `error: <message>`
+    /// (inspector banner and LSW), the previously loaded resources (if any)
+    /// stay in effect, and with none loaded the token cycle is kept.
+    pub fn open_display_resources(&mut self, path: &Path) {
+        match Self::read_display_resources(path) {
+            Ok(resources) => {
+                self.display_resources = Some(resources);
+                self.display_path = Some(path.to_path_buf());
+                self.display_error = None;
+                self.last_error = None;
+                self.persist_workspace();
+            }
+            Err(message) => {
+                self.display_error = Some(message.clone());
+                self.last_error = Some(message);
+            }
+        }
+    }
+
+    /// Display resources loaded from a file, when one loaded successfully.
+    pub fn display_resources(&self) -> Option<&DisplayResources> {
+        self.display_resources.as_ref()
+    }
+
+    /// Path of the display file this session loaded or restored, if any.
+    pub fn display_path(&self) -> Option<&Path> {
+        self.display_path.as_deref()
+    }
+
+    /// Reads and parses one display-resources file.
+    fn read_display_resources(path: &Path) -> Result<DisplayResources, String> {
+        let text = std::fs::read_to_string(path).map_err(|error| {
+            format!(
+                "cannot read display resources '{}': {error}",
+                path.display()
+            )
+        })?;
+        DisplayCodec::deserialize(&text).map_err(|error| error.to_string())
+    }
+
+    /// Restores the display resources remembered in the workspace file.
+    ///
+    /// A missing or corrupt file leaves no resources loaded (the LSW falls
+    /// back to synthesized names over the token colour cycle) and surfaces
+    /// the error, while the remembered path is kept so fixing the file and
+    /// reopening recovers the palette.
+    fn restore_display_resources(&mut self, remembered: Option<String>) {
+        let Some(raw) = remembered.filter(|text| !text.trim().is_empty()) else {
+            self.display_resources = None;
+            self.display_path = None;
+            self.display_error = None;
+            return;
+        };
+        let path = PathBuf::from(raw);
+        match Self::read_display_resources(&path) {
+            Ok(resources) => {
+                self.display_resources = Some(resources);
+                self.display_path = Some(path);
+                self.display_error = None;
+            }
+            Err(message) => {
+                self.display_resources = None;
+                self.display_path = Some(path);
+                self.display_error = Some(message.clone());
+                self.last_error = Some(message);
+            }
+        }
+    }
+
+    /// Restores only the remembered display path from the workspace file,
+    /// without touching the panel layout (which `restore_workspace` owns).
+    ///
+    /// `Workbench::new` calls this so every entry point (`open_layout`,
+    /// `open_schematic`, `open_project`) reopens with the remembered
+    /// palette. A missing workspace file means no remembered path; a
+    /// corrupt one is left for `restore_workspace` to surface as a workspace
+    /// error rather than masquerading as a display error here.
+    fn restore_display_from_workspace_file(&mut self) {
+        let Some(root) = self.project_root.clone() else {
+            return;
+        };
+        match crate::workspace::load(&root) {
+            Ok(Some(file)) => self.restore_display_resources(file.display_resources_path),
+            Ok(None) => self.restore_display_resources(None),
+            Err(_) => {}
         }
     }
 
@@ -7328,7 +7445,8 @@ impl Workbench {
                 self.restore_workspace(root);
                 self.refresh_stored();
                 self.refresh_view_links();
-                self.last_error = None;
+                // Keep a display restore failure surfaced, as in install_layout.
+                self.last_error = self.display_error.clone();
                 if let Some(state) = self.project_path.clone() {
                     state.update(cx, |state, cx| state.set_value("", window, cx));
                 }
@@ -7347,6 +7465,10 @@ impl Workbench {
         WorkspaceFile {
             current: self.workspace.clone(),
             saved: self.saved_workspaces.clone(),
+            display_resources_path: self
+                .display_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
         }
     }
 
@@ -7916,6 +8038,7 @@ impl Render for Workbench {
                     wire_drag: self.wire_drag.clone(),
                     label_edit: self.label_edit.clone(),
                     label_input: self.label_input.as_ref(),
+                    display_resources: self.display_resources.as_ref(),
                 },
                 cx,
             ))
@@ -9155,6 +9278,10 @@ struct HierarchyPanels<'a> {
     view_link_error: Option<&'a str>,
     current_design: Option<&'a (LinkKind, String)>,
     project_path: Option<&'a Entity<InputState>>,
+    /// Explicitly loaded display resources naming and colouring the LSW.
+    display_resources: Option<&'a DisplayResources>,
+    /// Last display-resources load or restore error, shown in the LSW.
+    display_error: Option<&'a str>,
 }
 
 /// Hierarchy panel content: the project tree (libraries -> cells -> views)
@@ -9170,6 +9297,8 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         view_link_error,
         current_design,
         project_path,
+        display_resources,
+        display_error,
     } = panels;
     let mut content = div()
         .flex()
@@ -9272,7 +9401,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
     }
 
     if let Some(layout) = layout {
-        content = content.child(layout_tree(layout, cx));
+        content = content.child(layout_tree(layout, display_resources, display_error, cx));
     }
 
     // Typed project-root picker: this gpui-kit version has no native file
@@ -11247,6 +11376,8 @@ fn dock_content(
                     view_link_error: workbench.view_link_error.as_deref(),
                     current_design: current_design.as_ref(),
                     project_path: workbench.project_path.as_ref(),
+                    display_resources: workbench.display_resources.as_ref(),
+                    display_error: workbench.display_error.as_deref(),
                 },
                 cx,
             )));
@@ -11617,7 +11748,12 @@ fn workspace_controls(workbench: &Workbench, cx: &mut Context<Workbench>) -> imp
 
 /// Cell tree of the open layout: one row per cell occurrence with the direct
 /// shape count per layer, then the visible layer legend.
-fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoElement {
+fn layout_tree(
+    canvas: &LayoutCanvas,
+    display_resources: Option<&DisplayResources>,
+    display_error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     let mut panel = div()
         .flex()
         .flex_col()
@@ -11714,6 +11850,14 @@ fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoE
     // Layer palette (LSW): one row per layer present in the scene, with a
     // visibility toggle and a pick that the add-rectangle form uses.
     panel = panel.child(section_header("Layers"));
+    if let Some(error) = display_error {
+        panel = panel.child(
+            Label::new(format!("error: {error}"))
+                .id("layout-display-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
     let mut layer_rows = div()
         .id("layout-layer-palette")
         .test_support()
@@ -11732,7 +11876,7 @@ fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoE
             .iter()
             .filter(|shape| (shape.layer(), shape.datatype()) == key)
             .count();
-        let color = layer_color(*layer, *datatype);
+        let color = layer_color_with_display(display_resources, *layer, *datatype);
         let row_id = format!("layout-layer-{layer}-{datatype}");
         layer_rows = layer_rows.child(
             div()
@@ -11810,7 +11954,9 @@ fn layout_tree(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl IntoE
                         .bg(ink(color)),
                 )
                 .child(
-                    Label::new(format!("{layer}/{datatype}"))
+                    // Display-file name for a matching pair, else the
+                    // synthesized name, so a row always shows a name.
+                    Label::new(layer_display_name(display_resources, *layer, *datatype))
                         .id(format!("{row_id}-label"))
                         .text_size(gpui_kit::px(type_.label))
                         .text_color(ink(if active { palette.accent } else { palette.text })),
@@ -12045,6 +12191,8 @@ struct CanvasPanels<'a> {
     label_edit: Option<LabelEdit>,
     /// Text field backing the inline label editor.
     label_input: Option<&'a Entity<InputState>>,
+    /// Explicitly loaded display resources colouring the layout canvas.
+    display_resources: Option<&'a DisplayResources>,
 }
 
 /// Centre canvas: the open layout and/or schematic, else the DRC
@@ -12086,6 +12234,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         wire_drag,
         label_edit,
         label_input,
+        display_resources,
     } = panels;
 
     let area = div()
@@ -12317,6 +12466,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             probe,
             highlights,
             flight_net,
+            display_resources,
             cx,
         ));
     }
@@ -13065,6 +13215,7 @@ fn layout_canvas(
     probe: Option<&CrossProbe>,
     highlights: &HighlightGroups,
     flight_net: Option<&str>,
+    display_resources: Option<&DisplayResources>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut area = div()
@@ -13112,7 +13263,14 @@ fn layout_canvas(
                 LayoutSelection::Instance(path) => shape.instance_path().starts_with(path),
             });
         let probed = probe.is_some_and(|probe| probe.shapes.contains(&shape.key()));
-        area = area.child(layout_shape(shape, index, is_selected, probed, highlights));
+        area = area.child(layout_shape(
+            shape,
+            index,
+            is_selected,
+            probed,
+            highlights,
+            display_resources,
+        ));
     }
 
     // Draw previews paint over the committed shapes but under markers:
@@ -13386,13 +13544,18 @@ fn layout_shape(
     selected: bool,
     cross_probed: bool,
     highlights: &HighlightGroups,
+    display_resources: Option<&DisplayResources>,
 ) -> impl IntoElement {
     let bbox = shape.bbox();
     let group = shape_group(highlights, shape);
     let dimmed = !highlights.is_empty() && group.is_none();
+    // Display-file colour for a matching pair, else the token cycle; a
+    // highlight group still overrides both.
     let color = group
         .map(|group| highlights.color(group))
-        .unwrap_or_else(|| layer_color(shape.layer(), shape.datatype()));
+        .unwrap_or_else(|| {
+            layer_color_with_display(display_resources, shape.layer(), shape.datatype())
+        });
 
     let fill = match shape.geometry() {
         SceneGeometry::Rect(_) => wash(color, ds::alpha::WASH),
@@ -22655,6 +22818,279 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert!(error.contains("workspace"), "{error}");
             // The default arrangement is still usable.
             assert!(window.find("sidebar-tab-hierarchy").visible());
+        })
+        .unwrap();
+    }
+
+    // --- Display resources driving the LSW and canvas colours ---
+
+    /// Fixture display file: entries for layers 1/0 and 10/2 of the chip
+    /// fixture layout, deliberately none for 3/1 or 5/0.
+    fn display_fixture_text() -> &'static str {
+        "ICSTUDIO_DISPLAY\t1\n\
+         layer\t1\t0\tmetal1:drawing\t255\t0\t128\tsolid\tfalse\t0\n\
+         layer\t10\t2\tpoly:drawing\t1\t2\t3\tsolid\tfalse\t10\n"
+    }
+
+    fn write_display_file(root: &TempRoot, text: &str) -> PathBuf {
+        let path = root.path().join("chip.display");
+        std::fs::write(&path, text).expect("write display file");
+        path
+    }
+
+    /// Colour of the draw-list primitive whose label ends with `suffix`.
+    fn draw_list_color(list: &crate::draw_list::DrawList, suffix: &str) -> u32 {
+        use crate::draw_list::DrawPrimitive;
+        list.primitives()
+            .iter()
+            .find_map(|primitive| match primitive {
+                DrawPrimitive::Rect { color, label, .. }
+                | DrawPrimitive::Polygon { color, label, .. }
+                | DrawPrimitive::Polyline { color, label, .. }
+                    if label.ends_with(suffix) =>
+                {
+                    Some(*color)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no primitive labelled *{suffix}"))
+    }
+
+    #[gpui_kit::test]
+    fn display_file_drives_lsw_labels_and_canvas_draw_list_colors(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let display_path = write_display_file(&root, display_fixture_text());
+        let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        workbench.open_display_resources(&display_path);
+        assert_eq!(workbench.display_error, None);
+        let loaded = workbench
+            .display_resources
+            .as_ref()
+            .expect("display resources loaded");
+        assert_eq!(loaded.get(1, 0).expect("1/0").color_rgb, (255, 0, 128));
+
+        // Canvas colours, asserted through the draw list (gpui semantics
+        // carry element ids, not pixels): matched pairs take the file
+        // colour, unmatched pairs keep the token cycle.
+        let scene = workbench.layout.as_ref().expect("layout").scene.clone();
+        let list = crate::draw_list::layout_draw_list_with_display(
+            &scene,
+            workbench.display_resources.as_ref(),
+        );
+        assert_eq!(draw_list_color(&list, "1/0"), 0xff0080);
+        assert_eq!(draw_list_color(&list, "10/2"), 0x010203);
+        assert_eq!(
+            draw_list_color(&list, "3/1"),
+            crate::draw_list::layer_color(3, 1)
+        );
+
+        // The path is remembered in the workspace session state.
+        let file = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(
+            file.display_resources_path,
+            Some(display_path.to_string_lossy().into_owned())
+        );
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // LSW labels: file names for matched pairs, the synthesized
+            // name for an unmatched pair.
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("metal1:drawing")
+            );
+            assert_eq!(
+                window.find("layout-layer-10-2-label").value(),
+                Some("poly:drawing")
+            );
+            assert_eq!(
+                window.find("layout-layer-3-1-label").value(),
+                Some("layer3:datatype1")
+            );
+            assert!(window.find("layout-shape-0").visible());
+            assert!(window.try_find("layout-display-error").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn corrupt_and_missing_display_files_keep_token_colors_with_an_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let corrupt_path = write_display_file(&root, "not a display file\n");
+        let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+
+        workbench.open_display_resources(&corrupt_path);
+        assert!(workbench.display_resources.is_none());
+        let error = workbench.display_error.clone().expect("display error");
+        assert!(error.contains("unsupported display header"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+
+        // A missing file afterwards: still no resources, still rendering.
+        let missing_path = root.path().join("nope.display");
+        workbench.open_display_resources(&missing_path);
+        assert!(workbench.display_resources.is_none());
+        let error = workbench.display_error.clone().expect("display error");
+        assert!(error.contains("cannot read display resources"), "{error}");
+
+        // Token colours and synthesized names are the fallback rendering.
+        let scene = workbench.layout.as_ref().expect("layout").scene.clone();
+        let list = crate::draw_list::layout_draw_list_with_display(
+            &scene,
+            workbench.display_resources.as_ref(),
+        );
+        assert_eq!(
+            draw_list_color(&list, "1/0"),
+            crate::draw_list::layer_color(1, 0)
+        );
+        // Neither failed load replaced the remembered path.
+        if let Some(file) = crate::workspace::load(root.path()).expect("load workspace") {
+            assert_eq!(file.display_resources_path, None);
+        }
+
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let display_error = window
+                .find("layout-display-error")
+                .value()
+                .expect("LSW display error label")
+                .to_string();
+            assert!(
+                display_error.starts_with("error: cannot read display resources"),
+                "{display_error}"
+            );
+            let inspector_error = window
+                .find("inspector-error")
+                .value()
+                .expect("inspector error label")
+                .to_string();
+            assert!(inspector_error.starts_with("error: "), "{inspector_error}");
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("layer1:datatype0")
+            );
+            assert!(window.find("layout-shape-0").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reopening_restores_the_loaded_display_resources(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let display_path = write_display_file(&root, display_fixture_text());
+        {
+            let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+            workbench.open_display_resources(&display_path);
+            assert!(workbench.display_resources.is_some());
+        }
+
+        // Reopening the workbench restores the remembered display file.
+        let restored = Workbench::open_layout(root.path(), "chip").expect("reopen layout");
+        assert_eq!(restored.display_path(), Some(display_path.as_path()));
+        assert_eq!(restored.display_error, None);
+        let loaded = restored.display_resources().expect("restored resources");
+        assert_eq!(loaded.get(1, 0).expect("1/0").name, "metal1:drawing");
+        assert_eq!(loaded.get(1, 0).expect("1/0").color_rgb, (255, 0, 128));
+        assert_eq!(
+            layer_color_with_display(restored.display_resources(), 1, 0),
+            0xff0080
+        );
+
+        let (window, _content) = open_workbench(cx, restored);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("metal1:drawing")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reopening_with_a_missing_display_file_falls_back_with_an_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let display_path = write_display_file(&root, display_fixture_text());
+        {
+            let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+            workbench.open_display_resources(&display_path);
+        }
+        std::fs::remove_file(&display_path).expect("remove display file");
+
+        let restored = Workbench::open_layout(root.path(), "chip").expect("reopen layout");
+        assert!(restored.display_resources().is_none());
+        // The remembered path survives, so fixing the file recovers it.
+        assert_eq!(restored.display_path(), Some(display_path.as_path()));
+        let error = restored.display_error.clone().expect("restore error");
+        assert!(error.contains("cannot read display resources"), "{error}");
+        assert_eq!(restored.last_error.as_deref(), Some(error.as_str()));
+
+        let (window, _content) = open_workbench(cx, restored);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let display_error = window
+                .find("layout-display-error")
+                .value()
+                .expect("LSW display error label")
+                .to_string();
+            assert!(
+                display_error.starts_with("error: cannot read display resources"),
+                "{display_error}"
+            );
+            assert_eq!(
+                window.find("layout-layer-1-0-label").value(),
+                Some("layer1:datatype0")
+            );
+            assert!(window.find("layout-shape-0").visible());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn reopening_with_a_corrupt_display_file_falls_back_with_an_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let display_path = write_display_file(&root, display_fixture_text());
+        {
+            let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+            workbench.open_display_resources(&display_path);
+        }
+        std::fs::write(&display_path, "garbage\n").expect("corrupt display file");
+
+        let restored = Workbench::open_layout(root.path(), "chip").expect("reopen layout");
+        assert!(restored.display_resources().is_none());
+        let error = restored.display_error.clone().expect("restore error");
+        assert!(error.contains("unsupported display header"), "{error}");
+        assert_eq!(restored.last_error.as_deref(), Some(error.as_str()));
+        assert_eq!(
+            layer_color_with_display(restored.display_resources(), 1, 0),
+            crate::draw_list::layer_color(1, 0)
+        );
+
+        let (window, _content) = open_workbench(cx, restored);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("layout-shape-0").visible());
+            let display_error = window
+                .find("layout-display-error")
+                .value()
+                .expect("LSW display error label")
+                .to_string();
+            assert!(
+                display_error.starts_with("error: unsupported display header"),
+                "{display_error}"
+            );
         })
         .unwrap();
     }

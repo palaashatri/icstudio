@@ -10,8 +10,12 @@
 //! No gpui type is involved, so the harness runs headless and the golden
 //! files diff cleanly in review.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+use icstudio_pdk::{DisplayResources, Layer, Technology};
+use icstudio_project::Layout;
 
 use crate::layout_scene::{FlightLine, LayoutScene, SceneGeometry};
 use crate::schematic_scene::{PIN_RADIUS, SchematicScene, SymbolShape};
@@ -29,6 +33,116 @@ pub fn layer_color(layer: u16, datatype: u16) -> u32 {
         .wrapping_add(usize::from(datatype).wrapping_mul(17)))
         % LAYER_COLORS.len();
     LAYER_COLORS[index]
+}
+
+/// `0xRRGGBB` value of a display-resources RGB triple.
+pub fn rgb_u32(color_rgb: (u8, u8, u8)) -> u32 {
+    (u32::from(color_rgb.0) << 16) | (u32::from(color_rgb.1) << 8) | u32::from(color_rgb.2)
+}
+
+/// Colour of a layer/datatype pair under explicit display resources.
+///
+/// A matching display entry wins with its `color_rgb`; every unmatched pair
+/// (and every pair when `resources` is `None`) falls back to the design
+/// token cycle of [`layer_color`], so the golden snapshots and the canvas
+/// keep today's colours whenever no display file is loaded.
+pub fn layer_color_with_display(
+    resources: Option<&DisplayResources>,
+    layer: u16,
+    datatype: u16,
+) -> u32 {
+    resources
+        .and_then(|resources| resources.get(i32::from(layer), i32::from(datatype)))
+        .map(|display| rgb_u32(display.color_rgb))
+        .unwrap_or_else(|| layer_color(layer, datatype))
+}
+
+/// Name of the synthesized technology [`synthesized_display_resources`]
+/// builds its defaults over.
+///
+/// The name and the [`SYNTHESIZED_TECHNOLOGY_DBU_PER_MICRON`] below are
+/// placeholders of that construction only: `DisplayResources::for_technology`
+/// reads just the layer list, so neither value reaches the canvas, the LSW,
+/// or any persisted file.
+pub const SYNTHESIZED_TECHNOLOGY_NAME: &str = "icstudio-synthesized-display";
+/// Database units per micron of the synthesized technology; see
+/// [`SYNTHESIZED_TECHNOLOGY_NAME`].
+pub const SYNTHESIZED_TECHNOLOGY_DBU_PER_MICRON: u64 = 1000;
+
+/// Synthesized display name of one `(layer, datatype)` pair:
+/// `layer{layer}:datatype{datatype}`.
+///
+/// This is exactly the name `DisplayResources::for_technology` assigns the
+/// pair in [`synthesized_display_resources`], whose constructed technology
+/// names the layer `layer{layer}` with purpose `datatype{datatype}`; the
+/// workbench uses it directly so the LSW can name a row without rebuilding
+/// the synthesized set per shape.
+pub fn synthesized_display_name(layer: u16, datatype: u16) -> String {
+    format!("layer{layer}:datatype{datatype}")
+}
+
+/// Display name of a layer/datatype pair: the matching display-resources
+/// entry when one is loaded, else the [`synthesized_display_name`].
+pub fn layer_display_name(
+    resources: Option<&DisplayResources>,
+    layer: u16,
+    datatype: u16,
+) -> String {
+    resources
+        .and_then(|resources| resources.get(i32::from(layer), i32::from(datatype)))
+        .map(|display| display.name.clone())
+        .unwrap_or_else(|| synthesized_display_name(layer, datatype))
+}
+
+/// Synthesized default display resources for a layout's distinct pairs.
+///
+/// The pairs are the distinct `(layer, datatype)` of every shape in every
+/// cell of `layout`, in sorted order. They become the layers of the
+/// synthesized technology documented on [`SYNTHESIZED_TECHNOLOGY_NAME`]
+/// (layer name `layer{layer}`, purpose `datatype{datatype}`), and
+/// `DisplayResources::for_technology` assigns each pair its deterministic
+/// name, palette colour, stipple, outline, and priority. The workbench
+/// takes the names from this set (so the LSW always shows one) while colours
+/// stay on the token cycle until a display file is loaded; see
+/// [`layer_color_with_display`].
+pub fn synthesized_display_resources(layout: &Layout) -> DisplayResources {
+    synthesized_display_resources_for_pairs(layout.cells.values().flat_map(|cell| {
+        cell.shapes
+            .iter()
+            .map(|shape| (shape.layer, shape.datatype))
+    }))
+}
+
+/// [`synthesized_display_resources`] over an explicit pair set (deduplicated
+/// and sorted before the technology is built).
+pub fn synthesized_display_resources_for_pairs(
+    pairs: impl IntoIterator<Item = (u16, u16)>,
+) -> DisplayResources {
+    let distinct: BTreeSet<(u16, u16)> = pairs.into_iter().collect();
+    let mut technology = match Technology::create(
+        SYNTHESIZED_TECHNOLOGY_NAME,
+        SYNTHESIZED_TECHNOLOGY_DBU_PER_MICRON,
+    ) {
+        Ok(technology) => technology,
+        Err(_) => return DisplayResources::new(),
+    };
+    for (layer, datatype) in distinct {
+        // Distinct pairs cannot collide on the technology key or the GDS
+        // mapping, and both names are short printable identifiers, so the
+        // construction cannot fail; fall back to an empty set if it ever did.
+        if technology
+            .add_layer(Layer::new(
+                format!("layer{layer}"),
+                format!("datatype{datatype}"),
+                layer,
+                datatype,
+            ))
+            .is_err()
+        {
+            return DisplayResources::new();
+        }
+    }
+    DisplayResources::try_for_technology(&technology).unwrap_or_default()
 }
 
 /// Fill of a schematic instance box.
@@ -372,7 +486,23 @@ pub fn schematic_draw_list(scene: &SchematicScene) -> DrawList {
 }
 
 /// Draw list of a flattened layout: every clipped shape with its provenance.
+///
+/// Colours come from the design token cycle ([`layer_color`]); this is the
+/// golden-snapshot contract and is unchanged when no display file is loaded.
 pub fn layout_draw_list(scene: &LayoutScene) -> DrawList {
+    layout_draw_list_with_display(scene, None)
+}
+
+/// Draw list of a flattened layout coloured by explicit display resources.
+///
+/// A shape whose `(layer, datatype)` matches a display entry takes that
+/// entry's `color_rgb`; unmatched shapes keep the token colour of
+/// [`layer_color`]. With `resources` `None` the result is exactly
+/// [`layout_draw_list`].
+pub fn layout_draw_list_with_display(
+    scene: &LayoutScene,
+    resources: Option<&DisplayResources>,
+) -> DrawList {
     let viewport = scene.viewport();
     let mut list = DrawList::new(viewport.width, viewport.height);
     list.push(DrawPrimitive::Text {
@@ -387,7 +517,7 @@ pub fn layout_draw_list(scene: &LayoutScene) -> DrawList {
         color: TEXT_COLOR,
     });
     for shape in scene.shapes() {
-        let color = layer_color(shape.layer(), shape.datatype());
+        let color = layer_color_with_display(resources, shape.layer(), shape.datatype());
         let label = format!(
             "{}#{} {}/{}",
             shape.cell_path_text(),
@@ -434,7 +564,18 @@ pub fn layout_draw_list_with_flight_lines(
     lines: &[FlightLine],
     color: u32,
 ) -> DrawList {
-    let mut list = layout_draw_list(scene);
+    layout_draw_list_with_flight_lines_and_display(scene, lines, color, None)
+}
+
+/// [`layout_draw_list_with_flight_lines`] over shapes coloured by explicit
+/// display resources; see [`layout_draw_list_with_display`].
+pub fn layout_draw_list_with_flight_lines_and_display(
+    scene: &LayoutScene,
+    lines: &[FlightLine],
+    color: u32,
+    resources: Option<&DisplayResources>,
+) -> DrawList {
+    let mut list = layout_draw_list_with_display(scene, resources);
     for line in lines {
         for (from, to) in line.dashes() {
             list.push(DrawPrimitive::Polyline {
@@ -645,6 +786,110 @@ mod tests {
     fn layout_draw_list_matches_golden() {
         let json = layout_draw_list(&layout_fixture()).to_json();
         check_golden("layout_scene.json", &json).expect("layout golden");
+    }
+
+    fn primitive_color(list: &DrawList, label_suffix: &str) -> u32 {
+        list.primitives()
+            .iter()
+            .find_map(|primitive| match primitive {
+                DrawPrimitive::Rect { color, label, .. }
+                | DrawPrimitive::Polygon { color, label, .. }
+                | DrawPrimitive::Polyline { color, label, .. }
+                    if label.ends_with(label_suffix) =>
+                {
+                    Some(*color)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no primitive labelled *{label_suffix}"))
+    }
+
+    #[test]
+    fn display_resources_recolor_only_matching_shapes() {
+        use icstudio_pdk::DisplayCodec;
+        let scene = layout_fixture();
+        let resources = DisplayCodec::deserialize(
+            "ICSTUDIO_DISPLAY\t1\n\
+             layer\t1\t0\tmetal1:drawing\t255\t0\t128\tsolid\tfalse\t0\n\
+             layer\t10\t2\tpoly:drawing\t1\t2\t3\tsolid\tfalse\t10\n",
+        )
+        .expect("fixture display resources");
+
+        let list = layout_draw_list_with_display(&scene, Some(&resources));
+        // Matched pairs take the file colour, unmatched pairs the token.
+        assert_eq!(primitive_color(&list, "1/0"), 0xff0080);
+        assert_eq!(primitive_color(&list, "10/2"), 0x010203);
+        assert_eq!(primitive_color(&list, "3/1"), layer_color(3, 1));
+        assert_eq!(layer_display_name(Some(&resources), 1, 0), "metal1:drawing");
+        assert_eq!(layer_display_name(Some(&resources), 10, 2), "poly:drawing");
+
+        // Absent resources (and absent entries) keep the token cycle and
+        // the synthesized name, so the golden list is unchanged.
+        assert_eq!(
+            layer_display_name(Some(&resources), 3, 1),
+            "layer3:datatype1"
+        );
+        assert_eq!(layer_display_name(None, 1, 0), "layer1:datatype0");
+        assert_eq!(
+            layout_draw_list(&scene),
+            layout_draw_list_with_display(&scene, None)
+        );
+        assert_eq!(
+            primitive_color(&layout_draw_list(&scene), "1/0"),
+            layer_color(1, 0)
+        );
+    }
+
+    #[test]
+    fn synthesized_display_resources_name_every_layout_pair() {
+        let shape = |layer: u16, datatype: u16| LayoutShape {
+            layer,
+            datatype,
+            geometry: Geometry::Rectangle(LayoutRect::new(0, 0, 10, 10).unwrap()),
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: vec![shape(1, 0), shape(1, 0), shape(3, 1)],
+                instances: Vec::new(),
+            },
+        );
+        cells.insert(
+            "LEAF".to_string(),
+            LayoutCell {
+                name: "LEAF".to_string(),
+                shapes: vec![shape(10, 2)],
+                instances: Vec::new(),
+            },
+        );
+        let layout = Layout {
+            name: "chip".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        };
+
+        let resources = synthesized_display_resources(&layout);
+        resources
+            .validate()
+            .expect("synthesized resources validate");
+        // The duplicate (1, 0) shape collapses to one distinct pair.
+        assert_eq!(resources.len(), 3);
+        let mut names = Vec::new();
+        for (layer, datatype) in [(1, 0), (3, 1), (10, 2)] {
+            let display = resources
+                .get(i32::from(layer), i32::from(datatype))
+                .unwrap_or_else(|| panic!("pair {layer}/{datatype} synthesized"));
+            assert_eq!(display.name, synthesized_display_name(layer, datatype));
+            assert_eq!(display.name, format!("layer{layer}:datatype{datatype}"));
+            names.push(display.name.clone());
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 3, "every pair gets a distinct name");
+        assert_eq!(resources, synthesized_display_resources(&layout));
     }
 
     #[test]

@@ -532,6 +532,13 @@ pub struct WorkspaceFile {
     pub current: Workspace,
     /// Named user workspaces, sorted by name.
     pub saved: BTreeMap<String, Workspace>,
+    /// Display-resources file remembered for the next open, as path text.
+    ///
+    /// Session state only: the workbench re-parses the file on restore, so a
+    /// missing or corrupt file falls back to the synthesized defaults with
+    /// the error surfaced instead of failing the open. `None` (the field is
+    /// absent or null in older files) means no file was ever loaded.
+    pub display_resources_path: Option<String>,
 }
 
 impl Default for WorkspaceFile {
@@ -539,6 +546,7 @@ impl Default for WorkspaceFile {
         WorkspaceFile {
             current: Workspace::default_layout(),
             saved: BTreeMap::new(),
+            display_resources_path: None,
         }
     }
 }
@@ -568,6 +576,11 @@ impl WorkspaceFile {
         out.push_str("  \"current\": ");
         out.push_str(&self.current.to_json("  "));
         out.push_str(",\n");
+        let display_resources_path = match &self.display_resources_path {
+            Some(path) => quote(path),
+            None => "null".to_string(),
+        };
+        let _ = writeln!(out, "  \"displayResourcesPath\": {display_resources_path},");
         if self.saved.is_empty() {
             out.push_str("  \"saved\": {}\n");
         } else {
@@ -610,7 +623,23 @@ impl WorkspaceFile {
                 saved.insert(name.to_string(), Workspace::from_json(workspace)?);
             }
         }
-        Ok(WorkspaceFile { current, saved })
+        // Absent or null predates the display-resources session field and
+        // loads as "no file loaded"; a present non-string is corrupt.
+        let display_resources_path = match value.get("displayResourcesPath") {
+            None | Some(JsonValue::Null) => None,
+            Some(other) => match other.as_str() {
+                Some(text) if !text.trim().is_empty() => Some(text.to_string()),
+                Some(_) => None,
+                None => {
+                    return Err(error("displayResourcesPath is not a string"));
+                }
+            },
+        };
+        Ok(WorkspaceFile {
+            current,
+            saved,
+            display_resources_path,
+        })
     }
 }
 
@@ -780,6 +809,22 @@ mod tests {
     }
 
     #[test]
+    fn display_path_absent_in_older_files_loads_as_none() {
+        // Files written before the display-resources session field existed
+        // carry no key at all; they load with no remembered display file.
+        let older = WorkspaceFile::default()
+            .to_json()
+            .replace("  \"displayResourcesPath\": null,\n", "");
+        let parsed = WorkspaceFile::parse(&older).expect("older file parses");
+        assert_eq!(parsed.display_resources_path, None);
+        let bad_type = WorkspaceFile::default().to_json().replace(
+            "\"displayResourcesPath\": null",
+            "\"displayResourcesPath\": 7",
+        );
+        assert!(WorkspaceFile::parse(&bad_type).is_err());
+    }
+
+    #[test]
     fn file_round_trips_through_the_project_root() {
         let root = std::env::temp_dir().join(format!(
             "icstudio-workspace-{}-{}",
@@ -795,6 +840,7 @@ mod tests {
         let mut file = WorkspaceFile {
             current: Activity::Verification.preset(),
             saved: BTreeMap::new(),
+            display_resources_path: Some("displays/demo.display".to_string()),
         };
         file.remember("review", Activity::Waveform.preset());
         save(&root, &file).expect("save");
