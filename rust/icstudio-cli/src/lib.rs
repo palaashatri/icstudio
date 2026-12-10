@@ -36,7 +36,7 @@ Commands:\n\
 \x20 resume-check --checkpoint CP-...\n\
 \x20 license-check [--sbom PATH]\n\
 \x20 sbom [--output PATH]\n\
-\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise [options] [--persist]\n\
+\x20 simulate --path PATH (--schematic NAME | --netlist PATH) --analysis op|dc|tran|ac|noise [options] [--param NAME=VALUE]... [--persist]\n\
 \x20   dc: --source NAME --start V --stop V --step V [--output-node NODE]\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
@@ -513,6 +513,16 @@ fn commit_mutation(
 /// `--stop-time/--time-step` (tran), `--start-frequency/--stop-frequency/
 /// --points` (ac and noise), and `--output-node/--input-source` (noise; the
 /// defaults are the first non-ground node and the first independent source).
+///
+/// `--param NAME=VALUE` (repeatable, stored-schematic runs only) overrides a
+/// schematic parameter for this run only: the stored schematic is loaded, the
+/// overrides are applied to an in-memory copy (see
+/// [`apply_parameter_overrides`]), and the overridden schematic is flattened
+/// and run through the netlist entry point that shares the same run identity
+/// and result persistence, so the stored schematic file is never modified.
+/// A name the schematic does not declare is added as a parameter; because
+/// the netlister only substitutes parameters that are referenced, an unused
+/// new parameter leaves the result unchanged.
 fn simulate_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -551,6 +561,13 @@ fn simulate_command(
     };
     let adaptive = take_flag(args, "--adaptive");
     let persist = take_flag(args, "--persist");
+    let param_specs = take_all_options(args, "--param")?;
+    let param_overrides = parse_param_overrides(&param_specs)?;
+    if !param_overrides.is_empty() && schematic.is_none() {
+        return Err(usage(
+            "simulate --param requires --schematic; it cannot be used with --netlist",
+        ));
+    }
     let mut dc_context: Option<DcContext> = None;
     let analysis = match analysis_name.as_str() {
         "op" => icstudio_spice::Analysis::Op,
@@ -567,6 +584,7 @@ fn simulate_command(
                 netlist_path.as_deref(),
                 netlist_arg.as_deref(),
                 &package,
+                &param_overrides,
             )?;
             circuit.set_solver(solver);
             let (source, swept_node) = resolve_independent_source(&circuit, &requested)?;
@@ -605,6 +623,7 @@ fn simulate_command(
                         netlist_path.as_deref(),
                         netlist_arg.as_deref(),
                         &package,
+                        &param_overrides,
                     )?;
                     Some(resolve_independent_source(&circuit, &requested)?.0)
                 }
@@ -629,6 +648,32 @@ fn simulate_command(
     }
     require_empty(args)?;
     let summary = match (&schematic, &netlist_path, &netlist_arg) {
+        (Some(name), None, None) if !param_overrides.is_empty() => {
+            // Stored schematic with `--param` overrides: flatten the
+            // overridden in-memory schematic (the stored file is untouched)
+            // and run the shared netlist entry point, which derives the same
+            // run identity and result persistence as the schematic entry
+            // point below. The overrides were already applied when the
+            // DC/noise source circuit was resolved above, so every analysis
+            // honours them identically.
+            let flattened = overridden_flattened(&path, name, &param_overrides, &package)?;
+            let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
+                CliError::Failure(format!(
+                    "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ))
+            })?;
+            icstudio_spice::run_netlist_simulation_with_solver(
+                &path,
+                &flattened,
+                name,
+                &models,
+                &analysis,
+                icstudio_spice::AccuracyMode::Moderate,
+                persist,
+                solver,
+                adaptive,
+            )
+        }
         (Some(name), None, None) => {
             let request = icstudio_spice::SimulationRequest {
                 schematic_name: name.clone(),
@@ -889,8 +934,9 @@ fn parse_netlist_text(
 }
 
 /// The bound circuit behind the simulation target, for DC/noise source
-/// resolution: a stored schematic, or a `--netlist` file bound to the model
-/// package. Binding failures carry the same message `run_netlist_simulation`
+/// resolution: a stored schematic (with any `--param` overrides applied to
+/// an in-memory copy), or a `--netlist` file bound to the model package.
+/// Binding failures carry the same message `run_netlist_simulation`
 /// would report, so resolution and execution agree.
 fn source_circuit(
     project: &Path,
@@ -898,9 +944,20 @@ fn source_circuit(
     netlist_path: Option<&Path>,
     netlist_display: Option<&str>,
     package: &str,
+    param_overrides: &[(String, String)],
 ) -> Result<icstudio_spice::Circuit, CliError> {
     match (schematic, netlist_path) {
-        (Some(name), None) => load_circuit(project, name, package),
+        (Some(name), None) if param_overrides.is_empty() => load_circuit(project, name, package),
+        (Some(name), None) => {
+            let flattened = overridden_flattened(project, name, param_overrides, package)?;
+            let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
+                CliError::Failure(format!(
+                    "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ))
+            })?;
+            icstudio_spice::from_netlist_with_model_package(&flattened, &models)
+                .map_err(|error| CliError::Failure(error.to_string()))
+        }
         (None, Some(file)) => {
             let display = netlist_display
                 .map(str::to_string)
@@ -918,6 +975,147 @@ fn source_circuit(
             "simulate accepts either --schematic or --netlist, not both",
         )),
     }
+}
+
+/// Parses `--param NAME=VALUE` specs into ordered overrides.
+///
+/// Every spec must contain `=` with a non-empty name and a non-empty value,
+/// and each name may be overridden only once; violations are usage errors
+/// echoing the offending spec. Name/value syntax beyond that (for example
+/// embedded whitespace) is left to schematic validation when the override
+/// is applied.
+fn parse_param_overrides(specs: &[String]) -> Result<Vec<(String, String)>, CliError> {
+    let mut overrides: Vec<(String, String)> = Vec::new();
+    for spec in specs {
+        let Some((name, value)) = spec.split_once('=') else {
+            return Err(usage(format!(
+                "invalid --param '{spec}'; expected NAME=VALUE"
+            )));
+        };
+        if name.is_empty() || value.is_empty() {
+            return Err(usage(format!(
+                "invalid --param '{spec}'; expected NAME=VALUE with a non-empty name and value"
+            )));
+        }
+        if overrides.iter().any(|(existing, _)| existing == name) {
+            return Err(usage(format!(
+                "duplicate --param '{name}' in '{spec}'; each parameter may be overridden only once"
+            )));
+        }
+        overrides.push((name.to_string(), value.to_string()));
+    }
+    Ok(overrides)
+}
+
+/// Applies `--param` overrides to an in-memory copy of a stored schematic.
+///
+/// [`icstudio_schematic::Schematic::with_parameter`] is add-only: it
+/// validates the name and value but rejects a name the schematic already
+/// declares, so it cannot by itself override a declared parameter on the
+/// loaded schematic. The schematic is therefore rebuilt through its public
+/// builders, feeding the merged parameter map (declared values with the
+/// overrides substituted, plus any names the schematic did not declare)
+/// through `with_parameter`, so that method's validation is the validation
+/// applied here and its errors surface named by parameter. Graphical data
+/// (port directions, positions, orientations, wires, labels) is copied so
+/// netlisting resolves the same connectivity as the stored schematic. The
+/// receiver is never mutated and nothing is written to the store.
+fn apply_parameter_overrides(
+    schematic: &icstudio_schematic::Schematic,
+    overrides: &[(String, String)],
+) -> Result<icstudio_schematic::Schematic, CliError> {
+    let mut parameters = schematic.parameters().clone();
+    for (name, value) in overrides {
+        parameters.insert(name.clone(), value.clone());
+    }
+    let mut rebuilt = icstudio_schematic::Schematic::new(schematic.name().to_string())?
+        .with_revision(schematic.revision());
+    for port in schematic.ports() {
+        rebuilt = rebuilt.with_port(port.clone())?;
+    }
+    for (port, direction) in schematic.port_directions() {
+        rebuilt = rebuilt.with_port_direction(port.clone(), *direction)?;
+    }
+    for (name, value) in &parameters {
+        rebuilt = rebuilt
+            .with_parameter(name.clone(), value.clone())
+            .map_err(|error| {
+                CliError::Failure(format!("invalid --param '{name}={value}': {error}"))
+            })?;
+    }
+    for instance in schematic.instances().values() {
+        rebuilt = rebuilt.with_instance(instance.clone())?;
+    }
+    for (instance, position) in schematic.positions() {
+        rebuilt = rebuilt.with_position(instance.clone(), *position)?;
+    }
+    for (instance, orientation) in schematic.orientations() {
+        rebuilt = rebuilt.with_orientation(instance.clone(), *orientation)?;
+    }
+    for wire in schematic.wires() {
+        rebuilt = rebuilt.with_wire(wire.clone())?;
+    }
+    for label in schematic.labels() {
+        rebuilt = rebuilt.with_label(label.clone())?;
+    }
+    rebuilt.validate()?;
+    Ok(rebuilt)
+}
+
+/// Flattens a stored schematic with `--param` overrides applied in memory.
+///
+/// The model package is checked before the schematic is opened, mirroring
+/// the stored-schematic entry point, and the flattened MOSFET models are
+/// checked against the structural device package and the model package
+/// with the same messages that entry point's binding reports. The library
+/// is the stored project schematics with the named one replaced by its
+/// overridden copy, so only the target schematic's parameters change.
+fn overridden_flattened(
+    project: &Path,
+    name: &str,
+    overrides: &[(String, String)],
+    package: &str,
+) -> Result<icstudio_netlist::Netlist, CliError> {
+    let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
+        CliError::Failure(format!(
+            "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ))
+    })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            ))
+        })?;
+    let stored = icstudio_schematic::SchematicStore::open(project, name)?;
+    let top = apply_parameter_overrides(&stored, overrides)?;
+    let mut library = icstudio_spice::schematic_library(project)?;
+    library.insert(top.name().to_string(), top.clone());
+    let flattened = icstudio_schematic::netlist(&top, &library)?;
+    let top_circuit = flattened
+        .circuits()
+        .get(flattened.top())
+        .ok_or_else(|| CliError::Failure("netlist top circuit is missing".to_string()))?;
+    for instance in top_circuit.instances().values() {
+        if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+            continue;
+        }
+        if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+            return Err(CliError::Failure(format!(
+                "unknown MOSFET model '{}' in package '{}'",
+                instance.model_or_value,
+                devices.name()
+            )));
+        }
+        if models.device(&instance.model_or_value).is_none() {
+            return Err(CliError::Failure(format!(
+                "unknown MOSFET model '{}' in model package '{}'",
+                instance.model_or_value, models.name
+            )));
+        }
+    }
+    Ok(flattened)
 }
 
 /// Resolves an independent source by netlisted or schematic instance name and
@@ -3996,6 +4194,7 @@ mod tests {
             "--netlist PATH",
             "--solver dense|sparse",
             "--adaptive",
+            "[--param NAME=VALUE]...",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -4949,6 +5148,283 @@ mod tests {
         assert_eq!(
             err,
             "icstudio: unknown model package 'acme'; expected 'open_demo_level1' or 'open_demo_bsim4'\n"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `simulate --schematic divider --analysis op` arguments for `path`,
+    /// extended with `extra`.
+    fn simulate_op_args<'a>(path: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut arguments = vec![
+            "simulate",
+            "--path",
+            path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "op",
+        ];
+        arguments.extend(extra.iter().copied());
+        arguments
+    }
+
+    /// A project root holding a divider whose resistors take their values
+    /// from the schematic parameters `rval` and `r2val` (both `1k`), driven
+    /// by a 1 V source: the output is 0.5 by default, 1/3 with `rval=2k`,
+    /// and 0.6 with `rval=2k` and `r2val=3k`.
+    fn simulate_param_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-simulate-param-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        // A leftover directory from an aborted run must not make `create` fail.
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "simulate-param-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let divider = Schematic::new("divider")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_parameter("r2val", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &divider).expect("save schematic");
+        directory
+    }
+
+    #[test]
+    fn simulate_param_override_changes_the_run_without_touching_the_stored_schematic() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let schematic_file = root.join(".icstudio/schematics/divider.icsch");
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let stored_before =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+
+        // Default run: a 1k/1k divider halves the 1 V input.
+        let (status, out, err) = run_capture(&simulate_op_args(&path, &[]));
+        assert_eq!(status, 0, "{err}");
+        let default = summary(&out);
+        assert_eq!(node_voltage(&default, "out"), 0.5);
+        let default_run = default
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("default run id")
+            .to_string();
+
+        // Overriding `rval` to 2k moves the output to one third of the input
+        // and gives the run its own identity.
+        let (status, out, err) = run_capture(&simulate_op_args(&path, &["--param", "rval=2k"]));
+        assert_eq!(status, 0, "{err}");
+        let overridden = summary(&out);
+        let output = node_voltage(&overridden, "out");
+        assert!((output - 1.0 / 3.0).abs() < 1e-6, "output {output}");
+        let overridden_run = overridden
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("overridden run id");
+        assert!(
+            overridden_run.starts_with("divider-op-"),
+            "{overridden_run}"
+        );
+        assert_ne!(overridden_run, default_run);
+
+        // Overriding with the declared value reproduces the default run
+        // exactly, including its run id.
+        let (status, out, err) = run_capture(&simulate_op_args(&path, &["--param", "rval=1k"]));
+        assert_eq!(status, 0, "{err}");
+        let same = summary(&out);
+        assert_eq!(node_voltage(&same, "out"), 0.5);
+        assert_eq!(
+            same.get("runId").and_then(|value| value.as_str()),
+            Some(default_run.as_str())
+        );
+
+        // The stored schematic is untouched: same bytes, revision, and
+        // declared parameter values.
+        let bytes_after = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        assert_eq!(bytes_after, bytes_before);
+        let stored_after =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+        assert_eq!(stored_after.revision(), stored_before.revision());
+        assert_eq!(
+            stored_after.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored_after.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+
+        // Persisted through the normal result persistence only.
+        let (status, out, err) = run_capture(&simulate_op_args(
+            &path,
+            &["--param", "rval=2k", "--persist"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        let persisted = summary(&out);
+        let run = persisted
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persisted run");
+        assert_eq!(
+            persisted.get("runId").and_then(|value| value.as_str()),
+            Some(run)
+        );
+        let directory = root.join(".icstudio/results").join(run);
+        assert!(directory.join("manifest.icres").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_param_multiple_unknown_and_invalid_parameters() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Several overrides apply together: 2k over 3k gives 3/5 of 1 V.
+        let (status, out, err) = run_capture(&simulate_op_args(
+            &path,
+            &["--param", "rval=2k", "--param", "r2val=3k"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        let output = node_voltage(&summary(&out), "out");
+        assert!((output - 0.6).abs() < 1e-6, "output {output}");
+
+        // A parameter the schematic does not declare is added, as
+        // `with_parameter` allows; the netlister substitutes only
+        // referenced parameters, so an unused new one changes nothing.
+        let (status, out, err) = run_capture(&simulate_op_args(&path, &["--param", "unused=7k"]));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(node_voltage(&summary(&out), "out"), 0.5);
+
+        // A name schematic validation rejects (embedded whitespace) is
+        // reported named by its spec.
+        let (status, out, err) = run_capture(&simulate_op_args(&path, &["--param", "my param=1k"]));
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid --param 'my param=1k'"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_param_rejects_duplicate_and_malformed_specs() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // The same parameter twice is a usage error naming the repeat.
+        let (status, out, err) = run_capture(&simulate_op_args(
+            &path,
+            &["--param", "rval=2k", "--param", "rval=3k"],
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("duplicate --param 'rval'"), "{err}");
+        assert!(err.contains("'rval=3k'"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Missing `=`, empty name, and empty value are usage errors
+        // echoing the spec.
+        for spec in ["rval", "=2k", "rval="] {
+            let (status, out, err) = run_capture(&simulate_op_args(&path, &["--param", spec]));
+            assert_eq!(status, 1, "{spec}");
+            assert!(out.is_empty(), "{spec}");
+            assert!(
+                err.contains(&format!("invalid --param '{spec}'")),
+                "{spec}: {err}"
+            );
+            assert!(err.contains("Usage: icstudio"), "{spec}: {err}");
+        }
+
+        // Overrides apply to stored schematics only, never to netlist runs.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            "whatever.spice",
+            "--analysis",
+            "op",
+            "--param",
+            "rval=2k",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--param requires --schematic"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_dc_honours_param_overrides() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--analysis",
+            "dc",
+            "--source",
+            "V1",
+            "--start",
+            "0",
+            "--stop",
+            "2",
+            "--step",
+            "1",
+            "--output-node",
+            "out",
+            "--param",
+            "rval=2k",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let transfer = parsed.get("transfer").expect("transfer curve");
+        let points = transfer
+            .get("points")
+            .and_then(|value| value.as_array())
+            .expect("transfer points");
+        let last = points.last().unwrap();
+        assert_eq!(
+            last.get("input").and_then(|value| value.as_f64()),
+            Some(2.0)
+        );
+        // A 2k/1k divider delivers one third of the 2 V input, not one half.
+        let output = last
+            .get("output")
+            .and_then(|value| value.as_f64())
+            .expect("transfer output");
+        assert!(
+            (output - 2.0 / 3.0).abs() < 1e-6,
+            "transfer output {output}"
         );
         let _ = std::fs::remove_dir_all(root);
     }
