@@ -11,7 +11,7 @@
 //! session-only *virtual* signal alongside the wrapped [`ResultSet`]
 //! (see [`DerivedSignal`]). Derived signals are listed, toggleable,
 //! selectable, plottable, and usable by cursors, measurements, the eye
-//! fold, and histograms exactly like stored signals — but they live only
+//! fold, the phase fold, and histograms exactly like stored signals — but they live only
 //! in this view: they are **not** written into the result set or the
 //! result store ([`WaveformView::results`] always returns the stored set
 //! alone, so exports and persistence never see them), and the expression
@@ -63,6 +63,21 @@ pub const MAX_EYE_PERIODS: usize = 64;
 /// (the cycle in progress is returned truncated and later cycles are
 /// omitted), so a dense capture cannot produce an unbounded eye.
 pub const MAX_EYE_POINTS: usize = 100_000;
+
+/// Maximum number of reference cycles folded into one phase plot.
+///
+/// [`phase_series`] (and [`WaveformView::phase_series`]) reuses the eye caps:
+/// at most this many per-reference-cycle series are returned, counting from
+/// the first rising mid-level crossing of the reference; later cycles of a
+/// longer capture are omitted, not folded in.
+pub const MAX_PHASE_CYCLES: usize = MAX_EYE_PERIODS;
+
+/// Maximum number of points folded into one phase plot, across all cycles.
+///
+/// Reuses [`MAX_EYE_POINTS`]: [`phase_series`] stops adding points once this
+/// cap is reached (the cycle in progress is returned truncated and later
+/// cycles are omitted), so a dense capture cannot produce an unbounded plot.
+pub const MAX_PHASE_POINTS: usize = MAX_EYE_POINTS;
 
 /// Largest explicit histogram bin count accepted by [`histogram`].
 pub const MAX_HISTOGRAM_BINS: usize = 4096;
@@ -242,6 +257,20 @@ pub struct SmithPoints {
     pub clipped: usize,
 }
 
+/// The active phase fold: the fixed plotted signal, its fixed reference,
+/// and the per-reference-cycle `(phase, normalized)` series of
+/// [`phase_series`]. Produced by [`WaveformView::active_phase_series`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivePhaseSeries {
+    /// Plotted signal fixed when phase mode was entered.
+    pub signal: String,
+    /// Reference signal fixed when phase mode was entered (may be the
+    /// same signal as `signal`).
+    pub reference: String,
+    /// One series per reference cycle, in cycle order.
+    pub series: Vec<Vec<(f64, f64)>>,
+}
+
 /// One constant-resistance circle of the Smith grid, as a polyline.
 ///
 /// For normalized resistance `r` (load impedance `z = r`, with the
@@ -349,6 +378,15 @@ pub struct WaveformView {
     eye: bool,
     /// Signal fixed as the eye target when eye mode was entered.
     eye_signal: Option<String>,
+    /// Phase-axis overlay on/off. Kept separate from `scale`/`layout`/`eye`
+    /// so toggling phase mode off restores the previous rendering exactly.
+    phase: bool,
+    /// Plotted signal fixed when phase mode was entered (the selected
+    /// visible signal, else the first visible one).
+    phase_signal: Option<String>,
+    /// Reference signal fixed when phase mode was entered (the first
+    /// visible signal; may be the same signal as `phase_signal`).
+    phase_reference: Option<String>,
     /// Histogram overlay on/off. Kept separate from `scale`/`layout`/`eye`
     /// so toggling the histogram off restores the previous rendering
     /// (including an active eye diagram) exactly.
@@ -378,6 +416,9 @@ impl WaveformView {
             layout: LayoutMode::default(),
             eye: false,
             eye_signal: None,
+            phase: false,
+            phase_signal: None,
+            phase_reference: None,
             histogram: false,
             histogram_signal: None,
             smith: false,
@@ -586,9 +627,10 @@ impl WaveformView {
     /// Removes the derived signal `name`; returns whether one was removed.
     ///
     /// Stored signals cannot be removed this way. Removing the selected,
-    /// eye, histogram, or Smith target clears that state (the overlay mode
-    /// itself is left, rather than pointing at a vanished signal). Derived
-    /// signals built from the removed one keep their materialized samples:
+    /// eye, phase (plotted or reference), histogram, or Smith target clears
+    /// that state (the overlay mode itself is left, rather than pointing at
+    /// a vanished signal). Derived signals built from the removed one keep
+    /// their materialized samples:
     /// they are snapshots, not live formulas.
     pub fn remove_derived(&mut self, name: &str) -> bool {
         if self.derived.remove(name).is_none() {
@@ -601,6 +643,13 @@ impl WaveformView {
         if self.eye_signal.as_deref() == Some(name) {
             self.eye = false;
             self.eye_signal = None;
+        }
+        if self.phase_signal.as_deref() == Some(name)
+            || self.phase_reference.as_deref() == Some(name)
+        {
+            self.phase = false;
+            self.phase_signal = None;
+            self.phase_reference = None;
         }
         if self.histogram_signal.as_deref() == Some(name) {
             self.histogram = false;
@@ -1097,6 +1146,151 @@ impl WaveformView {
         })
     }
 
+    // -- Phase-axis fold ----------------------------------------------------
+
+    /// Whether phase mode is on. Phase mode is a display overlay separate
+    /// from the scale, layout, and eye modes: turning it off restores
+    /// whichever rendering was active before it exactly. Cursors and
+    /// measurements are unaffected (cursors are merely hidden and inert
+    /// while it is on, exactly as in eye mode; see
+    /// [`Self::cursors_hidden`]).
+    ///
+    /// Plot precedence when several overlays are on at once, highest
+    /// first: histogram, then Smith, then phase, then eye, then the normal
+    /// traces. The overlays underneath are left untouched and resume
+    /// unchanged when the winning overlay is toggled off.
+    pub fn in_phase_mode(&self) -> bool {
+        self.phase
+    }
+
+    /// Plotted signal fixed as the phase target when phase mode was
+    /// entered, if any.
+    ///
+    /// The plotted signal is the primary signal at entry (the selected
+    /// signal when visible, else the first visible one) and stays fixed
+    /// while phase mode is on, even if the selection or visibility changes
+    /// afterwards.
+    pub fn phase_signal(&self) -> Option<&str> {
+        self.phase_signal.as_deref()
+    }
+
+    /// Reference signal fixed when phase mode was entered, if any.
+    ///
+    /// The reference is the first visible signal at entry and stays fixed
+    /// while phase mode is on, even if the selection or visibility changes
+    /// afterwards. It may be the same signal as [`Self::phase_signal`]
+    /// (when the plotted signal is the first visible one, or is the only
+    /// visible one); then the phase fold reduces to an eye-like fold of
+    /// that signal (see [`phase_series`]).
+    pub fn phase_reference(&self) -> Option<&str> {
+        self.phase_reference.as_deref()
+    }
+
+    /// Enters or leaves phase mode, returning the new state.
+    ///
+    /// Entering fixes the plotted signal (the selected visible signal, else
+    /// the first visible) and the reference (the first visible signal,
+    /// which may be the same signal) and validates the fold first: with no
+    /// visible signal, a mismatched axis between the two, or a reference
+    /// that is not periodic enough for [`Self::phase_series`], the named
+    /// error is returned and phase mode stays off, so the previous plot
+    /// mode is untouched. Leaving phase mode always succeeds and restores
+    /// the previous scale/layout rendering (and any underlying eye,
+    /// Smith, or histogram overlay) exactly.
+    ///
+    /// While phase mode is on it takes precedence in the plot over an
+    /// active eye diagram, but not over Smith or histogram mode (see
+    /// [`Self::in_phase_mode`] for the full order); neither underlying
+    /// mode is disturbed.
+    pub fn set_phase_mode(&mut self, on: bool) -> Result<bool, WaveformError> {
+        if on == self.phase {
+            return Ok(self.phase);
+        }
+        if !on {
+            self.phase = false;
+            self.phase_signal = None;
+            self.phase_reference = None;
+            return Ok(false);
+        }
+        let Some(plotted) = self.primary_signal_name() else {
+            return Err(WaveformError(
+                "no visible signal for a phase plot".to_string(),
+            ));
+        };
+        let Some(reference) = self.visible().into_iter().next().map(str::to_string) else {
+            return Err(WaveformError(
+                "no visible signal for a phase plot".to_string(),
+            ));
+        };
+        // Validate (and discard) the fold: entering phase mode must not
+        // paint a phase plot for a reference that turns out not to be
+        // periodic, or for a pair that does not share an axis.
+        self.phase_series(&plotted, &reference)?;
+        self.phase_signal = Some(plotted);
+        self.phase_reference = Some(reference);
+        self.phase = true;
+        Ok(true)
+    }
+
+    /// Flips phase mode; see [`Self::set_phase_mode`].
+    pub fn toggle_phase_mode(&mut self) -> Result<bool, WaveformError> {
+        self.set_phase_mode(!self.phase)
+    }
+
+    /// Per-reference-cycle phase traces of `signal` against `reference`:
+    /// one series per reference cycle, each a list of
+    /// `(phase, normalized_value)` points in plot space.
+    ///
+    /// Mirrors [`Self::eye_series`] for the named view signals; see the
+    /// free function [`phase_series`] for the folding, axis, period, and
+    /// cap rules. Unknown names are named errors.
+    pub fn phase_series(
+        &self,
+        signal: &str,
+        reference: &str,
+    ) -> Result<Vec<Vec<(f64, f64)>>, WaveformError> {
+        self.phase_series_capped(signal, reference, MAX_PHASE_CYCLES, MAX_PHASE_POINTS)
+    }
+
+    /// [`Self::phase_series`] with explicit caps, so tests can exercise
+    /// the truncation policy without building huge fixtures.
+    fn phase_series_capped(
+        &self,
+        signal: &str,
+        reference: &str,
+        max_cycles: usize,
+        max_points: usize,
+    ) -> Result<Vec<Vec<(f64, f64)>>, WaveformError> {
+        let Some(plotted) = self.signal(signal) else {
+            return Err(WaveformError(format!(
+                "signal '{signal}' not found for a phase plot (reference '{reference}')"
+            )));
+        };
+        let Some(reference_signal) = self.signal(reference) else {
+            return Err(WaveformError(format!(
+                "reference signal '{reference}' not found for a phase plot of signal '{signal}'"
+            )));
+        };
+        phase_series_capped(plotted, reference_signal, max_cycles, max_points)
+    }
+
+    /// The active phase fold (see [`ActivePhaseSeries`]) with the default
+    /// caps, or `None` when phase mode is off (or its fixed targets no
+    /// longer yield a fold).
+    pub fn active_phase_series(&self) -> Option<ActivePhaseSeries> {
+        if !self.phase {
+            return None;
+        }
+        let signal = self.phase_signal.as_deref()?;
+        let reference = self.phase_reference.as_deref()?;
+        let series = self.phase_series(signal, reference).ok()?;
+        Some(ActivePhaseSeries {
+            signal: signal.to_string(),
+            reference: reference.to_string(),
+            series,
+        })
+    }
+
     // -- Histogram ----------------------------------------------------------
 
     /// Whether histogram mode is on. Histogram mode is a display overlay
@@ -1119,9 +1313,11 @@ impl WaveformView {
         self.histogram_signal.as_deref()
     }
 
-    /// Whether the cursors are hidden: in eye, histogram, or Smith mode.
+    /// Whether the cursors are hidden: in eye, phase, histogram, or Smith
+    /// mode. Hidden cursors keep their positions and become visible again
+    /// exactly when the overlay mode is left.
     pub fn cursors_hidden(&self) -> bool {
-        self.eye || self.histogram || self.smith
+        self.eye || self.phase || self.histogram || self.smith
     }
 
     /// Enters or leaves histogram mode, returning the new state.
@@ -1194,7 +1390,7 @@ impl WaveformView {
     /// separate from the scale, layout, eye, and histogram modes: turning
     /// it off restores whichever of those was active before exactly, and
     /// cursors and measurements are unaffected (cursors are merely hidden
-    /// and inert while it is on, exactly as in eye and histogram modes).
+    /// and inert while it is on, exactly as in eye, phase, and histogram modes).
     pub fn in_smith_mode(&self) -> bool {
         self.smith
     }
@@ -2213,6 +2409,241 @@ fn interpolated_value(signal: &Signal, x: f64) -> f64 {
     values[lower] + fraction * (values[upper] - values[lower])
 }
 
+/// Folds `signal` against `reference` into one `(phase, normalized)` series
+/// per reference cycle: the phase-axis analogue of
+/// [`WaveformView::eye_series`], but with the horizontal axis warped by the
+/// reference itself instead of by a fixed mean period.
+///
+/// Both signals must share an *identical* axis (equal lengths and
+/// elementwise-equal axis samples, exact `f64` equality); a mismatch is a
+/// named error mentioning both signals. The reference period is estimated
+/// exactly as in eye mode, from rising crossings of the reference's mid
+/// level `(min + max) / 2` with the same linearly interpolated crossing
+/// logic as the frequency measurement
+/// ([`crate::waveform_measure::directional_crossing`], via
+/// `directional_crossing`); at least 2 periods (3 rising crossings) are
+/// required, else a named error mentioning the reference (and the plotted
+/// signal) is returned.
+///
+/// For a sample at axis position `t` inside reference cycle `k`, bounded by
+/// consecutive rising crossings `c[k]` and `c[k + 1]`, the phase is the
+/// linear interpolation
+///
+/// `phase = (t - c[k]) / (c[k + 1] - c[k])`,
+///
+/// i.e. phase `0` at `c[k]` and `1` at `c[k + 1]`, linearly interpolated
+/// between consecutive reference rising crossings. Each cycle therefore
+/// spans exactly `[0, 1]` however long it lasted: unlike the eye fold,
+/// which lays every period on the fixed mean-period grid
+/// `first + k * period`, a cycle whose crossings are farther apart (or
+/// closer) is stretched (or compressed) to the full phase range. Samples
+/// before the first rising crossing and after the last one belong to no
+/// bounded cycle and are omitted. Every cycle gets a linearly interpolated
+/// boundary point at its start (phase 0) and end (phase 1) from the plotted
+/// signal, so cycles are separate series and never join across a boundary.
+///
+/// The plotted value is linear-only, exactly as in eye mode: the signal's
+/// samples are normalized over the signal's own finite `min..max` to
+/// `[0, 1]`, regardless of any scale mode. A signal with no finite samples,
+/// or no value span, is a named error, as is a reference with no finite
+/// samples or no value span.
+///
+/// When `signal` and `reference` are the same signal the fold reduces to
+/// an eye-like fold of that signal — with each cycle bounded by its own
+/// actual crossings rather than by the mean-period grid, which coincides
+/// with [`WaveformView::eye_series`] for a perfectly periodic capture.
+///
+/// At most [`MAX_PHASE_CYCLES`] cycles and [`MAX_PHASE_POINTS`] points are
+/// returned (the eye caps, reused); see those constants for the truncation
+/// policy. [`WaveformView::phase_series`] is the named-signal form of this
+/// function.
+pub fn phase_series(
+    signal: &Signal,
+    reference: &Signal,
+) -> Result<Vec<Vec<(f64, f64)>>, WaveformError> {
+    phase_series_capped(signal, reference, MAX_PHASE_CYCLES, MAX_PHASE_POINTS)
+}
+
+/// [`phase_series`] with explicit caps, so tests can exercise the
+/// truncation policy without building huge fixtures.
+fn phase_series_capped(
+    signal: &Signal,
+    reference: &Signal,
+    max_cycles: usize,
+    max_points: usize,
+) -> Result<Vec<Vec<(f64, f64)>>, WaveformError> {
+    icstudio_waveform::validate(signal)?;
+    icstudio_waveform::validate(reference)?;
+    if signal.axis.len() != reference.axis.len() {
+        return Err(WaveformError(format!(
+            "phase plot signals '{}' and '{}' have mismatched axes: {} versus {} samples",
+            signal.name,
+            reference.name,
+            signal.axis.len(),
+            reference.axis.len()
+        )));
+    }
+    if signal
+        .axis
+        .iter()
+        .zip(reference.axis.iter())
+        .any(|(a, b)| a != b)
+    {
+        return Err(WaveformError(format!(
+            "phase plot signals '{}' and '{}' have mismatched axes",
+            signal.name, reference.name
+        )));
+    }
+    let Some((ref_min, ref_max)) = finite_range(reference) else {
+        return Err(WaveformError(format!(
+            "reference signal '{}' has no finite samples for a phase plot of signal '{}'",
+            reference.name, signal.name
+        )));
+    };
+    if ref_max <= ref_min {
+        return Err(WaveformError(format!(
+            "reference signal '{}' has no value span for a phase plot of signal '{}'",
+            reference.name, signal.name
+        )));
+    }
+    let mid = ref_min + 0.5 * (ref_max - ref_min);
+    let mut crossings = Vec::new();
+    let mut after = f64::NEG_INFINITY;
+    while let Some(position) = directional_crossing(reference, mid, true, after) {
+        crossings.push(position);
+        after = position;
+    }
+    if crossings.len() < 3 {
+        return Err(WaveformError(format!(
+            "reference signal '{}' is not periodic enough for a phase plot of signal '{}': \
+             need at least 2 periods (3 rising crossings of mid level {mid}), \
+             found {} rising crossing(s)",
+            reference.name,
+            signal.name,
+            crossings.len()
+        )));
+    }
+    for pair in crossings.windows(2) {
+        let span = pair[1] - pair[0];
+        if !span.is_finite() || span <= 0.0 {
+            return Err(WaveformError(format!(
+                "reference signal '{}' rising crossings do not define positive periods \
+                 for a phase plot of signal '{}'",
+                reference.name, signal.name
+            )));
+        }
+    }
+    let Some((min, max)) = finite_range(signal) else {
+        return Err(WaveformError(format!(
+            "signal '{}' has no finite samples for a phase plot (reference '{}')",
+            signal.name, reference.name
+        )));
+    };
+    if max <= min {
+        return Err(WaveformError(format!(
+            "signal '{}' has no value span for a phase plot (reference '{}')",
+            signal.name, reference.name
+        )));
+    }
+    Ok(fold_phase_cycles(
+        signal, &crossings, min, max, max_cycles, max_points,
+    ))
+}
+
+/// Folds `signal` into per-cycle `(phase, normalized)` series on the
+/// consecutive-crossing grid `crossings[k]..crossings[k + 1]` (see
+/// [`phase_series`] for the phase formula).
+///
+/// Each cycle gets a linearly interpolated boundary point at its start
+/// (phase 0) and end (phase 1); interior samples keep their linearly
+/// interpolated phase within the cycle. Cycles are collected until
+/// `max_cycles` cycles or `max_points` total points are reached, whichever
+/// comes first; a cycle cut short by the point cap is returned truncated.
+fn fold_phase_cycles(
+    signal: &Signal,
+    crossings: &[f64],
+    min: f64,
+    max: f64,
+    max_cycles: usize,
+    max_points: usize,
+) -> Vec<Vec<(f64, f64)>> {
+    let axis = &signal.axis;
+    let values = &signal.values;
+    let mut cycles = Vec::new();
+    let mut total = 0usize;
+    for pair in crossings.windows(2).take(max_cycles) {
+        let (start, end) = (pair[0], pair[1]);
+        let span = end - start;
+        let mut points = Vec::new();
+        let mut capped = !push_phase_point(
+            &mut points,
+            &mut total,
+            max_points,
+            0.0,
+            interpolated_value(signal, start),
+            min,
+            max,
+        );
+        if !capped {
+            // Interior samples: strictly inside (start, end).
+            let lo = axis.partition_point(|point| *point <= start);
+            let hi = axis.partition_point(|point| *point < end);
+            for index in lo..hi {
+                let phase = (axis[index] - start) / span;
+                if !push_phase_point(
+                    &mut points,
+                    &mut total,
+                    max_points,
+                    phase,
+                    values[index],
+                    min,
+                    max,
+                ) {
+                    capped = true;
+                    break;
+                }
+            }
+        }
+        if !capped {
+            capped = !push_phase_point(
+                &mut points,
+                &mut total,
+                max_points,
+                1.0,
+                interpolated_value(signal, end),
+                min,
+                max,
+            );
+        }
+        if !points.is_empty() {
+            cycles.push(points);
+        }
+        if capped {
+            break;
+        }
+    }
+    cycles
+}
+
+/// Pushes one normalized phase point unless the total cap is already
+/// reached; returns whether the point was added.
+fn push_phase_point(
+    points: &mut Vec<(f64, f64)>,
+    total: &mut usize,
+    max_points: usize,
+    phase: f64,
+    value: f64,
+    min: f64,
+    max: f64,
+) -> bool {
+    if *total >= max_points {
+        return false;
+    }
+    points.push((phase.clamp(0.0, 1.0), normalize(value, min, max)));
+    *total += 1;
+    true
+}
+
 /// Maps `value` into `[0,1]` over `[min, max]`: `min` becomes 0, `max` becomes
 /// 1. A degenerate range or a non-finite input maps to 0.5.
 pub fn normalize(value: f64, min: f64, max: f64) -> f64 {
@@ -2962,6 +3393,274 @@ mod tests {
         let total: usize = capped.iter().map(Vec::len).sum();
         assert_eq!(total, 10);
         assert_eq!(capped.len(), 1);
+    }
+
+    #[test]
+    fn phase_series_sine_vs_itself_peaks_at_phase_quarter() {
+        let view = eye_fixture();
+        let series = view.phase_series("v(clk)", "v(clk)").expect("phase series");
+        assert_eq!(series.len(), 3, "series lengths: {:?}", series.len());
+        // Same signal as reference: an eye-like fold, exact for this
+        // perfectly periodic sine (uniform cycle lengths coincide with the
+        // eye's mean-period grid).
+        assert_eq!(series, view.eye_series("v(clk)").expect("eye series"));
+        // The sine peak (normalized 1) sits a quarter cycle after each
+        // rising crossing, at phase 0.25; the trough at phase 0.75.
+        let (phase, value) = series
+            .iter()
+            .flatten()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).expect("finite"))
+            .expect("peak point");
+        close(*value, 1.0);
+        assert!((phase - 0.25).abs() < 0.01, "peak phase {phase}");
+        let (phase, value) = series
+            .iter()
+            .flatten()
+            .min_by(|a, b| a.1.partial_cmp(&b.1).expect("finite"))
+            .expect("trough point");
+        close(*value, 0.0);
+        assert!((phase - 0.75).abs() < 0.01, "trough phase {phase}");
+        for cycle in &series {
+            close(cycle[0].0, 0.0);
+            close(cycle.last().expect("closing point").0, 1.0);
+            for pair in cycle.windows(2) {
+                assert!(
+                    pair[0].0 <= pair[1].0 && pair[1].0 <= 1.0,
+                    "phases ordered: {cycle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn phase_series_twice_reference_frequency_folds_to_two_lobes_per_cycle() {
+        // Reference sine over 3 periods; plotted sine at twice the
+        // reference frequency on the same axis.
+        let reference = eye_sine("v(clk)", 3.0, 601);
+        let mut doubled = reference.clone();
+        doubled.name = "v(clk2)".to_string();
+        doubled.values = reference.axis.iter().map(|x| (2.0 * x).sin()).collect();
+        doubled.values[0] = 0.0;
+        let last = doubled.values.len() - 1;
+        doubled.values[last] = 0.0;
+        let series = phase_series(&doubled, &reference).expect("phase series");
+        assert_eq!(series.len(), 3);
+        // sin(2x) over one reference period (x: 0..2*pi) peaks at
+        // x = pi/4 and x = 5*pi/4 (phases 0.125 and 0.625) and troughs at
+        // x = 3*pi/4 and 7*pi/4 (phases 0.375 and 0.875): two lobes.
+        let cycle = &series[0];
+        for peak_phase in [0.125, 0.625] {
+            let (phase, value) = cycle
+                .iter()
+                .filter(|(phase, _)| (phase - peak_phase).abs() < 0.03)
+                .max_by(|a, b| a.1.partial_cmp(&b.1).expect("finite"))
+                .expect("lobe peak");
+            close(*value, 1.0);
+            assert!(
+                (phase - peak_phase).abs() < 0.01,
+                "peak phase {phase} near {peak_phase}"
+            );
+        }
+        for trough_phase in [0.375, 0.875] {
+            let (phase, value) = cycle
+                .iter()
+                .filter(|(phase, _)| (phase - trough_phase).abs() < 0.03)
+                .min_by(|a, b| a.1.partial_cmp(&b.1).expect("finite"))
+                .expect("lobe trough");
+            close(*value, 0.0);
+            assert!(
+                (phase - trough_phase).abs() < 0.01,
+                "trough phase {phase} near {trough_phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_series_scales_each_cycle_between_its_own_crossings() {
+        // Reference rising mid crossings at t = 0, 3, 5.5 (cycles of
+        // length 3 then 2.5; the eye's mean period would be 2.75). The
+        // plotted signal is the ramp t itself, normalized over [0, 6].
+        let axis = vec![0.0, 1.0, 2.0, 3.0, 5.0, 6.0];
+        let reference = Signal {
+            name: "v(ref)".to_string(),
+            unit: "V".to_string(),
+            axis: axis.clone(),
+            values: vec![0.0, 1.0, -1.0, 0.0, -1.0, 1.0],
+        };
+        let ramp = Signal {
+            name: "v(ramp)".to_string(),
+            unit: "V".to_string(),
+            axis: axis.clone(),
+            values: axis.clone(),
+        };
+        let series = phase_series(&ramp, &reference).expect("phase series");
+        assert_eq!(series.len(), 2);
+        // Cycle 0 (0..3): t=1 is at phase 1/3, t=2 at 2/3.
+        let by_phase = |cycle: &[(f64, f64)], phase: f64| {
+            cycle
+                .iter()
+                .find(|(p, _)| (p - phase).abs() < 1e-9)
+                .copied()
+                .unwrap_or_else(|| panic!("phase {phase} in {cycle:?}"))
+        };
+        close(by_phase(&series[0], 1.0 / 3.0).1, 1.0 / 6.0);
+        close(by_phase(&series[0], 2.0 / 3.0).1, 2.0 / 6.0);
+        close(by_phase(&series[0], 1.0).1, 0.5);
+        // Cycle 1 (3..5.5): t=5 is at phase (5-3)/2.5 = 0.8 (not the
+        // mean-period phase), and the closing boundary interpolates the
+        // ramp at t=5.5 to 5.5/6.
+        close(by_phase(&series[1], 0.8).1, 5.0 / 6.0);
+        close(by_phase(&series[1], 1.0).1, 5.5 / 6.0);
+        close(by_phase(&series[1], 0.0).1, 0.5);
+    }
+
+    #[test]
+    fn phase_series_errors_name_axis_mismatch_and_nonperiodic_reference() {
+        let view = eye_fixture();
+        // Non-periodic reference (the ramp crosses its mid level rising
+        // exactly once): named for both signals.
+        let error = view.phase_series("v(clk)", "v(ramp)").unwrap_err();
+        assert!(error.0.contains("'v(ramp)'"), "{error}");
+        assert!(error.0.contains("'v(clk)'"), "{error}");
+        assert!(error.0.contains("at least 2 periods"), "{error}");
+        // Unknown names are named too.
+        let error = view.phase_series("missing", "v(clk)").unwrap_err();
+        assert!(error.0.contains("missing"), "{error}");
+        let error = view.phase_series("v(clk)", "missing").unwrap_err();
+        assert!(error.0.contains("missing"), "{error}");
+
+        // Length-mismatched axes.
+        let reference = eye_sine("v(clk)", 3.0, 601);
+        let mut short = reference.clone();
+        short.name = "v(short)".to_string();
+        short.axis.truncate(600);
+        short.values.truncate(600);
+        let error = phase_series(&short, &reference).unwrap_err();
+        assert!(error.0.contains("mismatched axes"), "{error}");
+        assert!(error.0.contains("'v(short)'"), "{error}");
+        assert!(error.0.contains("'v(clk)'"), "{error}");
+
+        // Equal lengths, one shifted axis sample.
+        let mut shifted = reference.clone();
+        shifted.name = "v(shifted)".to_string();
+        shifted.axis[300] += 1e-9;
+        let error = phase_series(&shifted, &reference).unwrap_err();
+        assert!(error.0.contains("mismatched axes"), "{error}");
+        assert!(error.0.contains("'v(shifted)'"), "{error}");
+        assert!(error.0.contains("'v(clk)'"), "{error}");
+
+        // A constant plotted signal has no span to normalize over.
+        let mut constant = reference.clone();
+        constant.name = "v(const)".to_string();
+        constant.values = vec![2.0; reference.values.len()];
+        let error = phase_series(&constant, &reference).unwrap_err();
+        assert!(error.0.contains("'v(const)'"), "{error}");
+        assert!(error.0.contains("no value span"), "{error}");
+    }
+
+    #[test]
+    fn phase_series_caps_cycles_and_points_like_eye_mode() {
+        assert_eq!(MAX_PHASE_CYCLES, MAX_EYE_PERIODS);
+        assert_eq!(MAX_PHASE_POINTS, MAX_EYE_POINTS);
+        // 80 reference periods fold to the first 64 cycles.
+        let view = WaveformView::new(results([eye_sine("v(clk)", 80.0, 641)]));
+        let series = view.phase_series("v(clk)", "v(clk)").expect("capped phase");
+        assert_eq!(series.len(), MAX_PHASE_CYCLES);
+
+        // The point cap truncates the cycle in progress.
+        let view = eye_fixture();
+        let capped = view
+            .phase_series_capped("v(clk)", "v(clk)", MAX_PHASE_CYCLES, 10)
+            .expect("point-capped phase");
+        let total: usize = capped.iter().map(Vec::len).sum();
+        assert_eq!(total, 10);
+        assert_eq!(capped.len(), 1);
+    }
+
+    #[test]
+    fn phase_mode_fixes_plotted_and_reference_and_restores_the_view() {
+        let mut view = eye_fixture();
+        // Sorted visible order is v(clk), v(ramp): the reference is the
+        // first visible signal while the plotted signal is the selected
+        // one, even when they differ.
+        view.select("v(ramp)");
+        view.set_scale_mode(ScaleMode::LogDb);
+        view.set_layout_mode(LayoutMode::Strips);
+        let underlying = view.normalized();
+        assert!(!view.in_phase_mode());
+        assert!(!view.cursors_hidden());
+
+        assert_eq!(view.toggle_phase_mode(), Ok(true));
+        assert!(view.in_phase_mode());
+        assert!(view.cursors_hidden());
+        assert_eq!(view.phase_signal(), Some("v(ramp)"));
+        assert_eq!(view.phase_reference(), Some("v(clk)"));
+        let ActivePhaseSeries {
+            signal,
+            reference,
+            series,
+        } = view.active_phase_series().expect("active phase");
+        assert_eq!((signal.as_str(), reference.as_str()), ("v(ramp)", "v(clk)"));
+        assert_eq!(
+            series,
+            view.phase_series("v(ramp)", "v(clk)").expect("phase")
+        );
+        assert_eq!(series.len(), 3);
+
+        // Changing the selection afterwards does not retarget the fold.
+        view.select("v(clk)");
+        assert_eq!(view.phase_signal(), Some("v(ramp)"));
+        assert_eq!(view.phase_reference(), Some("v(clk)"));
+
+        // Toggling off restores scale, layout, and rendering exactly.
+        assert_eq!(view.toggle_phase_mode(), Ok(false));
+        assert!(!view.in_phase_mode());
+        assert!(!view.cursors_hidden());
+        assert_eq!(view.phase_signal(), None);
+        assert_eq!(view.phase_reference(), None);
+        assert_eq!(view.active_phase_series(), None);
+        assert_eq!(view.scale_mode(), ScaleMode::LogDb);
+        assert_eq!(view.layout_mode(), LayoutMode::Strips);
+        assert_eq!(view.normalized(), underlying);
+    }
+
+    #[test]
+    fn phase_toggle_errors_keep_phase_off_and_self_reference_folds() {
+        let mut view = eye_fixture();
+        // Only the ramp visible: it is both plotted and reference, and it
+        // is not periodic enough.
+        view.show_only("v(ramp)");
+        let error = view.toggle_phase_mode().unwrap_err();
+        assert!(error.0.contains("'v(ramp)'"), "{error}");
+        assert!(error.0.contains("not periodic enough"), "{error}");
+        assert!(!view.in_phase_mode());
+        assert_eq!(view.phase_signal(), None);
+        assert_eq!(view.phase_reference(), None);
+
+        // No visible signal at all is an error, not a silent no-op entry.
+        view.hide_all();
+        let error = view.toggle_phase_mode().unwrap_err();
+        assert!(error.0.contains("no visible signal"), "{error}");
+        assert!(!view.in_phase_mode());
+
+        // A single visible periodic signal is its own reference.
+        let mut view = eye_fixture();
+        view.show_only("v(clk)");
+        assert_eq!(view.toggle_phase_mode(), Ok(true));
+        assert_eq!(view.phase_signal(), Some("v(clk)"));
+        assert_eq!(view.phase_reference(), Some("v(clk)"));
+        assert_eq!(view.toggle_phase_mode(), Ok(false));
+
+        // Removing a derived plotted signal leaves phase mode, like eye.
+        let mut view = eye_fixture();
+        let name = view.add_expression("v(clk)*2").expect("scaled sine");
+        assert_eq!(view.toggle_phase_mode(), Ok(true));
+        assert_eq!(view.phase_signal(), Some(name.as_str()));
+        assert_eq!(view.phase_reference(), Some("v(clk)"));
+        assert!(view.remove_derived(&name));
+        assert!(!view.in_phase_mode());
+        assert_eq!(view.phase_signal(), None);
+        assert_eq!(view.phase_reference(), None);
     }
 
     /// Signal with a unit axis over `values`, for histogram fixtures.

@@ -7883,7 +7883,7 @@ impl Workbench {
         }
         // The waveform canvas owns the arrows and its letter shortcuts while
         // it is the visible canvas (see the waveform section of the help).
-        // Cursors are hidden and inert in eye, histogram, and Smith modes: their
+        // Cursors are hidden and inert in eye, phase, histogram, and Smith modes: their
         // keys are consumed here so they cannot fall through to the
         // schematic shortcuts below.
         if self.waveform_active() && !command {
@@ -8309,7 +8309,7 @@ impl Workbench {
 
     /// Starts a cursor drag at `position`: the nearest cursor becomes active
     /// and moves there. Alt temporarily frees snapping. Cursors are hidden
-    /// and inert in eye, histogram, and Smith modes, so drags never start there.
+    /// and inert in eye, phase, histogram, and Smith modes, so drags never start there.
     fn begin_waveform_drag(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
@@ -8340,7 +8340,7 @@ impl Workbench {
     }
 
     /// Continues a drag: moves the dragged cursor (both while shared).
-    /// Inert in eye, histogram, and Smith modes (see [`Self::begin_waveform_drag`]).
+    /// Inert in eye, phase, histogram, and Smith modes (see [`Self::begin_waveform_drag`]).
     fn drag_waveform_cursor(
         &mut self,
         position: gpui_kit::Point<gpui_kit::Pixels>,
@@ -8599,14 +8599,17 @@ impl Workbench {
     }
 
     /// Applies the exact-X field to the active cursor (never snapped).
-    /// Cursors are hidden and inert in eye, histogram, and Smith modes,
-    /// so this is rejected there (naming the active mode).
+    /// Cursors are hidden and inert in eye, phase, histogram, and Smith modes,
+    /// so this is rejected there (naming the active mode, in plot
+    /// precedence order: histogram, Smith, phase, eye).
     fn apply_waveform_x(&mut self, cx: &mut Context<Self>) {
         let hidden = self.waveform.as_ref().and_then(|view| {
             if view.in_histogram_mode() {
                 Some("cursors are hidden in histogram mode")
             } else if view.in_smith_mode() {
                 Some("cursors are hidden in smith mode")
+            } else if view.in_phase_mode() {
+                Some("cursors are hidden in phase mode")
             } else if view.in_eye_mode() {
                 Some("cursors are hidden in eye mode")
             } else {
@@ -8714,7 +8717,7 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Makes `id` the active waveform cursor. Inert in eye, histogram, and
+    /// Makes `id` the active waveform cursor. Inert in eye, phase, histogram, and
     /// Smith modes, where the cursors are hidden (their positions are
     /// preserved for the restore).
     fn set_waveform_cursor(&mut self, id: CursorId, cx: &mut Context<Self>) {
@@ -8739,6 +8742,28 @@ impl Workbench {
                 return;
             };
             view.toggle_eye_mode()
+        };
+        match result {
+            Ok(_) => self.waveform_error = None,
+            Err(error) => self.waveform_error = Some(error.0),
+        }
+    }
+
+    /// Toggles phase mode on the waveform view.
+    ///
+    /// Entering fixes the plotted signal (the selected visible signal, else
+    /// the first visible) and the reference (the first visible signal,
+    /// which may be the same signal) and validates the fold in the pure
+    /// model: a mismatched axis or a reference without at least 2 periods
+    /// records its named error in `waveform_error` (rendered as
+    /// `error: <message>`) and the previous plot mode stays on screen. A
+    /// successful toggle clears any stale waveform error.
+    fn toggle_waveform_phase(&mut self) {
+        let result = {
+            let Some(view) = self.waveform.as_mut() else {
+                return;
+            };
+            view.toggle_phase_mode()
         };
         match result {
             Ok(_) => self.waveform_error = None,
@@ -8775,7 +8800,7 @@ impl Workbench {
     /// named error in `waveform_error` (rendered as `error: <message>`)
     /// and the previous plot mode stays on screen. Measurements are
     /// unaffected either way: they always compute on the raw samples, as
-    /// in eye and histogram modes. A successful toggle clears any stale
+    /// in eye, phase, and histogram modes. A successful toggle clears any stale
     /// waveform error.
     fn toggle_waveform_smith(&mut self) {
         let result = {
@@ -15690,10 +15715,10 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
 }
 
 /// Cursor X values, their distance, and the placement mode under the plot.
-/// In eye, histogram, and Smith modes the cursors are hidden, so the strip
+/// In eye, phase, histogram, and Smith modes the cursors are hidden, so the strip
 /// says so instead of showing X values that cannot be moved until the mode
-/// is left (histogram mode, which takes plot precedence over both, is named
-/// first when several are on; Smith over eye).
+/// is left (named in plot precedence order when several are on: histogram,
+/// then Smith, then phase, then eye).
 fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
     if view.in_histogram_mode() {
         return div()
@@ -15721,6 +15746,21 @@ fn waveform_cursor_strip(view: &WaveformView) -> impl IntoElement {
             .child(
                 Label::new("Smith: cursors hidden")
                     .id("waveform-cursor-smith-label")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+    }
+    if view.in_phase_mode() {
+        return div()
+            .id("waveform-cursor-strip")
+            .test_support()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.md))
+            .child(
+                Label::new("Phase: cursors hidden")
+                    .id("waveform-cursor-phase-label")
                     .text_size(gpui_kit::px(type_.caption))
                     .text_color(ink(palette.muted)),
             );
@@ -15832,9 +15872,9 @@ fn waveform_chip(
 
 /// Cursor mode toggles: active cursor, shared/independent X, snap/free, plus
 /// the plot layout (overlay/strips) and vertical scale (linear/dB) modes and
-/// the eye-diagram, histogram, and Smith-chart toggles.
+/// the eye-diagram, phase-axis, histogram, and Smith-chart toggles.
 ///
-/// In eye, histogram, and Smith modes the cursor chips are inert (the
+/// In eye, phase, histogram, and Smith modes the cursor chips are inert (the
 /// cursors are hidden until the mode is left, with their positions
 /// preserved); the layout/scale chips still select the mode the plot
 /// returns to when the overlay mode is toggled off.
@@ -15846,6 +15886,7 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
     let layout = view.layout_mode();
     let scale = view.scale_mode();
     let eye = view.in_eye_mode();
+    let phase_mode = view.in_phase_mode();
     let histogram_mode = view.in_histogram_mode();
     let smith_mode = view.in_smith_mode();
     div()
@@ -15966,6 +16007,15 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             },
         ))
         .child(waveform_chip(
+            "waveform-phase".to_string(),
+            "Phase".to_string(),
+            phase_mode,
+            cx,
+            |workbench| {
+                workbench.toggle_waveform_phase();
+            },
+        ))
+        .child(waveform_chip(
             "waveform-histogram".to_string(),
             "Histogram".to_string(),
             histogram_mode,
@@ -16001,6 +16051,21 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
 /// linear-only and full-height regardless of the scale/layout modes, which
 /// apply again unchanged when eye mode is left.
 ///
+/// In phase mode the traces, strip decorations, and cursors are instead
+/// replaced by the per-reference-cycle phase series of the fixed plotted
+/// signal against the fixed reference (see
+/// [`WaveformView::active_phase_series`]): one staircase polyline per
+/// reference cycle in the plotted signal's colour at 40% alpha
+/// ([`ds::alpha::WASH`]), laid out over a `0..1` phase x-axis (labelled
+/// `phase 0` at the left edge and `phase 1` at the right). The phase fold
+/// is linear-only and full-height regardless of the scale/layout modes,
+/// which apply again unchanged when phase mode is left; cursors are hidden
+/// and inert exactly as in eye mode. Plot precedence when several overlays
+/// are on at once, highest first, is: histogram, Smith, phase, eye, then
+/// the normal traces — an overlay underneath paints nothing until the
+/// winning overlay is toggled off, and toggling any overlay off restores
+/// the previous rendering exactly.
+///
 /// In histogram mode the traces, strip decorations, eye series, and cursors
 /// are instead replaced by one bar per bin of the histogram target signal
 /// (see [`WaveformView::active_histogram`]), sized by bin count against the
@@ -16026,6 +16091,7 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
     let width = metrics.waveform_width;
     let height = metrics.waveform_height;
     let eye = view.in_eye_mode();
+    let phase_mode = view.in_phase_mode();
     let histogram_mode = view.in_histogram_mode();
     let smith_mode = view.in_smith_mode();
     let active_histogram = if histogram_mode {
@@ -16042,15 +16108,24 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         None
     };
     let smith_name = active_smith.as_ref().map(|(name, _points)| name.clone());
+    // Precedence (histogram > Smith > phase > eye): phase paints only when
+    // neither histogram nor Smith is winning, and eye paints only when
+    // phase is not winning either.
+    let active_phase = if phase_mode && !histogram_mode && active_smith.is_none() {
+        view.active_phase_series()
+    } else {
+        None
+    };
+    let phase_name = active_phase.as_ref().map(|active| active.signal.clone());
     let eye_name = view.eye_signal().map(str::to_string);
-    let eye_cycles = if eye && !histogram_mode && active_smith.is_none() {
+    let eye_cycles = if eye && !histogram_mode && active_smith.is_none() && active_phase.is_none() {
         eye_name
             .as_deref()
             .and_then(|name| view.eye_series(name).ok())
     } else {
         None
     };
-    let plotted = if eye || histogram_mode || smith_mode {
+    let plotted = if eye || phase_mode || histogram_mode || smith_mode {
         BTreeMap::new()
     } else {
         view.plot_rect(width, height)
@@ -16143,13 +16218,16 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
         );
 
     // Legend: one entry per visible signal; hidden signals leave no entry.
-    // In eye mode only the eye target is legended, in histogram mode only
-    // the histogram target, and in Smith mode only the Smith pair base
-    // (each is the only painted series; a Smith base takes its `<base>.re`
-    // partner's colour below).
+    // In eye mode only the eye target is legended, in phase mode only the
+    // plotted signal, in histogram mode only the histogram target, and in
+    // Smith mode only the Smith pair base (each is the only painted series;
+    // a Smith base takes its `<base>.re` partner's colour below). The
+    // branch order is the plot precedence: histogram, Smith, phase, eye.
     let legend_names: Vec<&str> = if histogram_mode {
         histogram_name.as_deref().into_iter().collect()
     } else if let Some(name) = smith_name.as_deref() {
+        vec![name]
+    } else if let Some(name) = phase_name.as_deref() {
         vec![name]
     } else if eye {
         eye_name.as_deref().into_iter().collect()
@@ -16230,6 +16308,98 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
                         .bg(ink(color)),
                 );
         }
+    }
+
+    // Phase mode: one staircase polyline per reference cycle of the plotted
+    // signal, in its signal colour at 40% alpha so overlapping cycles
+    // accumulate. Segments never join across cycles because each cycle is
+    // its own series (see `WaveformView::active_phase_series`); the x-axis
+    // is the 0..1 phase range, labelled at both edges.
+    if let Some(active) = &active_phase {
+        let name = &active.signal;
+        let cycles = &active.series;
+        let color_index = view
+            .visible()
+            .iter()
+            .position(|candidate| candidate == &name.as_str())
+            .or_else(|| {
+                view.signals()
+                    .iter()
+                    .position(|candidate| *candidate == name.as_str())
+            })
+            .unwrap_or(0);
+        let color = waveform_color(color_index);
+        let inner_width = (width - 2.0 * PLOT_PADDING).max(0.0);
+        let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
+        let screen = |phase: f64, normalized: f64| WaveformPoint {
+            x: PLOT_PADDING + phase as f32 * inner_width,
+            y: PLOT_PADDING + (1.0 - normalized as f32) * inner_height,
+        };
+        for (cycle, points) in cycles.iter().enumerate() {
+            if let [point] = points.as_slice() {
+                let point = screen(point.0, point.1);
+                plot = plot.child(
+                    div()
+                        .id(format!("waveform-phase-dot-{name}-{cycle}"))
+                        .test_support()
+                        .absolute()
+                        .left(gpui_kit::px(point.x - space.hairline))
+                        .top(gpui_kit::px(point.y - space.hairline))
+                        .w(gpui_kit::px(space.half))
+                        .h(gpui_kit::px(space.half))
+                        .rounded(gpui_kit::px(radii.full))
+                        .bg(wash(color, ds::alpha::WASH)),
+                );
+            }
+            for (index, pair) in points.windows(2).enumerate() {
+                let a = screen(pair[0].0, pair[0].1);
+                let b = screen(pair[1].0, pair[1].1);
+                plot = plot
+                    .child(
+                        div()
+                            .id(format!("waveform-phase-segment-{name}-{cycle}-{index}"))
+                            .test_support()
+                            .absolute()
+                            .left(gpui_kit::px(a.x))
+                            .top(gpui_kit::px(a.y.min(b.y)))
+                            .w(gpui_kit::px(space.half + space.hairline / 2.0))
+                            .h(gpui_kit::px((b.y - a.y).abs().max(space.hairline)))
+                            .bg(wash(color, ds::alpha::WASH)),
+                    )
+                    .child(
+                        div()
+                            .id(format!("waveform-phase-join-{name}-{cycle}-{index}"))
+                            .test_support()
+                            .absolute()
+                            .left(gpui_kit::px(a.x.min(b.x)))
+                            .top(gpui_kit::px(b.y))
+                            .w(gpui_kit::px((b.x - a.x).abs().max(space.hairline)))
+                            .h(gpui_kit::px(space.hairline))
+                            .bg(wash(color, ds::alpha::WASH)),
+                    );
+            }
+        }
+        let axis_top = (height - PLOT_PADDING - type_.caption).max(PLOT_PADDING);
+        let label_left = (width - PLOT_PADDING - space.xl * 9.0).max(PLOT_PADDING);
+        plot = plot
+            .child(
+                Label::new("phase 0")
+                    .id(format!("waveform-phase-min-{name}"))
+                    .absolute()
+                    .left(gpui_kit::px(PLOT_PADDING))
+                    .top(gpui_kit::px(axis_top))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            )
+            .child(
+                Label::new("phase 1")
+                    .id(format!("waveform-phase-max-{name}"))
+                    .absolute()
+                    .left(gpui_kit::px(label_left))
+                    .top(gpui_kit::px(axis_top))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
     }
 
     // Eye mode: one staircase polyline per folded period of the eye target,
@@ -16482,7 +16652,7 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
     // The band coordinates are normalized mathematical ones (0 bottom), the
     // same space `plot_rect` inverts, so labels sit exactly at band edges.
     let strips = view.strip_ranges();
-    if !eye && !histogram_mode && !smith_mode && !strips.is_empty() {
+    if !eye && !phase_mode && !histogram_mode && !smith_mode && !strips.is_empty() {
         let inner_height = (height - 2.0 * PLOT_PADDING).max(0.0);
         let y_pixel = |normalized_y: f64| PLOT_PADDING + (1.0 - normalized_y as f32) * inner_height;
         for (index, pair) in strips.windows(2).enumerate() {
@@ -16531,12 +16701,12 @@ fn waveform_plot(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoE
 
     // Cursors above the traces: a full-height vertical line plus its letter
     // and X value. Shared mode draws one line (A's) but keeps both labels,
-    // stacked, so the link is visible. Hidden in eye, histogram, and Smith
+    // stacked, so the link is visible. Hidden in eye, phase, histogram, and Smith
     // modes (inert there too; see the drag/key handlers), with positions
     // preserved for the restore.
     for id in [CursorId::A, CursorId::B]
         .into_iter()
-        .filter(|_| !eye && !histogram_mode && !smith_mode)
+        .filter(|_| !eye && !phase_mode && !histogram_mode && !smith_mode)
     {
         let x = view.cursor_x(id);
         let Some(px) = view.plot_x(x, width) else {
@@ -20361,6 +20531,115 @@ mod tests {
             assert!(error.starts_with("error: signal 'v(in)'"), "{error}");
             assert!(error.contains("at least 2 periods"), "{error}");
             assert!(window.try_find("waveform-eye-segment-v(in)-0-0").is_none());
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+            // Same overlay segment (size), still in overlay+linear; the
+            // origin may shift a few px because the error banner grows the
+            // panel, which is exactly the visible error reporting required.
+            let kept = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(kept.size, overlay.size);
+            assert_eq!(
+                window.find("waveform-layout-overlay").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_phase_toggle_paints_cycles_and_restores_overlay(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // eye_waveform_results: one sine over three periods, so the phase
+        // fold (the sine against itself, its only visible signal) has
+        // three complete reference cycles to paint.
+        let (window, _content) = open_waveform_window(cx, eye_waveform_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("waveform-phase").selected(), Some(false));
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+            let overlay = window.find("waveform-segment-v(in)-0").bounds();
+
+            // Phase on: per-cycle phase segments replace the overlay trace,
+            // later cycles are separate series, the x-axis is labelled
+            // 0..1 phase, and the cursors are hidden.
+            window.click("waveform-phase", cx);
+            assert_eq!(window.find("waveform-phase").selected(), Some(true));
+            assert!(window.try_find("waveform-segment-v(in)-0").is_none());
+            assert!(
+                window
+                    .try_find("waveform-phase-segment-v(in)-0-0")
+                    .is_some()
+            );
+            assert!(window.try_find("waveform-phase-join-v(in)-0-0").is_some());
+            assert!(
+                window
+                    .try_find("waveform-phase-segment-v(in)-1-0")
+                    .is_some()
+            );
+            assert_eq!(
+                window.find("waveform-phase-min-v(in)").value(),
+                Some("phase 0")
+            );
+            assert_eq!(
+                window.find("waveform-phase-max-v(in)").value(),
+                Some("phase 1")
+            );
+            assert!(window.try_find("waveform-cursor-a").is_none());
+            assert!(window.try_find("waveform-cursor-a-x").is_none());
+            assert_eq!(
+                window.find("waveform-cursor-phase-label").value(),
+                Some("Phase: cursors hidden")
+            );
+
+            // Phase off: the previous overlay (and cursors) return exactly.
+            window.click("waveform-phase", cx);
+            assert_eq!(window.find("waveform-phase").selected(), Some(false));
+            assert!(
+                window
+                    .try_find("waveform-phase-segment-v(in)-0-0")
+                    .is_none()
+            );
+            assert!(window.try_find("waveform-phase-min-v(in)").is_none());
+            let restored = window.find("waveform-segment-v(in)-0").bounds();
+            assert_eq!(restored.origin, overlay.origin);
+            assert_eq!(restored.size, overlay.size);
+            assert!(window.find("waveform-cursor-a-x").value().is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_phase_error_keeps_the_previous_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // fixture_results: v(in) (first visible, hence both plotted signal
+        // and reference) crosses its mid level rising only twice, so it
+        // cannot bound 2 reference periods for a phase plot.
+        let (window, _content) = open_waveform_window(cx, fixture_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let overlay = window.find("waveform-segment-v(in)-0").bounds();
+
+            window.click("waveform-phase", cx);
+            assert_eq!(window.find("waveform-phase").selected(), Some(false));
+            let error = window
+                .find("waveform-error")
+                .value()
+                .expect("phase error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: reference signal 'v(in)'"),
+                "{error}"
+            );
+            assert!(error.contains("not periodic enough"), "{error}");
+            assert!(error.contains("at least 2 periods"), "{error}");
+            assert!(
+                window
+                    .try_find("waveform-phase-segment-v(in)-0-0")
+                    .is_none()
+            );
             assert!(window.find("waveform-cursor-a-x").value().is_some());
             // Same overlay segment (size), still in overlay+linear; the
             // origin may shift a few px because the error banner grows the
