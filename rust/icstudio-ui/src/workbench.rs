@@ -29,9 +29,9 @@ use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
-    Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, LinkKind, Rect as LayoutRect,
-    RouterOptions, Transform as LayoutTransform, ViewLink, ViewLinks,
-    route_net as route_layout_net,
+    Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, LinkKind, PreferredDirection,
+    Rect as LayoutRect, RouterOptions, RoutingLayer, Transform as LayoutTransform, ViaSpec,
+    ViewLink, ViewLinks, route_net as route_layout_net,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
@@ -118,6 +118,174 @@ const ROUTE_BEND_PENALTY: i64 = 1;
 /// is unbounded in space, so this documented cap is how an enclosed or
 /// over-large net is reported as unroutable instead of searching forever.
 const ROUTE_MAX_EXPANSIONS: usize = 100_000;
+/// Maximum number of layers in the "Route net" routing stack, including
+/// the LSW active (terminal) layer. The stack is derived from the open
+/// layout by [`routing_stack`].
+const ROUTE_MAX_STACK_LAYERS: usize = 4;
+/// A* cost of one via transition while routing, in grid steps (the
+/// router counts one unit per lattice step, so 50 is a strong
+/// disincentive: vias are used when a detour on the active layer is
+/// impossible or much longer, not to shave a few bends). Vias stay
+/// available whenever the active layer is walled off, because then no
+/// single-layer path exists at any cost.
+const ROUTE_VIA_COST: i64 = 50;
+
+/// Builds the "Route net" routing stack for the open `layout`.
+///
+/// The stack's sources, in order:
+///
+/// - every distinct `(layer, datatype)` pair present on any shape in any
+///   cell of the open layout, sorted ascending;
+/// - deduplicated by layer *number* (the router keys obstacles by layer
+///   number and rejects duplicate layers), keeping the smallest datatype
+///   for a layer — except the active pair, whose datatype always wins;
+/// - capped at [`ROUTE_MAX_STACK_LAYERS`] entries, *including* the active
+///   layer, so the active layer is always present when it occurs in the
+///   layout at all.
+///
+/// Ordering is the active-first projection the router API requires: the
+/// router treats `layers[0]` as the terminal layer (terminals are
+/// checked for blockage there, the search starts there, and the routing
+/// tree is rooted there), and "Route net" has always routed *on* the LSW
+/// active layer, so `layers[0]` is the active pair and the remaining
+/// layers follow in sorted order. Preferred directions alternate
+/// Horizontal/Vertical by stack index.
+///
+/// # Absent active layer (documented error)
+///
+/// If the active `(layer, datatype)` pair is absent from the layout —
+/// including a layout with no shapes at all — no stack including it can
+/// be built, and this returns a named error naming the absent pair (and
+/// the pairs that are present). "Route net" then commits nothing; the
+/// panel disables the button and shows the same text. Picking a layer
+/// that is present in the layout (an LSW row) makes the stack buildable.
+/// Note the check is on the exact pair: a layer number present only with
+/// a different datatype does not satisfy an active pair with another
+/// datatype.
+fn routing_stack(layout: &Layout, active: (u16, u16)) -> Result<Vec<RoutingLayer>, String> {
+    let mut present: BTreeSet<(u16, u16)> = BTreeSet::new();
+    for cell in layout.cells.values() {
+        for shape in &cell.shapes {
+            present.insert((shape.layer, shape.datatype));
+        }
+    }
+    if !present.contains(&active) {
+        let (layer, datatype) = active;
+        if present.is_empty() {
+            return Err(format!(
+                "route net: active layer {layer}/{datatype} is absent from layout '{}' \
+                 (the layout has no shapes, so no routing stack can be built); \
+                 add a shape on the active layer first",
+                layout.name
+            ));
+        }
+        let list = present
+            .iter()
+            .map(|(layer, datatype)| format!("{layer}/{datatype}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "route net: active layer {layer}/{datatype} is absent from layout '{}'; \
+             no routing stack including it can be built (present: {list}); \
+             pick a layer present in the layout",
+            layout.name
+        ));
+    }
+    let mut seen_layers: BTreeSet<u16> = BTreeSet::from([active.0]);
+    let mut stack = vec![RoutingLayer {
+        layer: active.0,
+        datatype: active.1,
+        preferred_direction: PreferredDirection::Horizontal,
+    }];
+    for &(layer, datatype) in &present {
+        if stack.len() >= ROUTE_MAX_STACK_LAYERS {
+            break;
+        }
+        if !seen_layers.insert(layer) {
+            continue;
+        }
+        stack.push(RoutingLayer {
+            layer,
+            datatype,
+            preferred_direction: if stack.len() % 2 == 0 {
+                PreferredDirection::Horizontal
+            } else {
+                PreferredDirection::Vertical
+            },
+        });
+    }
+    Ok(stack)
+}
+
+/// Router options for one `stack` from [`routing_stack`], with `active`
+/// as the terminal layer.
+///
+/// A one-layer stack takes the legacy options exactly (empty `layers`,
+/// `via: None`, `via_cost: 0`), so single-layer routing is bit-identical
+/// to the pre-multi-layer behaviour. A multi-layer stack passes the
+/// stack through with one via between its first two (consecutive)
+/// layers: `size` is the routing width ([`ROUTE_WIDTH_DBU`]) and
+/// `spacing` is the routing clearance ([`ROUTE_CLEARANCE_DBU`]), both
+/// documented defaults above; the cost is [`ROUTE_VIA_COST`].
+///
+/// Deviation forced by the router API: `RouterOptions::via` is a single
+/// `Option<ViaSpec>` ("at most one via pair per configuration"), so only
+/// `stack[0] <-> stack[1]` transitions exist. Layers beyond the second
+/// are carried in the stack (and shown in the status line) but are
+/// unreachable until the router grows multiple via pairs.
+fn route_options_for_stack(active: (u16, u16), stack: &[RoutingLayer]) -> RouterOptions {
+    let (via, via_cost, layers) = if stack.len() > 1 {
+        (
+            Some(ViaSpec {
+                from_layer: stack[0].layer,
+                to_layer: stack[1].layer,
+                size: ROUTE_WIDTH_DBU,
+                spacing: ROUTE_CLEARANCE_DBU,
+            }),
+            ROUTE_VIA_COST,
+            stack.to_vec(),
+        )
+    } else {
+        (None, 0, Vec::new())
+    };
+    RouterOptions {
+        layer: active.0,
+        datatype: active.1,
+        layers,
+        via,
+        via_cost,
+        grid: ROUTE_GRID_DBU,
+        width: ROUTE_WIDTH_DBU,
+        clearance: ROUTE_CLEARANCE_DBU,
+        bend_penalty: ROUTE_BEND_PENALTY,
+        max_expansions: ROUTE_MAX_EXPANSIONS,
+        max_ripup_iterations: 0,
+    }
+}
+
+/// Status-line text naming the stack a route would use, e.g.
+/// `route: layers 68/20 -> 69/20, vias allowed` (with the connected via
+/// pair named when the stack has more than two layers).
+fn route_stack_status(stack: &[RoutingLayer]) -> String {
+    let layers = stack
+        .iter()
+        .map(|entry| format!("{}/{}", entry.layer, entry.datatype))
+        .collect::<Vec<_>>()
+        .join(" -> ");
+    if stack.len() > 1 {
+        let pair = format!(
+            "{}/{} <-> {}/{}",
+            stack[0].layer, stack[0].datatype, stack[1].layer, stack[1].datatype
+        );
+        if stack.len() > 2 {
+            format!("route: layers {layers}, vias allowed ({pair})")
+        } else {
+            format!("route: layers {layers}, vias allowed")
+        }
+    } else {
+        format!("route: layers {layers}")
+    }
+}
 
 /// What a hierarchy row points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5545,12 +5713,31 @@ impl Workbench {
     /// scene-root layout coordinates ([`ShapeRef::layout_center`]) and
     /// snapped to [`ROUTE_GRID_DBU`]. Routing happens in the cell being
     /// edited ([`Self::layout_current_cell`]): the router sees that cell's
-    /// shapes on the LSW active layer as obstacles — which includes any
+    /// shapes on every stack layer as obstacles — which includes any
     /// previously routed geometry committed there — except the terminal
     /// shapes themselves, which are endpoints, not obstacles to their own
     /// connection, so they are removed from the router's copy of the cell.
     /// Width, clearance and grid are the documented defaults above
     /// ([`ROUTE_WIDTH_DBU`], [`ROUTE_CLEARANCE_DBU`], [`ROUTE_GRID_DBU`]).
+    ///
+    /// # Multi-layer stack and terminal projection
+    ///
+    /// The stack comes from [`routing_stack`] over the whole open layout
+    /// (active layer first, at most [`ROUTE_MAX_STACK_LAYERS`] layers);
+    /// [`route_options_for_stack`] turns a one-layer stack into the legacy
+    /// single-layer options bit-for-bit and a larger stack into a layered
+    /// call whose single via connects the active layer to the next layer.
+    /// Verified router start-layer semantics: `RouterOptions::layers[0]`
+    /// is the terminal layer — terminals are checked for
+    /// `BlockedTerminal` against obstacles there, the search starts there,
+    /// and the routing tree is rooted at `terminals[0]` there. Terminals
+    /// are bare `(x, y)` points, so each snapped shape centre is
+    /// *projected* onto `stack[0]` (the active layer) regardless of the
+    /// layer the shape itself sits on; that is why the active layer must
+    /// be first, and why a terminal centre inside a pad on another layer
+    /// still starts life on the active layer. Layers past the second are
+    /// unreachable through the router's single via pair (see
+    /// [`route_options_for_stack`]).
     ///
     /// Every segment is committed by one
     /// [`LayoutOperation::AddShapes`] through
@@ -5630,19 +5817,12 @@ impl Workbench {
                 }
             }
 
-            let options = RouterOptions {
-                layer,
-                datatype,
-                layers: Vec::new(),
-                via: None,
-                via_cost: 0,
-                grid: ROUTE_GRID_DBU,
-                width: ROUTE_WIDTH_DBU,
-                clearance: ROUTE_CLEARANCE_DBU,
-                bend_penalty: ROUTE_BEND_PENALTY,
-                max_expansions: ROUTE_MAX_EXPANSIONS,
-                max_ripup_iterations: 0,
-            };
+            // Multi-layer stack derived from the open layout; an active
+            // layer absent from the layout is the documented named error
+            // here (nothing is committed). A one-layer stack yields the
+            // legacy options exactly (see `route_options_for_stack`).
+            let stack = routing_stack(layout, (layer, datatype))?;
+            let options = route_options_for_stack((layer, datatype), &stack);
             // Previously routed geometry already lives in the routing cell,
             // so it is an obstacle through the cell itself and the router's
             // `existing` argument stays empty.
@@ -14242,10 +14422,40 @@ fn layout_tree(
         .text_color(ink(palette.muted)),
     );
 
-    // Route net: maze-route the probed net on the LSW active layer. The
-    // button is enabled only while a net is probed (and the layout is
-    // editable); the click itself reports the named error for a missing
-    // active layer, too few terminals, or an unroutable net.
+    // Route net: maze-route the probed net on the multi-layer stack
+    // derived from the open layout (active layer first; see
+    // `routing_stack`). The button is enabled only while a net is probed,
+    // the layout is editable, an active layer is picked, and that layer
+    // is present in the layout; the status line names the stack in use
+    // (e.g. `route: layers 68/20 -> 69/20, vias allowed`) or, for an
+    // absent active layer, the documented error. The click itself still
+    // reports the named error for too few terminals or an unroutable net.
+    let route_stack_outcome: Option<Result<Vec<RoutingLayer>, String>> =
+        match (&canvas.session, canvas.active_layer) {
+            (Some(session), Some(active)) => Some(routing_stack(&session.layout, active)),
+            _ => None,
+        };
+    let route_stack_error = match &route_stack_outcome {
+        Some(Err(error)) => Some(error.as_str()),
+        _ => None,
+    };
+    let route_disabled = canvas.session.is_none()
+        || probed_net.is_none()
+        || canvas.active_layer.is_none()
+        || route_stack_error.is_some();
+    let route_status = match probed_net {
+        None => "route net: no net probed".to_string(),
+        Some(net) => match &route_stack_outcome {
+            Some(Ok(stack)) => format!(
+                "{} \u{00b7} net {net} \u{00b7} grid {ROUTE_GRID_DBU} \u{00b7} width {ROUTE_WIDTH_DBU} \u{00b7} clearance {ROUTE_CLEARANCE_DBU}",
+                route_stack_status(stack)
+            ),
+            Some(Err(error)) => error.clone(),
+            None => {
+                "route net: no active layer is picked in the LSW; pick a layer first".to_string()
+            }
+        },
+    };
     panel = panel.child(
         div()
             .flex()
@@ -14257,9 +14467,9 @@ fn layout_tree(
                     .label("Route net")
                     .compact()
                     .tooltip(format!(
-                        "Route the probed net on the active layer (grid {ROUTE_GRID_DBU} dbu, width {ROUTE_WIDTH_DBU} dbu, clearance {ROUTE_CLEARANCE_DBU} dbu)"
+                        "Route the probed net on the stack from the open layout, active layer first, vias allowed between its first two layers (grid {ROUTE_GRID_DBU} dbu, width {ROUTE_WIDTH_DBU} dbu, clearance {ROUTE_CLEARANCE_DBU} dbu)"
                     ))
-                    .disabled(canvas.session.is_none() || probed_net.is_none())
+                    .disabled(route_disabled)
                     .on_click(cx.listener(
                         |this: &mut Workbench,
                          _: &ClickEvent,
@@ -14272,15 +14482,10 @@ fn layout_tree(
                     )),
             )
             .child(
-                Label::new(match probed_net {
-                    Some(net) => format!(
-                        "route net: {net} \u{00b7} grid {ROUTE_GRID_DBU} \u{00b7} width {ROUTE_WIDTH_DBU} \u{00b7} clearance {ROUTE_CLEARANCE_DBU}"
-                    ),
-                    None => "route net: no net probed".to_string(),
-                })
-                .id("layout-route-net-status")
-                .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.muted)),
+                Label::new(route_status)
+                    .id("layout-route-net-status")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
             ),
     );
 
@@ -26176,7 +26381,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// Routing fixture: two pad shapes under the instance named after the
     /// net `out` (centres (50, 50) and (450, 50) in TOP coordinates), with
     /// a layer-1 obstacle between them in TOP. When `enclosed`, four
-    /// layer-1 walls box in the second pad so no route can reach it.
+    /// walls on *every* layer of the routing stack (1/0 and the pads'
+    /// 10/0) box in the second pad, so no route on any layer — including
+    /// a via hop to the second layer — can reach it.
     fn route_layout(enclosed: bool) -> Layout {
         let leaf = LayoutCell {
             name: "LEAF".to_string(),
@@ -26193,6 +26400,12 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 rectangle(1, 0, 380, -40, 520, -20),
                 rectangle(1, 0, 380, -40, 400, 140),
                 rectangle(1, 0, 500, -40, 520, 140),
+                // The same box on the second stack layer (the pads' 10/0):
+                // a via hop is allowed, but the box is closed there too.
+                rectangle(10, 0, 380, 120, 520, 140),
+                rectangle(10, 0, 380, -40, 520, -20),
+                rectangle(10, 0, 380, -40, 400, 140),
+                rectangle(10, 0, 500, -40, 520, 140),
             ]);
         }
         let top = LayoutCell {
@@ -26352,8 +26565,8 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(revision, 1, "revision is unchanged after the failure");
         assert_eq!(
             on_disk.cells["TOP"].shapes.len(),
-            5,
-            "obstacle plus four walls, and no route shapes"
+            9,
+            "obstacle plus four walls on each stack layer, and no route shapes"
         );
     }
 
@@ -26393,6 +26606,382 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
         let (_layout, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
         assert_eq!(revision, 1, "no commit without a probed net");
+    }
+
+    /// Layers of a stack as `(layer, datatype)` pairs, for assertions.
+    fn stack_pairs(stack: &[RoutingLayer]) -> Vec<(u16, u16)> {
+        stack
+            .iter()
+            .map(|entry| (entry.layer, entry.datatype))
+            .collect()
+    }
+
+    #[test]
+    fn routing_stack_is_active_first_sorted_capped_and_deduplicated_by_layer() {
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: vec![
+                    rectangle(68, 0, 0, 0, 10, 10),
+                    rectangle(68, 20, 20, 0, 30, 10),
+                    rectangle(69, 20, 40, 0, 50, 10),
+                    rectangle(70, 20, 60, 0, 70, 10),
+                    rectangle(71, 20, 80, 0, 90, 10),
+                    rectangle(72, 0, 100, 0, 110, 10),
+                ],
+                instances: Vec::new(),
+            },
+        );
+        let layout = Layout {
+            name: "stack".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        };
+
+        // Active 69/20 first (the router's terminal layer), then the
+        // remaining distinct pairs in sorted order, one entry per layer
+        // number (68 keeps its smallest datatype 0 here), capped at 4 so
+        // 72/0 falls off.
+        let stack = routing_stack(&layout, (69, 20)).expect("stack");
+        assert_eq!(
+            stack_pairs(&stack),
+            vec![(69, 20), (68, 0), (70, 20), (71, 20)]
+        );
+        assert_eq!(
+            stack
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![
+                PreferredDirection::Horizontal,
+                PreferredDirection::Vertical,
+                PreferredDirection::Horizontal,
+                PreferredDirection::Vertical,
+            ]
+        );
+        // The active pair's datatype wins over a smaller datatype on the
+        // same layer number.
+        let stack = routing_stack(&layout, (68, 20)).expect("stack");
+        assert_eq!(stack_pairs(&stack)[0], (68, 20));
+
+        // Absent active pair: the documented named error.
+        let error = routing_stack(&layout, (99, 0)).unwrap_err();
+        assert!(error.contains("active layer 99/0 is absent"), "{error}");
+        assert!(
+            error.contains("no routing stack including it can be built"),
+            "{error}"
+        );
+
+        // A layout with no shapes cannot build a stack either.
+        let mut empty_cells = BTreeMap::new();
+        empty_cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: Vec::new(),
+                instances: Vec::new(),
+            },
+        );
+        let empty = Layout {
+            name: "empty".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells: empty_cells,
+        };
+        let error = routing_stack(&empty, (1, 0)).unwrap_err();
+        assert!(error.contains("active layer 1/0 is absent"), "{error}");
+        assert!(error.contains("no shapes"), "{error}");
+    }
+
+    #[test]
+    fn route_options_single_layer_is_legacy_and_multi_layer_carries_one_via() {
+        let single = vec![RoutingLayer {
+            layer: 1,
+            datatype: 0,
+            preferred_direction: PreferredDirection::Horizontal,
+        }];
+        let options = route_options_for_stack((1, 0), &single);
+        assert!(options.layers.is_empty(), "legacy single-layer stack");
+        assert_eq!(options.via, None);
+        assert_eq!(options.via_cost, 0);
+        assert_eq!((options.layer, options.datatype), (1, 0));
+        assert_eq!(route_stack_status(&single), "route: layers 1/0");
+
+        let multi = vec![
+            RoutingLayer {
+                layer: 68,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 69,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+        ];
+        let options = route_options_for_stack((68, 20), &multi);
+        assert_eq!(options.layers, multi);
+        assert_eq!(
+            options.via,
+            Some(ViaSpec {
+                from_layer: 68,
+                to_layer: 69,
+                size: ROUTE_WIDTH_DBU,
+                spacing: ROUTE_CLEARANCE_DBU,
+            })
+        );
+        assert_eq!(options.via_cost, ROUTE_VIA_COST);
+        assert_eq!(
+            route_stack_status(&multi),
+            "route: layers 68/20 -> 69/20, vias allowed"
+        );
+    }
+
+    #[test]
+    fn route_net_with_absent_active_layer_is_a_named_error_without_a_commit() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((99, 7));
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(
+            error.contains("active layer 99/7 is absent from layout"),
+            "{error}"
+        );
+        assert!(
+            error.contains("no routing stack including it can be built"),
+            "{error}"
+        );
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "no commit when the stack cannot be built");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+    }
+
+    /// Like [`route_layout`], but the second pad is boxed in on the active
+    /// layer (1/0) only; the second stack layer (the pads' 10/0) has no
+    /// shapes in TOP, so a via hop crosses the box freely.
+    fn route_layout_walled_active_layer() -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(10, 0, 0, 0, 100, 100),
+                rectangle(10, 0, 400, 0, 500, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                rectangle(1, 0, 380, 120, 520, 140),
+                rectangle(1, 0, 380, -40, 520, -20),
+                rectangle(1, 0, 380, -40, 400, 140),
+                rectangle(1, 0, 500, -40, 520, 140),
+            ],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn route_net_multilayer_via_crosses_the_walled_active_layer(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = LayoutStore::save_at(root.path(), 0, &route_layout_walled_active_layer())
+            .expect("save");
+        assert_eq!(saved, 1);
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            // The status line names the stack in use before routing.
+            let status = window
+                .find("layout-route-net-status")
+                .value()
+                .expect("route status")
+                .to_string();
+            assert!(
+                status.contains("route: layers 1/0 -> 10/0, vias allowed"),
+                "{status}"
+            );
+            assert_ne!(window.find("layout-route-net").disabled(), Some(true));
+
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        // Verified from disk: exactly one revision, carrying via squares
+        // on both via layers and wire on the second layer.
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let top = &on_disk.cells["TOP"];
+        assert!(
+            top.shapes.len() > 4,
+            "four walls plus the route: {:?}",
+            top.shapes
+        );
+        let routed = &top.shapes[4..];
+        let mut via_layers: Vec<u16> = Vec::new();
+        let mut wire_layers: Vec<u16> = Vec::new();
+        let mut path_points: Vec<(i64, i64)> = Vec::new();
+        for shape in routed {
+            assert_eq!(shape.datatype, 0);
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    via_layers.push(shape.layer);
+                    // A via square of side ROUTE_WIDTH_DBU.
+                    assert_eq!(rect.max_x - rect.min_x, ROUTE_WIDTH_DBU, "{rect:?}");
+                    assert_eq!(rect.max_y - rect.min_y, ROUTE_WIDTH_DBU, "{rect:?}");
+                }
+                Geometry::Path { points, width } => {
+                    wire_layers.push(shape.layer);
+                    assert_eq!(*width, ROUTE_WIDTH_DBU);
+                    path_points.extend(points.iter().copied());
+                }
+                geometry => panic!("unexpected routed geometry: {geometry:?}"),
+            }
+        }
+        assert!(
+            via_layers.contains(&1) && via_layers.contains(&10),
+            "via squares on both via layers: {via_layers:?} in {routed:?}"
+        );
+        assert!(
+            wire_layers.contains(&10),
+            "wire crosses on the second layer: {wire_layers:?} in {routed:?}"
+        );
+        assert!(
+            path_points.contains(&(50, 50)),
+            "first terminal: {path_points:?}"
+        );
+        assert!(
+            path_points.contains(&(450, 50)),
+            "second terminal: {path_points:?}"
+        );
+    }
+
+    /// Single-layer routing fixture: pads and obstacle all on 1/0, so the
+    /// derived stack has exactly one layer.
+    fn route_layout_single_layer() -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(1, 0, 0, 0, 100, 100),
+                rectangle(1, 0, 400, 0, 500, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![rectangle(1, 0, 200, -100, 300, 200)],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn route_net_single_layer_stack_behaves_as_before(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved =
+            LayoutStore::save_at(root.path(), 0, &route_layout_single_layer()).expect("save");
+        assert_eq!(saved, 1);
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            let status = window
+                .find("layout-route-net-status")
+                .value()
+                .expect("route status")
+                .to_string();
+            assert!(status.contains("route: layers 1/0"), "{status}");
+            assert!(!status.contains("vias allowed"), "{status}");
+
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        // The legacy outcome: a three-run detour of paths on 1/0, no vias.
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert_eq!(routed.len(), 3, "a three-run detour: {routed:?}");
+        let mut total_length: i64 = 0;
+        for shape in routed {
+            assert_eq!((shape.layer, shape.datatype), (1, 0));
+            let Geometry::Path { points, width } = &shape.geometry else {
+                panic!("route segment is not a path: {shape:?}");
+            };
+            assert_eq!(*width, ROUTE_WIDTH_DBU);
+            for pair in points.windows(2) {
+                total_length += (pair[0].0 - pair[1].0).abs() + (pair[0].1 - pair[1].1).abs();
+            }
+        }
+        assert_eq!(total_length, 800, "400 across plus a 200 detour each way");
     }
 
     // --- Design system and direct manipulation ---
