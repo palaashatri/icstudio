@@ -25,7 +25,7 @@ use icstudio_connectivity::{
     PinMap, Port, Terminal, check as erc_check,
 };
 use icstudio_drc::DrcReport;
-use icstudio_experiment::Summary;
+use icstudio_experiment::{Corner, Summary, run_corners_checked};
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
@@ -930,6 +930,89 @@ fn parse_simulate_parameter_overrides(text: &str) -> Result<BTreeMap<String, Str
     Ok(overrides)
 }
 
+/// Maximum values swept by one Simulation-section corners run: the same
+/// 64-value bound as CLI `experiment corners`
+/// (`MAX_EXPERIMENT_CORNER_VALUES` in `icstudio-cli`), mirroring
+/// [`MAX_SUMMARY_NODES`].
+const MAX_SIMULATE_CORNER_VALUES: usize = 64;
+
+/// Parses the Simulation section's corners values field.
+///
+/// Format: a comma-separated list of schematic parameter strings, mirroring
+/// CLI `experiment corners --values` (`parse_experiment_corner_values` in
+/// `icstudio-cli`) on a single line: the whole field text is trimmed once,
+/// then entries are split on `,` and kept *verbatim* -- no trimming inside
+/// entries (so `1k, 2k` sweeps `1k` and ` 2k`, and schematic-parameter
+/// validation happens per corner when the override is applied, exactly as
+/// in the CLI). An empty field, any empty entry, and more than
+/// [`MAX_SIMULATE_CORNER_VALUES`] values are named errors echoing the field
+/// text, reported before any simulation (see
+/// [`Workbench::run_corners`]).
+fn parse_simulate_corner_values(text: &str) -> Result<Vec<String>, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(
+            "simulate corners --values requires a non-empty comma-separated list".to_string(),
+        );
+    }
+    let values: Vec<String> = text.split(',').map(str::to_string).collect();
+    if values.iter().any(|value| value.is_empty()) {
+        return Err(format!(
+            "invalid simulate corners --values '{text}'; every value must be non-empty"
+        ));
+    }
+    if values.len() > MAX_SIMULATE_CORNER_VALUES {
+        return Err(format!(
+            "simulate corners --values accepts at most {MAX_SIMULATE_CORNER_VALUES} values; got {}",
+            values.len()
+        ));
+    }
+    Ok(values)
+}
+
+/// Last Simulation-section corners sweep (`Workbench::run_corners`): one
+/// `(name, Result)` per attempted corner, in input order, plus the
+/// [`Summary`] over the successful corner values only.
+///
+/// Session-only UI state on the schematic canvas: never persisted, and the
+/// single-run Simulate summary/annotations are never touched by a sweep.
+/// Mirrors the CLI `experiment corners` JSON members (`corners`, `summary`,
+/// `failed`): `summary` is `None` exactly when no corner succeeded (the
+/// readout then ends with the literal `summary: none` line), matching the
+/// CLI's `summary: null` structured-partial result.
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateCornersReadout {
+    /// `(corner name, measured voltage or per-corner error)` in input order.
+    corners: Vec<(String, Result<f64, String>)>,
+    /// Summary over the successful corner values; `None` when none succeed.
+    summary: Option<Summary>,
+}
+
+impl SimulateCornersReadout {
+    /// One compact readout line for a corner: `name = value` on success
+    /// (through the GUI's [`metric`] formatting, like the waveform stats
+    /// readout), `name: error <message>` on failure -- the per-corner error
+    /// already names the node and the available nodes (see
+    /// [`run_simulate_corners`]).
+    fn line(name: &str, result: &Result<f64, String>) -> String {
+        match result {
+            Ok(value) => format!("{name} = {}", metric(*value)),
+            Err(error) => format!("{name}: error {error}"),
+        }
+    }
+
+    /// The summary readout line: the [`WaveformStatsReadout::line`] field
+    /// order (`summary: count \u{00b7} mean \u{00b7} stddev \u{00b7} min \u{00b7} max
+    /// \u{00b7} p05 \u{00b7} p50 \u{00b7} p95`) over the successes, or the literal
+    /// `summary: none` when no corner succeeded.
+    fn summary_line(&self) -> String {
+        match &self.summary {
+            Some(summary) => WaveformStatsReadout::line("summary", summary),
+            None => "summary: none".to_string(),
+        }
+    }
+}
+
 /// Runs one simulation with run-only parameter `overrides` applied to the
 /// current session copy of a stored schematic, mirroring the CLI/MCP
 /// overridden path (`overridden_flattened` in `icstudio-cli`, the
@@ -1014,6 +1097,181 @@ fn run_simulation_with_parameter_overrides(
     .map_err(|error| error.message().to_string())
 }
 
+/// Sweeps one declared parameter of the session schematic over `values`
+/// and measures one node per value, mirroring CLI `experiment corners`
+/// (`experiment_corners_command` in `icstudio-cli`).
+///
+/// `parameter` must be declared on the session schematic (checked before
+/// any simulation, with a named error listing the declared parameters,
+/// exactly as the CLI refuses to sweep a parameter the netlister would
+/// ignore); `values` comes from [`parse_simulate_corner_values`] (1 to
+/// [`MAX_SIMULATE_CORNER_VALUES`] verbatim entries). Each value, in input
+/// order, overrides the parameter on an in-memory copy of the session
+/// schematic ([`Schematic::with_overridden_parameters`], the copy never
+/// persisted), flattens it over the project library
+/// ([`icstudio_spice::schematic_library`], every stored schematic with the
+/// named one replaced by its overridden copy), and runs an operating point
+/// through [`icstudio_spice::run_netlist_simulation_with_solver`] at
+/// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
+/// solver and no persistence -- the GUI exposes no accuracy/solver choice
+/// for a sweep, documented like the CLI. The flattened MOSFET models are
+/// checked against both the default device and model packages first, with
+/// the same messages the CLI corners path reports. The measure node's
+/// voltage is the corner result; a missing or non-finite node is a
+/// per-corner error naming the node (and, when missing, the available
+/// nodes).
+///
+/// Corners are measured with [`run_corners_checked`], so a failing corner
+/// is reported in its own slot and never aborts the sweep: this returns
+/// `Ok` with the full readout (and `summary: none` semantics when every
+/// corner failed) even when individual corners fail, matching the CLI's
+/// structured-partial contract. Only pre-sweep failures -- an undeclared
+/// parameter, an unknown default package, or a project-library load
+/// failure -- return `Err`, and the caller reports those in the inspector
+/// error slot without touching any previous readout. Each corner is a
+/// [`Corner`] named `{parameter}={value}` whose `temperature_celsius`
+/// (27.0) and `supply_volts` (0.0) are carried at those defaults because
+/// the engine has no temperature/supply hooks and the swept variable is
+/// the named schematic parameter, not temperature or supply;
+/// `model_overrides` is empty. The stored schematic file/revision are
+/// never modified and no result set is persisted.
+fn run_simulate_corners(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    parameter: &str,
+    values: &[String],
+    measure: &str,
+) -> Result<SimulateCornersReadout, String> {
+    if !session_schematic.parameters().contains_key(parameter) {
+        let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
+        return Err(format!(
+            "corners --param '{parameter}' is not declared on schematic \
+             '{schematic_name}'; declared parameters: {}",
+            bounded_store_names(&declared)
+        ));
+    }
+    // One corner per value, in input order (see the type docs for the
+    // carried temperature/supply defaults).
+    let corners: Vec<Corner> = values
+        .iter()
+        .map(|value| Corner {
+            name: format!("{parameter}={value}"),
+            temperature_celsius: 27.0,
+            supply_volts: 0.0,
+            model_overrides: BTreeMap::new(),
+        })
+        .collect();
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            )
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            )
+        })?;
+    let base_library =
+        icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
+    let results = run_corners_checked(&corners, |corner| {
+        let prefix = format!("{parameter}=");
+        let value = corner
+            .name
+            .strip_prefix(&prefix)
+            .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
+        // The overridden copy, flattened over the project library with the
+        // named schematic replaced by its overridden copy (only the swept
+        // parameter changes), mirroring `run_simulation_with_parameter_overrides`.
+        let overrides = BTreeMap::from([(parameter.to_string(), value.to_string())]);
+        let top = session_schematic
+            .with_overridden_parameters(&overrides)
+            .map_err(|error| error.to_string())?;
+        let mut library = base_library.clone();
+        library.insert(top.name().to_string(), top.clone());
+        let flattened =
+            icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+        let top_circuit = flattened
+            .circuits()
+            .get(flattened.top())
+            .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+        for instance in top_circuit.instances().values() {
+            if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+                continue;
+            }
+            if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+                return Err(format!(
+                    "unknown MOSFET model '{}' in package '{}'",
+                    instance.model_or_value,
+                    devices.name()
+                ));
+            }
+            if models.device(&instance.model_or_value).is_none() {
+                return Err(format!(
+                    "unknown MOSFET model '{}' in model package '{}'",
+                    instance.model_or_value, models.name
+                ));
+            }
+        }
+        // Operating point at Moderate accuracy with the dense solver and
+        // no persistence (see the function docs).
+        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+            root,
+            &flattened,
+            schematic_name,
+            &models,
+            &icstudio_spice::Analysis::Op,
+            icstudio_spice::AccuracyMode::Moderate,
+            false,
+            SolverKind::Dense,
+            false,
+        )
+        .map_err(|error| error.message().to_string())?;
+        match run_summary
+            .node_voltages()
+            .iter()
+            .find(|(node, _)| node.as_str() == measure)
+        {
+            Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+            Some((_, voltage)) => Err(format!(
+                "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                 '{schematic_name}'"
+            )),
+            None => Err(format!(
+                "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                bounded_store_names(
+                    &run_summary
+                        .node_voltages()
+                        .iter()
+                        .map(|(node, _)| node.clone())
+                        .collect::<Vec<_>>()
+                )
+            )),
+        }
+    });
+    let successful: Vec<f64> = results
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().ok().copied())
+        .collect();
+    // Summary over the successful corners only; `None` (the readout's
+    // `summary: none` line) when no corner succeeds. The sweep itself
+    // still succeeds either way: the per-corner errors in the readout
+    // carry what failed.
+    let summary = if successful.is_empty() {
+        None
+    } else {
+        Some(Summary::from_measurements(&successful)?)
+    };
+    Ok(SimulateCornersReadout {
+        corners: results,
+        summary,
+    })
+}
+
 /// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
@@ -1033,6 +1291,11 @@ struct SchematicCanvas {
     simulation: Option<SimulationSummary>,
     /// Analysis/solver/adaptive choices of the Simulation section.
     simulation_controls: SimulationControls,
+    /// Last corners sweep readout of the Simulation section; `None` until
+    /// a sweep runs. Kept (not cleared) by a later whole-action input
+    /// failure, and cleared only by the next completed sweep -- see
+    /// [`Workbench::run_corners`].
+    simulation_corners: Option<SimulateCornersReadout>,
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
@@ -2651,6 +2914,13 @@ struct SchematicForm {
     /// Run-only simulation parameter overrides (`name=value;name=value`),
     /// read by every Simulate run and never applied to the schematic.
     simulate_params: Entity<InputState>,
+    /// Corners sweep parameter name, read by every Corners run.
+    corners_param: Entity<InputState>,
+    /// Corners sweep values (comma-separated, verbatim entries), read by
+    /// every Corners run.
+    corners_values: Entity<InputState>,
+    /// Corners sweep measure node, read by every Corners run.
+    corners_measure: Entity<InputState>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -3784,6 +4054,7 @@ impl Workbench {
             ephemeral: Some(schematic),
             simulation: None,
             simulation_controls: SimulationControls::default(),
+            simulation_corners: None,
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
@@ -3851,6 +4122,7 @@ impl Workbench {
                 ephemeral: None,
                 simulation: None,
                 simulation_controls: SimulationControls::default(),
+                simulation_corners: None,
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
@@ -7687,6 +7959,97 @@ impl Workbench {
         }
     }
 
+    /// Runs the Simulation section's corners sweep from its three fields
+    /// (`inspector-simulate-corners-param-input`,
+    /// `inspector-simulate-corners-values-input`, and
+    /// `inspector-simulate-corners-measure-input`), mirroring CLI
+    /// `experiment corners` through [`run_simulate_corners`].
+    ///
+    /// Like Simulate, this requires an editable store-backed session
+    /// schematic (the session copy is the override receiver, so unsaved
+    /// session edits sweep exactly as Simulate sees them); without one it
+    /// reports the same `no editable schematic is open` named error.
+    /// Ephemeral/read-only canvases have no Simulation corners controls
+    /// at all. The sweep is operating-point only (dense, Moderate, no
+    /// persistence -- see [`run_simulate_corners`]); the analysis/solver
+    /// chips of the single-run controls do not apply to it.
+    ///
+    /// Whole-action input failures -- an empty param or measure field, a
+    /// bad values field ([`parse_simulate_corner_values`]), an undeclared
+    /// parameter, or a pre-sweep library/package failure -- land in
+    /// `last_error` (the inspector error slot shared with Simulate)
+    /// naming the problem, simulate nothing, and leave any previous
+    /// corners readout untouched. That keep-on-input-failure choice
+    /// deliberately differs from the waveform statistics readout, which
+    /// clears on failure (`show_waveform_stats`): a typo in a sweep field
+    /// must not destroy the last good sweep, exactly as a malformed
+    /// Simulate params field leaves the previous summary and annotations
+    /// untouched. A completed sweep -- including one where every corner
+    /// failed individually (unknown measure node, solver failure) --
+    /// replaces the readout, ends with its summary line (`summary: none`
+    /// when no corner succeeded), and clears `last_error`, matching the
+    /// CLI's structured-partial contract. The single-run summary and pin
+    /// annotations are never touched by a sweep.
+    fn run_corners(&mut self, cx: &mut Context<Self>) {
+        let Some((root, name, session_schematic, parameter_text, values_text, measure_text)) =
+            self.schematic.as_ref().and_then(|canvas| {
+                let session = canvas.session.as_ref()?;
+                let form = session.form.as_ref()?;
+                Some((
+                    session.root.clone(),
+                    session.name.clone(),
+                    session.schematic.clone(),
+                    form.corners_param.read(cx).value().to_string(),
+                    form.corners_values.read(cx).value().to_string(),
+                    form.corners_measure.read(cx).value().to_string(),
+                ))
+            })
+        else {
+            self.last_error = Some("no editable schematic is open".to_string());
+            return;
+        };
+        // Whole-action validation, in the CLI's order: non-empty param and
+        // measure, then the values list, then (inside the runner) the
+        // declared-parameter check before any simulation. Any failure
+        // keeps the previous readout (see the docs above).
+        let parameter = parameter_text.trim();
+        if parameter.is_empty() {
+            self.last_error = Some("simulate corners requires a non-empty param value".to_string());
+            return;
+        }
+        let measure = measure_text.trim();
+        if measure.is_empty() {
+            self.last_error =
+                Some("simulate corners requires a non-empty measure value".to_string());
+            return;
+        }
+        let values = match parse_simulate_corner_values(&values_text) {
+            Ok(values) => values,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        match run_simulate_corners(
+            &root,
+            &name,
+            &session_schematic,
+            parameter,
+            &values,
+            measure,
+        ) {
+            Ok(readout) => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.simulation_corners = Some(readout);
+                }
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
     /// Creates the editing form on first render; an [`InputState`] needs a window.
     fn ensure_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self
@@ -7705,6 +8068,9 @@ impl Workbench {
                 parameter_key: cx.new(|cx| InputState::new(window, cx)),
                 parameter_value: cx.new(|cx| InputState::new(window, cx)),
                 simulate_params: cx.new(|cx| InputState::new(window, cx)),
+                corners_param: cx.new(|cx| InputState::new(window, cx)),
+                corners_values: cx.new(|cx| InputState::new(window, cx)),
+                corners_measure: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -24712,17 +25078,96 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // run-only nature ride on the field label rather than a separate
         // hint row: an extra inspector row shifted the headless canvas
         // fit enough to break the drag-move coordinate assertions.
-        if let Some(params_input) = canvas
+        //
+        // The corners sweep controls (CLI `experiment corners`: one
+        // declared parameter, comma-separated verbatim values, one
+        // measure node, operating point per value) join these existing
+        // rows instead of adding a row each, for the same fold reason:
+        // the values field shares the overrides field's row, and the
+        // param/measure fields share a row with the compact Corners
+        // button. That keeps the Simulation section's growth to one row
+        // for a three-field-plus-button surface (the minimum for readable
+        // labelled fields; joining further would need bare unlabelled
+        // inputs). That one row still shifts the headless canvas fit
+        // enough to break the three drag-move coordinate assertions at
+        // the default window height, so those tests use the taller
+        // window helper instead -- assertions unchanged (see
+        // `editable_tall_window`).
+        if let Some(form) = canvas
             .session
             .as_ref()
             .and_then(|session| session.form.as_ref())
-            .map(|form| &form.simulate_params)
         {
-            simulation = simulation.child(text_field(
-                "inspector-simulate-params-input",
-                "name=value;\u{2026} run-only",
-                params_input,
+            simulation = simulation.child(field_row([
+                text_field(
+                    "inspector-simulate-params-input",
+                    "name=value;\u{2026} run-only",
+                    &form.simulate_params,
+                ),
+                text_field(
+                    "inspector-simulate-corners-values-input",
+                    "corners values",
+                    &form.corners_values,
+                ),
+            ]));
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-simulate-corners-param-input",
+                        "corners param",
+                        &form.corners_param,
+                    ))
+                    .child(text_field(
+                        "inspector-simulate-corners-measure-input",
+                        "measure node",
+                        &form.corners_measure,
+                    ))
+                    .child(
+                        Button::new("inspector-simulate-corners-button")
+                            .label("Corners")
+                            .compact()
+                            .tooltip(
+                                "Sweep the corners parameter over the values (operating point)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_corners(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+        }
+        // Corners readout: one row per attempted corner
+        // (`inspector-simulate-corners-<index>`, following the net-voltage
+        // and waveform-stats row patterns) plus the summary line. Rendered
+        // only after a completed sweep; a whole-action input failure
+        // keeps it untouched (see `Workbench::run_corners`).
+        if let Some(corners) = canvas.simulation_corners.as_ref() {
+            let mut readout = div()
+                .id("inspector-simulate-corners-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline));
+            for (index, (name, result)) in corners.corners.iter().enumerate() {
+                readout = readout.child(info_row(
+                    format!("inspector-simulate-corners-{index}"),
+                    SimulateCornersReadout::line(name, result),
+                ));
+            }
+            readout = readout.child(info_row(
+                "inspector-simulate-corners-summary",
+                corners.summary_line(),
             ));
+            simulation = simulation.child(readout);
         }
     }
     if let Some(canvas) = schematic.as_ref()
@@ -30427,6 +30872,424 @@ mod tests {
             stored.parameters().get("r2val").map(String::as_str),
             Some("1k")
         );
+    }
+
+    #[test]
+    fn simulate_corner_values_parse_verbatim_with_documented_bounds() {
+        // Outer trim only: each entry is kept verbatim (no per-entry
+        // trimming), mirroring CLI `experiment corners --values`.
+        assert_eq!(
+            parse_simulate_corner_values("1k,2k,3k").expect("three values"),
+            ["1k", "2k", "3k"]
+        );
+        assert_eq!(
+            parse_simulate_corner_values("  1k,2k  ").expect("outer-trimmed values"),
+            ["1k", "2k"]
+        );
+        assert_eq!(
+            parse_simulate_corner_values("1k, 2k").expect("verbatim entries"),
+            ["1k", " 2k"],
+            "a space after the comma stays part of the entry (CLI verbatim rule)"
+        );
+
+        // Empty field and empty entries name the problem and echo the text.
+        for text in ["", "   "] {
+            let error =
+                parse_simulate_corner_values(text).expect_err("empty values field must fail");
+            assert!(
+                error.contains("requires a non-empty comma-separated list"),
+                "{error}"
+            );
+        }
+        for text in ["1k,,2k", "1k,", ",1k"] {
+            let error = parse_simulate_corner_values(text).expect_err("empty entry must fail");
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+            assert!(error.contains("every value must be non-empty"), "{error}");
+        }
+
+        // The documented 64-value bound: 64 sweeps, 65 is a named error.
+        let sixty_four = vec!["1k"; MAX_SIMULATE_CORNER_VALUES].join(",");
+        assert_eq!(
+            parse_simulate_corner_values(&sixty_four)
+                .expect("64 values")
+                .len(),
+            MAX_SIMULATE_CORNER_VALUES
+        );
+        let sixty_five = vec!["1k"; MAX_SIMULATE_CORNER_VALUES + 1].join(",");
+        let error = parse_simulate_corner_values(&sixty_five).expect_err("65 values must fail");
+        assert!(
+            error.contains("accepts at most 64 values; got 65"),
+            "{error}"
+        );
+    }
+
+    /// Temp project holding the parameterized divider, opened with its
+    /// session form created (two frames), for the corners tests.
+    fn corners_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    /// The three corners field states of the open session form.
+    fn corners_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (Entity<InputState>, Entity<InputState>, Entity<InputState>) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.corners_param.clone(),
+                form.corners_values.clone(),
+                form.corners_measure.clone(),
+            )
+        })
+    }
+
+    #[gpui_kit::test]
+    fn simulate_corners_sweeps_rval_and_reports_analytic_lines_and_summary(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = corners_workbench(cx, "simulate-corners-demo");
+        let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+        let saved = SchematicStore::open(root.path(), "divider").expect("stored divider");
+        let revision_before = saved.revision();
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-param-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-values-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-measure-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-button")
+                    .is_some()
+            );
+            // No readout until a sweep runs.
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-readout")
+                    .is_none()
+            );
+
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            // A sweep never touches the single-run summary.
+            assert!(window.try_find("inspector-simulate-run").is_none());
+
+            // Sweeping `rval` over 1k/2k/3k against the fixed 1k `r2val`
+            // moves the divider output through 1/2, 1/3, and 1/4 of the
+            // 1 V input (the CLI corners analytic values).
+            for (index, (corner, expected)) in
+                [("rval=1k", 0.5), ("rval=2k", 1.0 / 3.0), ("rval=3k", 0.25)]
+                    .iter()
+                    .enumerate()
+            {
+                let line = window
+                    .find(format!("inspector-simulate-corners-{index}"))
+                    .value()
+                    .expect("corner line")
+                    .to_string();
+                let measured: f64 = line
+                    .strip_prefix(&format!("{corner} = "))
+                    .unwrap_or_else(|| panic!("line {index} names its corner: {line}"))
+                    .parse()
+                    .unwrap_or_else(|_| panic!("line {index} shows a number: {line}"));
+                assert!(
+                    (measured - expected).abs() < 1e-6,
+                    "corner {corner}: {measured}, expected {expected}"
+                );
+            }
+            let summary_line = window
+                .find("inspector-simulate-corners-summary")
+                .value()
+                .expect("summary line")
+                .to_string();
+            assert!(
+                summary_line.starts_with("summary: count 3"),
+                "{summary_line}"
+            );
+            assert!(summary_line.contains("min 0.25"), "{summary_line}");
+            assert!(summary_line.contains("max 0.5"), "{summary_line}");
+            assert!(summary_line.contains("p50 0.333333"), "{summary_line}");
+        })
+        .unwrap();
+
+        // The stored readout is the CLI-shaped result: per-corner values
+        // and the direct summary of the successful values.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+            })
+            .expect("corners readout");
+        assert_eq!(readout.corners.len(), 3);
+        for ((name, result), (expected_name, expected)) in readout.corners.iter().zip([
+            ("rval=1k", 0.5),
+            ("rval=2k", 1.0 / 3.0),
+            ("rval=3k", 0.25),
+        ]) {
+            assert_eq!(name, expected_name);
+            let value = result.as_ref().expect("corner succeeds");
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "{name}: {value}, expected {expected}"
+            );
+        }
+        let expected_summary =
+            Summary::from_measurements(&[0.5, 1.0 / 3.0, 0.25]).expect("direct summary");
+        let summary = readout.summary.expect("summary over successes");
+        assert_eq!(summary.count, expected_summary.count);
+        for (actual, expected) in [
+            (summary.mean, expected_summary.mean),
+            (summary.stddev, expected_summary.stddev),
+            (summary.min, expected_summary.min),
+            (summary.max, expected_summary.max),
+            (summary.p05, expected_summary.p05),
+            (summary.p50, expected_summary.p50),
+            (summary.p95, expected_summary.p95),
+        ] {
+            assert!((actual - expected).abs() <= 1e-6, "{actual} vs {expected}");
+        }
+
+        // The stored schematic is untouched by the sweep: same bytes,
+        // same revision, same declared parameter values.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
+        let stored = SchematicStore::open(root.path(), "divider").expect("reopen stored divider");
+        assert_eq!(stored.revision(), revision_before);
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_corners_unknown_measure_node_fails_every_corner_without_summary(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = corners_workbench(cx, "simulate-corners-missing-node");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "missing-node");
+            window.click("inspector-simulate-corners-button", cx);
+
+            // The action itself succeeds (structured partial results, as
+            // in the CLI): no inspector error, one named per-corner error
+            // each, and the literal `summary: none` line.
+            assert!(window.try_find("inspector-error").is_none());
+            for (index, corner) in ["rval=1k", "rval=2k", "rval=3k"].iter().enumerate() {
+                let line = window
+                    .find(format!("inspector-simulate-corners-{index}"))
+                    .value()
+                    .expect("corner line")
+                    .to_string();
+                assert!(line.starts_with(&format!("{corner}: error ")), "{line}");
+                assert!(
+                    line.contains("unknown measure node 'missing-node'"),
+                    "{line}"
+                );
+                assert!(line.contains("available:"), "{line}");
+                assert!(line.contains("out"), "{line}");
+            }
+            assert_eq!(
+                window.find("inspector-simulate-corners-summary").value(),
+                Some("summary: none")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_corners_undeclared_param_and_bad_values_keep_the_previous_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = corners_workbench(cx, "simulate-corners-input-errors");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A good sweep establishes the readout the failures must keep.
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-corners-0")
+                .value()
+                .expect("good corner line")
+                .to_string();
+            assert!(good_line.starts_with("rval=1k = 0.5"), "{good_line}");
+
+            // Undeclared param: a named whole-action error listing the
+            // declared parameters, before any simulation, and the
+            // previous readout is kept untouched.
+            set_input_value(window, cx, &param_state, "nope");
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("undeclared-param error")
+                .to_string();
+            assert!(
+                error.contains("--param 'nope' is not declared on schematic 'divider'"),
+                "{error}"
+            );
+            assert!(error.contains("declared parameters:"), "{error}");
+            assert!(error.contains("rval"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-0")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line.clone()),
+                "an undeclared param simulates nothing and keeps the readout"
+            );
+
+            // Bad values (empty entry, then over the 64-value bound):
+            // named whole-action errors, readout still kept.
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,,2k");
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("empty-entry error")
+                .to_string();
+            assert!(
+                error.contains("invalid simulate corners --values '1k,,2k'"),
+                "{error}"
+            );
+            assert!(error.contains("every value must be non-empty"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-0")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line.clone())
+            );
+
+            let many = vec!["1k"; 65].join(",");
+            set_input_value(window, cx, &values_state, &many);
+            window.click("inspector-simulate-corners-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("over-bound error")
+                .to_string();
+            assert!(
+                error.contains("accepts at most 64 values; got 65"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-0")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_corners_controls_require_an_editable_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Ephemeral (non-store) schematic: no Simulation section corners
+        // controls at all, mirroring Simulate's session requirement.
+        let workbench = Workbench::new(None, None).with_schematic(divider_fixture());
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-button")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-param-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-values-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-measure-input")
+                    .is_none()
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -37468,6 +38331,21 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         (root, window)
     }
 
+    /// Like [`editable_window`] in the taller window, for the drag-move
+    /// coordinate tests only: the Simulation section's corners row (one
+    /// added inspector row) shifts the headless canvas fit at the default
+    /// window height enough to move the dragged instance's Y by a few
+    /// pixels, failing their exact-Y assertions. The taller window keeps
+    /// the fit stable without touching those assertions; every other
+    /// `editable_window` test still runs at the default height.
+    fn editable_tall_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        (root, window)
+    }
+
     /// Saves `schematic` in a fresh temp project and opens it in a window.
     fn schematic_window(
         cx: &mut TestAppContext,
@@ -38066,7 +38944,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     #[gpui_kit::test]
     fn move_mode_repositions_and_persists_schematic_instances(cx: &mut TestAppContext) {
-        let (root, window) = editable_window(cx);
+        // The taller window: see `editable_tall_window` (the corners row
+        // shifts the canvas fit at the default height).
+        let (root, window) = editable_tall_window(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -39490,7 +40370,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     #[gpui_kit::test]
     fn drag_move_instance_commits_one_set_position(cx: &mut TestAppContext) {
-        let (root, window) = editable_window(cx);
+        // The taller window: see `editable_tall_window` (the corners row
+        // shifts the canvas fit at the default height).
+        let (root, window) = editable_tall_window(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -39522,7 +40404,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     #[gpui_kit::test]
     fn escape_cancels_drag_move_without_a_revision_change(cx: &mut TestAppContext) {
-        let (root, window) = editable_window(cx);
+        // The taller window: see `editable_tall_window` (the corners row
+        // shifts the canvas fit at the default height).
+        let (root, window) = editable_tall_window(cx);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
