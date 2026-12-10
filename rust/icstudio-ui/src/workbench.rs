@@ -4355,6 +4355,44 @@ impl Workbench {
         }
     }
 
+    /// Opens one schematic instance matched from the layout selection in
+    /// the schematic canvas (the layout -> schematic cross-reference
+    /// button): switches the active canvas, selects the instance together
+    /// with every one of its pins (the existing selection tokens paint
+    /// both), and cross-probes the instance so the schematic
+    /// instance/wires and the matching layout shapes take the cross-probe
+    /// highlight. Highlight groups and the probed net are left untouched,
+    /// so XL flight lines keep following the probed net exactly as before.
+    /// A no-op when no schematic is open.
+    fn open_layout_match_in_schematic(&mut self, instance: &str) {
+        let Some(pin_indices) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.scene.instance(instance))
+            .map(|placed| {
+                placed
+                    .pins()
+                    .iter()
+                    .map(ScenePin::index)
+                    .collect::<Vec<_>>()
+            })
+        else {
+            return;
+        };
+        self.active_canvas = ActiveCanvas::Schematic;
+        self.selection = None;
+        self.last_error = None;
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.selected_label = None;
+            canvas.select_only(instance);
+            canvas.selected_pins = pin_indices
+                .into_iter()
+                .map(|index| (instance.to_string(), index))
+                .collect();
+        }
+        self.probe_schematic_instance(instance);
+    }
+
     /// Cross-probes a selected layout shape (its hierarchy labels).
     fn probe_layout_shape(&mut self, key: &ShapeKey) {
         let Some(labels) = self
@@ -15486,6 +15524,19 @@ struct InspectorPanels<'a> {
     pin_selection: Option<String>,
 }
 
+/// Hierarchy labels of a layout canvas's primary selection: a shape's
+/// [`crate::cross_probe::shape_labels`], or an instance occurrence's
+/// instance-path names.
+fn layout_selection_labels(canvas: &LayoutCanvas) -> Option<BTreeSet<String>> {
+    match canvas.selected.as_ref()? {
+        LayoutSelection::Shape(key) => canvas
+            .scene
+            .shape(key)
+            .map(crate::cross_probe::shape_labels),
+        LayoutSelection::Instance(path) => Some(path.iter().cloned().collect()),
+    }
+}
+
 fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoElement {
     let InspectorPanels {
         snapshot,
@@ -15976,10 +16027,22 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
     }
 
     // --- Cross-probe ---
+    //
+    // Also carries the layout -> schematic cross-reference whenever a
+    // layout shape or instance occurrence is selected. Matches come from
+    // the open schematic canvas in this session, using the same
+    // label-intersection predicate as schematic -> layout probing
+    // (`schematic_instances_for_layout_shape`). Documented choice when no
+    // schematic canvas is open: stored schematics are listed by name only
+    // and which one (if any) belongs to this layout is not inferred, so
+    // the row says "no schematic open" rather than guessing. When a
+    // schematic is open but no instance shares a label with the selection,
+    // it says "no matching schematic instance".
     if cross_probe.is_some()
         || pending_pin.is_some()
         || selected_label.is_some()
         || pin_selection.is_some()
+        || layout.is_some_and(|canvas| canvas.selected.is_some())
     {
         let mut probe = div().flex().flex_col().gap(gpui_kit::px(space.hairline));
         if let Some(cross_probe) = cross_probe {
@@ -16002,6 +16065,62 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 "inspector-pending-pin",
                 format!("wire: {instance}.{index} \u{2192} click a target pin (Esc cancels)"),
             ));
+        }
+        if let Some(layout_canvas) = layout
+            && layout_canvas.selected.is_some()
+        {
+            let labels = layout_selection_labels(layout_canvas).unwrap_or_default();
+            match schematic {
+                None => {
+                    probe = probe.child(info_row("inspector-cross-ref-none", "no schematic open"));
+                }
+                Some(canvas) => {
+                    let matches = crate::cross_probe::schematic_instances_for_layout_shape(
+                        &canvas.scene,
+                        &labels,
+                    );
+                    if matches.is_empty() {
+                        probe = probe.child(info_row(
+                            "inspector-cross-ref-nomatch",
+                            "no matching schematic instance",
+                        ));
+                    } else {
+                        for name in matches {
+                            let mut nets: Vec<&str> = Vec::new();
+                            if let Some(instance) = canvas.scene.instance(&name) {
+                                for pin in instance.pins() {
+                                    if !nets.contains(&pin.terminal()) {
+                                        nets.push(pin.terminal());
+                                    }
+                                }
+                            }
+                            let nets = nets.join(", ");
+                            probe = probe.child(info_row(
+                                format!("inspector-cross-ref-{name}"),
+                                format!("{name}: {nets}"),
+                            ));
+                            let open_name = name.clone();
+                            probe = probe.child(
+                                Button::new(SharedString::from(format!(
+                                    "inspector-cross-ref-open-{name}"
+                                )))
+                                .label("Open in schematic")
+                                .compact()
+                                .tooltip(format!("Open {name} in the schematic"))
+                                .on_click(cx.listener(
+                                    move |this: &mut Workbench,
+                                          _: &ClickEvent,
+                                          _: &mut Window,
+                                          cx: &mut Context<Workbench>| {
+                                        this.open_layout_match_in_schematic(&open_name);
+                                        cx.notify();
+                                    },
+                                )),
+                            );
+                        }
+                    }
+                }
+            }
         }
         panel = panel.child(inspector_section("Cross-probe", probe));
     }
@@ -21335,6 +21454,152 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 .to_string();
             assert!(r1.contains("cross-probe"), "{r1}");
             assert!(r2.contains("cross-probe"), "{r2}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn layout_shape_cross_reference_opens_the_matched_schematic_instance(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &cross_probe_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "cross").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Selecting the layout shape under the instance named `out`
+            // cross-references both schematic instances on that net, with
+            // their terminal nets from the open schematic.
+            window.click("layout-shape-1", cx);
+            assert_eq!(
+                window.find("inspector-cross-ref-R1").value(),
+                Some("R1: out, gnd")
+            );
+            assert_eq!(
+                window.find("inspector-cross-ref-R2").value(),
+                Some("R2: out, gnd")
+            );
+            assert_eq!(
+                window.find("inspector-cross-ref-open-R1").label(),
+                Some("Open in schematic")
+            );
+
+            // The button switches to the schematic canvas with R1 selected,
+            // every R1 pin pin-selected (highlighted) and R1 cross-probed.
+            window.click("inspector-cross-ref-open-R1", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("schematic-instance-R1").selected(), Some(true));
+            assert_eq!(window.find("schematic-instance-R2").selected(), Some(false));
+            let r1 = window
+                .find("schematic-instance-R1")
+                .label()
+                .expect("R1 label")
+                .to_string();
+            assert!(r1.contains("cross-probe"), "{r1}");
+            assert_eq!(window.find("schematic-pin-R1-0").selected(), Some(true));
+            assert_eq!(window.find("schematic-pin-R1-1").selected(), Some(true));
+            assert_eq!(window.find("schematic-pin-R2-0").selected(), Some(false));
+
+            // The schematic canvas is now active: a mode change lands on it,
+            // and returning to the layout restores the layout's own mode.
+            window.click("mode-move", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Move"));
+            window.click("layout-shape-0", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn layout_instance_cross_reference_opens_the_matched_schematic_instance(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &cross_probe_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "cross").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Top-level hierarchy mode: the same click selects the `out`
+            // instance occurrence, which cross-references the same
+            // schematic instances.
+            window.click("hierarchy-mode-toggle", cx);
+            window.click("layout-shape-1", cx);
+            assert_eq!(
+                window.find("inspector-layout-instance").value(),
+                Some("instance: out")
+            );
+            assert_eq!(
+                window.find("inspector-cross-ref-R2").value(),
+                Some("R2: out, gnd")
+            );
+
+            window.click("inspector-cross-ref-open-R2", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("schematic-instance-R2").selected(), Some(true));
+            assert_eq!(window.find("schematic-pin-R2-0").selected(), Some(true));
+            assert_eq!(window.find("schematic-pin-R2-1").selected(), Some(true));
+            assert_eq!(window.find("schematic-pin-R1-0").selected(), Some(false));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn layout_selection_without_a_match_says_so_in_the_inspector(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &cross_probe_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "cross").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // The top-cell shape's only label is `TOP`, which no schematic
+            // instance name or terminal net shares.
+            window.click("layout-shape-0", cx);
+            assert_eq!(
+                window.find("inspector-cross-ref-nomatch").value(),
+                Some("no matching schematic instance")
+            );
+            assert!(window.try_find("inspector-cross-ref-none").is_none());
+            assert!(window.try_find("inspector-cross-ref-open-R1").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn layout_selection_without_an_open_schematic_says_so_in_the_inspector(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &cross_probe_layout()).expect("save layout");
+        let workbench = Workbench::open_layout(root.path(), "cross").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("layout-shape-1", cx);
+            assert_eq!(
+                window.find("inspector-cross-ref-none").value(),
+                Some("no schematic open")
+            );
+            assert!(window.try_find("inspector-cross-ref-nomatch").is_none());
+            assert!(window.try_find("inspector-cross-ref-open-R1").is_none());
         })
         .unwrap();
     }

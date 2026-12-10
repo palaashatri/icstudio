@@ -19,6 +19,16 @@
 //! [`matching_shapes`] would return for [`net_labels`], so flight lines and
 //! cross-probe highlights always name the same shapes for a net.
 //!
+//! The reverse direction (layout -> schematic) uses exactly the same
+//! predicate: a schematic instance matches a layout shape when the
+//! instance's label set (its name plus every terminal net, see
+//! [`instance_labels`]) intersects the shape's [`shape_labels`]. That is a
+//! symmetric intersection test, so probing an instance names precisely the
+//! shapes that probing any of those shapes names back for that instance.
+//! [`schematic_instances_for_layout_shape`] is the reverse entry point: it
+//! takes a layout shape's labels and returns the matching schematic
+//! instance names in deterministic (sorted) order.
+//!
 //! The functions are pure: the workbench stores the resulting probe and only
 //! paints what is returned here.
 
@@ -63,6 +73,33 @@ pub fn matching_shapes(scene: &LayoutScene, labels: &BTreeSet<String>) -> BTreeS
         .filter(|shape| !shape_labels(shape).is_disjoint(labels))
         .map(ShapeRef::key)
         .collect()
+}
+
+/// Schematic instance names for one layout shape, given its
+/// [`shape_labels`]: every instance whose name or a terminal net appears
+/// among the shape's hierarchy labels (instance-path names plus the leaf
+/// cell name), in deterministic sorted order.
+///
+/// This is the layout -> schematic direction of the same symmetric
+/// intersection predicate the schematic -> layout direction uses (see the
+/// module docs): instance `I` is returned for shape `S` exactly when
+/// `instance_labels(I)` intersects `shape_labels(S)`, which is also exactly
+/// when `S` is among the shapes [`matching_shapes`] returns for
+/// `instance_labels(I)`.
+pub fn schematic_instances_for_layout_shape(
+    scene: &SchematicScene,
+    shape_labels: &BTreeSet<String>,
+) -> Vec<String> {
+    matching_instances(scene, shape_labels)
+        .into_iter()
+        .collect()
+}
+
+/// Schematic instance names for one layout shape, in deterministic sorted
+/// order. Convenience wrapper over [`schematic_instances_for_layout_shape`]
+/// taking the shape itself instead of its precomputed labels.
+pub fn schematic_instances_for_shape(scene: &SchematicScene, shape: &ShapeRef) -> Vec<String> {
+    schematic_instances_for_layout_shape(scene, &shape_labels(shape))
 }
 
 /// Schematic instance names whose name or terminal nets intersect `labels`.
@@ -191,6 +228,64 @@ mod tests {
         // A routed wire probes only its own net.
         let instances = matching_instances(&schematic_scene, &net_labels("vdd"));
         assert_eq!(instances, ["M1".to_string()].into_iter().collect());
+    }
+
+    #[test]
+    fn both_directions_name_the_same_shapes_and_instances() {
+        let layout_scene =
+            LayoutScene::build(&layout(), "TOP", Viewport::new(200.0, 100.0, 1.0, 0.0, 0.0));
+        let schematic_scene = SchematicScene::layout(&schematic());
+
+        // The association is the symmetric intersection of the two label
+        // sets, so for every (instance, shape) pair the forward probe
+        // (instance labels -> shapes) and the reverse probe (shape labels
+        // -> instances) must agree.
+        for instance in schematic_scene.instances() {
+            let forward = matching_shapes(
+                &layout_scene,
+                &instance_labels(&schematic_scene, instance.name()),
+            );
+            for shape in layout_scene.shapes() {
+                let reverse =
+                    schematic_instances_for_layout_shape(&schematic_scene, &shape_labels(shape));
+                assert_eq!(
+                    forward.contains(&shape.key()),
+                    reverse.contains(&instance.name().to_string()),
+                    "instance {} vs shape {:?}",
+                    instance.name(),
+                    shape.key()
+                );
+            }
+        }
+
+        // The shape under the `out` instance names both resistors sharing
+        // that net back, in deterministic sorted order, whether the labels
+        // are passed precomputed or taken from the shape itself.
+        let under_out = layout_scene
+            .shapes()
+            .iter()
+            .find(|shape| shape.instance_path() == ["out"])
+            .expect("shape under the out instance");
+        assert_eq!(
+            schematic_instances_for_layout_shape(&schematic_scene, &shape_labels(under_out)),
+            ["R1".to_string(), "R2".to_string()]
+        );
+        assert_eq!(
+            schematic_instances_for_shape(&schematic_scene, under_out),
+            ["R1".to_string(), "R2".to_string()]
+        );
+    }
+
+    #[test]
+    fn schematic_instances_for_layout_shape_is_empty_without_a_match() {
+        let schematic_scene = SchematicScene::layout(&schematic());
+        assert!(
+            schematic_instances_for_layout_shape(&schematic_scene, &net_labels("missing"))
+                .is_empty()
+        );
+        assert!(
+            schematic_instances_for_layout_shape(&schematic_scene, &BTreeSet::new()).is_empty()
+        );
     }
 
     #[test]

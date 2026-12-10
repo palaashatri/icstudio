@@ -20,7 +20,10 @@ pub mod waveform_view;
 pub mod workbench;
 pub mod workspace;
 
-pub use cross_probe::{instance_labels, matching_instances, matching_shapes, shape_labels};
+pub use cross_probe::{
+    instance_labels, matching_instances, matching_shapes, schematic_instances_for_layout_shape,
+    schematic_instances_for_shape, shape_labels,
+};
 pub use draw_list::{
     DrawList, DrawPrimitive, check_golden, layer_color_with_display, layer_display_name,
     layout_draw_list, layout_draw_list_with_display, layout_draw_list_with_flight_lines,
