@@ -37,7 +37,7 @@ use icstudio_project::{
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst, read_vcd,
-    write_csv, write_png, write_vcd,
+    write_csv, write_fst, write_png, write_vcd,
 };
 use icstudio_schematic::{
     DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, Orientation, PatchOp, PinBinding,
@@ -358,6 +358,69 @@ impl WaveformImportFormat {
         match self {
             WaveformImportFormat::Vcd => "VCD",
             WaveformImportFormat::Fst => "FST",
+        }
+    }
+}
+
+/// Waveform interchange format chosen by the waveform export chips,
+/// mirroring CLI `results export --format vcd|fst` (default `vcd`) and MCP
+/// `waveform.export_fst`. The GUI default is VCD: a fresh workbench holds
+/// [`WaveformExportFormat::Vcd`] for each export surface, and the two
+/// surfaces keep separate state (see [`Workbench`] fields
+/// `vcd_export_format` for the Signals panel and `waveform_export_format`
+/// for the centre waveform panel), so choosing FST on one surface never
+/// changes the other surface's format. This state is also separate from
+/// [`WaveformImportFormat`]: choosing an export format never changes the
+/// import format, and vice versa. With VCD selected the export behaves
+/// byte-identically to the pre-FST controls (same typed-path resolution,
+/// threshold parsing, and confirmation wording); only the FST arm below
+/// is new.
+///
+/// FST export route and bound (the documented bound for this GUI export,
+/// mirroring CLI `results_export_fst_bytes` and MCP
+/// `waveform_export_fst_tool`):
+///
+/// - Digitize the current waveform results through
+///   [`float_signals_to_vcd_trace`](icstudio_results::float_signals_to_vcd_trace)
+///   with the typed threshold (blank: each signal's finite min/max
+///   midpoint, exactly the VCD export parsing), then re-materialize
+///   through `write_vcd` + `read_vcd`, then serialize with
+///   [`write_fst`](icstudio_results::write_fst). Going through the VCD
+///   text guarantees the FST signals are exactly the signals a VCD
+///   export of the same results and threshold imports as.
+/// - The FST writer's bound therefore applies: at most 256 signals
+///   sharing one strictly increasing, finite, non-negative,
+///   integer-valued axis, with scalar 0.0/1.0/NaN values and non-empty
+///   dot-component names. Anything outside it (for example a fractional
+///   axis) is refused.
+/// - The FST bytes are fully serialized BEFORE parent directories are
+///   created or the output is opened, so a refused export writes
+///   nothing (an existing destination is left untouched) and lands in
+///   the existing export error slot with the CLI wording
+///   `cannot export run '<runId>' as fst: ...`.
+/// - Parent creation and the truncate/replace write then follow the
+///   VCD export conventions (`cannot export FST '<path>': ...` on a
+///   failed create/write).
+/// - Success confirmation mirrors the VCD wording plus format/bytes:
+///   `exported FST '<path>' (N signals, B bytes)`, where `N` is the
+///   signal count and `B` the serialized/written byte count (the VCD
+///   confirmation stays `exported VCD '<path>' (N signals)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaveformExportFormat {
+    #[default]
+    Vcd,
+    Fst,
+}
+
+impl WaveformExportFormat {
+    /// Formats offered by the export chips, VCD first (the default).
+    const ALL: [WaveformExportFormat; 2] = [WaveformExportFormat::Vcd, WaveformExportFormat::Fst];
+
+    /// Uppercase chip/button label.
+    fn label(self) -> &'static str {
+        match self {
+            WaveformExportFormat::Vcd => "VCD",
+            WaveformExportFormat::Fst => "FST",
         }
     }
 }
@@ -2483,8 +2546,16 @@ pub struct Workbench {
     waveform_import_format: WaveformImportFormat,
     /// Typed VCD export path in the Signals panel, created on first render.
     vcd_export_path_input: Option<Entity<InputState>>,
+    /// Format chosen by the Signals panel export chips (default VCD;
+    /// separate from the centre waveform panel's format below and from
+    /// both import formats).
+    vcd_export_format: WaveformExportFormat,
     /// Typed VCD export path in the centre waveform panel, created on first render.
     waveform_vcd_export_path_input: Option<Entity<InputState>>,
+    /// Format chosen by the centre waveform panel export chips (default
+    /// VCD; separate from the Signals panel's format above and from
+    /// both import formats).
+    waveform_export_format: WaveformExportFormat,
     /// Typed export threshold in the Signals panel (blank: per-signal midpoint).
     vcd_export_threshold_input: Option<Entity<InputState>>,
     /// Typed export threshold in the centre waveform panel.
@@ -2501,9 +2572,11 @@ pub struct Workbench {
     waveform_png_export_confirmation: Option<String>,
     /// Last PNG export error, rendered as `error: <message>` in the controls.
     waveform_png_export_error: Option<String>,
-    /// Confirmation of the last successful VCD export (path + signal count).
+    /// Confirmation of the last successful waveform export (VCD or FST;
+    /// path + signal count, plus byte count for FST).
     waveform_export_confirmation: Option<String>,
-    /// Last VCD export error, rendered as `error: <message>` in the controls.
+    /// Last waveform (VCD/FST) export error, rendered as
+    /// `error: <message>` in the controls (the shared export error slot).
     waveform_export_error: Option<String>,
     /// Unified ERC/DRC/LVS marker database.
     markers: MarkerDb,
@@ -3125,7 +3198,9 @@ impl Workbench {
             waveform_vcd_path_input: None,
             waveform_import_format: WaveformImportFormat::default(),
             vcd_export_path_input: None,
+            vcd_export_format: WaveformExportFormat::default(),
             waveform_vcd_export_path_input: None,
+            waveform_export_format: WaveformExportFormat::default(),
             vcd_export_threshold_input: None,
             waveform_vcd_export_threshold_input: None,
             waveform_csv_export_path_input: None,
@@ -4026,6 +4101,88 @@ impl Workbench {
             .map_err(|error| format!("cannot export VCD '{}': {error}", path.display()))?;
         Ok(format!(
             "exported VCD '{}' ({signals} signals)",
+            path.display()
+        ))
+    }
+
+    /// Exports the current waveform result set as a bounded-subset FST
+    /// file, mirroring CLI `results export --format fst` and MCP
+    /// `waveform.export_fst`.
+    ///
+    /// Route and bound: see [`WaveformExportFormat`] — digitize through
+    /// [`float_signals_to_vcd_trace`](icstudio_results::float_signals_to_vcd_trace)
+    /// at `threshold` (or each signal's finite min/max midpoint when
+    /// `None`), re-materialize via `write_vcd` + `read_vcd`, and
+    /// serialize with [`write_fst`](icstudio_results::write_fst), fully
+    /// BEFORE parent directories are created or the output is written,
+    /// so a refused export (for example a fractional axis) writes
+    /// nothing and leaves any existing destination untouched. Parent
+    /// directories are then created as needed and an existing file is
+    /// truncated and replaced, exactly like the VCD export.
+    ///
+    /// On success the confirmation text
+    /// (`exported FST '<path>' (N signals, B bytes)`) is recorded in the
+    /// shared `waveform_export_confirmation` slot, shown in both export
+    /// controls, and returned. On any failure (empty path, non-finite
+    /// threshold, no waveform results, a serialization refusal named
+    /// `cannot export run '<runId>' as fst: ...`, or an unwritable path
+    /// named `cannot export FST '<path>': ...`) the message is recorded
+    /// in the shared `waveform_export_error` slot — rendered as
+    /// `error: <message>` — returned as `Err`, and the waveform view is
+    /// left unchanged.
+    pub fn export_fst(&mut self, path: &Path, threshold: Option<f64>) -> Result<String, String> {
+        match self.write_fst_export(path, threshold) {
+            Ok(confirmation) => {
+                self.waveform_export_error = None;
+                self.waveform_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.waveform_export_confirmation = None;
+                self.waveform_export_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Digitizes, re-materializes, and fully serializes the current
+    /// result set as FST bytes, then writes them to `path`. The
+    /// serialization completes before any parent creation or write, so
+    /// a refused export touches nothing on disk (see
+    /// [`WaveformExportFormat`] for the bound and wording).
+    fn write_fst_export(&self, path: &Path, threshold: Option<f64>) -> Result<String, String> {
+        if path.as_os_str().is_empty() {
+            return Err("FST export path is empty".to_string());
+        }
+        if let Some(threshold) = threshold
+            && !threshold.is_finite()
+        {
+            return Err(format!(
+                "FST export threshold must be a finite number, found {threshold}"
+            ));
+        }
+        let Some(view) = self.waveform.as_ref() else {
+            return Err("no waveform results to export".to_string());
+        };
+        let signals = view.signals().len();
+        let run_id = view.results().manifest().run_id.clone();
+        let named = |error: icstudio_results::ResultError| {
+            format!("cannot export run '{run_id}' as fst: {error}")
+        };
+        let text = write_vcd(&float_signals_to_vcd_trace(view.results(), threshold));
+        let digital = read_vcd(&text).map_err(named)?;
+        let bytes = write_fst(&digital).map_err(named)?;
+        let byte_count = bytes.len();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot export FST '{}': {error}", path.display()))?;
+        }
+        std::fs::write(path, &bytes)
+            .map_err(|error| format!("cannot export FST '{}': {error}", path.display()))?;
+        Ok(format!(
+            "exported FST '{}' ({signals} signals, {byte_count} bytes)",
             path.display()
         ))
     }
@@ -10347,36 +10504,64 @@ impl Workbench {
             .unwrap_or_default()
     }
 
-    /// Exports to the VCD path typed into the Signals panel.
+    /// Exports to the path typed into the Signals panel in that panel's
+    /// selected format (default VCD; see [`WaveformExportFormat`]).
     fn apply_vcd_export(&mut self, cx: &mut Context<Self>) {
         let path = self.vcd_export_path_value(cx);
         let threshold = self.vcd_export_threshold_value(cx);
-        self.export_typed_vcd(&path, &threshold, cx);
+        let format = self.vcd_export_format;
+        self.export_typed_waveform_export(&path, &threshold, format, cx);
     }
 
-    /// Exports to the VCD path typed into the centre waveform panel.
+    /// Exports to the path typed into the centre waveform panel in that
+    /// panel's selected format (default VCD; see
+    /// [`WaveformExportFormat`]).
     fn apply_waveform_vcd_export(&mut self, cx: &mut Context<Self>) {
         let path = self.waveform_vcd_export_path_value(cx);
         let threshold = self.waveform_vcd_export_threshold_value(cx);
-        self.export_typed_vcd(&path, &threshold, cx);
+        let format = self.waveform_export_format;
+        self.export_typed_waveform_export(&path, &threshold, format, cx);
     }
 
-    /// Exports one typed path/threshold pair; failures land in
-    /// `waveform_export_error` (shown as `error: <message>`) and success in
-    /// `waveform_export_confirmation`, both leaving the view unchanged. An
-    /// empty threshold field means the per-signal midpoint default.
-    fn export_typed_vcd(&mut self, path_text: &str, threshold_text: &str, cx: &mut Context<Self>) {
+    /// Exports one typed path/threshold pair in `format`; failures land
+    /// in `waveform_export_error` (shown as `error: <message>`) and
+    /// success in `waveform_export_confirmation`, both leaving the view
+    /// unchanged. An empty threshold field means the per-signal midpoint
+    /// default, parsed by the shared [`parse_export_threshold`] in both
+    /// formats (a malformed threshold is rejected before anything is
+    /// written, with the same wording in either format).
+    ///
+    /// VCD keeps its original behaviour and wording byte-for-byte
+    /// (`enter a VCD export path`); FST uses the parallel
+    /// `enter an FST export path` and otherwise routes through
+    /// [`Self::export_fst`] into the same slots (see
+    /// [`WaveformExportFormat`]).
+    fn export_typed_waveform_export(
+        &mut self,
+        path_text: &str,
+        threshold_text: &str,
+        format: WaveformExportFormat,
+        cx: &mut Context<Self>,
+    ) {
         let path = path_text.trim();
         if path.is_empty() {
             self.waveform_export_confirmation = None;
-            self.waveform_export_error = Some("enter a VCD export path".to_string());
+            self.waveform_export_error = Some(match format {
+                WaveformExportFormat::Vcd => "enter a VCD export path".to_string(),
+                WaveformExportFormat::Fst => "enter an FST export path".to_string(),
+            });
             cx.notify();
             return;
         }
         match parse_export_threshold(threshold_text) {
-            Ok(threshold) => {
-                let _ = self.export_vcd(Path::new(path), threshold);
-            }
+            Ok(threshold) => match format {
+                WaveformExportFormat::Vcd => {
+                    let _ = self.export_vcd(Path::new(path), threshold);
+                }
+                WaveformExportFormat::Fst => {
+                    let _ = self.export_fst(Path::new(path), threshold);
+                }
+            },
             Err(message) => {
                 self.waveform_export_confirmation = None;
                 self.waveform_export_error = Some(message);
@@ -13334,6 +13519,7 @@ impl Render for Workbench {
                     waveform_vcd_path_input: self.waveform_vcd_path_input.as_ref(),
                     waveform_import_format: self.waveform_import_format,
                     waveform_vcd_export_path_input: self.waveform_vcd_export_path_input.as_ref(),
+                    waveform_export_format: self.waveform_export_format,
                     waveform_vcd_export_threshold_input: self
                         .waveform_vcd_export_threshold_input
                         .as_ref(),
@@ -16589,36 +16775,128 @@ impl VcdExportSource {
             VcdExportSource::WaveformPanel => "waveform-vcd-export-hint",
         }
     }
+
+    /// Stable id of one format chip (`waveform-export-format-vcd` /
+    /// `waveform-export-format-fst` on the centre waveform panel,
+    /// `vcd-export-format-vcd` / `vcd-export-format-fst` in the Signals
+    /// panel).
+    fn format_chip_id(self, format: WaveformExportFormat) -> &'static str {
+        match (self, format) {
+            (VcdExportSource::Signals, WaveformExportFormat::Vcd) => "vcd-export-format-vcd",
+            (VcdExportSource::Signals, WaveformExportFormat::Fst) => "vcd-export-format-fst",
+            (VcdExportSource::WaveformPanel, WaveformExportFormat::Vcd) => {
+                "waveform-export-format-vcd"
+            }
+            (VcdExportSource::WaveformPanel, WaveformExportFormat::Fst) => {
+                "waveform-export-format-fst"
+            }
+        }
+    }
 }
 
-/// Typed VCD export path (plus optional threshold) and Export button for one
-/// waveform surface.
+/// One VCD/FST format chip of a waveform export control.
+///
+/// Responsible for one format of one surface: clicking sets that
+/// surface's own [`Workbench`] export-format field
+/// ([`Workbench::vcd_export_format`] for the Signals panel,
+/// [`Workbench::waveform_export_format`] for the centre waveform panel —
+/// the two are separate state, both defaulting to VCD, and both separate
+/// from the import formats); the active chip carries the accent styling
+/// of the import/layout format chips. See [`WaveformExportFormat`] for
+/// the FST export route and bound.
+fn waveform_export_format_chip(
+    format: WaveformExportFormat,
+    active: bool,
+    source: VcdExportSource,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let item = div()
+        .id(source.format_chip_id(format))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{} waveform export format", format.label()))
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.field_height))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                match source {
+                    VcdExportSource::Signals => this.vcd_export_format = format,
+                    VcdExportSource::WaveformPanel => this.waveform_export_format = format,
+                }
+                cx.notify();
+            },
+        ))
+        .child(format.label());
+    if active {
+        item.bg(ink(palette.accent_soft))
+            .border_color(ink(palette.accent))
+            .text_color(ink(palette.accent))
+            .font_weight(type_.weight_semibold.into())
+    } else {
+        item.border_color(ink(palette.border))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
+/// Typed waveform export path (plus optional threshold) and Export
+/// button for one waveform surface, in the format chosen by that
+/// surface's chips (VCD or FST, per [`WaveformExportFormat`]).
 ///
 /// Digitization follows [`float_signals_to_vcd_trace`](icstudio_results::float_signals_to_vcd_trace):
 /// a blank threshold field uses each signal's midpoint, a typed value
 /// applies to every signal. A successful export shows its path and signal
-/// count as a confirmation; a failure renders `error: <message>` here and
-/// leaves the waveform view unchanged.
+/// count as a confirmation (FST adds its byte count); a failure renders
+/// `error: <message>` here and leaves the waveform view unchanged.
+///
+/// The format chips (`waveform-export-format-vcd` /
+/// `waveform-export-format-fst` on the centre panel,
+/// `vcd-export-format-vcd` / `vcd-export-format-fst` in the Signals
+/// panel; VCD is the default) sit in the existing button row beside the
+/// Export button, so selecting FST adds no panel row — the row wraps in
+/// a narrow sidebar instead of growing the panel below the fold. The
+/// path/threshold/button/confirmation/error element ids are unchanged
+/// in either format, so the existing export slots render both formats'
+/// outcomes. With VCD selected every label and behaviour here is the
+/// pre-FST wording byte-for-byte; FST changes only the header/button
+/// text to `Export FST` (mirroring the import chips' `Import FST`).
+#[allow(clippy::too_many_arguments)]
 fn vcd_export_controls(
     path: Option<&Entity<InputState>>,
     threshold: Option<&Entity<InputState>>,
     error: Option<&str>,
     confirmation: Option<&str>,
     has_results: bool,
+    export_format: WaveformExportFormat,
     source: VcdExportSource,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let export_label = match export_format {
+        WaveformExportFormat::Vcd => "Export VCD",
+        WaveformExportFormat::Fst => "Export FST",
+    };
     let mut controls = div()
         .flex()
         .flex_col()
         .gap(gpui_kit::px(space.xs))
-        .child(section_header("Export VCD"));
+        .child(section_header(export_label));
     if let Some(state) = path {
         controls = controls.child(
             div().h(gpui_kit::px(metrics.field_height)).child(
                 Input::new(state)
                     .id(source.input_id())
-                    .aria_label("VCD export path"),
+                    .aria_label(format!("{} export path", export_format.label())),
             ),
         );
     }
@@ -16627,22 +16905,38 @@ fn vcd_export_controls(
             div().h(gpui_kit::px(metrics.field_height)).child(
                 Input::new(state)
                     .id(source.threshold_id())
-                    .aria_label("VCD export threshold (blank for per-signal midpoint)"),
+                    .aria_label(format!(
+                        "{} export threshold (blank for per-signal midpoint)",
+                        export_format.label()
+                    )),
             ),
         );
     }
+    let mut export_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    for candidate in WaveformExportFormat::ALL {
+        export_row = export_row.child(waveform_export_format_chip(
+            candidate,
+            candidate == export_format,
+            source,
+            cx,
+        ));
+    }
     controls = controls.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(gpui_kit::px(space.xs))
+        export_row
             .child(
                 Button::new(source.button_id())
-                    .label("Export VCD")
+                    .label(export_label)
                     .compact()
-                    .tooltip("Export the current results to the typed VCD path")
-                    .accessibility_label("Export VCD")
+                    .tooltip(format!(
+                        "Export the current results to the typed {} path",
+                        export_format.label()
+                    ))
+                    .accessibility_label(export_label)
                     .disabled(!has_results)
                     .on_click(cx.listener(
                         move |this: &mut Workbench,
@@ -17086,6 +17380,7 @@ struct SignalsPanels<'a> {
     import_format: WaveformImportFormat,
     vcd_error: Option<&'a str>,
     vcd_export_path: Option<&'a Entity<InputState>>,
+    export_format: WaveformExportFormat,
     vcd_export_threshold: Option<&'a Entity<InputState>>,
     vcd_export_error: Option<&'a str>,
     vcd_export_confirmation: Option<&'a str>,
@@ -17101,6 +17396,7 @@ fn signals_panel(panels: SignalsPanels<'_>, cx: &mut Context<Workbench>) -> gpui
         import_format,
         vcd_error,
         vcd_export_path,
+        export_format,
         vcd_export_threshold,
         vcd_export_error,
         vcd_export_confirmation,
@@ -17121,6 +17417,7 @@ fn signals_panel(panels: SignalsPanels<'_>, cx: &mut Context<Workbench>) -> gpui
         vcd_export_error,
         vcd_export_confirmation,
         waveform.is_some(),
+        export_format,
         VcdExportSource::Signals,
         cx,
     ));
@@ -18442,6 +18739,7 @@ fn dock_content(
                     import_format: workbench.vcd_import_format,
                     vcd_error: workbench.waveform_error.as_deref(),
                     vcd_export_path: workbench.vcd_export_path_input.as_ref(),
+                    export_format: workbench.vcd_export_format,
                     vcd_export_threshold: workbench.vcd_export_threshold_input.as_ref(),
                     vcd_export_error: workbench.waveform_export_error.as_deref(),
                     vcd_export_confirmation: workbench.waveform_export_confirmation.as_deref(),
@@ -19339,6 +19637,9 @@ struct CanvasPanels<'a> {
     waveform_import_format: WaveformImportFormat,
     /// Typed VCD export path field of the centre waveform panel.
     waveform_vcd_export_path_input: Option<&'a Entity<InputState>>,
+    /// Format chosen by the centre waveform panel export chips (default
+    /// VCD; separate from the Signals panel's format).
+    waveform_export_format: WaveformExportFormat,
     /// Typed export threshold field of the centre waveform panel.
     waveform_vcd_export_threshold_input: Option<&'a Entity<InputState>>,
     /// Last VCD import error, rendered under the centre panel controls.
@@ -19405,6 +19706,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_vcd_path_input,
         waveform_import_format,
         waveform_vcd_export_path_input,
+        waveform_export_format,
         waveform_vcd_export_threshold_input,
         waveform_error,
         waveform_export_error,
@@ -19818,6 +20120,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 import_format: waveform_import_format,
                 vcd_error: waveform_error,
                 vcd_export_path: waveform_vcd_export_path_input,
+                export_format: waveform_export_format,
                 vcd_export_threshold: waveform_vcd_export_threshold_input,
                 vcd_export_error: waveform_export_error,
                 vcd_export_confirmation: waveform_export_confirmation,
@@ -21287,6 +21590,7 @@ struct WaveformPanels<'a> {
     import_format: WaveformImportFormat,
     vcd_error: Option<&'a str>,
     vcd_export_path: Option<&'a Entity<InputState>>,
+    export_format: WaveformExportFormat,
     vcd_export_threshold: Option<&'a Entity<InputState>>,
     vcd_export_error: Option<&'a str>,
     vcd_export_confirmation: Option<&'a str>,
@@ -21309,6 +21613,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         import_format,
         vcd_error,
         vcd_export_path,
+        export_format,
         vcd_export_threshold,
         vcd_export_error,
         vcd_export_confirmation,
@@ -21356,6 +21661,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
             vcd_export_error,
             vcd_export_confirmation,
             true,
+            export_format,
             VcdExportSource::WaveformPanel,
             cx,
         ))
@@ -27643,6 +27949,31 @@ mod tests {
         .expect("sine/square fixture")
     }
 
+    /// Analog run on a fractional axis: digitizes through the shared
+    /// threshold route, but sits outside the FST writer's integer-axis
+    /// bound.
+    fn fractional_results() -> icstudio_results::ResultSet {
+        let manifest = icstudio_results::RunManifest {
+            run_id: "frac-export".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 2,
+            analysis: "transient".to_string(),
+            input_hash: "wave".to_string(),
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        icstudio_results::ResultSet::new(
+            manifest,
+            [icstudio_results::Signal {
+                name: "sin".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 0.5, 1.5],
+                values: vec![-1.0, 0.25, 1.0],
+            }],
+        )
+        .expect("fractional fixture")
+    }
+
     fn exported_at(set: &icstudio_results::ResultSet, name: &str, time: f64) -> f64 {
         let signal = &set.signals()[name];
         let index = signal
@@ -27740,6 +28071,117 @@ mod tests {
         let mut empty = Workbench::new(None, None);
         let error = empty
             .export_vcd(&root.path().join("x.vcd"), None)
+            .unwrap_err();
+        assert!(error.contains("no waveform results"), "{error}");
+        assert!(empty.waveform.is_none());
+    }
+
+    #[test]
+    fn export_fst_matches_vcd_at_the_same_threshold_and_confirms_bytes() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(sine_square_results());
+
+        // Default (blank) threshold: the FST signals are exactly the
+        // signals a VCD export of the same run imports as.
+        let vcd_path = root.path().join("waves").join("out.vcd");
+        let fst_path = root.path().join("waves").join("out.fst");
+        workbench.export_vcd(&vcd_path, None).expect("export VCD");
+        let confirmation = workbench.export_fst(&fst_path, None).expect("export FST");
+        let bytes = std::fs::read(&fst_path).expect("written FST");
+        assert_eq!(
+            confirmation,
+            format!(
+                "exported FST '{}' (2 signals, {} bytes)",
+                fst_path.display(),
+                bytes.len()
+            )
+        );
+        assert_eq!(
+            workbench.waveform_export_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert_eq!(workbench.waveform_export_error, None);
+
+        let fst_set = icstudio_results::read_fst(&bytes).expect("exported FST parses");
+        let vcd_set =
+            icstudio_results::read_vcd(&std::fs::read_to_string(&vcd_path).expect("written VCD"))
+                .expect("exported VCD parses");
+        assert_eq!(fst_set.signals(), vcd_set.signals());
+        assert_eq!(exported_at(&fst_set, "top.sin", 20.0), 1.0);
+        assert_eq!(exported_at(&fst_set, "top.clk", 10.0), 0.0);
+
+        // A typed threshold digitizes both formats identically too.
+        let vcd_threshold_path = root.path().join("threshold.vcd");
+        let fst_threshold_path = root.path().join("threshold.fst");
+        workbench
+            .export_vcd(&vcd_threshold_path, Some(0.75))
+            .expect("export VCD with threshold");
+        workbench
+            .export_fst(&fst_threshold_path, Some(0.75))
+            .expect("export FST with threshold");
+        let fst_set =
+            icstudio_results::read_fst(&std::fs::read(&fst_threshold_path).expect("written FST"))
+                .expect("exported FST parses");
+        let vcd_set = icstudio_results::read_vcd(
+            &std::fs::read_to_string(&vcd_threshold_path).expect("written VCD"),
+        )
+        .expect("exported VCD parses");
+        assert_eq!(fst_set.signals(), vcd_set.signals());
+        assert_eq!(exported_at(&fst_set, "top.sin", 20.0), 0.0);
+        assert_eq!(exported_at(&fst_set, "top.sin", 30.0), 1.0);
+    }
+
+    #[test]
+    fn export_fst_refuses_a_fractional_axis_and_writes_nothing() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(fractional_results());
+
+        // Serialization happens before parent creation or opening the
+        // output, so a refusal creates neither the parent nor the file.
+        let out_path = root.path().join("nested").join("frac.fst");
+        let error = workbench.export_fst(&out_path, None).unwrap_err();
+        assert!(
+            error.contains("cannot export run 'frac-export' as fst:"),
+            "{error}"
+        );
+        assert!(error.contains("fractional"), "{error}");
+        assert_eq!(
+            workbench.waveform_export_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert_eq!(workbench.waveform_export_confirmation, None);
+        assert!(!out_path.exists());
+        assert!(!root.path().join("nested").exists());
+        // The previous waveform view is unchanged.
+        assert!(workbench.waveform.is_some());
+
+        // A pre-existing destination is left untouched (sentinel
+        // preserved), proving the output is never opened on refusal.
+        let sentinel_path = root.path().join("sentinel.fst");
+        std::fs::write(&sentinel_path, b"sentinel").expect("write sentinel");
+        let error = workbench.export_fst(&sentinel_path, None).unwrap_err();
+        assert!(
+            error.contains("cannot export run 'frac-export' as fst:"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel_path).expect("read sentinel"),
+            b"sentinel"
+        );
+
+        // The shared preconditions use the parallel FST wording.
+        let error = workbench.export_fst(Path::new(""), None).unwrap_err();
+        assert!(error.contains("FST export path is empty"), "{error}");
+        let error = workbench
+            .export_fst(&root.path().join("x.fst"), Some(f64::NAN))
+            .unwrap_err();
+        assert!(
+            error.contains("FST export threshold must be a finite number"),
+            "{error}"
+        );
+        let mut empty = Workbench::new(None, None);
+        let error = empty
+            .export_fst(&root.path().join("x.fst"), None)
             .unwrap_err();
         assert!(error.contains("no waveform results"), "{error}");
         assert!(empty.waveform.is_none());
@@ -27904,6 +28346,197 @@ mod tests {
             );
             assert!(window.try_find("vcd-export-confirmation").is_none());
             assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn signals_panel_exports_a_typed_fst_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let vcd_path = root.path().join("ui-export.vcd");
+        let vcd_text = vcd_path.to_str().expect("UTF-8 temp path").to_string();
+        let fst_path = root.path().join("ui-export.fst");
+        let fst_text = fst_path.to_str().expect("UTF-8 temp path").to_string();
+        let workbench = Workbench::new(None, None).with_results(sine_square_results());
+        // The taller window: the baseline VCD export below goes through
+        // the centre panel, whose controls sit below the plot and the
+        // cursor/family/expression/CSV-PNG/import sections, outside the
+        // default window's fold (the same reason the centre FST import
+        // tests use it). Each typed field is used once (the test-input
+        // helper appends rather than replacing field text).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Both export surfaces are present, and VCD is the documented
+            // default chip on each (separate per-surface state).
+            assert!(window.try_find("waveform-vcd-export-button").is_some());
+            assert_eq!(window.find("vcd-export-format-vcd").selected(), Some(true));
+            assert_eq!(window.find("vcd-export-format-fst").selected(), Some(false));
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst").selected(),
+                Some(false)
+            );
+
+            // With the default chip selected the VCD export is unchanged:
+            // same typed-path resolution and confirmation wording.
+            type_into(window, cx, "waveform-vcd-export-path-input", &vcd_text);
+            window.click("waveform-vcd-export-button", cx);
+            window.render_frame(cx);
+            let confirmation = window
+                .find("waveform-vcd-export-confirmation")
+                .value()
+                .expect("VCD export confirmation")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                format!("exported VCD '{vcd_text}' (2 signals)")
+            );
+            assert!(window.try_find("waveform-vcd-export-error").is_none());
+
+            // Selecting the FST chip on this surface switches only this
+            // surface; the centre panel keeps its default VCD chip.
+            window.click("vcd-export-format-fst", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("vcd-export-format-vcd").selected(), Some(false));
+            assert_eq!(window.find("vcd-export-format-fst").selected(), Some(true));
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst").selected(),
+                Some(false)
+            );
+
+            type_into(window, cx, "vcd-export-path-input", &fst_text);
+            window.click("vcd-export-button", cx);
+            window.render_frame(cx);
+
+            let bytes = std::fs::read(&fst_path).expect("written FST");
+            let confirmation = window
+                .find("vcd-export-confirmation")
+                .value()
+                .expect("FST export confirmation")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                format!(
+                    "exported FST '{fst_text}' (2 signals, {} bytes)",
+                    bytes.len()
+                )
+            );
+            assert!(window.try_find("vcd-export-error").is_none());
+
+            // read_fst(output) equals read_vcd(the VCD export above at
+            // the same, blank, threshold) signals.
+            let fst_set = icstudio_results::read_fst(&bytes).expect("exported FST parses");
+            let vcd_set = icstudio_results::read_vcd(
+                &std::fs::read_to_string(&vcd_path).expect("written VCD"),
+            )
+            .expect("exported VCD parses");
+            assert_eq!(fst_set.signals(), vcd_set.signals());
+            assert_eq!(exported_at(&fst_set, "top.sin", 20.0), 1.0);
+            assert_eq!(exported_at(&fst_set, "top.clk", 10.0), 0.0);
+
+            // A malformed threshold behaves exactly as on the VCD path:
+            // the shared finite-number wording in the error slot, and
+            // nothing written (the earlier FST file is untouched).
+            type_into(window, cx, "vcd-export-threshold-input", "abc");
+            window.click("vcd-export-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("vcd-export-error")
+                .value()
+                .expect("export error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: export threshold must be a finite number"),
+                "{error}"
+            );
+            assert!(window.try_find("vcd-export-confirmation").is_none());
+            assert_eq!(std::fs::read(&fst_path).expect("written FST"), bytes);
+            assert_eq!(window.find("waveform-signal-sin").value(), Some("sin"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_panel_exports_a_typed_fst_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let fst_path = root.path().join("ui-centre-export.fst");
+        let fst_text = fst_path.to_str().expect("UTF-8 temp path").to_string();
+        let workbench = Workbench::new(None, None).with_results(sine_square_results());
+        // The taller window: the export controls sit below the plot and
+        // the cursor, family, expression, CSV/PNG, and import sections
+        // in the centre waveform panel, outside the default window's
+        // fold (the same reason the centre FST import tests use it).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // VCD is the documented default format of the centre panel
+            // export chips.
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst").selected(),
+                Some(false)
+            );
+
+            window.click("waveform-export-format-fst", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst").selected(),
+                Some(true)
+            );
+            // The Signals panel keeps its own (default VCD) format state.
+            assert_eq!(window.find("vcd-export-format-vcd").selected(), Some(true));
+            assert_eq!(window.find("vcd-export-format-fst").selected(), Some(false));
+
+            type_into(window, cx, "waveform-vcd-export-path-input", &fst_text);
+            window.click("waveform-vcd-export-button", cx);
+            window.render_frame(cx);
+
+            let bytes = std::fs::read(&fst_path).expect("written FST");
+            let confirmation = window
+                .find("waveform-vcd-export-confirmation")
+                .value()
+                .expect("FST export confirmation")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                format!(
+                    "exported FST '{fst_text}' (2 signals, {} bytes)",
+                    bytes.len()
+                )
+            );
+            assert!(window.try_find("waveform-vcd-export-error").is_none());
+
+            // The written FST carries exactly the signals the same
+            // thresholded VCD route re-materializes.
+            let fst_set = icstudio_results::read_fst(&bytes).expect("exported FST parses");
+            let expected = icstudio_results::read_vcd(&icstudio_results::write_vcd(
+                &icstudio_results::float_signals_to_vcd_trace(&sine_square_results(), None),
+            ))
+            .expect("VCD route parses");
+            assert_eq!(fst_set.signals(), expected.signals());
         })
         .unwrap();
     }
