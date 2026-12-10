@@ -28,8 +28,9 @@ use crate::{McpServer, error_response};
 pub(crate) const MAX_LEF_SUMMARY_ENTRIES: usize = 64;
 
 /// Validates a `lef.inspect` / `lef.technology` `path`, a `lef.emit`
-/// `path` / `output`, and a `technology.import` `path` / `technology.export`
-/// `output` argument (see `technology.rs`): a non-empty path relative to
+/// `path` / `output`, and a `technology.import` / `technology.update`
+/// `path` / `technology.export` `output` argument (see `technology.rs`): a
+/// non-empty path relative to
 /// the active project, with no
 /// `..` component escaping it. Mirrors `validate_layout_path` in
 /// `layout.rs`.

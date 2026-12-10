@@ -246,7 +246,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "technology.list",
             "technology.show",
             "technology.import",
-            "technology.export"
+            "technology.export",
+            "technology.update"
         ]
     );
 

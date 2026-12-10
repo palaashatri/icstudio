@@ -1,10 +1,11 @@
-//! Stored-technology MCP surface: `technology.import`, `technology.list`,
-//! `technology.show`, and `technology.export`, mirroring the CLI
-//! `technology import|list|show|export` semantics and shapes over the
-//! active project's [`icstudio_project::TechnologyStore`] (storage only:
-//! no attachment to a library or cell, create-only with no revisioning,
-//! stored bytes are the canonical LEF re-emission), project-relative path
-//! discipline, and the documented error codes.
+//! Stored-technology MCP surface: `technology.import`, `technology.update`,
+//! `technology.list`, `technology.show`, and `technology.export`, mirroring
+//! the CLI `technology import|update|list|show|export` semantics and shapes
+//! over the active project's [`icstudio_project::TechnologyStore`] (storage
+//! only: no attachment to a library or cell, create-only at revision 1
+//! with a revision-checked update, stored bytes are the canonical LEF
+//! re-emission), project-relative path discipline, and the documented
+//! error codes.
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
-use icstudio_project::{ProjectStore, TechnologyStore, parse_lef};
+use icstudio_project::{ProjectStore, TechnologyStore, parse_lef, write_lef};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -356,6 +357,269 @@ fn technology_import_names_missing_and_malformed_inputs_and_stores_nothing() {
 }
 
 #[test]
+fn technology_update_replaces_at_the_expected_revision_and_bumps_it() {
+    let root = technology_project();
+    std::fs::write(root.join("design.lef"), LEF_FIXTURE).unwrap();
+    std::fs::write(root.join("other.lef"), OTHER_LEF).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            23,
+            "technology.import",
+            "{\"name\":\"demo\",\"path\":\"design.lef\"}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    assert_eq!(TechnologyStore::revision(&root, "demo").unwrap(), 1);
+
+    // Updating at the current revision succeeds, reports the new revision
+    // in the CLI update summary shape, and stores the new library.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            24,
+            "technology.update",
+            "{\"name\":\"demo\",\"path\":\"other.lef\",\"expectedRevision\":1}",
+        )],
+    );
+    let updated = structured(&responses[0]).clone();
+    let expected_library = parse_lef(OTHER_LEF).unwrap();
+    assert_eq!(
+        updated.get("name").and_then(|value| value.as_str()),
+        Some("demo")
+    );
+    assert_eq!(
+        updated.get("revision").and_then(|value| value.as_i64()),
+        Some(2)
+    );
+    assert_eq!(
+        updated.get("layers").and_then(|value| value.as_i64()),
+        Some(1)
+    );
+    assert_eq!(
+        updated.get("vias").and_then(|value| value.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        updated.get("macros").and_then(|value| value.as_i64()),
+        Some(0)
+    );
+    assert_eq!(
+        updated.get("dbuPerMicron").and_then(|value| value.as_i64()),
+        Some(expected_library.dbu_per_micron)
+    );
+
+    // The store is at revision 2 and holds the canonical re-emission of
+    // the new library, not the original file text.
+    assert_eq!(TechnologyStore::revision(&root, "demo").unwrap(), 2);
+    assert_eq!(
+        std::fs::read(TechnologyStore::revision_path(&root, "demo").unwrap()).unwrap(),
+        b"2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(TechnologyStore::path(&root, "demo").unwrap()).unwrap(),
+        write_lef(&expected_library).unwrap()
+    );
+    assert_eq!(
+        TechnologyStore::open(&root, "demo").unwrap(),
+        expected_library
+    );
+
+    // `technology.show` now reflects the updated library, exactly as
+    // `lef.inspect` of the update input does.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(25, "technology.show", "{\"name\":\"demo\"}"),
+            tool_call(26, "lef.inspect", "{\"path\":\"other.lef\"}"),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+}
+
+#[test]
+fn technology_update_rejects_stale_and_zero_revisions_and_writes_nothing() {
+    let root = technology_project();
+    std::fs::write(root.join("design.lef"), LEF_FIXTURE).unwrap();
+    std::fs::write(root.join("other.lef"), OTHER_LEF).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            27,
+            "technology.import",
+            "{\"name\":\"demo\",\"path\":\"design.lef\"}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let responses = serve(
+        &server,
+        &[tool_call(
+            28,
+            "technology.update",
+            "{\"name\":\"demo\",\"path\":\"other.lef\",\"expectedRevision\":1}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0])
+            .get("revision")
+            .and_then(|value| value.as_i64()),
+        Some(2)
+    );
+    let stored_path = TechnologyStore::path(&root, "demo").unwrap();
+    let sidecar_path = TechnologyStore::revision_path(&root, "demo").unwrap();
+    let lef_before = std::fs::read(&stored_path).unwrap();
+    let rev_before = std::fs::read(&sidecar_path).unwrap();
+
+    // A stale expectation (1 against current 2) and expected revision 0
+    // (never valid for a stored technology, which is at revision >= 1)
+    // both conflict with the store's wording and write nothing.
+    for (id, expected) in [(29, 1_i64), (30, 0_i64)] {
+        let arguments = format!(
+            "{{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":{expected}}}"
+        );
+        let responses = serve(&server, &[tool_call(id, "technology.update", &arguments)]);
+        assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+        assert_eq!(
+            error_message(&responses[0]),
+            format!("revision conflict: expected {expected}, current 2")
+        );
+        assert_eq!(std::fs::read(&stored_path).unwrap(), lef_before);
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), rev_before);
+    }
+    assert_eq!(
+        TechnologyStore::open(&root, "demo").unwrap(),
+        parse_lef(OTHER_LEF).unwrap()
+    );
+    assert_eq!(TechnologyStore::revision(&root, "demo").unwrap(), 2);
+}
+
+#[test]
+fn technology_update_names_unknown_technologies_and_parses_before_the_store() {
+    let root = technology_project();
+    std::fs::write(root.join("design.lef"), LEF_FIXTURE).unwrap();
+    std::fs::write(
+        root.join("malformed.lef"),
+        "LAYER metal1\n  TYPE ROUTING ;\n",
+    )
+    .unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            31,
+            "technology.import",
+            "{\"name\":\"demo\",\"path\":\"design.lef\"}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_path = TechnologyStore::path(&root, "demo").unwrap();
+    let before = std::fs::read(&stored_path).unwrap();
+
+    // An unknown technology is the store's named error.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            32,
+            "technology.update",
+            "{\"name\":\"missing\",\"path\":\"design.lef\",\"expectedRevision\":1}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("unknown technology 'missing'"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    // A missing input names the read failure, as `technology.import` does.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            33,
+            "technology.update",
+            "{\"name\":\"demo\",\"path\":\"absent.lef\",\"expectedRevision\":1}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("cannot read lef library 'absent.lef':"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    // Malformed LEF is a parse error naming the input; because the input
+    // is parsed before any store access, malformed LEF under an unknown
+    // name still reports the parse error rather than the unknown name.
+    for (id, name) in [(34, "demo"), (35, "missing")] {
+        let arguments =
+            format!("{{\"name\":\"{name}\",\"path\":\"malformed.lef\",\"expectedRevision\":1}}");
+        let responses = serve(&server, &[tool_call(id, "technology.update", &arguments)]);
+        assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+        assert!(
+            error_message(&responses[0]).contains("invalid lef library 'malformed.lef':"),
+            "{}",
+            error_message(&responses[0])
+        );
+    }
+
+    // None of the failures touched the stored technology.
+    assert_eq!(std::fs::read(&stored_path).unwrap(), before);
+    assert_eq!(TechnologyStore::revision(&root, "demo").unwrap(), 1);
+    assert_eq!(TechnologyStore::list(&root).unwrap(), ["demo"]);
+}
+
+#[test]
+fn technology_update_requires_a_non_negative_integer_expected_revision() {
+    let root = technology_project();
+    std::fs::write(root.join("design.lef"), LEF_FIXTURE).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            36,
+            "technology.import",
+            "{\"name\":\"demo\",\"path\":\"design.lef\"}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_path = TechnologyStore::path(&root, "demo").unwrap();
+    let before = std::fs::read(&stored_path).unwrap();
+
+    // Missing, wrong-typed, float, and negative revisions are all invalid
+    // parameters, as are missing or wrong-typed `name`/`path` fields.
+    let mut requests = Vec::new();
+    for (id, arguments) in (37..).zip([
+        "{}",
+        "{\"name\":\"demo\",\"path\":\"design.lef\"}",
+        "{\"path\":\"design.lef\",\"expectedRevision\":1}",
+        "{\"name\":\"demo\",\"expectedRevision\":1}",
+        "{\"name\":42,\"path\":\"design.lef\",\"expectedRevision\":1}",
+        "{\"name\":\"demo\",\"path\":42,\"expectedRevision\":1}",
+        "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":\"1\"}",
+        "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":1.5}",
+        "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":1.0}",
+        "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":-1}",
+        "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":true}",
+        "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":null}",
+    ]) {
+        requests.push(tool_call(id, "technology.update", arguments));
+    }
+    let responses = serve(&server, &requests);
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+    }
+    // Nothing was written by any rejected call.
+    assert_eq!(std::fs::read(&stored_path).unwrap(), before);
+    assert_eq!(TechnologyStore::revision(&root, "demo").unwrap(), 1);
+}
+
+#[test]
 fn technology_show_and_export_name_unknown_technologies() {
     let root = technology_project();
     let server = McpServer::new(root.clone(), Some(root.clone()));
@@ -391,8 +655,8 @@ fn technology_tools_reject_traversal_absolute_and_bad_arguments() {
     let _ = std::fs::remove_file(&escape);
     let mut requests = Vec::new();
     let mut id = 40;
-    // Absolute and `..` paths are invalid parameters for the import input
-    // and for the export output alike.
+    // Absolute and `..` paths are invalid parameters for the import input,
+    // the update input, and the export output alike.
     for path in ["/tmp/design.lef", "../design.lef", "tech/../design.lef", ""] {
         requests.push(tool_call(
             id,
@@ -404,6 +668,12 @@ fn technology_tools_reject_traversal_absolute_and_bad_arguments() {
             id,
             "technology.export",
             &format!("{{\"name\":\"demo\",\"output\":\"{path}\"}}"),
+        ));
+        id += 1;
+        requests.push(tool_call(
+            id,
+            "technology.update",
+            &format!("{{\"name\":\"demo\",\"path\":\"{path}\",\"expectedRevision\":1}}"),
         ));
         id += 1;
     }
@@ -428,6 +698,19 @@ fn technology_tools_reject_traversal_absolute_and_bad_arguments() {
         ("technology.export", "{\"output\":\"out.lef\"}"),
         ("technology.export", "{\"name\":42,\"output\":\"out.lef\"}"),
         ("technology.export", "{\"name\":\"demo\",\"output\":42}"),
+        ("technology.update", "{}"),
+        (
+            "technology.update",
+            "{\"name\":\"demo\",\"path\":\"design.lef\"}",
+        ),
+        (
+            "technology.update",
+            "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":-1}",
+        ),
+        (
+            "technology.update",
+            "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":1.5}",
+        ),
     ] {
         requests.push(tool_call(id, tool, arguments));
         id += 1;
@@ -464,25 +747,45 @@ fn technology_tools_require_an_active_project() {
                 "technology.export",
                 "{\"name\":\"demo\",\"output\":\"out.lef\"}",
             ),
+            tool_call(
+                64,
+                "technology.update",
+                "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":1}",
+            ),
             // Parameter validation precedes the active-project check, as
             // in the neighbouring LEF tools.
             tool_call(
-                64,
+                65,
                 "technology.import",
                 "{\"name\":\"demo\",\"path\":\"../design.lef\"}",
             ),
-            tool_call(65, "technology.show", "{}"),
+            tool_call(66, "technology.show", "{}"),
             tool_call(
-                66,
+                67,
                 "technology.export",
                 "{\"name\":\"demo\",\"output\":\"/tmp/out.lef\"}",
             ),
+            tool_call(
+                68,
+                "technology.update",
+                "{\"name\":\"demo\",\"path\":\"../design.lef\",\"expectedRevision\":1}",
+            ),
+            tool_call(
+                69,
+                "technology.update",
+                "{\"name\":\"demo\",\"path\":\"design.lef\"}",
+            ),
+            tool_call(
+                70,
+                "technology.update",
+                "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":-1}",
+            ),
         ],
     );
-    for response in &responses[..4] {
+    for response in &responses[..5] {
         assert_eq!(error_code(response), -32003, "{response:?}");
     }
-    for response in &responses[4..] {
+    for response in &responses[5..] {
         assert_eq!(error_code(response), -32602, "{response:?}");
     }
 }
@@ -537,10 +840,10 @@ fn technology_tools_advertise_honest_annotations() {
     );
     assert_eq!(required(show), ["name"]);
 
-    // import/export write, so they are honestly not read-only (and join
-    // the parity mutating-tool inventory), but neither is annotated
-    // destructive: import is create-only and export truncates/replaces
-    // its destination like `lef.emit`.
+    // import/update/export write, so they are honestly not read-only (and
+    // join the parity mutating-tool inventory), but none is annotated
+    // destructive: import is create-only, update is revision-checked, and
+    // export truncates/replaces its destination like `lef.emit`.
     let import = find("technology.import");
     let annotations = import.get("annotations").unwrap();
     assert_eq!(
@@ -564,4 +867,24 @@ fn technology_tools_advertise_honest_annotations() {
         Some(&JsonValue::Bool(false))
     );
     assert_eq!(required(export), ["name", "output"]);
+
+    // update mirrors import's annotations (not read-only, not
+    // destructive, not idempotent: a retry after a successful update
+    // conflicts on the bumped revision) and requires the expected
+    // revision guard alongside `name` and `path`.
+    let update = find("technology.update");
+    let annotations = update.get("annotations").unwrap();
+    assert_eq!(
+        annotations.get("readOnlyHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("destructiveHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("idempotentHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(required(update), ["name", "path", "expectedRevision"]);
 }
