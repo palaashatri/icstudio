@@ -49,6 +49,7 @@ Commands:\n\
 \x20 schematic list --path PATH\n\
 \x20 schematic show --path PATH --name NAME\n\
 \x20 schematic create --path PATH --name NAME [--port P ...]\n\
+\x20 schematic import --path PATH --input FILE --format cdl|spectre\n\
 \x20 layout list --path PATH\n\
 \x20 layout show --path PATH --name NAME\n\
 \x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
@@ -1054,7 +1055,7 @@ fn json_string(value: &str) -> String {
     format!("\"{}\"", escape(value))
 }
 
-/// `schematic list|show|create --path PATH ...`.
+/// `schematic list|show|create|import --path PATH ...`.
 fn schematic_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1119,9 +1120,167 @@ fn schematic_command(
             writeln!(out, "{}", schematic_summary_json(&saved))?;
             Ok(())
         }
+        "import" => {
+            let input = take_option(args, "--input")?
+                .ok_or_else(|| usage("schematic import requires --input"))?;
+            let import_format = take_option(args, "--format")?
+                .map(|text| SchematicImportFormat::parse(&text))
+                .transpose()?
+                .ok_or_else(|| usage("schematic import requires --format"))?;
+            require_empty(args)?;
+            let text = read_input_text(root, &path, &input, "input")?;
+            let netlist = import_format.parse_netlist(&text).map_err(|error| {
+                CliError::Failure(format!(
+                    "invalid {} netlist '{input}': {}",
+                    import_format.as_str(),
+                    error.0
+                ))
+            })?;
+            // Convert and validate EVERY circuit, and check EVERY
+            // destination name against the store, before writing
+            // anything: a parse, conversion, validation, or name-clash
+            // failure therefore leaves the store untouched (atomicity
+            // for those failures; the saves below are the first writes).
+            let mut schematics = Vec::new();
+            for circuit in netlist.circuits().values() {
+                let schematic = circuit_to_schematic(circuit).map_err(|error| {
+                    CliError::Failure(format!(
+                        "cannot import {} circuit '{}' from '{input}': {}",
+                        import_format.as_str(),
+                        circuit.name(),
+                        error.0
+                    ))
+                })?;
+                schematics.push(schematic);
+            }
+            let available = icstudio_schematic::SchematicStore::list(&path)?;
+            for schematic in &schematics {
+                if available
+                    .iter()
+                    .any(|candidate| candidate == schematic.name())
+                {
+                    return Err(CliError::Failure(format!(
+                        "schematic '{}' already exists; available: {}",
+                        schematic.name(),
+                        bounded_names(&available)
+                    )));
+                }
+            }
+            // Success output: one bounded JSON line
+            // {"schematics":[{"name":...,"revision":1},...]} (the
+            // `schematic list` shape), at most MAX_SUMMARY_ENTRIES
+            // entries; every imported schematic is stored at revision 1.
+            let mut created = Vec::new();
+            for schematic in &schematics {
+                let saved = icstudio_schematic::SchematicStore::save(&path, 0, schematic)?;
+                created.push(format!(
+                    "{{\"name\":{},\"revision\":{}}}",
+                    json_string(saved.name()),
+                    saved.revision()
+                ));
+            }
+            let shown = created
+                .iter()
+                .take(MAX_SUMMARY_ENTRIES)
+                .cloned()
+                .collect::<Vec<_>>();
+            writeln!(out, "{{\"schematics\":[{}]}}", shown.join(","))?;
+            Ok(())
+        }
         "patch" => schematic_patch_command(root, &path, args, out),
         other => Err(usage(format!("unknown schematic command '{other}'"))),
     }
+}
+
+/// Netlist interchange format selected by `--format` for
+/// `schematic import` (the CDL/Spectre subsets of `icstudio-netlist`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchematicImportFormat {
+    Cdl,
+    Spectre,
+}
+
+impl SchematicImportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicImportFormat::Cdl => "cdl",
+            SchematicImportFormat::Spectre => "spectre",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CliError> {
+        match text {
+            "cdl" => Ok(SchematicImportFormat::Cdl),
+            "spectre" => Ok(SchematicImportFormat::Spectre),
+            other => Err(usage(format!(
+                "unknown schematic import format '{other}'; expected 'cdl|spectre'"
+            ))),
+        }
+    }
+
+    fn parse_netlist(
+        self,
+        text: &str,
+    ) -> Result<icstudio_netlist::Netlist, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicImportFormat::Cdl => icstudio_netlist::cdl::parse(text),
+            SchematicImportFormat::Spectre => icstudio_netlist::spectre::parse(text),
+        }
+    }
+}
+
+/// Converts one netlist circuit into a structural schematic: the circuit
+/// name and ordered ports become the schematic name and ports, circuit
+/// parameters become schematic parameters, and every instance keeps its
+/// name, terminals, and parameters. A primitive device kind
+/// (resistor/capacitor/voltage_source/current_source/mosfet) becomes
+/// [`icstudio_schematic::Master::Primitive`] with the netlist
+/// model-or-value; a subcircuit instance becomes
+/// [`icstudio_schematic::Master::Subcircuit`] named by its
+/// model-or-value (the subcircuit name, which is then the master, not a
+/// stored model-or-value).
+///
+/// Bounds: subcircuit masters are referenced by name and may name a
+/// schematic that was not itself imported -- resolving them against the
+/// schematic library is the netlister's job at netlist time (see
+/// `icstudio_schematic::netlist`), so import does not require the master
+/// circuit to be present. No graphical data (positions, orientations,
+/// wires, labels) is created: imported schematics are structural only,
+/// and the editor's auto-layout applies when one is opened. The netlist
+/// title and declared globals have no schematic fields and are not
+/// carried over (global nets still appear verbatim as terminals).
+fn circuit_to_schematic(
+    circuit: &icstudio_netlist::Circuit,
+) -> Result<icstudio_schematic::Schematic, icstudio_schematic::SchematicError> {
+    let mut schematic = icstudio_schematic::Schematic::new(circuit.name())?;
+    for port in circuit.ports() {
+        schematic = schematic.with_port(port.clone())?;
+    }
+    for (name, value) in circuit.parameters() {
+        schematic = schematic.with_parameter(name.clone(), value.clone())?;
+    }
+    for instance in circuit.instances().values() {
+        let (master, model_or_value) = match instance.kind {
+            icstudio_netlist::DeviceKind::Subcircuit => (
+                icstudio_schematic::Master::Subcircuit(instance.model_or_value.clone()),
+                String::new(),
+            ),
+            kind => (
+                icstudio_schematic::Master::Primitive(kind),
+                instance.model_or_value.clone(),
+            ),
+        };
+        let converted = icstudio_schematic::Instance::from_parts(
+            instance.name.clone(),
+            master,
+            instance.terminals.clone(),
+            model_or_value,
+            instance.parameters.clone(),
+        )?;
+        schematic = schematic.with_instance(converted)?;
+    }
+    schematic.validate()?;
+    Ok(schematic)
 }
 
 /// Bounded schematic JSON: `name`, `revision`, `ports`, and `instances`,
@@ -2894,6 +3053,7 @@ mod tests {
             "schematic list --path PATH",
             "schematic show --path PATH --name NAME",
             "schematic create --path PATH --name NAME [--port P ...]",
+            "schematic import --path PATH --input FILE --format cdl|spectre",
             "layout list --path PATH",
             "layout show --path PATH --name NAME",
             "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
@@ -4282,6 +4442,335 @@ mod tests {
         assert!(err.contains("unknown schematic 'missing'"), "{err}");
         assert!(err.contains("amp"), "{err}");
         assert!(err.contains("beta"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_import_cdl_two_subckts() {
+        let root = new_commands_project("schematicimportcdl");
+        let path = root.to_string_lossy().to_string();
+        let input_file = root.join("import.cdl");
+        std::fs::write(
+            &input_file,
+            "* imported inverter\n\
+             *.SUBCKT inv in out vdd vss\n\
+             *.PARAM w=1u l=0.15u\n\
+             M1 out in vdd vdd pmos w=2u l=0.15u\n\
+             R1 out vss 1k\n\
+             *.ENDS inv\n\
+             *.SUBCKT top a y vdd vss\n\
+             X1 a y vdd vss inv\n\
+             R2 y vss 2k\n\
+             *.ENDS top\n",
+        )
+        .unwrap();
+        let input = input_file.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            &input,
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        let created = summary(&out);
+        let entries = created
+            .get("schematics")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        let names: Vec<Option<&str>> = entries
+            .iter()
+            .map(|entry| entry.get("name").and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(names, [Some("inv"), Some("top")]);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.get("revision").and_then(|value| value.as_i64()) == Some(1))
+        );
+        assert_eq!(
+            icstudio_schematic::SchematicStore::list(&root).unwrap(),
+            ["inv", "top"]
+        );
+
+        let inv = icstudio_schematic::SchematicStore::open(&root, "inv").unwrap();
+        assert_eq!(inv.revision(), 1);
+        assert_eq!(inv.ports(), ["in", "out", "vdd", "vss"]);
+        assert_eq!(inv.parameters().get("w").unwrap(), "1u");
+        assert_eq!(inv.parameters().get("l").unwrap(), "0.15u");
+        // Imported schematics are structural only: no graphical data.
+        assert!(inv.positions().is_empty());
+        assert!(inv.wires().is_empty());
+        assert!(inv.labels().is_empty());
+        let m1 = inv.instances().get("M1").unwrap();
+        assert_eq!(
+            m1.master(),
+            &icstudio_schematic::Master::Primitive(icstudio_netlist::DeviceKind::Mosfet)
+        );
+        assert_eq!(m1.terminals(), ["out", "in", "vdd", "vdd"]);
+        assert_eq!(m1.model_or_value(), "pmos");
+        assert_eq!(m1.parameters().get("w").unwrap(), "2u");
+        assert_eq!(m1.parameters().get("l").unwrap(), "0.15u");
+        let r1 = inv.instances().get("R1").unwrap();
+        assert_eq!(
+            r1.master(),
+            &icstudio_schematic::Master::Primitive(icstudio_netlist::DeviceKind::Resistor)
+        );
+        assert_eq!(r1.terminals(), ["out", "vss"]);
+        assert_eq!(r1.model_or_value(), "1k");
+
+        let top = icstudio_schematic::SchematicStore::open(&root, "top").unwrap();
+        assert_eq!(top.revision(), 1);
+        assert_eq!(top.ports(), ["a", "y", "vdd", "vss"]);
+        let x1 = top.instances().get("X1").unwrap();
+        assert_eq!(
+            x1.master(),
+            &icstudio_schematic::Master::Subcircuit("inv".to_string())
+        );
+        assert_eq!(x1.terminals(), ["a", "y", "vdd", "vss"]);
+        assert_eq!(x1.model_or_value(), "");
+        let r2 = top.instances().get("R2").unwrap();
+        assert_eq!(
+            r2.master(),
+            &icstudio_schematic::Master::Primitive(icstudio_netlist::DeviceKind::Resistor)
+        );
+        assert_eq!(r2.terminals(), ["y", "vss"]);
+        assert_eq!(r2.model_or_value(), "2k");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_import_spectre_two_subckts() {
+        let root = new_commands_project("schematicimportspectre");
+        let path = root.to_string_lossy().to_string();
+        let input_file = root.join("import.spectre");
+        std::fs::write(
+            &input_file,
+            "simulator lang=spectre insensitive=yes\n\
+             subckt inv (in out vdd vss)\n\
+             parameters w=1u l=0.15u\n\
+             M1 (out in vdd vdd) pmos w=2u l=0.15u\n\
+             R1 (out vss) resistor r=1k\n\
+             ends inv\n\
+             subckt top (a y vdd vss)\n\
+             X1 (a y vdd vss) inv\n\
+             ends top\n",
+        )
+        .unwrap();
+        let input = input_file.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            &input,
+            "--format",
+            "spectre",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        let created = summary(&out);
+        let entries = created
+            .get("schematics")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        let names: Vec<Option<&str>> = entries
+            .iter()
+            .map(|entry| entry.get("name").and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(names, [Some("inv"), Some("top")]);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.get("revision").and_then(|value| value.as_i64()) == Some(1))
+        );
+        assert_eq!(
+            icstudio_schematic::SchematicStore::list(&root).unwrap(),
+            ["inv", "top"]
+        );
+
+        let inv = icstudio_schematic::SchematicStore::open(&root, "inv").unwrap();
+        assert_eq!(inv.revision(), 1);
+        assert_eq!(inv.ports(), ["in", "out", "vdd", "vss"]);
+        assert_eq!(inv.parameters().get("w").unwrap(), "1u");
+        assert_eq!(inv.parameters().get("l").unwrap(), "0.15u");
+        assert!(inv.positions().is_empty());
+        assert!(inv.wires().is_empty());
+        assert!(inv.labels().is_empty());
+        let m1 = inv.instances().get("M1").unwrap();
+        assert_eq!(
+            m1.master(),
+            &icstudio_schematic::Master::Primitive(icstudio_netlist::DeviceKind::Mosfet)
+        );
+        assert_eq!(m1.terminals(), ["out", "in", "vdd", "vdd"]);
+        assert_eq!(m1.model_or_value(), "pmos");
+        assert_eq!(m1.parameters().get("w").unwrap(), "2u");
+        assert_eq!(m1.parameters().get("l").unwrap(), "0.15u");
+        let r1 = inv.instances().get("R1").unwrap();
+        assert_eq!(
+            r1.master(),
+            &icstudio_schematic::Master::Primitive(icstudio_netlist::DeviceKind::Resistor)
+        );
+        assert_eq!(r1.terminals(), ["out", "vss"]);
+        assert_eq!(r1.model_or_value(), "resistor");
+        assert_eq!(r1.parameters().get("r").unwrap(), "1k");
+
+        let top = icstudio_schematic::SchematicStore::open(&root, "top").unwrap();
+        assert_eq!(top.revision(), 1);
+        assert_eq!(top.ports(), ["a", "y", "vdd", "vss"]);
+        let x1 = top.instances().get("X1").unwrap();
+        assert_eq!(
+            x1.master(),
+            &icstudio_schematic::Master::Subcircuit("inv".to_string())
+        );
+        assert_eq!(x1.terminals(), ["a", "y", "vdd", "vss"]);
+        assert_eq!(x1.model_or_value(), "");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_import_malformed_input_writes_nothing() {
+        let root = new_commands_project("schematicimportbad");
+        let path = root.to_string_lossy().to_string();
+        let (status, _, err) =
+            run_capture(&["schematic", "create", "--path", &path, "--name", "keep"]);
+        assert_eq!(status, 0, "{err}");
+        let input_file = root.join("bad.cdl");
+        std::fs::write(
+            &input_file,
+            "*.SUBCKT bad a b\nQ1 a b c model\n*.ENDS bad\n",
+        )
+        .unwrap();
+        let input = input_file.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            &input,
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid cdl netlist"), "{err}");
+        assert!(err.contains("bad.cdl"), "{err}");
+        assert_eq!(
+            icstudio_schematic::SchematicStore::list(&root).unwrap(),
+            ["keep"]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_import_duplicate_name_is_atomic() {
+        let root = new_commands_project("schematicimportdup");
+        let path = root.to_string_lossy().to_string();
+        let (status, _, err) =
+            run_capture(&["schematic", "create", "--path", &path, "--name", "top"]);
+        assert_eq!(status, 0, "{err}");
+        let input_file = root.join("import.cdl");
+        std::fs::write(
+            &input_file,
+            "*.SUBCKT inv in out vdd vss\n\
+             M1 out in vdd vdd pmos w=2u\n\
+             *.ENDS inv\n\
+             *.SUBCKT top a y vdd vss\n\
+             X1 a y vdd vss inv\n\
+             *.ENDS top\n",
+        )
+        .unwrap();
+        let input = input_file.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            &input,
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("schematic 'top' already exists"), "{err}");
+        // Atomicity: the clashing `top` is one of several circuits, yet
+        // nothing was written -- `inv` is absent and `top` is untouched.
+        assert_eq!(
+            icstudio_schematic::SchematicStore::list(&root).unwrap(),
+            ["top"]
+        );
+        let top = icstudio_schematic::SchematicStore::open(&root, "top").unwrap();
+        assert_eq!(top.revision(), 1);
+        assert!(top.instances().is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn schematic_import_unknown_format_missing_options_and_missing_input() {
+        let root = new_commands_project("schematicimportusage");
+        let path = root.to_string_lossy().to_string();
+        let input_file = root.join("import.cdl");
+        std::fs::write(&input_file, "*.SUBCKT inv a b\nR1 a b 1k\n*.ENDS inv\n").unwrap();
+        let input = input_file.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            &input,
+            "--format",
+            "verilog",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("unknown schematic import format 'verilog'"),
+            "{err}"
+        );
+        assert!(err.contains("expected 'cdl|spectre'"), "{err}");
+
+        let (status, _, err) =
+            run_capture(&["schematic", "import", "--path", &path, "--format", "cdl"]);
+        assert_eq!(status, 1);
+        assert!(err.contains("schematic import requires --input"), "{err}");
+
+        let (status, _, err) =
+            run_capture(&["schematic", "import", "--path", &path, "--input", &input]);
+        assert_eq!(status, 1);
+        assert!(err.contains("schematic import requires --format"), "{err}");
+
+        let (status, out, err) = run_capture(&[
+            "schematic",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            "no-such.cdl",
+            "--format",
+            "cdl",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read input 'no-such.cdl'"), "{err}");
+
+        assert!(
+            icstudio_schematic::SchematicStore::list(&root)
+                .unwrap()
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
