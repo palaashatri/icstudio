@@ -1,5 +1,5 @@
 //! Layout tools: creation, bounded inspection, revision-checked semantic
-//! patches, and OASIS/GDSII file import and export.
+//! patches, and OASIS/GDSII file import and DEF export.
 //!
 //! `layout.create` persists a new empty layout (one top cell) at revision 1
 //! without clobbering an existing layout of the same name. `layout.inspect`
@@ -7,13 +7,16 @@
 //! applies an ordered, all-or-nothing operation list to a clone of the stored
 //! layout and commits it through [`LayoutStore::save_at`], so a stale
 //! `expectedRevision` is rejected before anything is written.
-//! `layout.export` serializes a stored layout to a project-relative OASIS or
-//! GDSII file (creating parent directories and truncating/replacing any
-//! existing file, mirroring the CLI `layout export` / `results export`
-//! overwrite policy). `layout.import` reads such a file, renames the parsed
-//! layout to the requested name (the top cell is unchanged), and stores it
-//! at revision 1 without clobbering an existing layout of the same name,
-//! mirroring the CLI `layout import` semantics.
+//! `layout.export` serializes a stored layout to a project-relative OASIS,
+//! GDSII or DEF file (creating parent directories and truncating/replacing
+//! any existing file, mirroring the CLI `layout export` / `results export`
+//! overwrite policy; DEF export goes through
+//! [`icstudio_project::DefDesign::from_layout`] and
+//! [`icstudio_project::write_def`]). `layout.import` reads an OASIS or GDSII
+//! file (DEF import is not offered: it needs a LEF library), renames the
+//! parsed layout to the requested name (the top cell is unchanged), and
+//! stores it at revision 1 without clobbering an existing layout of the
+//! same name, mirroring the CLI `layout import` semantics.
 //!
 //! Every response is bounded: at most [`MAX_CELLS`] cell rows and
 //! [`MAX_LAYERS`] layer entries are listed.
@@ -23,8 +26,8 @@ use std::path::{Component, Path};
 
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
-    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, Rect, read_gds,
-    read_oasis, write_gds, write_oasis,
+    DefDesign, Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, Rect,
+    read_gds, read_oasis, write_def, write_gds, write_oasis,
 };
 
 use crate::tools::{
@@ -40,15 +43,23 @@ pub(crate) const MAX_LAYERS: usize = 64;
 /// Default database unit for a newly created layout, in meters.
 const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
-/// OASIS/GDS interchange format selected by `format` for `layout.export`
-/// and `layout.import` (the OASIS/GDS subsets of `icstudio-project`; LEF/DEF
-/// writers exist at library level but there is no Layout↔DefDesign/
-/// LefLibrary mapping, so they are not offered), mirroring the
-/// CLI `LayoutFormat`.
+/// Interchange format selected by `format` for `layout.export` and
+/// `layout.import` (the OASIS/GDS subsets of `icstudio-project`, plus DEF
+/// export).
+///
+/// [`LayoutFormat::Def`] is export-only: `layout.export` with format
+/// `"def"` converts the stored layout with [`DefDesign::from_layout`] and
+/// writes it with [`write_def`]. DEF import is not offered — converting a
+/// DEF design to a layout needs a LEF library
+/// ([`DefDesign::to_layout`] requires a `LefLibrary`), and this tool has
+/// no LEF input — so `layout.import` with format `"def"` is a named
+/// invalid-parameter error (see [`LayoutFormat::parse_import`]), mirroring
+/// the CLI `LayoutFormat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutFormat {
     Oasis,
     Gds,
+    Def,
 }
 
 impl LayoutFormat {
@@ -56,23 +67,54 @@ impl LayoutFormat {
         match self {
             LayoutFormat::Oasis => "oasis",
             LayoutFormat::Gds => "gds",
+            LayoutFormat::Def => "def",
         }
     }
 
-    fn parse(text: &str) -> Result<Self, String> {
+    /// Parse a `layout.export` `format` value: `oasis|gds|def`.
+    fn parse_export(text: &str) -> Result<Self, String> {
         match text {
             "oasis" => Ok(LayoutFormat::Oasis),
             "gds" => Ok(LayoutFormat::Gds),
+            "def" => Ok(LayoutFormat::Def),
+            other => Err(format!(
+                "unknown layout format '{other}'; expected 'oasis|gds|def'"
+            )),
+        }
+    }
+
+    /// Parse a `layout.import` `format` value: `oasis|gds` only. `"def"`
+    /// gets its own named error rather than the unknown-format message,
+    /// because it is a real format that this direction does not offer.
+    fn parse_import(text: &str) -> Result<Self, String> {
+        match text {
+            "oasis" => Ok(LayoutFormat::Oasis),
+            "gds" => Ok(LayoutFormat::Gds),
+            "def" => Err(
+                "layout.import --format def is not supported: DEF import needs a LEF library \
+                 (DefDesign::to_layout requires a LefLibrary) and is not offered; \
+                 use format oasis|gds"
+                    .to_string(),
+            ),
             other => Err(format!(
                 "unknown layout format '{other}'; expected 'oasis|gds'"
             )),
         }
     }
 
-    fn write(self, layout: &Layout) -> Result<Vec<u8>, icstudio_project::LayoutError> {
+    /// Serialize `layout` for `layout.export`. DEF goes through the reverse
+    /// mapping ([`DefDesign::from_layout`]) and [`write_def`]; its text is
+    /// the export bytes. The error text is returned for the caller, which
+    /// names the layout in `cannot export layout '<name>' as <format>: ...`.
+    fn write(self, layout: &Layout) -> Result<Vec<u8>, String> {
         match self {
-            LayoutFormat::Oasis => write_oasis(layout),
-            LayoutFormat::Gds => write_gds(layout),
+            LayoutFormat::Oasis => write_oasis(layout).map_err(|error| error.0.to_string()),
+            LayoutFormat::Gds => write_gds(layout).map_err(|error| error.0.to_string()),
+            LayoutFormat::Def => {
+                let design = DefDesign::from_layout(layout).map_err(|error| error.to_string())?;
+                let text = write_def(&design).map_err(|error| error.to_string())?;
+                Ok(text.into_bytes())
+            }
         }
     }
 
@@ -80,6 +122,9 @@ impl LayoutFormat {
         match self {
             LayoutFormat::Oasis => read_oasis(bytes),
             LayoutFormat::Gds => read_gds(bytes),
+            LayoutFormat::Def => Err(icstudio_project::LayoutError(
+                "DEF layout import needs a LEF library and is not offered".to_string(),
+            )),
         }
     }
 }
@@ -569,11 +614,14 @@ impl McpServer {
     }
 
     /// `layout.export`: serialize a stored layout to a project-relative
-    /// OASIS or GDSII file, mirroring the CLI `layout export` semantics.
+    /// OASIS, GDSII or DEF file, mirroring the CLI `layout export`
+    /// semantics. DEF export goes through
+    /// [`DefDesign::from_layout`] and [`write_def`].
     ///
     /// Absolute paths and any `..` component are invalid parameters
     /// (`-32602`), as are missing or mistyped `name`/`format`/`path` fields
-    /// and an unknown format (only `"oasis"` and `"gds"` are accepted).
+    /// and an unknown format (only `"oasis"`, `"gds"` and `"def"` are
+    /// accepted).
     /// With no active project the tool reports `-32003`. An unknown layout
     /// and serialization or write failures are execution failures
     /// (`-32001`). Parent directories are created when needed and an
@@ -593,7 +641,7 @@ impl McpServer {
             Ok(format) => format,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let layout_format = match LayoutFormat::parse(&format_text) {
+        let layout_format = match LayoutFormat::parse_export(&format_text) {
             Ok(format) => format,
             Err(message) => return error_response(id, -32602, &message),
         };
@@ -628,7 +676,7 @@ impl McpServer {
                     &format!(
                         "cannot export layout '{name}' as {}: {}",
                         layout_format.as_str(),
-                        error.0
+                        error
                     ),
                 );
             }
@@ -681,6 +729,9 @@ impl McpServer {
     /// Absolute paths and any `..` component are invalid parameters
     /// (`-32602`), as are missing or mistyped `name`/`format`/`path` fields
     /// and an unknown format (only `"oasis"` and `"gds"` are accepted).
+    /// Format `"def"` is refused by name before any file is read: DEF
+    /// import needs a LEF library
+    /// (`DefDesign::to_layout` requires a `LefLibrary`) and is not offered.
     /// With no active project the tool reports `-32003`. A missing file
     /// (`cannot read layout '<path>': ...`), malformed bytes
     /// (`invalid <format> layout '<path>': ...`), an invalid layout after
@@ -698,7 +749,11 @@ impl McpServer {
             Ok(format) => format,
             Err(message) => return error_response(id, -32602, &message),
         };
-        let layout_format = match LayoutFormat::parse(&format_text) {
+        // `parse_import` rejects `def` with a named invalid-parameter
+        // error before the path is validated, any file is read, or
+        // anything is stored: DEF import would need a LEF library and
+        // is not offered.
+        let layout_format = match LayoutFormat::parse_import(&format_text) {
             Ok(format) => format,
             Err(message) => return error_response(id, -32602, &message),
         };

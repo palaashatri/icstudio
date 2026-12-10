@@ -1,7 +1,7 @@
 //! Layout MCP surface: `layout.create`, `layout.inspect`, dry-run and
 //! committed patches through the revision-checked store, stale revisions,
-//! bad operations, OASIS/GDSII `layout.export`/`layout.import`, and the
-//! documented error codes.
+//! bad operations, OASIS/GDSII `layout.import` and OASIS/GDSII/DEF
+//! `layout.export`, and the documented error codes.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
-    Geometry, Instance, Layout, LayoutCell, LayoutShape, LayoutStore, ProjectStore, Rect,
-    Transform, read_gds, read_oasis,
+    DefComponent, DefDesign, Geometry, Instance, Layout, LayoutCell, LayoutShape, LayoutStore,
+    ProjectStore, Rect, Transform, parse_def, read_gds, read_oasis,
 };
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -801,7 +801,8 @@ fn layout_export_and_import_reject_unknown_formats_and_bad_arguments() {
         assert_eq!(error_code(response), -32602, "response {index}");
     }
     assert!(
-        error_message(&responses[0]).contains("unknown layout format 'lef'; expected 'oasis|gds'"),
+        error_message(&responses[0])
+            .contains("unknown layout format 'lef'; expected 'oasis|gds|def'"),
         "{}",
         error_message(&responses[0])
     );
@@ -918,4 +919,151 @@ fn layout_import_and_export_require_an_active_project() {
     );
     assert_eq!(error_code(&responses[0]), -32003);
     assert_eq!(error_code(&responses[1]), -32003);
+}
+
+#[test]
+fn layout_export_def_writes_parseable_def_and_import_def_is_refused_by_name() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let (stored, stored_revision) = LayoutStore::open(&root, "chip").unwrap();
+    assert_eq!(stored_revision, 1);
+    let expected_def = DefDesign::from_layout(&stored).expect("stored layout to DEF");
+    assert_eq!(expected_def.design, "chip");
+    assert_eq!(expected_def.dbu_per_micron, 1000);
+    assert_eq!(
+        expected_def.die_area,
+        Rect {
+            min_x: 0,
+            min_y: 0,
+            max_x: 320,
+            max_y: 50,
+        }
+    );
+    assert_eq!(
+        expected_def.components,
+        vec![DefComponent {
+            name: "leaf".to_string(),
+            macro_name: "LEAF".to_string(),
+            origin: (300, 0),
+            orientation: Transform::R0,
+        }]
+    );
+    assert!(expected_def.nets.is_empty());
+
+    // Export as DEF to a project-relative path in a not-yet-existing
+    // parent directory: parents are created and the DEF text written.
+    let relativepath = "exports/nested/chip.def";
+    let destination = root.join(relativepath);
+    let arguments = format!("{{\"name\":\"chip\",\"format\":\"def\",\"path\":\"{relativepath}\"}}");
+    let responses = serve(&server, &[tool_call(80, "layout.export", &arguments)]);
+    let summary = structured(&responses[0]).clone();
+    assert_eq!(summary.get("name").unwrap().as_str(), Some("chip"));
+    assert_eq!(summary.get("format").unwrap().as_str(), Some("def"));
+    assert_eq!(summary.get("path").unwrap().as_str(), Some(relativepath));
+    assert_eq!(summary.get("top").unwrap().as_str(), Some("TOP"));
+    assert_eq!(summary.get("revision").unwrap().as_i64(), Some(1));
+    assert!(summary.get("cells").is_none(), "{summary:?}");
+
+    let bytes = std::fs::read(&destination).unwrap();
+    assert!(!bytes.is_empty());
+    assert_eq!(
+        summary.get("bytes").unwrap().as_i64(),
+        Some(bytes.len() as i64)
+    );
+    // The file parses back to exactly the `from_layout` model.
+    let parsed = parse_def(&String::from_utf8(bytes).unwrap()).expect("parse exported DEF");
+    assert_eq!(parsed.design, "chip");
+    assert_eq!(parsed.dbu_per_micron, 1000);
+    assert_eq!(parsed.die_area, expected_def.die_area);
+    assert_eq!(parsed.components, expected_def.components);
+    assert_eq!(parsed, expected_def);
+
+    // Re-exporting replaces an existing file, like oasis|gds.
+    std::fs::write(&destination, b"junk").unwrap();
+    let responses = serve(&server, &[tool_call(81, "layout.export", &arguments)]);
+    assert_eq!(
+        structured(&responses[0]).get("format").unwrap().as_str(),
+        Some("def")
+    );
+    let reparsed = parse_def(&std::fs::read_to_string(&destination).expect("read re-exported DEF"))
+        .expect("parse re-exported DEF");
+    assert_eq!(reparsed, expected_def);
+
+    // DEF import is not offered: even the file just exported is a named
+    // invalid-parameter error, before any file is read (the second call
+    // names a missing file, so it would be a cannot-read execution error
+    // if a read were attempted), and nothing is stored.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                82,
+                "layout.import",
+                "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"exports/nested/chip.def\"}",
+            ),
+            tool_call(
+                83,
+                "layout.import",
+                "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"nope.def\"}",
+            ),
+        ],
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(error_code(response), -32602, "response {index}");
+        let message = error_message(response);
+        assert!(
+            message.contains("DEF import needs a LEF library"),
+            "{message}"
+        );
+        assert!(
+            message.contains("DefDesign::to_layout requires a LefLibrary"),
+            "{message}"
+        );
+        assert!(message.contains("not offered"), "{message}");
+        assert!(message.contains("oasis|gds"), "{message}");
+    }
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+    assert!(LayoutStore::open(&root, "imported-def").is_err());
+
+    // Exporting did not modify the stored layout.
+    let (again, revision) = LayoutStore::open(&root, "chip").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(again, stored);
+}
+
+#[test]
+fn layout_export_and_import_unknown_format_errors_list_direction_formats() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                84,
+                "layout.export",
+                "{\"name\":\"chip\",\"format\":\"dxf\",\"path\":\"chip.dxf\"}",
+            ),
+            tool_call(
+                85,
+                "layout.import",
+                "{\"name\":\"imported\",\"format\":\"lef\",\"path\":\"chip.lef\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+    assert!(
+        error_message(&responses[0])
+            .contains("unknown layout format 'dxf'; expected 'oasis|gds|def'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32602);
+    assert!(
+        error_message(&responses[1]).contains("unknown layout format 'lef'; expected 'oasis|gds'"),
+        "{}",
+        error_message(&responses[1])
+    );
+    // None of the rejected calls wrote anything.
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+    assert!(!root.join("chip.dxf").exists());
 }
