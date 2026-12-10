@@ -237,6 +237,7 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "waveform.export_vcd",
             "waveform.export_fst",
             "waveform.export",
+            "waveform.stats",
             "layout.export",
             "layout.import",
             "schematic.import",

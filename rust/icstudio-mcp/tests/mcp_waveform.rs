@@ -1,8 +1,9 @@
 //! `waveform.import_vcd`, `waveform.import_fst`, `waveform.export_vcd`,
-//! `waveform.export_fst`, and `waveform.export`: bounded VCD/FST import
-//! over the active project, traversal rejection, missing/malformed
-//! failures, signal/preview caps, the persist round trip through
-//! `icstudio://result/{runId}`, and threshold-digital file export.
+//! `waveform.export_fst`, `waveform.export`, and `waveform.stats`: bounded
+//! VCD/FST import over the active project, traversal rejection,
+//! missing/malformed failures, signal/preview caps, the persist round
+//! trip through `icstudio://result/{runId}`, threshold-digital file
+//! export, and per-signal statistics of a persisted run.
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -1335,4 +1336,399 @@ fn import_vcd_requires_an_active_project() {
         )],
     );
     assert_eq!(error_code(&responses[0]), -32003);
+}
+
+/// Stored fixture for `waveform.stats`: an arbitrary run under
+/// `<root>/.icstudio/results/<run_id>` carrying exactly `signals`.
+fn stats_fixture(root: &Path, run_id: &str, signals: Vec<Signal>) {
+    let manifest = RunManifest {
+        run_id: run_id.to_string(),
+        project_id: "0123456789abcdef0123456789abcdef".to_string(),
+        project_revision: 1,
+        analysis: "transient".to_string(),
+        input_hash: "stats".to_string(),
+        solver: "test".to_string(),
+        solver_version: "0.1.0".to_string(),
+    };
+    let results = ResultSet::new(manifest, signals).expect("stats fixture");
+    ResultStore::save(&root.join(".icstudio/results").join(run_id), &results)
+        .expect("store stats fixture");
+}
+
+fn stats_signal(name: &str, values: Vec<f64>) -> Signal {
+    let axis: Vec<f64> = (0..values.len()).map(|index| index as f64).collect();
+    Signal {
+        name: name.to_string(),
+        unit: "V".to_string(),
+        axis,
+        values,
+    }
+}
+
+#[test]
+fn stats_reports_exact_per_signal_summaries() {
+    let root = vcd_project();
+    let ramp: Vec<f64> = (1..=100).map(|value| value as f64).collect();
+    let constant = vec![2.5; 5];
+    let single = vec![7.0];
+    // Inserted out of order on purpose: the output follows the
+    // `ResultSet` (`BTreeMap`) signal order, not insertion order.
+    stats_fixture(
+        &root,
+        "stats-run",
+        vec![
+            stats_signal("c-single", single.clone()),
+            stats_signal("b-const", constant.clone()),
+            stats_signal("a-ramp", ramp.clone()),
+        ],
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            250,
+            "waveform.stats",
+            "{\"runId\":\"stats-run\"}",
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert_eq!(
+        body.get("runId").and_then(JsonValue::as_str),
+        Some("stats-run")
+    );
+    let signals = body.get("signals").unwrap().as_array().unwrap();
+    let names: Vec<Option<&str>> = signals
+        .iter()
+        .map(|signal| signal.get("name").and_then(JsonValue::as_str))
+        .collect();
+    assert_eq!(names, [Some("a-ramp"), Some("b-const"), Some("c-single")]);
+
+    // Every field equals an independently computed `Summary`.
+    for (signal, values) in signals.iter().zip([&ramp, &constant, &single]) {
+        let expected = icstudio_experiment::Summary::from_measurements(values).unwrap();
+        assert_eq!(
+            signal.get("count").and_then(JsonValue::as_i64),
+            Some(expected.count as i64),
+            "{signal:?}"
+        );
+        for (field, actual) in [
+            ("mean", expected.mean),
+            ("stddev", expected.stddev),
+            ("min", expected.min),
+            ("max", expected.max),
+            ("p05", expected.p05),
+            ("p50", expected.p50),
+            ("p95", expected.p95),
+        ] {
+            assert_eq!(
+                signal.get(field).and_then(JsonValue::as_f64),
+                Some(actual),
+                "{field} in {signal:?}"
+            );
+        }
+    }
+
+    // The ramp's known values, independent of the shared `Summary`:
+    // mean 50.5, sample stddev sqrt(100 * 101 / 12), and nearest-rank
+    // percentiles of 1..=100 are the 5th, 50th and 95th smallest.
+    let ramp_signal = &signals[0];
+    assert_eq!(
+        ramp_signal.get("mean").and_then(JsonValue::as_f64),
+        Some(50.5)
+    );
+    let stddev = ramp_signal
+        .get("stddev")
+        .and_then(JsonValue::as_f64)
+        .unwrap();
+    assert!(
+        (stddev - (100.0 * 101.0 / 12.0f64).sqrt()).abs() <= 1e-12,
+        "ramp stddev {stddev}"
+    );
+    assert_eq!(
+        ramp_signal.get("min").and_then(JsonValue::as_f64),
+        Some(1.0)
+    );
+    assert_eq!(
+        ramp_signal.get("max").and_then(JsonValue::as_f64),
+        Some(100.0)
+    );
+    assert_eq!(
+        ramp_signal.get("p05").and_then(JsonValue::as_f64),
+        Some(5.0)
+    );
+    assert_eq!(
+        ramp_signal.get("p50").and_then(JsonValue::as_f64),
+        Some(50.0)
+    );
+    assert_eq!(
+        ramp_signal.get("p95").and_then(JsonValue::as_f64),
+        Some(95.0)
+    );
+    // A constant signal has zero stddev; a single sample is its own
+    // mean, extrema and percentiles.
+    assert_eq!(
+        signals[1].get("stddev").and_then(JsonValue::as_f64),
+        Some(0.0)
+    );
+    assert_eq!(signals[2].get("count").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(
+        signals[2].get("stddev").and_then(JsonValue::as_f64),
+        Some(0.0)
+    );
+    assert_eq!(signals[2].get("p50").and_then(JsonValue::as_f64), Some(7.0));
+
+    // Statistics are read-only: the stored run is untouched.
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results")).unwrap(),
+        ["stats-run".to_string()]
+    );
+}
+
+#[test]
+fn stats_fails_whole_call_on_a_non_finite_sample() {
+    let root = vcd_project();
+    stats_fixture(
+        &root,
+        "stats-nan",
+        vec![
+            stats_signal("a-good", vec![1.0, 2.0, 3.0]),
+            stats_signal("b-bad", vec![1.0, f64::NAN, 3.0]),
+        ],
+    );
+    stats_fixture(
+        &root,
+        "stats-inf",
+        vec![stats_signal("v(inf)", vec![1.0, f64::INFINITY])],
+    );
+    let server = McpServer::new(root.clone(), Some(root));
+
+    // Nothing is returned: the failure is whole-call, naming the signal
+    // and its first non-finite index.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(260, "waveform.stats", "{\"runId\":\"stats-nan\"}"),
+            tool_call(261, "waveform.stats", "{\"runId\":\"stats-inf\"}"),
+        ],
+    );
+    for (response, run, name, index) in [
+        (&responses[0], "stats-nan", "b-bad", 1),
+        (&responses[1], "stats-inf", "v(inf)", 1),
+    ] {
+        assert_eq!(error_code(response), -32001, "{response:?}");
+        assert!(response.get("result").is_none(), "{response:?}");
+        assert!(
+            error_message(response).contains(&format!(
+                "cannot compute stats for run '{run}': signal '{name}' has a non-finite sample at index {index}"
+            )),
+            "{}",
+            error_message(response)
+        );
+    }
+}
+
+#[test]
+fn stats_caps_display_validates_every_signal_and_guards_overflow() {
+    let root = vcd_project();
+    let single_signal = |index: usize| stats_signal(&format!("s{index:02}"), vec![index as f64]);
+
+    // 20 signals: display is capped at 16 (the shared bounded-result
+    // bound), in order, with exact counts for the shown signals.
+    let many: Vec<Signal> = (0..20).map(single_signal).collect();
+    stats_fixture(&root, "stats-many", many);
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            270,
+            "waveform.stats",
+            "{\"runId\":\"stats-many\"}",
+        )],
+    );
+    let body = structured(&responses[0]);
+    let signals = body.get("signals").unwrap().as_array().unwrap();
+    assert_eq!(signals.len(), 16);
+    for (index, signal) in signals.iter().enumerate() {
+        assert_eq!(
+            signal.get("name").and_then(JsonValue::as_str),
+            Some(format!("s{index:02}").as_str()),
+            "{signal:?}"
+        );
+        assert_eq!(
+            signal.get("count").and_then(JsonValue::as_i64),
+            Some(1),
+            "{signal:?}"
+        );
+        assert_eq!(
+            signal.get("mean").and_then(JsonValue::as_f64),
+            Some(index as f64),
+            "{signal:?}"
+        );
+    }
+
+    // A non-finite sample beyond the display cap still fails the whole
+    // call (every signal is summarised before truncation).
+    let mut hidden_bad: Vec<Signal> = (0..19).map(single_signal).collect();
+    hidden_bad.push(stats_signal("s19", vec![1.0, f64::NAN]));
+    stats_fixture(&root, "stats-hidden-bad", hidden_bad);
+
+    // Finite samples whose mean overflows to infinity are a named
+    // failure naming the signal and statistic, never an invalid JSON
+    // number or a partial result.
+    stats_fixture(
+        &root,
+        "stats-overflow",
+        vec![stats_signal("v(big)", vec![f64::MAX, f64::MAX])],
+    );
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(271, "waveform.stats", "{\"runId\":\"stats-hidden-bad\"}"),
+            tool_call(272, "waveform.stats", "{\"runId\":\"stats-overflow\"}"),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(responses[0].get("result").is_none());
+    assert!(
+        error_message(&responses[0]).contains("signal 's19' has a non-finite sample at index 1"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(responses[1].get("result").is_none());
+    assert!(
+        error_message(&responses[1]).contains("signal 'v(big)' produces a non-finite mean"),
+        "{}",
+        error_message(&responses[1])
+    );
+}
+
+#[test]
+fn stats_maps_unknown_and_malformed_runs_and_rejects_bad_arguments() {
+    let root = vcd_project();
+    stats_fixture(&root, "stats-run", vec![stats_signal("v(out)", vec![1.0])]);
+    let bad = root.join(".icstudio/results/bad-run");
+    std::fs::create_dir_all(&bad).unwrap();
+    std::fs::write(bad.join(ResultStore::MANIFEST), "garbage\n").unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Unknown and malformed runs are execution failures naming the run
+    // exactly like the neighbouring waveform read tools.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(280, "waveform.stats", "{\"runId\":\"missing-run\"}"),
+            tool_call(281, "waveform.stats", "{\"runId\":\"../escape\"}"),
+            tool_call(282, "waveform.stats", "{\"runId\":\"bad-run\"}"),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("unknown result run: missing-run"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("unknown result run: ../escape"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert_eq!(error_code(&responses[2]), -32001);
+
+    // Missing or mistyped runId is an invalid parameter.
+    let arguments = ["{}", "{\"runId\":42}", "{\"runId\":true}"];
+    let requests: Vec<String> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| tool_call(index as u64 + 283, "waveform.stats", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(error_message(&responses[0]).contains("runId"));
+}
+
+#[test]
+fn stats_requires_an_active_project() {
+    let root = unique_temp();
+    stats_fixture(&root, "stats-run", vec![stats_signal("v(out)", vec![1.0])]);
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &[
+            tool_call(290, "waveform.stats", "{\"runId\":\"stats-run\"}"),
+            // Argument validation precedes the project check, as for
+            // the neighbouring waveform tools.
+            tool_call(291, "waveform.stats", "{}"),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
+    assert_eq!(error_code(&responses[1]), -32602);
+}
+
+#[test]
+fn stats_is_advertised_with_read_only_annotations() {
+    let root = unique_temp();
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":300,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let tool = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("waveform.stats"))
+        .expect("waveform.stats advertised");
+    // Like the neighbouring waveform read tools: read-only hints, so it
+    // is not a mutating tool in the parity permission model.
+    let annotations = tool.get("annotations").expect("annotations");
+    assert_eq!(
+        annotations.get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("destructiveHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("idempotentHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("openWorldHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    let schema = tool.get("inputSchema").expect("input schema");
+    let required: Vec<&str> = schema
+        .get("required")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["runId"]);
+    assert_eq!(
+        schema.get("additionalProperties"),
+        Some(&JsonValue::Bool(false))
+    );
+    let properties = schema.get("properties").expect("properties");
+    assert_eq!(
+        properties
+            .get("runId")
+            .unwrap()
+            .get("type")
+            .and_then(JsonValue::as_str),
+        Some("string")
+    );
 }

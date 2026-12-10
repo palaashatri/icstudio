@@ -1388,6 +1388,46 @@ impl McpServer {
             ),
         )
     }
+
+    /// `waveform.stats`: per-signal statistics of one persisted result run,
+    /// mirroring the CLI `results stats` semantics over the stored values.
+    ///
+    /// A missing or mistyped `runId` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. A run id that
+    /// names no stored run, or a stored result that fails to decode, is an
+    /// execution failure (`-32001`), as is any signal that cannot be
+    /// summarised: every signal is validated before display is bounded
+    /// (a non-finite sample names the signal and its first non-finite
+    /// index, a non-finite computed statistic names the signal and the
+    /// statistic), and nothing is partially returned on failure. On
+    /// success the bounded JSON is
+    /// `{runId, signals:[{name, count, mean, stddev, min, max, p05, p50,
+    /// p95}]}` capped at [`crate::results::MAX_RESULT_SIGNALS`] signals,
+    /// exactly as the CLI `results stats` output. Nothing is persisted.
+    pub(crate) fn waveform_stats_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let run_id = match required_string(arguments, "runId") {
+            Ok(run_id) => run_id,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        if !crate::results::valid_run_id(&run_id) {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let directory = crate::results::results_root(active).join(&run_id);
+        if !directory.join(ResultStore::MANIFEST).is_file() {
+            return error_response(id, -32001, &format!("unknown result run: {run_id}"));
+        }
+        let results = match ResultStore::open(&directory) {
+            Ok(results) => results,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        match crate::results::bounded_result_stats_json(&results, &run_id) {
+            Ok(body) => tool_result(id, &body),
+            Err(message) => error_response(id, -32001, &message),
+        }
+    }
 }
 
 /// Netlist interchange format selected by `format` for `schematic.import`

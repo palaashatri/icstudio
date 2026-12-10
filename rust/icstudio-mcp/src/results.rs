@@ -101,6 +101,84 @@ pub(crate) fn bounded_result_json_with_persisted(
     ))
 }
 
+/// Bounded JSON body of the `waveform.stats` tool, mirroring the CLI
+/// `results stats` semantics over the stored values.
+///
+/// Shape: `{"runId":<manifest run id>,"signals":[{"name":...,"count":N,
+/// "mean":...,"stddev":...,"min":...,"max":...,"p05":...,"p50":...,
+/// "p95":...},...]}` with one entry per signal in `ResultSet`
+/// (`BTreeMap`) order, computed verbatim over the signal's stored values
+/// by `icstudio_experiment::Summary::from_measurements` (nearest-rank
+/// percentiles, sample standard deviation).
+///
+/// Every signal is summarised (and so validated) before display is
+/// bounded to [`MAX_RESULT_SIGNALS`], and the whole computation fails
+/// with nothing partially returned when any signal cannot be summarised:
+/// a non-finite sample names the signal and its first non-finite index,
+/// any other `Summary` rejection (for example an empty signal) names the
+/// signal likewise, and a non-finite computed statistic (finite inputs
+/// can still overflow, for example the mean of two `f64::MAX` values)
+/// names the signal and the statistic. Numbers use the same
+/// [`json_number`] formatting as [`bounded_result_json`].
+pub(crate) fn bounded_result_stats_json(results: &ResultSet, run: &str) -> Result<String, String> {
+    let mut computed: Vec<(String, icstudio_experiment::Summary)> = Vec::new();
+    for signal in results.signals().values() {
+        if let Some(index) = signal.values.iter().position(|value| !value.is_finite()) {
+            return Err(format!(
+                "cannot compute stats for run '{run}': signal '{}' has a non-finite sample at index {index} ({})",
+                signal.name, signal.values[index]
+            ));
+        }
+        let summary =
+            icstudio_experiment::Summary::from_measurements(&signal.values).map_err(|error| {
+                format!(
+                    "cannot compute stats for run '{run}': signal '{}': {error}",
+                    signal.name
+                )
+            })?;
+        for (field, value) in [
+            ("mean", summary.mean),
+            ("stddev", summary.stddev),
+            ("min", summary.min),
+            ("max", summary.max),
+            ("p05", summary.p05),
+            ("p50", summary.p50),
+            ("p95", summary.p95),
+        ] {
+            if !value.is_finite() {
+                return Err(format!(
+                    "cannot compute stats for run '{run}': signal '{}' produces a non-finite {field} ({value})",
+                    signal.name
+                ));
+            }
+        }
+        computed.push((signal.name.clone(), summary));
+    }
+    let signals = computed
+        .iter()
+        .take(MAX_RESULT_SIGNALS)
+        .map(|(name, summary)| {
+            format!(
+                "{{\"name\":\"{}\",\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+                escape(name),
+                summary.count,
+                json_number(summary.mean),
+                json_number(summary.stddev),
+                json_number(summary.min),
+                json_number(summary.max),
+                json_number(summary.p05),
+                json_number(summary.p50),
+                json_number(summary.p95)
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(format!(
+        "{{\"runId\":\"{}\",\"signals\":[{}]}}",
+        escape(&results.manifest().run_id),
+        signals.join(",")
+    ))
+}
+
 fn manifest_json(manifest: &RunManifest) -> String {
     format!(
         "{{\"runId\":\"{}\",\"projectId\":\"{}\",\"projectRevision\":{},\

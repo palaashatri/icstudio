@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 icstudio-command = { path = "../icstudio-command" }
 icstudio-drc = { path = "../icstudio-drc" }
+icstudio-experiment = { path = "../icstudio-experiment" }
 icstudio-lvs = { path = "../icstudio-lvs" }
 icstudio-models = { path = "../icstudio-models" }
 icstudio-netlist = { path = "../icstudio-netlist" }

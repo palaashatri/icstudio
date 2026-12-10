@@ -187,6 +187,10 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Export a persisted result run at a project-relative output path (absolute paths and '..' are rejected) as CSV (header row plus one row per axis point of the first signal, other signals resampled onto it by linear interpolation when their axes differ, NaN as an empty field) or as a PNG waveform raster (1px traces over a light background, width/height in pixels, default 800x600, at most 4096 each). Returns {output, format, signals, samples, bytes} with samples the total stored sample count across signals.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"runId\":{\"type\":\"string\",\"description\":\"Persisted result run id under <activeProject>/.icstudio/results\"},\"output\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. waves/export.csv or waves/export.png ('..' and absolute paths are rejected)\"},\"format\":{\"type\":\"string\",\"enum\":[\"csv\",\"png\"],\"description\":\"Export format\"},\"width\":{\"type\":\"integer\",\"default\":800,\"description\":\"PNG width in pixels (1 to 4096; png only)\"},\"height\":{\"type\":\"integer\",\"default\":600,\"description\":\"PNG height in pixels (1 to 4096; png only)\"}},\"required\":[\"runId\",\"output\",\"format\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"waveform.stats\",\"title\":\"Compute result run statistics\",\
+\"description\":\"Compute per-signal statistics of a persisted result run over each signal's stored values (count, mean, sample standard deviation, min, max, and nearest-rank p05/p50/p95), mirroring the CLI results stats command. Every signal is validated before display: a non-finite sample or a non-finite computed statistic fails the whole call naming the signal (and the first sample index or statistic), with nothing partially returned. Returns {runId, signals:[{name, count, mean, stddev, min, max, p05, p50, p95}]} capped at 16 signals.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"runId\":{\"type\":\"string\",\"description\":\"Persisted result run id under <activeProject>/.icstudio/results\"}},\"required\":[\"runId\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
 {\"name\":\"layout.export\",\"title\":\"Export stored layout as OASIS, GDS or DEF\",\
 \"description\":\"Export a stored layout to a project-relative file (absolute paths and '..' are rejected) as OASIS, GDSII or DEF, creating parent directories and truncating/replacing any existing file. Returns {name, format, path, bytes, top, revision} with bytes the written file size.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"format\":{\"type\":\"string\",\"enum\":[\"oasis\",\"gds\",\"def\"],\"description\":\"Export format\"},\"path\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. layouts/chip.oasis ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
@@ -622,6 +626,7 @@ impl McpServer {
             | "waveform.export_vcd"
             | "waveform.export_fst"
             | "waveform.export"
+            | "waveform.stats"
             | "lef.inspect"
             | "lef.emit"
             | "lef.technology"
@@ -665,6 +670,7 @@ impl McpServer {
                     "waveform.export_vcd" => self.waveform_export_vcd_tool(id, &arguments),
                     "waveform.export_fst" => self.waveform_export_fst_tool(id, &arguments),
                     "waveform.export" => self.waveform_export_tool(id, &arguments),
+                    "waveform.stats" => self.waveform_stats_tool(id, &arguments),
                     "lef.inspect" => self.lef_inspect_tool(id, &arguments),
                     "lef.emit" => self.lef_emit_tool(id, &arguments),
                     "lef.technology" => self.lef_technology_tool(id, &arguments),
