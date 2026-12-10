@@ -138,7 +138,7 @@ impl Default for DiodeModel {
 }
 
 /// Time-domain source waveform for transient analysis.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Waveform {
     /// Trapezoidal pulse: initial value, then pulsed value, with rise/fall and a period.
     Pulse {
@@ -158,12 +158,74 @@ pub enum Waveform {
         delay: f64,
         damping: f64,
     },
+    /// Piecewise-linear (PWL) source: `(time, value)` points in seconds and
+    /// source units (volts or amperes).
+    ///
+    /// Evaluation is standard SPICE piecewise-linear interpolation: the value
+    /// is linearly interpolated between neighbouring points; before the first
+    /// point the first value is held, and after the last point the last value
+    /// is held. Points must contain at least two entries, with finite times
+    /// and values and strictly increasing times; [`Waveform::pwl`] and the
+    /// netlist parsers enforce that, while [`Waveform::value`] also behaves
+    /// sanely (holds the single value, or zero when empty) on a directly
+    /// constructed degenerate table.
+    ///
+    /// Operating-point/DC semantics are the same as every other waveform:
+    /// a PWL source contributes its value at `t = 0` (interpolated or held
+    /// per the rules above), because the DC value stamped at construction is
+    /// `value(0.0)`; a DC sweep of the source itself sweeps that DC value,
+    /// as it does for pulse/sine sources. Transient analyses (fixed-step and adaptive alike)
+    /// stamp the interpolated value at each step end through the shared
+    /// source-stamping path; PWL breakpoints are not special-cased as step
+    /// landings -- no waveform (pulse, sine, or PWL) has breakpoint stepping
+    /// in this engine.
+    Pwl {
+        /// `(time, value)` breakpoints, in increasing time order.
+        points: Vec<(f64, f64)>,
+    },
+}
+
+/// Validates a PWL point table: at least two points, finite times and
+/// values, and strictly increasing times. Every failure names the rule it
+/// broke and the offending point.
+pub(crate) fn validate_pwl_points(points: &[(f64, f64)]) -> Result<(), SimError> {
+    if points.len() < 2 {
+        return Err(invalid(format!(
+            "pwl waveform needs at least 2 points, got {}",
+            points.len()
+        )));
+    }
+    for (index, &(time, value)) in points.iter().enumerate() {
+        if !time.is_finite() || !value.is_finite() {
+            return Err(invalid(format!(
+                "pwl waveform point {index} has a non-finite time or value ({time}, {value})"
+            )));
+        }
+        if index > 0 && time <= points[index - 1].0 {
+            return Err(invalid(format!(
+                "pwl waveform times must be strictly increasing: point {index} time {time} \
+                 does not follow point {} time {}",
+                index - 1,
+                points[index - 1].0
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Waveform {
+    /// Builds a piecewise-linear waveform from `(time, value)` points.
+    ///
+    /// Validates the table (see [`validate_pwl_points`]): at least two
+    /// points, finite times and values, strictly increasing times.
+    pub fn pwl(points: Vec<(f64, f64)>) -> Result<Waveform, SimError> {
+        validate_pwl_points(&points)?;
+        Ok(Waveform::Pwl { points })
+    }
+
     /// Source value at `time` (seconds).
     pub fn value(&self, time: f64) -> f64 {
-        match *self {
+        match self {
             Waveform::Pulse {
                 initial,
                 pulsed,
@@ -173,6 +235,8 @@ impl Waveform {
                 width,
                 period,
             } => {
+                let (initial, pulsed, delay, rise, fall, width, period) =
+                    (*initial, *pulsed, *delay, *rise, *fall, *width, *period);
                 let mut t = time - delay;
                 if t < 0.0 {
                     return initial;
@@ -200,6 +264,8 @@ impl Waveform {
                 delay,
                 damping,
             } => {
+                let (offset, amplitude, frequency, delay, damping) =
+                    (*offset, *amplitude, *frequency, *delay, *damping);
                 let t = time - delay;
                 if t < 0.0 {
                     return offset;
@@ -208,6 +274,43 @@ impl Waveform {
                     + amplitude
                         * (-damping * t).exp()
                         * (2.0 * std::f64::consts::PI * frequency * t).sin()
+            }
+            Waveform::Pwl { points } => {
+                // Defensive holds for a directly constructed degenerate
+                // table (the parsers and `Waveform::pwl` reject these):
+                // empty reads as zero, a single point holds everywhere.
+                let Some(&(first_time, first_value)) = points.first() else {
+                    return 0.0;
+                };
+                // Before the first point (and exactly at it) hold the first
+                // value; a NaN time holds it too.
+                if time <= first_time || time.is_nan() {
+                    return first_value;
+                }
+                let Some(&(last_time, last_value)) = points.last() else {
+                    return first_value;
+                };
+                // After the last point (and exactly at it) hold the last value.
+                if time >= last_time {
+                    return last_value;
+                }
+                // First point at or after `time`; the guards above put it in
+                // `1..points.len()` for a validated (increasing) table.
+                let index = points.partition_point(|&(point_time, _)| point_time < time);
+                if index == 0 {
+                    return first_value;
+                }
+                if index >= points.len() {
+                    return last_value;
+                }
+                let (t0, v0) = points[index - 1];
+                let (t1, v1) = points[index];
+                if t1.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
+                    // Degenerate segment (only from an unvalidated table):
+                    // take the later value rather than dividing by zero.
+                    return v1;
+                }
+                v0 + (v1 - v0) * (time - t0) / (t1 - t0)
             }
         }
     }
@@ -528,6 +631,30 @@ impl Circuit {
             dc,
             ac: Complex::ZERO,
             waveform: None,
+        })
+    }
+
+    /// Current source driven by an arbitrary time-domain waveform during
+    /// transient, injecting the waveform's value into the positive node.
+    ///
+    /// Mirrors [`Circuit::voltage_waveform`]: the DC value seeds the
+    /// operating point with the waveform's value at `t = 0` (for a PWL
+    /// source, its interpolated or held value at `t = 0`), and transient
+    /// steps stamp the value at each step end.
+    pub fn current_waveform(
+        &mut self,
+        name: &str,
+        positive: usize,
+        negative: usize,
+        waveform: Waveform,
+    ) -> &mut Self {
+        self.push(Element::CurrentSource {
+            name: name.to_string(),
+            positive,
+            negative,
+            dc: waveform.value(0.0),
+            ac: Complex::ZERO,
+            waveform: Some(waveform),
         })
     }
 

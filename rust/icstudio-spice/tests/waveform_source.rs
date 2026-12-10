@@ -89,7 +89,12 @@ fn waveform_parameter_parses_both_source_kinds() {
         parse_waveform("sine:0.9,0.9,1meg,0,0").unwrap(),
         icstudio_spice::Waveform::Sine { frequency, .. } if frequency == 1e6
     ));
-    assert!(parse_waveform("pwl:0,0,1n,1.8").is_err());
+    assert!(matches!(
+        parse_waveform("pwl:0,0,1n,1.8").unwrap(),
+        icstudio_spice::Waveform::Pwl { points }
+        if points == [(0.0, 0.0), (1e-9, 1.8)]
+    ));
+    assert!(parse_waveform("pwl:0,0,1n").is_err());
     assert!(parse_waveform("pulse:1,2").is_err());
 }
 

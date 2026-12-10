@@ -91,14 +91,20 @@ fn spice_scale(suffix: &str) -> Option<f64> {
 /// - `pulse:v1,v2,td,tr,tf,pw,per` -- trapezoid with independent fall time;
 /// - `pulse:v1,v2,td,tr,pw,per` -- fall time defaults to the rise time;
 /// - `sine:offset,amplitude,frequency,delay,damping` -- missing trailing
-///   fields default to zero.
+///   fields default to zero;
+/// - `pwl:t1,v1,t2,v2,...` -- piecewise-linear source: an even number of
+///   time/value fields forming at least two points with strictly
+///   increasing times (see [`Waveform::Pwl`]). The value before the first
+///   point is the first value, after the last point the last value, and
+///   between points it is linearly interpolated.
 ///
-/// A `pwl:` source is not representable yet: [`Waveform`] has no piecewise
-/// variant, so it is rejected rather than silently simulated as DC.
+/// Operating-point and DC semantics follow every other waveform: the
+/// source contributes its value at `t = 0` (interpolated or held per the
+/// rules above), set when the source element is built.
 pub fn parse_waveform(spec: &str) -> Result<Waveform, SimError> {
     let (kind, arguments) = spec.split_once(':').ok_or_else(|| {
         SimError(format!(
-            "waveform '{spec}' must be 'pulse:...' or 'sine:...'"
+            "waveform '{spec}' must be 'pulse:...', 'sine:...', or 'pwl:...'"
         ))
     })?;
     let fields: Vec<&str> = if arguments.is_empty() {
@@ -150,10 +156,95 @@ pub fn parse_waveform(spec: &str) -> Result<Waveform, SimError> {
                 damping: field(4),
             })
         }
+        "pwl" => {
+            if !values.len().is_multiple_of(2) {
+                return Err(SimError(format!(
+                    "pwl waveform needs an even number of time/value fields (time/value pairs), got {}",
+                    values.len()
+                )));
+            }
+            let points: Vec<(f64, f64)> = values
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| (pair[0], pair[1]))
+                .collect();
+            // `Waveform::pwl` names the remaining failures: fewer than two
+            // points, a non-finite time/value, or non-increasing times.
+            Waveform::pwl(points)
+        }
         other => Err(SimError(format!(
-            "unsupported waveform '{other}'; expected 'pulse' or 'sine'"
+            "unsupported waveform '{other}'; expected 'pulse', 'sine', or 'pwl'"
         ))),
     }
+}
+
+/// Parses a standard SPICE netlist PWL source value, `PWL(t1 v1 t2 v2 ...)`,
+/// as written in a source's value field (`Vname n+ n- PWL(...)`).
+///
+/// Fields inside the parentheses are SPICE literals separated by commas
+/// and/or whitespace -- the schematic `pwl:` parameter and the netlist
+/// form share the same value parser and the same point validation
+/// (even field count, at least two points, finite fields, strictly
+/// increasing times), and the same interpolation and hold rules as
+/// [`Waveform::Pwl`].
+///
+/// This is the generic source path in this crate's binder: a voltage
+/// source whose value field is a `PWL(...)` literal (and which carries no
+/// schematic `waveform` parameter) is bound as a PWL waveform source.
+/// `SIN(...)`/`PULSE(...)` value literals have no generic binder path --
+/// they flow only through the schematic `waveform` parameter, exactly as
+/// before -- and the structural netlist IR has no current-source device
+/// kind, so an `Iname ... PWL(...)` line cannot reach this binder from a
+/// parsed netlist or schematic; programmatic current sources use
+/// [`Circuit::current_waveform`].
+pub fn parse_netlist_pwl(text: &str) -> Result<Waveform, SimError> {
+    let text = text.trim();
+    let malformed = || {
+        SimError(format!(
+            "pwl source '{text}' must have the form PWL(t1 v1 t2 v2 ...)"
+        ))
+    };
+    let Some(rest) = text
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("pwl"))
+        .map(|_| &text[3..])
+    else {
+        return Err(malformed());
+    };
+    let inner = rest
+        .trim()
+        .strip_prefix('(')
+        .and_then(|body| body.trim_end().strip_suffix(')'))
+        .ok_or_else(malformed)?;
+    let fields: Vec<&str> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|field| !field.is_empty())
+        .collect();
+    if !fields.len().is_multiple_of(2) {
+        return Err(SimError(format!(
+            "pwl source needs an even number of time/value fields (time/value pairs), got {}",
+            fields.len()
+        )));
+    }
+    let values: Vec<f64> = fields
+        .iter()
+        .map(|field| parse_spice_value(field))
+        .collect::<Result<_, _>>()?;
+    let points: Vec<(f64, f64)> = values
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| (pair[0], pair[1]))
+        .collect();
+    Waveform::pwl(points)
+}
+
+/// Whether a source value field is written in `PWL(...)` netlist form.
+fn is_netlist_pwl(text: &str) -> bool {
+    text.trim()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("pwl"))
 }
 
 /// Binds a validated structural netlist to Level-1 MOSFET models and builds a
@@ -240,6 +331,14 @@ fn bind_instance(
             match instance.parameters.get("waveform") {
                 Some(spec) => {
                     let waveform = parse_waveform(spec)?;
+                    circuit.voltage_waveform(&instance.name, positive, negative, waveform);
+                }
+                None if is_netlist_pwl(&instance.model_or_value) => {
+                    // Generic netlist form `Vname n+ n- PWL(...)`: the value
+                    // field itself carries the waveform. (The structural IR
+                    // has no current-source kind, so this path is voltage
+                    // only; see `parse_netlist_pwl`.)
+                    let waveform = parse_netlist_pwl(&instance.model_or_value)?;
                     circuit.voltage_waveform(&instance.name, positive, negative, waveform);
                 }
                 None => {
@@ -407,5 +506,86 @@ mod tests {
         close(parse_spice_value("10ohm").unwrap(), 10.0);
         close(parse_spice_value("1kHz").unwrap(), 1e3);
         close(parse_spice_value("1mil").unwrap(), 25.4e-6);
+    }
+
+    #[test]
+    fn pwl_waveform_parameter_parses_time_value_pairs() {
+        assert!(matches!(
+            parse_waveform("pwl:0,0,1n,1.8,2n,1.8").unwrap(),
+            Waveform::Pwl { points }
+            if points == [(0.0, 0.0), (1e-9, 1.8), (2e-9, 1.8)]
+        ));
+        // Kind is case-insensitive, like pulse/sine.
+        assert!(matches!(
+            parse_waveform("PWL:0,0,1u,1m").unwrap(),
+            Waveform::Pwl { points } if points == [(0.0, 0.0), (1e-6, 1e-3)]
+        ));
+    }
+
+    #[test]
+    fn pwl_waveform_parameter_names_its_errors() {
+        // Odd field count: a dangling time with no value.
+        let odd = parse_waveform("pwl:0,0,1n").unwrap_err();
+        assert!(odd.0.contains("even"), "{odd}");
+        // One point only.
+        let one = parse_waveform("pwl:0,0").unwrap_err();
+        assert!(one.0.contains("at least 2 points"), "{one}");
+        // No points at all.
+        assert!(
+            parse_waveform("pwl:")
+                .unwrap_err()
+                .0
+                .contains("at least 2 points")
+        );
+        // Equal times are not strictly increasing.
+        let equal = parse_waveform("pwl:0,0,0,1").unwrap_err();
+        assert!(equal.0.contains("strictly increasing"), "{equal}");
+        // Decreasing times.
+        let decreasing = parse_waveform("pwl:2n,0,1n,1").unwrap_err();
+        assert!(decreasing.0.contains("strictly increasing"), "{decreasing}");
+        // A bad SPICE literal inside the pairs.
+        let bad = parse_waveform("pwl:0,0,nope,1").unwrap_err();
+        assert!(bad.0.contains("invalid SPICE value"), "{bad}");
+        // Missing kind separator now names pwl among the expected kinds.
+        let bare = parse_waveform("pwl").unwrap_err();
+        assert!(bare.0.contains("'pwl:...'"), "{bare}");
+    }
+
+    #[test]
+    fn netlist_pwl_source_parses_the_generic_form() {
+        // Space separated, the textbook SPICE spelling.
+        assert!(matches!(
+            parse_netlist_pwl("PWL(0 0 1n 1.8)").unwrap(),
+            Waveform::Pwl { points } if points == [(0.0, 0.0), (1e-9, 1.8)]
+        ));
+        // Comma separated, lowercase, as a single netlist token.
+        assert!(matches!(
+            parse_netlist_pwl("pwl(0,0,1u,1m,2u,0)").unwrap(),
+            Waveform::Pwl { points }
+            if points == [(0.0, 0.0), (1e-6, 1e-3), (2e-6, 0.0)]
+        ));
+        // Same named errors as the schematic parameter.
+        assert!(
+            parse_netlist_pwl("PWL(0 0 1n)")
+                .unwrap_err()
+                .0
+                .contains("even")
+        );
+        assert!(
+            parse_netlist_pwl("PWL(0 0)")
+                .unwrap_err()
+                .0
+                .contains("at least 2 points")
+        );
+        assert!(
+            parse_netlist_pwl("PWL(0 0 0 1)")
+                .unwrap_err()
+                .0
+                .contains("strictly increasing")
+        );
+        assert!(parse_netlist_pwl("PWL(0 0 nope 1)").is_err());
+        assert!(parse_netlist_pwl("PWL 0 0 1n 1").is_err());
+        assert!(parse_netlist_pwl("PWL(0 0 1n 1").is_err());
+        assert!(parse_netlist_pwl("1.8").is_err());
     }
 }
