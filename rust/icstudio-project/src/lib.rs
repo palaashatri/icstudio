@@ -48,6 +48,12 @@ pub use router::{
 mod layout_store;
 pub use layout_store::{GDS_EXTENSION, LAYOUTS_DIRECTORY, LayoutStore, LayoutStoreError};
 
+mod view_links;
+pub use view_links::{
+    LinkKind, VIEW_LINKS_FILE, VIEW_LINKS_SCHEMA_VERSION, VIEW_LINKS_TEMP_FILE, ViewLink,
+    ViewLinkEntry, ViewLinkError, ViewLinkKey, ViewLinks, ViewLinksError,
+};
+
 mod store;
 pub use store::{
     ProjectStore, ProjectStoreError, SNAPSHOT_FILE, SNAPSHOT_TEMP_FILE, STATE_DIRECTORY,

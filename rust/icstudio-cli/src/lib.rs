@@ -17,7 +17,7 @@ use icstudio_platform::{
     licence::LicencePolicy,
     parse_cargo_lock,
 };
-use icstudio_project::{ObjectId, Revision};
+use icstudio_project::{LinkKind, ObjectId, Revision, ViewLink, ViewLinks};
 
 pub mod tapeout;
 
@@ -58,7 +58,10 @@ Commands:\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
 \x20 schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
-\x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n";
+\x20 layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]\n\
+\x20 project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME\n\
+\x20 project unlink-view --path PATH --library LIB --cell CELL --view VIEW\n\
+\x20 project links --path PATH\n";
 
 /// CLI failure: a malformed invocation or an execution error.
 #[derive(Debug)]
@@ -103,6 +106,18 @@ impl From<icstudio_schematic::SchematicError> for CliError {
 
 impl From<icstudio_project::LayoutStoreError> for CliError {
     fn from(error: icstudio_project::LayoutStoreError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_schematic::SymbolError> for CliError {
+    fn from(error: icstudio_schematic::SymbolError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_project::ViewLinksError> for CliError {
+    fn from(error: icstudio_project::ViewLinksError) -> Self {
         CliError::Failure(error.to_string())
     }
 }
@@ -293,8 +308,121 @@ fn project_command(
                 }),
             )
         }
+        "link-view" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project link-view requires --library"))?;
+            let cell = take_option(args, "--cell")?
+                .ok_or_else(|| usage("project link-view requires --cell"))?;
+            let view = take_option(args, "--view")?
+                .ok_or_else(|| usage("project link-view requires --view"))?;
+            let kind_text = take_option(args, "--kind")?
+                .ok_or_else(|| usage("project link-view requires --kind"))?;
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("project link-view requires --name"))?;
+            require_empty(args)?;
+            let kind = LinkKind::parse(&kind_text).ok_or_else(|| {
+                usage(format!(
+                    "unknown link kind '{kind_text}'; expected 'schematic', 'layout', or 'symbol'"
+                ))
+            })?;
+            let snapshot = icstudio_project::ProjectStore::open_snapshot(&path)?;
+            let mut links = ViewLinks::load(&path)?;
+            // Hierarchy and name validation happen here; the link is only
+            // persisted once the target is known to exist, so a failed
+            // target check leaves the stored links untouched.
+            links.link(
+                &snapshot,
+                &library,
+                &cell,
+                &view,
+                ViewLink {
+                    kind,
+                    name: name.clone(),
+                },
+            )?;
+            verify_link_target(&path, kind, &name)?;
+            ViewLinks::save(&path, &links)?;
+            let stored = links.get(&library, &cell, &view).expect("link just stored");
+            writeln!(
+                out,
+                "{}",
+                view_link_entry_json(&library, &cell, &view, stored)
+            )?;
+            Ok(())
+        }
+        "unlink-view" => {
+            let library = take_option(args, "--library")?
+                .ok_or_else(|| usage("project unlink-view requires --library"))?;
+            let cell = take_option(args, "--cell")?
+                .ok_or_else(|| usage("project unlink-view requires --cell"))?;
+            let view = take_option(args, "--view")?
+                .ok_or_else(|| usage("project unlink-view requires --view"))?;
+            require_empty(args)?;
+            let mut links = ViewLinks::load(&path)?;
+            let removed = links.unlink(&library, &cell, &view)?;
+            ViewLinks::save(&path, &links)?;
+            writeln!(
+                out,
+                "{}",
+                view_link_entry_json(&library, &cell, &view, &removed)
+            )?;
+            Ok(())
+        }
+        "links" => {
+            require_empty(args)?;
+            let links = ViewLinks::load(&path)?;
+            writeln!(out, "{}", bounded_view_links_json(&links))?;
+            Ok(())
+        }
         other => Err(usage(format!("unknown project command '{other}'"))),
     }
+}
+
+/// Compact JSON for one view link together with its hierarchy key.
+fn view_link_entry_json(library: &str, cell: &str, view: &str, link: &ViewLink) -> String {
+    icstudio_project::ViewLinkEntry {
+        library: library.to_string(),
+        cell: cell.to_string(),
+        view: view.to_string(),
+        link: link.clone(),
+    }
+    .to_json()
+}
+
+/// Bounded JSON array of every stored view link, sorted by
+/// `(library, cell, view)` (at most [`MAX_SUMMARY_ENTRIES`] entries).
+fn bounded_view_links_json(links: &ViewLinks) -> String {
+    let entries = links
+        .list()
+        .into_iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|entry| entry.to_json())
+        .collect::<Vec<_>>();
+    format!("[{}]", entries.join(","))
+}
+
+/// Verifies that the artifact `name` exists (and decodes) in the store for
+/// `kind`, naming the missing artifact and listing what exists.
+fn verify_link_target(path: &Path, kind: LinkKind, name: &str) -> Result<(), CliError> {
+    match kind {
+        LinkKind::Schematic => {
+            open_stored_schematic(path, name)?;
+        }
+        LinkKind::Layout => {
+            load_stored_layout(path, name)?;
+        }
+        LinkKind::Symbol => {
+            let available = icstudio_schematic::SymbolStore::list(path)?;
+            if !available.iter().any(|candidate| candidate == name) {
+                return Err(CliError::Failure(format!(
+                    "unknown symbol '{name}'; available: {}",
+                    bounded_names(&available)
+                )));
+            }
+            icstudio_schematic::SymbolStore::open(path, name)?;
+        }
+    }
+    Ok(())
 }
 
 fn commit_mutation(
@@ -2505,6 +2633,9 @@ mod tests {
             "pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]",
             "schematic patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
             "layout patch --path PATH --name NAME --expected-revision N --ops FILE [--dry-run]",
+            "project link-view --path PATH --library LIB --cell CELL --view VIEW --kind schematic|layout|symbol --name NAME",
+            "project unlink-view --path PATH --library LIB --cell CELL --view VIEW",
+            "project links --path PATH",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
