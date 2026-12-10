@@ -1074,6 +1074,76 @@ impl Schematic {
         Ok(self)
     }
 
+    /// Returns a copy of this schematic with `overrides` applied to its
+    /// schematic parameters, leaving this schematic untouched.
+    ///
+    /// The merged parameter map is this schematic's declared parameters
+    /// with each entry of `overrides` substituted in: a name already
+    /// declared takes the override value, and a name the schematic does
+    /// not declare is added as a new parameter (the same add semantics
+    /// as [`with_parameter`](Schematic::with_parameter); a caller that
+    /// only substitutes parameters the netlister references will find an
+    /// unused added parameter inert). Because `with_parameter` is
+    /// add-only, the copy is rebuilt through the public builders feeding
+    /// it the merged map, so that method's name/value validation is the
+    /// validation applied to every merged entry and its errors propagate
+    /// named by parameter. Everything else is copied from this schematic
+    /// through the same builders, in the same order the CLI rebuild
+    /// uses: the name and revision, ports and their electrical
+    /// directions, instances, instance positions and orientations,
+    /// graphical wires, and net labels. The rebuilt schematic is then
+    /// checked with [`validate`](Schematic::validate) and that check's
+    /// errors propagate too, so an `Ok` result is always a valid
+    /// schematic; nothing is written to any store.
+    ///
+    /// An empty `overrides` map returns a validated clone of this
+    /// schematic, which is equal to it whenever this schematic is valid.
+    pub fn with_overridden_parameters(
+        &self,
+        overrides: &BTreeMap<String, String>,
+    ) -> Result<Schematic, SchematicError> {
+        if overrides.is_empty() {
+            let cloned = self.clone();
+            cloned.validate()?;
+            return Ok(cloned);
+        }
+        let mut parameters = self.parameters.clone();
+        for (name, value) in overrides {
+            parameters.insert(name.clone(), value.clone());
+        }
+        let mut rebuilt = Schematic::new(self.name.clone())?.with_revision(self.revision);
+        for port in &self.ports {
+            rebuilt = rebuilt.with_port(port.clone())?;
+        }
+        for (port, direction) in &self.port_directions {
+            rebuilt = rebuilt.with_port_direction(port.clone(), *direction)?;
+        }
+        for (name, value) in &parameters {
+            rebuilt = rebuilt
+                .with_parameter(name.clone(), value.clone())
+                .map_err(|error| {
+                    SchematicError(format!("invalid parameter '{name}={value}': {}", error.0))
+                })?;
+        }
+        for instance in self.instances.values() {
+            rebuilt = rebuilt.with_instance(instance.clone())?;
+        }
+        for (instance, position) in &self.positions {
+            rebuilt = rebuilt.with_position(instance.clone(), *position)?;
+        }
+        for (instance, orientation) in &self.orientations {
+            rebuilt = rebuilt.with_orientation(instance.clone(), *orientation)?;
+        }
+        for wire in &self.wires {
+            rebuilt = rebuilt.with_wire(wire.clone())?;
+        }
+        for label in &self.labels {
+            rebuilt = rebuilt.with_label(label.clone())?;
+        }
+        rebuilt.validate()?;
+        Ok(rebuilt)
+    }
+
     /// Adds a validated instance; duplicate instance names are rejected.
     pub fn with_instance(mut self, instance: Instance) -> Result<Self, SchematicError> {
         instance.validate()?;

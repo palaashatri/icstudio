@@ -86,6 +86,48 @@ fn divider() -> Schematic {
         .unwrap()
 }
 
+/// V1 drives `in`; R1/R2 divide it onto `out`, taking their values from
+/// the schematic parameters `rval`/`r2val` (both `1k`): the output is 0.5
+/// by default and one third with `rval=2k`.
+fn parameterized_divider() -> Schematic {
+    Schematic::new("divider")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_parameter("rval", "1k")
+        .unwrap()
+        .with_parameter("r2val", "1k")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val").unwrap(),
+        )
+        .unwrap()
+}
+
+/// A stored parameterized divider at revision 1 inside an openable project.
+fn parameterized_divider_project() -> PathBuf {
+    let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "parameterized-divider-demo",
+        icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+    )
+    .unwrap();
+    let saved = SchematicStore::save(&root, 0, &parameterized_divider()).unwrap();
+    assert_eq!(saved.revision(), 1);
+    root
+}
+
 /// A stored divider at revision 1 inside an openable project.
 fn divider_project() -> PathBuf {
     let root = unique_temp();
@@ -204,6 +246,7 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
     for parameter in [
         "name",
         "netlist",
+        "parameters",
         "timeStep",
         "stopTime",
         "startFrequency",
@@ -219,6 +262,19 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "simulate schema is missing '{parameter}'"
         );
     }
+    // The parameters property is an object whose values are strings.
+    let parameters = properties.get("parameters").expect("parameters property");
+    assert_eq!(
+        parameters.get("type").and_then(JsonValue::as_str),
+        Some("object")
+    );
+    assert_eq!(
+        parameters
+            .get("additionalProperties")
+            .and_then(|value| value.get("type"))
+            .and_then(JsonValue::as_str),
+        Some("string")
+    );
 }
 
 #[test]
@@ -782,6 +838,225 @@ fn simulate_persist_writes_a_manifest() {
         ResultStore::list(&root.join(".icstudio/results")).unwrap(),
         [run]
     );
+}
+
+#[test]
+fn simulate_parameters_override_changes_op_without_touching_stored_schematic() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let schematic_file = root.join(".icstudio/schematics/divider.icsch");
+    let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+    let stored_before = SchematicStore::open(&root, "divider").unwrap();
+
+    // Default run: a 1k/1k divider halves the 1 V input.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            90,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\"}",
+        )],
+    );
+    let default = structured(&responses[0]);
+    assert_eq!(node_voltage(default, "out"), 0.5);
+    let default_run = default
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("default run id")
+        .to_string();
+
+    // Overriding `rval` to 2k moves the output to one third of the input
+    // and gives the run its own identity.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            91,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":{\"rval\":\"2k\"}}",
+        )],
+    );
+    let overridden = structured(&responses[0]);
+    let output = node_voltage(overridden, "out");
+    assert!((output - 1.0 / 3.0).abs() < 1e-6, "output {output}");
+    let overridden_run = overridden
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("overridden run id");
+    assert!(
+        overridden_run.starts_with("divider-op-"),
+        "{overridden_run}"
+    );
+    assert_ne!(overridden_run, default_run);
+
+    // The tool's explicit accuracy is honoured on the overridden path
+    // (unlike the CLI, which uses moderate): the summary reports liberal
+    // and the run identity differs from the moderate overridden run.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            92,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"accuracy\":\"liberal\",\
+             \"parameters\":{\"rval\":\"2k\"}}",
+        )],
+    );
+    let liberal = structured(&responses[0]);
+    assert_eq!(
+        liberal
+            .get("accuracy")
+            .and_then(|block| block.get("mode"))
+            .and_then(JsonValue::as_str),
+        Some("liberal")
+    );
+    assert_ne!(
+        liberal.get("runId").and_then(JsonValue::as_str),
+        Some(overridden_run)
+    );
+
+    // Overriding with the declared value, and an empty parameters object,
+    // both reproduce the default run exactly.
+    for (id, arguments) in [
+        (
+            93,
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":{\"rval\":\"1k\"}}",
+        ),
+        (
+            94,
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":{}}",
+        ),
+    ] {
+        let responses = serve(&server, &[tool_call(id, "simulate", arguments)]);
+        let summary = structured(&responses[0]);
+        assert_eq!(node_voltage(summary, "out"), 0.5);
+        assert_eq!(
+            summary.get("runId").and_then(JsonValue::as_str),
+            Some(default_run.as_str())
+        );
+    }
+
+    // The stored schematic is untouched: same bytes, revision, and
+    // declared parameter values.
+    let bytes_after = std::fs::read(&schematic_file).expect("stored schematic bytes");
+    assert_eq!(bytes_after, bytes_before);
+    let stored_after = SchematicStore::open(&root, "divider").unwrap();
+    assert_eq!(stored_after.revision(), stored_before.revision());
+    assert_eq!(
+        stored_after.parameters().get("rval").map(String::as_str),
+        Some("1k")
+    );
+    assert_eq!(
+        stored_after.parameters().get("r2val").map(String::as_str),
+        Some("1k")
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn simulate_parameters_persist_stores_run_without_touching_stored_schematic() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let schematic_file = root.join(".icstudio/schematics/divider.icsch");
+    let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            95,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"persist\":true,\
+             \"parameters\":{\"rval\":\"2k\"}}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    let output = node_voltage(summary, "out");
+    assert!((output - 1.0 / 3.0).abs() < 1e-6, "output {output}");
+    let run = persisted_run(summary);
+    assert!(run.starts_with("divider-op-"), "{run}");
+    assert_eq!(
+        summary.get("runId").and_then(JsonValue::as_str),
+        Some(run.as_str())
+    );
+    let directory = root.join(".icstudio/results").join(&run);
+    assert!(directory.join("manifest.icres").is_file());
+
+    // Persisting the overridden run wrote only derived results: the
+    // stored schematic is byte-identical at the same revision.
+    assert_eq!(
+        std::fs::read(&schematic_file).expect("stored schematic bytes"),
+        bytes_before
+    );
+    assert_eq!(
+        SchematicStore::open(&root, "divider").unwrap().revision(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn simulate_parameters_reject_netlist_and_non_string_values() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            // Parameters apply to stored schematics only, never to
+            // netlist runs.
+            tool_call(
+                96,
+                "simulate",
+                "{\"netlist\":\"whatever.spice\",\"analysis\":\"op\",\
+                 \"parameters\":{\"rval\":\"2k\"}}",
+            ),
+            // Values must be strings.
+            tool_call(
+                97,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":{\"rval\":2}}",
+            ),
+            // The argument itself must be an object.
+            tool_call(
+                98,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":\"rval=2k\"}",
+            ),
+            tool_call(
+                99,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":[\"rval=2k\"]}",
+            ),
+            // An invalid parameter name is rejected by name.
+            tool_call(
+                100,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\
+                 \"parameters\":{\"my param\":\"1k\"}}",
+            ),
+        ],
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(error_code(response), -32602, "response {index}");
+    }
+    assert!(
+        error_message(&responses[0]).contains("parameters"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[0]).contains("netlist"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[1]).contains("parameters"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert!(
+        error_message(&responses[4]).contains("my param"),
+        "{}",
+        error_message(&responses[4])
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

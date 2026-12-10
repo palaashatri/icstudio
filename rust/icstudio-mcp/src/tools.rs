@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
-use icstudio_netlist::{Netlist, SpiceParser};
+use icstudio_netlist::{DeviceKind, Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape};
 use icstudio_results::{
     DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst,
@@ -20,8 +20,8 @@ use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SolverKind, Sparams, device_model_package,
-    device_package, load_circuit, run_netlist_simulation_with_solver, run_simulation_with_accuracy,
-    schematic_library, significant,
+    device_package, load_circuit, mosfet_model, run_netlist_simulation_with_solver,
+    run_simulation_with_accuracy, schematic_library, significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -461,6 +461,21 @@ impl McpServer {
         }
     }
 
+    /// `simulate`: run a stored schematic (`name`) or a SPICE netlist file
+    /// (`netlist`, mutually exclusive) through the shared native SPICE entry
+    /// points, so run identity, summaries, and persistence match the CLI.
+    ///
+    /// The optional `parameters` object (parameter name to string value)
+    /// overrides schematic parameters for this run only, mirroring the CLI
+    /// `simulate --param` discipline: it is a named `-32602` refusal with
+    /// `netlist`, and with `name` the stored schematic is loaded, copied via
+    /// [`Schematic::with_overridden_parameters`], flattened over the project
+    /// library, and run through `run_netlist_simulation_with_solver` under
+    /// this tool's own `accuracy`/`solver`/`adaptive`/`persist` arguments
+    /// (the CLI's overridden runs hard-code moderate accuracy because the CLI
+    /// has no accuracy option; MCP honours the caller's). The stored
+    /// schematic is never modified. Absent or empty `parameters` takes the
+    /// existing schematic-mode path unchanged.
     pub(crate) fn simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match optional_string(arguments, "name") {
             Ok(name) => name,
@@ -492,6 +507,27 @@ impl McpServer {
             && let Err(message) = validate_netlist_path(path)
         {
             return error_response(id, -32602, &message);
+        }
+        let parameters = match optional_string_map(arguments, "parameters") {
+            Ok(parameters) => parameters,
+            Err(message) => {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "invalid 'parameters': {message}; expected an object mapping \
+                         parameter names to string values"
+                    ),
+                );
+            }
+        };
+        if !parameters.is_empty() && netlist_arg.is_some() {
+            return error_response(
+                id,
+                -32602,
+                "simulate 'parameters' requires 'name' (stored schematic); \
+                 it cannot be used with 'netlist'",
+            );
         }
         let analysis = match required_string(arguments, "analysis") {
             Ok(analysis) => analysis,
@@ -721,6 +757,96 @@ impl McpServer {
                  (SPICE netlist path relative to the active project)",
             );
         };
+        if !parameters.is_empty() {
+            // Stored schematic with run-only `parameters` overrides: load
+            // it, apply the overrides to an in-memory copy (the stored
+            // schematic is never modified), flatten over the project
+            // library with the overridden schematic replacing the stored
+            // one, and run the shared netlist entry point. Unlike the CLI
+            // overridden path, which hard-codes moderate accuracy, this
+            // honours the tool's explicit `accuracy` (and `solver`,
+            // `adaptive`, and `persist`) arguments exactly as the
+            // schematic-mode path below does.
+            let stored = match SchematicStore::open(active, &name) {
+                Ok(stored) => stored,
+                Err(error) => return error_response(id, -32001, &error.0),
+            };
+            let overridden = match stored.with_overridden_parameters(&parameters) {
+                Ok(overridden) => overridden,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32602,
+                        &format!("invalid 'parameters' for schematic '{name}': {}", error.0),
+                    );
+                }
+            };
+            let mut library = match schematic_library(active) {
+                Ok(library) => library,
+                Err(error) => return error_response(id, -32001, &error.0),
+            };
+            library.insert(overridden.name().to_string(), overridden.clone());
+            let flattened = match netlist(&overridden, &library) {
+                Ok(flattened) => flattened,
+                Err(error) => return error_response(id, -32001, &error.0),
+            };
+            // The netlist entry point binds only against the model
+            // package, so check the flattened MOSFET models against the
+            // requested device package too, with the same messages the
+            // schematic-mode binding reports.
+            let (Some(models), Some(devices)) = (
+                device_model_package(&model_package_name),
+                device_package(&package_name),
+            ) else {
+                return error_response(
+                    id,
+                    -32602,
+                    "unknown model or device package for overridden simulation",
+                );
+            };
+            let Some(top_circuit) = flattened.circuits().get(flattened.top()) else {
+                return error_response(id, -32001, "netlist top circuit is missing");
+            };
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "unknown MOSFET model '{}' in package '{}'",
+                            instance.model_or_value,
+                            devices.name()
+                        ),
+                    );
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "unknown MOSFET model '{}' in model package '{}'",
+                            instance.model_or_value, models.name
+                        ),
+                    );
+                }
+            }
+            return match run_netlist_simulation_with_solver(
+                active, &flattened, &name, &models, &analysis, accuracy, persist, solver, adaptive,
+            ) {
+                Ok(summary) => tool_result(id, &summary.to_json()),
+                Err(error) => error_response(
+                    id,
+                    match error.kind() {
+                        SimulationErrorKind::Request => -32602,
+                        SimulationErrorKind::Runtime => -32001,
+                    },
+                    error.message(),
+                ),
+            };
+        }
         let request = SimulationRequest {
             schematic_name: name,
             analysis,
