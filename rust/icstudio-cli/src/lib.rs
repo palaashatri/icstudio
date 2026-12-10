@@ -67,6 +67,7 @@ Commands:\n\
 \x20 technology list --path PATH\n\
 \x20 technology show --path PATH --name NAME\n\
 \x20 technology export --path PATH --name NAME --output FILE\n\
+\x20 technology update --path PATH --name NAME --input FILE --expected-revision N\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -2127,14 +2128,18 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
     value.map(json_string).unwrap_or_else(|| "null".to_string())
 }
 
-/// `technology import|list|show|export --path PATH ...`.
+/// `technology import|list|show|export|update --path PATH ...`.
 ///
 /// Bounds: storage only. A stored technology is not attached to any library
-/// or cell yet, and storing is create-only with no revisioning (a duplicate
-/// import is refused and leaves the stored file unchanged; updating a
-/// stored technology is a future revision-checked slice). The stored bytes
-/// are the canonical [`icstudio_project::write_lef`] re-emission of the
-/// parsed library, not the original file text.
+/// or cell yet. Storing via `import` is create-only (a duplicate import is
+/// refused and leaves the stored file unchanged); updating via `update` is
+/// revision-checked against the technology's `<name>.rev` sidecar (created
+/// at revision 1 by `import`; see
+/// [`icstudio_project::TechnologyStore::save_at`]). The `.lef`/`.rev` pair
+/// is renamed `.lef` first, then `.rev`, with no journal in this slice, so
+/// an interruption between the renames can leave the pair inconsistent.
+/// The stored bytes are the canonical [`icstudio_project::write_lef`]
+/// re-emission of the parsed library, not the original file text.
 ///
 /// `technology import` reads and parses the LEF file first (the
 /// [`load_lef_library`] errors: `cannot read lef library '<input>': ...` /
@@ -2146,6 +2151,17 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
 /// `{"name":...,"layers":N,"vias":N,"macros":N,"dbuPerMicron":N}` with the
 /// exact counts of the stored library (the canonical stored bytes re-parse
 /// to the same library, so these are the stored counts).
+///
+/// `technology update` reads and parses the LEF file first (the same
+/// [`load_lef_library`] errors, before any store access), then saves
+/// through [`icstudio_project::TechnologyStore::save_at`], so an unknown
+/// name is the named `unknown technology '<name>'` error and a stale
+/// `--expected-revision` is `revision conflict: expected N, current M`;
+/// neither writes anything. A missing `--expected-revision`, or a
+/// non-integer one, is a usage error like `layout patch`'s. On success it
+/// prints one bounded JSON line
+/// `{"name":...,"revision":N,"layers":N,"vias":N,"macros":N,"dbuPerMicron":N}`
+/// mirroring the `import` summary plus the new revision.
 ///
 /// `technology list` prints `{"technologies":[{"name":...},...]}` sorted,
 /// mirroring the `layout list` shape. `technology show` prints the same
@@ -2245,6 +2261,34 @@ fn technology_command(
                 library.layers.len(),
                 library.vias.len(),
                 library.macros.len()
+            )?;
+            Ok(())
+        }
+        "update" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("technology update requires --name"))?;
+            let input = take_option(args, "--input")?
+                .ok_or_else(|| usage("technology update requires --input"))?;
+            let expected_revision = required_expected_revision(args, "technology update")?;
+            require_empty(args)?;
+            // Read and parse first, before any store access, so a missing
+            // or malformed input leaves the stored technology unchanged.
+            let library = load_lef_library(root, &input)?;
+            let revision = icstudio_project::TechnologyStore::save_at(
+                &path,
+                &name,
+                expected_revision,
+                &library,
+            )?;
+            writeln!(
+                out,
+                "{{\"name\":{},\"revision\":{},\"layers\":{},\"vias\":{},\"macros\":{},\"dbuPerMicron\":{}}}",
+                json_string(&name),
+                revision,
+                library.layers.len(),
+                library.vias.len(),
+                library.macros.len(),
+                library.dbu_per_micron
             )?;
             Ok(())
         }
@@ -3769,6 +3813,7 @@ mod tests {
             "technology list --path PATH",
             "technology show --path PATH --name NAME",
             "technology export --path PATH --name NAME --output FILE",
+            "technology update --path PATH --name NAME --input FILE --expected-revision N",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -10150,6 +10195,42 @@ END LIBRARY
                 "technology export requires --output",
             ),
             (
+                vec!["technology", "update", "--path", path],
+                "technology update requires --name",
+            ),
+            (
+                vec!["technology", "update", "--path", path, "--name", "tech1"],
+                "technology update requires --input",
+            ),
+            (
+                vec![
+                    "technology",
+                    "update",
+                    "--path",
+                    path,
+                    "--name",
+                    "tech1",
+                    "--input",
+                    "design.lef",
+                ],
+                "technology update requires --expected-revision",
+            ),
+            (
+                vec![
+                    "technology",
+                    "update",
+                    "--path",
+                    path,
+                    "--name",
+                    "tech1",
+                    "--input",
+                    "design.lef",
+                    "--expected-revision",
+                    "soon",
+                ],
+                "--expected-revision requires a non-negative integer, found 'soon'",
+            ),
+            (
                 vec![
                     "technology",
                     "import",
@@ -10193,5 +10274,220 @@ END LIBRARY
             err.contains("technology export --path PATH --name NAME --output FILE"),
             "{err}"
         );
+        assert!(
+            err.contains(
+                "technology update --path PATH --name NAME --input FILE --expected-revision N"
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn technology_update_is_revision_checked() {
+        let project = new_commands_project("technologyupdate");
+        let path = project.to_string_lossy().to_string();
+        let input = write_text_file(&project, "design.lef", LEF_CLI_FIXTURE);
+
+        let (status, _, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &input,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        // `import` creates the technology at revision 1 (with its sidecar).
+        assert_eq!(
+            icstudio_project::TechnologyStore::revision(&project, "tech1").unwrap(),
+            1
+        );
+
+        let updated_text = "\
+VERSION 5.8 ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal2
+END LIBRARY
+";
+        let updated = write_text_file(&project, "updated.lef", updated_text);
+
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "update",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &updated,
+            "--expected-revision",
+            "1",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let updated_summary = summary(&out);
+        assert_eq!(
+            updated_summary.get("name").and_then(|value| value.as_str()),
+            Some("tech1")
+        );
+        assert_eq!(
+            updated_summary
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            updated_summary
+                .get("layers")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            updated_summary.get("vias").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            updated_summary
+                .get("macros")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            updated_summary
+                .get("dbuPerMicron")
+                .and_then(|value| value.as_i64()),
+            Some(1000)
+        );
+        assert_eq!(
+            icstudio_project::TechnologyStore::revision(&project, "tech1").unwrap(),
+            2
+        );
+
+        // `technology show` now equals `lef inspect` of the new library.
+        let (status, inspect_out, err) = run_capture(&["lef", "inspect", "--input", &updated]);
+        assert_eq!(status, 0, "{err}");
+        let (status, show_out, err) =
+            run_capture(&["technology", "show", "--path", &path, "--name", "tech1"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(show_out, inspect_out);
+
+        let stored_before =
+            std::fs::read(icstudio_project::TechnologyStore::path(&project, "tech1").unwrap())
+                .unwrap();
+
+        // A stale expectation conflicts and leaves the stored file unchanged.
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "update",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &updated,
+            "--expected-revision",
+            "1",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("revision conflict: expected 1, current 2"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::TechnologyStore::path(&project, "tech1").unwrap())
+                .unwrap(),
+            stored_before
+        );
+
+        // A missing `--expected-revision` is a usage error (with usage text).
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "update",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &updated,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: technology update requires --expected-revision\n"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "technology update --path PATH --name NAME --input FILE --expected-revision N"
+            ),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::TechnologyStore::path(&project, "tech1").unwrap())
+                .unwrap(),
+            stored_before
+        );
+
+        // An unknown technology is the store's named error.
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "update",
+            "--path",
+            &path,
+            "--name",
+            "missing",
+            "--input",
+            &updated,
+            "--expected-revision",
+            "1",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown technology 'missing'"), "{err}");
+
+        // A malformed input is parsed before any store access and stores
+        // nothing: the stored technology is unchanged at revision 2.
+        let malformed = write_text_file(
+            &project,
+            "malformed.lef",
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "update",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &malformed,
+            "--expected-revision",
+            "2",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid lef library '{malformed}'")),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(icstudio_project::TechnologyStore::path(&project, "tech1").unwrap())
+                .unwrap(),
+            stored_before
+        );
+        assert_eq!(
+            icstudio_project::TechnologyStore::revision(&project, "tech1").unwrap(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(project);
     }
 }
