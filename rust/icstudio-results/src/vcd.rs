@@ -46,15 +46,20 @@
 //! blocks. Unsupported block, pack, or variable types fail the whole read
 //! with a named error rather than dropping a signal.
 //!
-//! FST export ([`write_fst`]) emits only the scalar subset that reader
-//! accepts: at most [`VCD_MAX_SIGNALS`] signals whose 0.0/1.0/NaN values lie
-//! on one shared, strictly increasing, finite, non-negative, integer-valued
-//! axis; vector and analog signals are out of subset. The writer declares
-//! timescale exponent 0 (1s units), so axis numbers are written verbatim as
-//! timescale units and are not converted. This round trip is verified only
-//! against this crate's own reader, which itself has not yet been validated
-//! against real GTKWave files; byte-level interop with external tools
-//! remains unverified.
+//! FST export ([`write_fst`]) emits only the scalar and integer-vector
+//! subset that reader accepts: at most [`VCD_MAX_SIGNALS`] signals whose
+//! values are NaN or non-negative integers exactly representable in `f64`
+//! (at most 2^53) and whose samples lie on one shared, strictly increasing,
+//! finite, non-negative, integer-valued axis; analog signals (negative,
+//! fractional, infinite, or above 2^53 values) are out of subset. A signal
+//! whose finite values are all at most 1 — including all-zero and all-NaN
+//! signals — is a scalar; any signal with a finite value above 1 is a
+//! vector whose width is the number of bits needed for its maximum finite
+//! value. The writer declares timescale exponent 0 (1s units), so axis
+//! numbers are written verbatim as timescale units and are not converted.
+//! This round trip is verified only against this crate's own reader, which
+//! itself has not yet been validated against real GTKWave files; byte-level
+//! interop with external tools remains unverified.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -860,33 +865,105 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
     ResultSet::new(fst_manifest(bytes), signals)
 }
 
-/// The scalar kinds [`write_fst`] can emit; NaN is the unknown (`x`) value.
+/// How [`write_fst`] classifies one signal for emission: a 1-bit scalar
+/// using the reader's packed one-bit wave codes, or an integer vector of
+/// `width` bits using ASCII wave codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FstWriteScalar {
-    Zero,
-    One,
-    X,
+enum FstWriteKind {
+    /// Every finite value is 0 or 1 (all-zero and all-NaN signals included).
+    Scalar,
+    /// Some finite value exceeds 1; `width` is the bit count of the maximum.
+    Vector { width: usize },
 }
 
-impl FstWriteScalar {
-    /// Maps an already-validated sample: NaN to `x`, 1.0 to `1`, else `0`
-    /// (so `-0.0` is written as logic 0 and reads back as `0.0`).
-    fn of(value: f64) -> FstWriteScalar {
-        if value.is_nan() {
-            FstWriteScalar::X
-        } else if value == 1.0 {
-            FstWriteScalar::One
-        } else {
-            FstWriteScalar::Zero
+impl FstWriteKind {
+    fn width(self) -> usize {
+        match self {
+            FstWriteKind::Scalar => 1,
+            FstWriteKind::Vector { width } => width,
         }
     }
 
-    /// The ASCII bit used in the bits-array snapshot.
-    fn ascii(self) -> u8 {
-        match self {
-            FstWriteScalar::Zero => b'0',
-            FstWriteScalar::One => b'1',
-            FstWriteScalar::X => b'x',
+    fn is_vector(self) -> bool {
+        matches!(self, FstWriteKind::Vector { .. })
+    }
+}
+
+/// Largest finite value [`write_fst`] accepts for a vector sample: 2^53, the
+/// largest integer up to which every integer is exactly representable in
+/// `f64`.
+const FST_WRITE_MAX_VECTOR_VALUE: f64 = 9_007_199_254_740_992.0;
+
+/// Validates one signal's samples for [`write_fst`] and classifies it.
+///
+/// NaN is the unknown (`x`) value (`None` here); `-0.0` is logic 0, as in
+/// the scalar writer, and reads back as `0.0`. Every other value must be a
+/// finite, non-negative, integer-valued `f64` at most 2^53; violations fail
+/// with an error naming the signal, its index, and the reason. The signal
+/// is a scalar when its maximum finite value is at most 1 (so all-zero and
+/// all-NaN signals are scalars, and a `{0, 1, NaN}` signal stays scalar
+/// byte-for-byte); otherwise it is a vector whose width is the number of
+/// bits needed for that maximum (minimum 1 in general, but a vector by this
+/// rule has a maximum of at least 2, so its width is at least 2).
+fn fst_classify_write_signal(
+    signal: &Signal,
+) -> Result<(FstWriteKind, Vec<Option<u64>>), ResultError> {
+    let mut values: Vec<Option<u64>> = Vec::with_capacity(signal.values.len());
+    let mut maximum: u64 = 0;
+    for (index, value) in signal.values.iter().enumerate() {
+        if value.is_nan() {
+            values.push(None);
+            continue;
+        }
+        if value.is_infinite() {
+            return Err(invalid(format!(
+                "cannot write FST: signal '{}' value {value} at index {index} is infinite; FST scalar/vector values must be finite or NaN",
+                signal.name
+            )));
+        }
+        if *value < 0.0 {
+            return Err(invalid(format!(
+                "cannot write FST: signal '{}' value {value} at index {index} is negative; FST scalar/vector values must be non-negative integers or NaN",
+                signal.name
+            )));
+        }
+        if value.fract() != 0.0 {
+            return Err(invalid(format!(
+                "cannot write FST: signal '{}' value {value} at index {index} is fractional (not integer-valued); FST scalar/vector values must be integers or NaN, so analog export is out of the supported subset",
+                signal.name
+            )));
+        }
+        if *value > FST_WRITE_MAX_VECTOR_VALUE {
+            return Err(invalid(format!(
+                "cannot write FST: signal '{}' value {value} at index {index} exceeds 2^53 ({FST_WRITE_MAX_VECTOR_VALUE}), the largest integer exactly representable in f64; FST vector values must be at most 2^53",
+                signal.name
+            )));
+        }
+        let integer = *value as u64;
+        maximum = maximum.max(integer);
+        values.push(Some(integer));
+    }
+    let kind = if maximum > 1 {
+        let width = 64 - maximum.leading_zeros() as usize;
+        FstWriteKind::Vector { width }
+    } else {
+        FstWriteKind::Scalar
+    };
+    Ok((kind, values))
+}
+
+/// Appends one value's ASCII bits, most significant bit first, padded to
+/// `width`: NaN (`None`) is all `x`, otherwise the binary digits of the
+/// integer. This is the spelling both the bits-array snapshot and the
+/// reader's ASCII vector waves accept (any `x` bit reads back as NaN).
+fn fst_write_ascii_value(out: &mut Vec<u8>, width: usize, value: Option<u64>) {
+    match value {
+        None => out.extend(std::iter::repeat_n(b'x', width)),
+        Some(integer) => {
+            for shift in (0..width).rev() {
+                let bit = (integer >> shift) & 1;
+                out.push(if bit == 1 { b'1' } else { b'0' });
+            }
         }
     }
 }
@@ -931,21 +1008,35 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
     })
 }
 
-/// Writes a [`ResultSet`] as FST bytes in the scalar subset [`read_fst`]
-/// accepts.
+/// Writes a [`ResultSet`] as FST bytes in the scalar and integer-vector
+/// subset [`read_fst`] accepts.
 ///
-/// # Validation (all errors name the offending signal)
+/// # Validation and per-signal classification (errors name the signal)
 ///
 /// At most [`VCD_MAX_SIGNALS`] signals (the reader's bound); every signal
 /// name must be non-empty dot components (empty components, including
 /// leading/trailing or repeated dots, are rejected); every signal must
-/// share one identical axis; that axis must be strictly increasing, finite,
-/// non-negative, and integer-valued (axis values are timescale units, so
-/// fractional times have no FST representation here); and every value must
-/// be `0.0`, `1.0`, or NaN. Vector and analog export is therefore out of
-/// subset: any other value (including infinities) is rejected. An empty
+/// share one identical axis; and that axis must be strictly increasing,
+/// finite, non-negative, and integer-valued (axis values are timescale
+/// units, so fractional times have no FST representation here). An empty
 /// signal set and an empty axis are also rejected with named errors, rather
 /// than emitting a stream the reader would sample over no times.
+///
+/// Every value must be NaN (written `x`) or a non-negative integer-valued
+/// `f64` exactly representable, i.e. at most 2^53; `-0.0` is written as
+/// logic 0 and reads back as `0.0`. Negative, fractional, infinite, and
+/// above-2^53 values (analog export) are rejected naming the signal, the
+/// index, and the reason. Classification is then deterministic per signal:
+///
+/// * Scalar — the maximum finite value is at most 1. This covers
+///   `{0.0, 1.0, NaN}` signals, all-zero signals, and all-NaN signals; all
+///   are emitted with bit length 1 and the scalar wave codes, so a
+///   scalar-only set produces exactly the bytes the scalar-only writer
+///   produced.
+/// * Vector — some finite value exceeds 1. The width is the number of bits
+///   needed for the maximum finite value (2 for 2..=3, 4 for 15, 9 for
+///   256, 54 for 2^53; the general minimum of 1 never applies here because
+///   a vector's maximum is at least 2).
 ///
 /// # Emitted layout
 ///
@@ -961,28 +1052,40 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 ///   `$timescale`.
 /// * Geometry: stored raw (the declared uncompressed length equals the
 ///   stored length, which the reader takes as the raw path), one varint
-///   bit length of 1 per handle.
+///   bit length per handle: 1 for a scalar, the vector width otherwise.
+///   The reader lets geometry win over the hierarchy length, and both are
+///   written with the same width here.
 /// * Hierarchy: zlib-compressed scope/var entries. The scope tree comes
 ///   from the dotted signal names: all but the last component are scopes,
 ///   the last is the variable name (a single-component name has no scope).
 ///   Signals are visited in [`ResultSet`] BTreeMap (sorted-name) order and
 ///   handles are assigned `0..count` in that order, each with alias 0 (one
 ///   distinct handle per signal, no structural aliases). Variables use
-///   type 16 (`VCD_WIRE`), direction 0, bit length 1.
+///   type 16 (`VCD_WIRE`) — the code the reader expects and accepts for
+///   both widths — direction 0, and bit length 1 or the vector width.
 /// * One plain `FST_BL_VCDATA` (type 1) block, chosen over
 ///   `FST_BL_VCDATA_DYN_ALIAS2` because the reader's plain position table
 ///   is unsigned varints (odd cumulative chain-offset deltas, even
 ///   zero-runs) and this writer never needs dynamic aliases. Its bits
-///   array snapshot carries every signal's value at `axis[0]` (NaN as
-///   `x`); later changes arrive as per-handle wave chains using the
-///   reader's one-bit packed codes — `(index_delta << 2)` for 0,
-///   `(index_delta << 2) | 2` for 1, and `(index_delta << 4) | 1` (extended
-///   code 0, `X`) for NaN — against a raw time table of unsigned deltas of
-///   the absolute axis times. A time at which no signal changes emits no
-///   changed-signal entries, except one redundant wave for handle 0: the
-///   reader builds its union axis from change times, so without it a
-///   no-change axis time (for example a constant signal's later samples)
-///   would vanish on re-import.
+///   array snapshot carries every signal's value at `axis[0]`: one ASCII
+///   byte for a scalar, `width` ASCII bytes (most significant bit first,
+///   NaN as all `x`) for a vector. The reader's bits snapshot already
+///   handles vectors that way (it takes `lengths[handle]` ASCII bytes per
+///   handle and maps any non-binary bit to NaN), so vector initial values
+///   ride in the snapshot and need no first-frame wave. Later changes are
+///   per-handle wave chains against a raw time table of unsigned deltas of
+///   the absolute axis times: scalars use the reader's one-bit packed
+///   codes — `(index_delta << 2)` for 0, `(index_delta << 2) | 2` for 1,
+///   and `(index_delta << 4) | 1` (extended code 0, `X`) for NaN — while
+///   vectors use `(index_delta << 1) | 1` followed by `width` ASCII bytes,
+///   the reader's ASCII path for wider-than-one-bit changes. Packed bits
+///   would also be accepted for finite vector values, but they cannot
+///   express NaN, so ASCII is used for every vector change. A time at
+///   which no signal changes emits no changed-signal entries, except one
+///   redundant wave for handle 0 (scalar code or vector ASCII, matching
+///   handle 0's kind): the reader builds its union axis from change
+///   times, so without it a no-change axis time (for example a constant
+///   signal's later samples) would vanish on re-import.
 ///
 /// Output bytes are deterministic for equal inputs: signal order is the
 /// sorted result-map order, all ordering is insertion-ordered `Vec`s, and
@@ -1082,39 +1185,27 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
         previous = Some(converted);
         axis_u64.push(converted);
     }
+    // Per-signal classification and validated samples (`None` is NaN/`x`).
+    let mut kinds: Vec<FstWriteKind> = Vec::with_capacity(signals.len());
+    let mut classified: Vec<Vec<Option<u64>>> = Vec::with_capacity(signals.len());
     for signal in &signals {
-        for (index, value) in signal.values.iter().enumerate() {
-            if !(value.is_nan() || *value == 0.0 || *value == 1.0) {
-                return Err(invalid(format!(
-                    "cannot write FST: signal '{}' value {value} at index {index} is not scalar (0.0, 1.0, or NaN); vector/analog FST export is out of the supported subset",
-                    signal.name
-                )));
-            }
-        }
+        let (kind, values) = fst_classify_write_signal(signal)?;
+        kinds.push(kind);
+        classified.push(values);
     }
 
     let axis_len = first.axis.len();
-    let kinds: Vec<Vec<FstWriteScalar>> = signals
-        .iter()
-        .map(|signal| {
-            signal
-                .values
-                .iter()
-                .map(|value| FstWriteScalar::of(*value))
-                .collect()
-        })
-        .collect();
     // Whether any signal changes at each axis index after the first.
     let mut any_changed = vec![false; axis_len];
     for index in 1..axis_len {
-        any_changed[index] = kinds
+        any_changed[index] = classified
             .iter()
             .any(|values| values[index] != values[index - 1]);
     }
     // Per-handle wave changes. Handle 0 also carries one redundant wave at
     // each no-change time so that timestamp survives the reader's union axis.
-    let mut waves_per_handle: Vec<Vec<(usize, FstWriteScalar)>> = Vec::with_capacity(kinds.len());
-    for (handle, values) in kinds.iter().enumerate() {
+    let mut waves_per_handle: Vec<Vec<(usize, Option<u64>)>> = Vec::with_capacity(classified.len());
+    for (handle, values) in classified.iter().enumerate() {
         let mut waves = Vec::new();
         for index in 1..axis_len {
             if values[index] != values[index - 1] || (handle == 0 && !any_changed[index]) {
@@ -1133,7 +1224,7 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
     let mut hier_raw: Vec<u8> = Vec::new();
     let mut scopes: Vec<&str> = Vec::new();
     let mut scope_count: u64 = 0;
-    for signal in &signals {
+    for (signal, kind) in signals.iter().zip(&kinds) {
         let components: Vec<&str> = signal.name.split('.').collect();
         let wanted = &components[..components.len() - 1];
         let mut common = 0usize;
@@ -1157,7 +1248,7 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
         hier_raw.push(0);
         hier_raw.extend_from_slice(components[components.len() - 1].as_bytes());
         hier_raw.push(0);
-        fst_write_varint(&mut hier_raw, 1);
+        fst_write_varint(&mut hier_raw, kind.width() as u64);
         fst_write_varint(&mut hier_raw, 0);
     }
     while scopes.pop().is_some() {
@@ -1178,8 +1269,8 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
 
     // Geometry block payload: raw varint lengths, one per handle.
     let mut geom_raw: Vec<u8> = Vec::new();
-    for _ in &signals {
-        fst_write_varint(&mut geom_raw, 1);
+    for kind in &kinds {
+        fst_write_varint(&mut geom_raw, kind.width() as u64);
     }
     let mut geom_payload: Vec<u8> = Vec::new();
     fst_write_u64(&mut geom_payload, geom_raw.len() as u64);
@@ -1193,13 +1284,14 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
 
     // Value-change block: bits snapshot at axis[0], raw wave chains, the
     // plain unsigned position table, and a raw time table.
-    let mut bits_raw: Vec<u8> = Vec::with_capacity(signals.len());
-    for values in &kinds {
-        bits_raw.push(values[0].ascii());
+    let bits_capacity: usize = kinds.iter().map(|kind| kind.width()).sum();
+    let mut bits_raw: Vec<u8> = Vec::with_capacity(bits_capacity);
+    for (kind, values) in kinds.iter().zip(&classified) {
+        fst_write_ascii_value(&mut bits_raw, kind.width(), values[0]);
     }
     let mut chains: Vec<u8> = Vec::new();
     let mut chain_refs: Vec<Option<u64>> = Vec::with_capacity(signals.len());
-    for waves in &waves_per_handle {
+    for (waves, kind) in waves_per_handle.iter().zip(&kinds) {
         if waves.is_empty() {
             chain_refs.push(None);
             continue;
@@ -1208,15 +1300,26 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
         let offset = chains.len() as u64 + 1;
         fst_write_varint(&mut chains, 0);
         let mut previous_index = 0usize;
-        for &(index, kind) in waves {
+        for &(index, value) in waves {
             let delta = (index - previous_index) as u64;
             previous_index = index;
-            let encoded = match kind {
-                FstWriteScalar::Zero => delta << 2,
-                FstWriteScalar::One => (delta << 2) | 2,
-                FstWriteScalar::X => (delta << 4) | 1,
-            };
-            fst_write_varint(&mut chains, encoded);
+            if kind.is_vector() {
+                // The reader's ASCII path for wider-than-one-bit changes:
+                // `(delta << 1) | 1`, then `width` ASCII bits. Packed bits
+                // cannot express NaN, so ASCII carries every vector wave.
+                fst_write_varint(&mut chains, (delta << 1) | 1);
+                fst_write_ascii_value(&mut chains, kind.width(), value);
+            } else {
+                let encoded = match value {
+                    Some(0) => delta << 2,
+                    Some(1) => (delta << 2) | 2,
+                    None => (delta << 4) | 1,
+                    Some(_) => {
+                        unreachable!("scalar-classified values are 0, 1, or NaN")
+                    }
+                };
+                fst_write_varint(&mut chains, encoded);
+            }
         }
         chain_refs.push(Some(offset));
     }
@@ -3999,6 +4102,110 @@ b1x10 !
     }
 
     #[test]
+    fn fst_write_scalar_only_output_is_unchanged_from_the_scalar_writer() {
+        // Golden captured from the scalar-only writer before vector
+        // support: a scalar-only set must stay byte-identical (506 bytes,
+        // FNV-1a 6173e138dd19d806), not merely round-trip.
+        let axis = [0.0, 5.0, 10.0, 15.0];
+        let set = fst_write_set(vec![
+            fst_write_signal("a.b.clk", &axis, &[0.0, 1.0, 0.0, 1.0]),
+            fst_write_signal("a.b.q", &axis, &[1.0, 1.0, f64::NAN, 0.0]),
+            fst_write_signal("top.x", &axis, &[f64::NAN, 0.0, 0.0, 1.0]),
+        ]);
+        let bytes = write_fst(&set).unwrap();
+        assert_eq!(bytes.len(), 506, "scalar golden length");
+        assert_eq!(
+            format!("{:016x}", fnv1a_bytes(&bytes)),
+            "6173e138dd19d806",
+            "scalar golden bytes changed"
+        );
+    }
+
+    #[test]
+    fn fst_write_classification_and_width_inference() {
+        // Scalar exactly when every finite value is at most 1, including
+        // all-zero and all-NaN signals (width 1, the scalar encoding).
+        for values in [
+            vec![0.0, 1.0, f64::NAN],
+            vec![0.0, 0.0, 0.0],
+            vec![f64::NAN, f64::NAN],
+            vec![-0.0, 1.0],
+        ] {
+            let axis = vec![0.0; values.len()];
+            let signal = fst_write_signal("top.sig", &axis, &values);
+            let (kind, _) = fst_classify_write_signal(&signal).unwrap();
+            assert_eq!(kind, FstWriteKind::Scalar, "{values:?}");
+            assert_eq!(kind.width(), 1, "{values:?}");
+        }
+        // Vector when some finite value exceeds 1; width is the bit count
+        // of the maximum finite value.
+        for (values, width) in [
+            (vec![0.0, 2.0], 2usize),
+            (vec![3.0], 2),
+            (vec![0.0, 15.0, f64::NAN], 4),
+            (vec![256.0], 9),
+            (vec![9_007_199_254_740_992.0], 54),
+        ] {
+            let axis = vec![0.0; values.len()];
+            let signal = fst_write_signal("top.sig", &axis, &values);
+            let (kind, _) = fst_classify_write_signal(&signal).unwrap();
+            assert_eq!(kind, FstWriteKind::Vector { width }, "{values:?}");
+        }
+        // `-0.0` classifies as the integer 0, NaN as the unknown.
+        let signal = fst_write_signal("top.sig", &[0.0, 0.0, 0.0], &[-0.0, f64::NAN, 2.0]);
+        let (_, values) = fst_classify_write_signal(&signal).unwrap();
+        assert_eq!(values, vec![Some(0), None, Some(2)]);
+    }
+
+    #[test]
+    fn fst_write_round_trip_single_vector_with_nan() {
+        // The initial value 10 also exercises the vector bits snapshot.
+        let set = fst_write_set(vec![fst_write_signal(
+            "top.bus",
+            &[0.0, 10.0, 20.0, 30.0, 40.0],
+            &[10.0, 0.0, f64::NAN, 15.0, 5.0],
+        )]);
+        assert_fst_write_round_trip(&set);
+    }
+
+    #[test]
+    fn fst_write_round_trip_constant_vector_keeps_every_axis_time() {
+        // No change ever reaches a wave except handle 0's redundant
+        // vector waves at the no-change times.
+        let set = fst_write_set(vec![fst_write_signal(
+            "top.const_bus",
+            &[3.0, 7.0, 11.0],
+            &[7.0, 7.0, 7.0],
+        )]);
+        assert_fst_write_round_trip(&set);
+    }
+
+    #[test]
+    fn fst_write_round_trip_mixed_scalar_and_vector_multi_scope() {
+        let axis = [0.0, 5.0, 10.0, 15.0, 20.0];
+        let set = fst_write_set(vec![
+            fst_write_signal("top.clk", &axis, &[0.0, 1.0, 0.0, 1.0, 0.0]),
+            fst_write_signal("top.u1.bus", &axis, &[0.0, 10.0, f64::NAN, 15.0, 5.0]),
+            fst_write_signal("a.counter", &axis, &[256.0, 0.0, 1.0, 255.0, f64::NAN]),
+            fst_write_signal("a.zero", &axis, &[0.0, 0.0, 0.0, 0.0, 0.0]),
+        ]);
+        assert_fst_write_round_trip(&set);
+    }
+
+    #[test]
+    fn fst_write_round_trip_vector_boundary_and_single_point() {
+        let wide = fst_write_set(vec![fst_write_signal(
+            "top.wide",
+            &[0.0, 1.0],
+            &[9_007_199_254_740_992.0, 0.0],
+        )]);
+        assert_fst_write_round_trip(&wide);
+
+        let single = fst_write_set(vec![fst_write_signal("top.only", &[7.0], &[3.0])]);
+        assert_fst_write_round_trip(&single);
+    }
+
+    #[test]
     fn fst_write_rejects_more_than_256_signals() {
         let signals: Vec<Signal> = (0..=VCD_MAX_SIGNALS)
             .map(|index| fst_write_signal(&format!("n{index}"), &[0.0], &[0.0]))
@@ -4075,8 +4282,17 @@ b1x10 !
     }
 
     #[test]
-    fn fst_write_rejects_non_scalar_values_naming_the_signal() {
-        for value in [0.5, -1.0, 2.0, f64::INFINITY] {
+    fn fst_write_rejects_non_integer_values_naming_the_signal() {
+        // 2.0 was rejected by the scalar-only writer; it is now a valid
+        // width-2 vector value (asserted after the rejection cases).
+        for (value, reason) in [
+            (0.5, "fractional"),
+            (1.5, "fractional"),
+            (-1.0, "negative"),
+            (18_014_398_509_481_984.0, "2^53"),
+            (f64::INFINITY, "infinite"),
+            (f64::NEG_INFINITY, "infinite"),
+        ] {
             let set = fst_write_set(vec![fst_write_signal(
                 "top.bad",
                 &[0.0, 1.0],
@@ -4084,10 +4300,12 @@ b1x10 !
             )]);
             let error = write_fst(&set).unwrap_err();
             assert!(
-                error.0.contains("top.bad") && error.0.contains("scalar"),
+                error.0.contains("top.bad") && error.0.contains(reason),
                 "{value}: {error}"
             );
         }
+        let vector = fst_write_set(vec![fst_write_signal("top.ok", &[0.0, 1.0], &[0.0, 2.0])]);
+        assert_fst_write_round_trip(&vector);
     }
 
     #[test]
