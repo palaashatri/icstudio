@@ -16,7 +16,9 @@
 //! (rotate/mirror, presentational only: pin identity stays by terminal
 //! index), pin-to-pin `wires` (each wire
 //! may carry editable via points, presentational only), and
-//! `labels` naming nets. An instance terminal stored as `""` is
+//! `labels` naming nets, and per-port electrical `port_directions`
+//! ([`PinDirection`]; absent means [`PinDirection::Bidirectional`],
+//! presentational only for netlisting). An instance terminal stored as `""` is
 //! connected only through wires (and, through them, a label or another
 //! named terminal); every field defaults to empty, so a schematic
 //! without graphical data is exactly a pre-graphical (v1) schematic.
@@ -27,6 +29,7 @@ use icstudio_netlist::DeviceKind;
 use icstudio_pdk::DevicePackage;
 
 use crate::SchematicError;
+use crate::symbol::PinDirection;
 
 /// Longest accepted name, in UTF-8 bytes (mirrors `icstudio-netlist`).
 pub const MAX_NAME_BYTES: usize = 128;
@@ -974,6 +977,10 @@ pub struct Schematic {
     name: String,
     revision: u64,
     ports: Vec<String>,
+    /// Non-default per-port electrical directions by port name; the
+    /// default [`PinDirection::Bidirectional`] is represented by
+    /// absence, never by a stored record.
+    port_directions: BTreeMap<String, PinDirection>,
     parameters: BTreeMap<String, String>,
     instances: BTreeMap<String, Instance>,
     positions: BTreeMap<String, (i64, i64)>,
@@ -993,6 +1000,7 @@ impl Schematic {
             name,
             revision: 0,
             ports: Vec::new(),
+            port_directions: BTreeMap::new(),
             parameters: BTreeMap::new(),
             instances: BTreeMap::new(),
             positions: BTreeMap::new(),
@@ -1025,6 +1033,24 @@ impl Schematic {
             )));
         }
         self.ports.push(port);
+        Ok(self)
+    }
+
+    /// Sets the electrical direction of a port (set semantics: an
+    /// existing direction is replaced, and the default
+    /// [`PinDirection::Bidirectional`] clears the record so absence
+    /// and `Bidirectional` are one canonical state).
+    ///
+    /// The port net-reference syntax is checked here; whether the
+    /// port exists is a schematic-wide check made by
+    /// [`validate`](Schematic::validate), so a direction may be
+    /// recorded before its port is added.
+    pub fn with_port_direction(
+        mut self,
+        port: impl Into<String>,
+        direction: PinDirection,
+    ) -> Result<Self, SchematicError> {
+        self.insert_port_direction(&port.into(), direction)?;
         Ok(self)
     }
 
@@ -1143,6 +1169,23 @@ impl Schematic {
         &self.ports
     }
 
+    /// Non-default electrical directions by port name; a port
+    /// carrying the default [`PinDirection::Bidirectional`] has no
+    /// entry here.
+    pub fn port_directions(&self) -> &BTreeMap<String, PinDirection> {
+        &self.port_directions
+    }
+
+    /// The electrical direction of one port: its recorded
+    /// direction, or the default [`PinDirection::Bidirectional`]
+    /// when the port (known or not) carries no direction record.
+    pub fn port_direction(&self, port: &str) -> PinDirection {
+        self.port_directions
+            .get(port)
+            .copied()
+            .unwrap_or(PinDirection::Bidirectional)
+    }
+
     pub fn parameters(&self) -> &BTreeMap<String, String> {
         &self.parameters
     }
@@ -1253,6 +1296,44 @@ impl Schematic {
             )));
         }
         self.insert_orientation(instance, orientation)
+    }
+
+    /// Inserts or replaces a port direction (builder semantics: the
+    /// intrinsic port net-reference check runs, existence is deferred
+    /// to [`validate`](Schematic::validate)). The default
+    /// [`PinDirection::Bidirectional`] is stored as absence, so a
+    /// schematic that only ever carries `Bidirectional` ports has no
+    /// direction records at all.
+    pub(crate) fn insert_port_direction(
+        &mut self,
+        port: &str,
+        direction: PinDirection,
+    ) -> Result<(), SchematicError> {
+        parse_net_ref("port", port)?;
+        if direction == PinDirection::Bidirectional {
+            self.port_directions.remove(port);
+        } else {
+            self.port_directions.insert(port.to_string(), direction);
+        }
+        Ok(())
+    }
+
+    /// Inserts or replaces a port direction, requiring the port to
+    /// exist (patch semantics).
+    pub(crate) fn set_port_direction(
+        &mut self,
+        port: &str,
+        direction: PinDirection,
+    ) -> Result<(), SchematicError> {
+        parse_net_ref("port", port)?;
+        if !self.ports.iter().any(|candidate| candidate == port) {
+            return Err(SchematicError(format!(
+                "port direction references unknown port '{port}' \
+                 in schematic '{}'",
+                self.name
+            )));
+        }
+        self.insert_port_direction(port, direction)
     }
 
     /// Appends a wire (builder semantics: endpoint-name syntax and the
@@ -1425,6 +1506,7 @@ impl Schematic {
         match self.ports.iter().position(|candidate| candidate == port) {
             Some(index) => {
                 self.ports.remove(index);
+                self.port_directions.remove(port);
                 Ok(())
             }
             None => Err(SchematicError(format!(
@@ -1542,6 +1624,21 @@ impl Schematic {
             if !self.instances.contains_key(instance) {
                 return Err(SchematicError(format!(
                     "position references unknown instance '{instance}' \
+                     in schematic '{}'",
+                    self.name
+                )));
+            }
+        }
+
+        // Port directions are keyed by port name, so a duplicate
+        // record cannot be represented here (the codec rejects a
+        // second record for one port while reading); what remains
+        // is the net-reference syntax and existence check.
+        for port in self.port_directions.keys() {
+            parse_net_ref("port", port)?;
+            if !self.ports.iter().any(|candidate| candidate == port) {
+                return Err(SchematicError(format!(
+                    "port direction references unknown port '{port}' \
                      in schematic '{}'",
                     self.name
                 )));

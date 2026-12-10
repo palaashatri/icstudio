@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::PinDirection;
 use crate::SchematicError;
 use crate::ir::{
     Instance, Master, NetLabel, Orientation, PinRef, Schematic, Wire, validate_instance_position,
@@ -21,6 +22,10 @@ pub enum PatchOp {
     RemoveInstance(String),
     AddPort(String),
     RemovePort(String),
+    SetPortDirection {
+        port: String,
+        direction: PinDirection,
+    },
     SetParameter {
         name: String,
         value: String,
@@ -94,6 +99,19 @@ impl PatchOp {
         let name = name.into();
         validate_name("port", &name)?;
         Ok(PatchOp::RemovePort(name))
+    }
+
+    /// Sets a port's electrical direction (replacing any existing
+    /// one; [`PinDirection::Bidirectional`] clears the record). The
+    /// port net reference is checked here; existence is checked when
+    /// the patch applies.
+    pub fn set_port_direction(
+        port: impl Into<String>,
+        direction: PinDirection,
+    ) -> Result<Self, SchematicError> {
+        let port = port.into();
+        validate_net_ref("port", &port)?;
+        Ok(PatchOp::SetPortDirection { port, direction })
     }
 
     pub fn set_parameter(
@@ -234,6 +252,7 @@ impl PatchOp {
             PatchOp::RemoveInstance(_) => "remove_instance",
             PatchOp::AddPort(_) => "add_port",
             PatchOp::RemovePort(_) => "remove_port",
+            PatchOp::SetPortDirection { .. } => "set_port_direction",
             PatchOp::SetParameter { .. } => "set_parameter",
             PatchOp::RemoveParameter(_) => "remove_parameter",
             PatchOp::SetInstanceParameter { .. } => "set_instance_parameter",
@@ -258,6 +277,10 @@ impl PatchOp {
             PatchOp::AddPort(name) => schematic.with_port(name.clone()),
             PatchOp::RemovePort(name) => {
                 schematic.remove_port(name)?;
+                Ok(schematic)
+            }
+            PatchOp::SetPortDirection { port, direction } => {
+                schematic.set_port_direction(port, *direction)?;
                 Ok(schematic)
             }
             PatchOp::SetParameter { name, value } => {

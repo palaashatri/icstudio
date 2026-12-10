@@ -90,6 +90,11 @@ pub const CANVAS_PLACEHOLDER: &str =
 pub const APP_TITLE: &str = "ICStudio";
 /// Maximum DRC markers listed and overlaid by the marker browser.
 pub const MAX_DRC_MARKERS: usize = 200;
+/// Maximum ports shown with direction chips in the inspector's Ports
+/// section. Ports beyond this bound are counted in a truncation row
+/// instead of rendered (each port costs four chips), mirroring the
+/// bounded marker list.
+pub const MAX_PORT_DIRECTION_ROWS: usize = 32;
 /// Directory of persisted DRC reports under a project root.
 const DRC_DIRECTORY: &str = ".icstudio/drc";
 /// Directory of persisted result sets under a project root.
@@ -6426,6 +6431,44 @@ impl Workbench {
         }
     }
 
+    /// Sets one schematic port's electrical direction through one
+    /// `set_port_direction` patch: exactly one revision on success
+    /// for a store-backed schematic
+    /// ([`apply_patch`](Workbench::apply_patch)), an in-memory patch
+    /// for an ephemeral one (mirroring
+    /// [`transform_selected_schematic_orientation`]). Failures
+    /// (unknown port or a rejected commit) record the error and
+    /// change neither memory nor disk.
+    fn set_schematic_port_direction(
+        &mut self,
+        port: &str,
+        direction: PinDirection,
+    ) -> Result<(), SchematicError> {
+        let Some(source) = self.schematic_source() else {
+            return Err(record_error(&mut self.last_error, no_schematic()));
+        };
+        let operation = PatchOp::set_port_direction(port, direction)?;
+        if self.schematic_in_session().is_some() {
+            return self.apply_patch(vec![operation]);
+        }
+        match SchematicPatch::new(vec![operation]).apply(&source) {
+            Ok(next) => {
+                let scene = self
+                    .schematic
+                    .as_ref()
+                    .map(|canvas| SchematicScene::layout_with_positions(&next, &canvas.placements));
+                if let (Some(canvas), Some(scene)) = (self.schematic.as_mut(), scene) {
+                    self.last_error = scene.warnings().first().cloned();
+                    canvas.scene = scene;
+                    canvas.retain_wire_selection(&next);
+                    canvas.ephemeral = Some(next);
+                }
+                Ok(())
+            }
+            Err(error) => Err(record_error(&mut self.last_error, error)),
+        }
+    }
+
     /// Adds an instance through the semantic patch path and saves it.
     pub fn add_instance(&mut self, instance: Instance) -> Result<(), SchematicError> {
         self.apply_patch(vec![PatchOp::AddInstance(instance)])
@@ -10190,6 +10233,19 @@ fn erc_pin_direction(master: &Master, index: usize) -> ErcPinDirection {
     }
 }
 
+/// Maps a stored schematic port direction (the symbol
+/// [`PinDirection`]) to the connectivity ERC direction: input,
+/// output, bidirectional, passive, and power carry over one-to-one.
+fn erc_port_direction(direction: PinDirection) -> ErcPinDirection {
+    match direction {
+        PinDirection::Input => ErcPinDirection::Input,
+        PinDirection::Output => ErcPinDirection::Output,
+        PinDirection::Bidirectional => ErcPinDirection::Bidirectional,
+        PinDirection::Passive => ErcPinDirection::Passive,
+        PinDirection::Power => ErcPinDirection::Power,
+    }
+}
+
 /// ERC input built from a schematic: one net per terminal name, a pin
 /// registry with device directions, and the schematic ports.
 fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
@@ -10217,7 +10273,11 @@ fn erc_netlist(schematic: &Schematic) -> ErcNetlist {
         .collect();
     let mut netlist = ErcNetlist::new(nets, pins);
     for port in schematic.ports() {
-        if let Ok(port) = Port::new(port.clone(), port.clone(), ErcPinDirection::Bidirectional) {
+        if let Ok(port) = Port::new(
+            port.clone(),
+            port.clone(),
+            erc_port_direction(schematic.port_direction(port)),
+        ) {
             netlist = netlist.with_port(port);
         }
     }
@@ -19854,6 +19914,17 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
 
     // --- Editing forms ---
     if let Some(canvas) = schematic
+        && (canvas.session.is_some() || canvas.ephemeral.is_some())
+        && canvas
+            .session
+            .as_ref()
+            .map(|session| session.schematic.ports())
+            .or_else(|| canvas.ephemeral.as_ref().map(|s| s.ports()))
+            .is_some_and(|ports| !ports.is_empty())
+    {
+        panel = panel.child(schematic_port_directions_panel(canvas, cx));
+    }
+    if let Some(canvas) = schematic
         && canvas.session.is_some()
     {
         panel = panel.child(schematic_editor(canvas, cx));
@@ -20394,6 +20465,63 @@ fn simulation_chip(
     .a11y_disabled(disabled)
 }
 
+/// One chip of a port's direction row, in the [`simulation_chip`]
+/// pattern: a compact button whose `aria-selected` state marks the
+/// port's current direction. `id` is
+/// `schematic-port-{port}-{token}` and `aria` is the full
+/// [`PinDirection::text`] token, while `label` is the short chip text.
+fn port_direction_chip(
+    id: String,
+    aria: &'static str,
+    label: &'static str,
+    selected: bool,
+    disabled: bool,
+    cx: &mut Context<Workbench>,
+    handler: impl Fn(&mut Workbench) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(aria)
+        .aria_selected(selected)
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.row_height_compact))
+        .px(gpui_kit::px(space.sm))
+        .rounded(gpui_kit::px(radii.sm))
+        .border(gpui_kit::px(space.hairline))
+        .border_color(ink(if disabled {
+            palette.border
+        } else if selected {
+            palette.accent
+        } else {
+            palette.border_strong
+        }))
+        .bg(ink(if selected && !disabled {
+            palette.accent_soft
+        } else {
+            palette.panel_raised
+        }))
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(if disabled {
+            palette.faint
+        } else if selected {
+            palette.accent
+        } else {
+            palette.text
+        }))
+        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            handler(this);
+            this.focus_shell(window, cx);
+            cx.notify();
+        }))
+        .child(label)
+        .a11y_disabled(disabled)
+}
+
 /// One metadata line in the inspector.
 fn info_row(id: impl Into<gpui_kit::ElementId>, text: impl Into<SharedString>) -> impl IntoElement {
     Label::new(text)
@@ -20513,6 +20641,85 @@ fn schematic_orientation_panel(
         .border_color(ink(palette.border))
         .child(section_header("Schematic instance"))
         .child(schematic_orientation_controls(canvas, cx))
+}
+
+/// The four editable port directions and their short chip labels.
+/// `Power` is stored in the IR and mapped for ERC, but has no chip
+/// here (the Ports section offers exactly these four).
+const PORT_DIRECTION_CHIPS: [(PinDirection, &str); 4] = [
+    (PinDirection::Input, "In"),
+    (PinDirection::Output, "Out"),
+    (PinDirection::Bidirectional, "Bi"),
+    (PinDirection::Passive, "Passive"),
+];
+
+/// Ports section of the schematic inspector: each port (bounded to
+/// the first [`MAX_PORT_DIRECTION_ROWS`] ports, with a truncation
+/// row naming the total beyond that) with its current direction and
+/// four chips. A chip click commits exactly one `set_port_direction`
+/// patch through
+/// [`Workbench::set_schematic_port_direction`] (store-backed or
+/// ephemeral, mirroring the orientation panels). Chips are disabled
+/// when no editable schematic is open.
+fn schematic_port_directions_panel(
+    canvas: &SchematicCanvas,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let source = match canvas.session.as_ref() {
+        Some(session) => Some(session.schematic.clone()),
+        None => canvas.ephemeral.clone(),
+    };
+    let editable = source.is_some();
+    let mut body = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+    let Some(source) = source else {
+        body = body.child(info_row(
+            "schematic-ports-unavailable",
+            "ports unavailable: no editable schematic is open",
+        ));
+        return inspector_section("Ports", body);
+    };
+    if source.ports().is_empty() {
+        body = body.child(info_row("schematic-ports-none", "ports: none"));
+        return inspector_section("Ports", body);
+    }
+    for port in source.ports().iter().take(MAX_PORT_DIRECTION_ROWS) {
+        let direction = source.port_direction(port);
+        let mut row = div()
+            .flex()
+            .flex_col()
+            .gap(gpui_kit::px(space.hairline))
+            .child(info_row(
+                format!("schematic-port-{port}-direction"),
+                format!("{port}: {}", direction.text()),
+            ));
+        let mut chips = div().flex().flex_row().gap(gpui_kit::px(space.xs));
+        for (chip_direction, label) in PORT_DIRECTION_CHIPS {
+            let port_name = port.clone();
+            chips = chips.child(port_direction_chip(
+                format!("schematic-port-{port}-{}", chip_direction.text()),
+                chip_direction.text(),
+                label,
+                direction == chip_direction,
+                !editable,
+                cx,
+                move |workbench| {
+                    let _ = workbench.set_schematic_port_direction(&port_name, chip_direction);
+                },
+            ));
+        }
+        row = row.child(chips);
+        body = body.child(row);
+    }
+    if source.ports().len() > MAX_PORT_DIRECTION_ROWS {
+        body = body.child(info_row(
+            "schematic-ports-truncated",
+            format!(
+                "showing first {MAX_PORT_DIRECTION_ROWS} of {} ports",
+                source.ports().len()
+            ),
+        ));
+    }
+    inspector_section("Ports", body)
 }
 
 /// Editing controls for the opened schematic: add form, remove, parameters.
@@ -24440,6 +24647,180 @@ mod tests {
                 .orientation("M1"),
             Orientation::MXR90
         );
+        assert!(
+            workbench
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("NOPE"))
+        );
+    }
+
+    /// A schematic named `amp` with two ports and one resistor, for
+    /// the port-direction inspector tests (the shared fixture has no
+    /// ports).
+    fn port_fixture() -> Schematic {
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["in".into(), "out".into()],
+            "1k",
+        )
+        .expect("R1");
+        Schematic::new("amp")
+            .expect("schematic")
+            .with_port("in")
+            .expect("in")
+            .with_port("out")
+            .expect("out")
+            .with_instance(r1)
+            .expect("add R1")
+    }
+
+    #[gpui_kit::test]
+    fn schematic_port_direction_chip_commits_one_revision_each(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = SchematicStore::save(root.path(), 0, &port_fixture()).expect("save fixture");
+        assert_eq!(saved.revision(), 1);
+        let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Both ports default to Bidirectional: the Bi chip is
+            // selected and the others are not.
+            assert_eq!(
+                window.find("schematic-port-in-direction").value(),
+                Some("in: bidirectional")
+            );
+            assert_eq!(
+                window.find("schematic-port-in-bidirectional").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("schematic-port-in-input").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+
+            // In chip for `in`: exactly one revision, verified from disk.
+            window.click("schematic-port-in-input", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(
+                window.find("schematic-port-in-direction").value(),
+                Some("in: input")
+            );
+            assert_eq!(
+                window.find("schematic-port-in-input").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("schematic-port-in-bidirectional").selected(),
+                Some(false)
+            );
+            let reopened = stored(root.path(), 2);
+            assert_eq!(reopened.port_direction("in"), PinDirection::Input);
+            assert_eq!(reopened.port_direction("out"), PinDirection::Bidirectional);
+
+            // Passive chip for `out`: one more revision, from disk.
+            window.click("schematic-port-out-passive", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(
+                window.find("schematic-port-out-direction").value(),
+                Some("out: passive")
+            );
+            let reopened = stored(root.path(), 3);
+            assert_eq!(reopened.port_direction("in"), PinDirection::Input);
+            assert_eq!(reopened.port_direction("out"), PinDirection::Passive);
+
+            // Bi chip for `in` clears its record (canonical absence):
+            // one more revision, and only `out` remains recorded.
+            window.click("schematic-port-in-bidirectional", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 4")
+            );
+            assert_eq!(
+                window.find("schematic-port-in-direction").value(),
+                Some("in: bidirectional")
+            );
+            let reopened = stored(root.path(), 4);
+            assert_eq!(reopened.port_direction("in"), PinDirection::Bidirectional);
+            assert_eq!(
+                reopened.port_directions(),
+                &BTreeMap::from([("out".to_string(), PinDirection::Passive)])
+            );
+        })
+        .unwrap();
+
+        assert_eq!(
+            stored(root.path(), 4).port_direction("out"),
+            PinDirection::Passive
+        );
+    }
+
+    #[test]
+    fn schematic_port_direction_uses_in_memory_patch_on_ephemeral_schematics() {
+        // No store session: the port-direction patch applies to the
+        // in-memory schematic; no revision exists to advance.
+        let mut workbench = Workbench::new(None, None).with_schematic(port_fixture());
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            assert!(canvas.session.is_none());
+        }
+        workbench
+            .set_schematic_port_direction("in", PinDirection::Input)
+            .expect("set in direction");
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(ephemeral.port_direction("in"), PinDirection::Input);
+        assert_eq!(ephemeral.revision(), 0);
+        assert_eq!(workbench.last_error, None);
+
+        workbench
+            .set_schematic_port_direction("out", PinDirection::Output)
+            .expect("set out direction");
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(ephemeral.port_direction("in"), PinDirection::Input);
+        assert_eq!(ephemeral.port_direction("out"), PinDirection::Output);
+        assert_eq!(workbench.last_error, None);
+
+        // Clearing back to the default removes the record again.
+        workbench
+            .set_schematic_port_direction("in", PinDirection::Bidirectional)
+            .expect("clear in direction");
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(ephemeral.port_direction("in"), PinDirection::Bidirectional);
+        assert_eq!(
+            ephemeral.port_directions(),
+            &BTreeMap::from([("out".to_string(), PinDirection::Output)])
+        );
+
+        // An unknown port fails and leaves the in-memory schematic
+        // untouched.
+        let error = workbench
+            .set_schematic_port_direction("NOPE", PinDirection::Input)
+            .unwrap_err();
+        assert!(error.0.contains("NOPE"), "{error}");
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(ephemeral.port_direction("out"), PinDirection::Output);
         assert!(
             workbench
                 .last_error
@@ -32281,6 +32662,76 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let subcircuit = Master::Subcircuit("inv".to_string());
         assert_eq!(terminal_pin_name(&subcircuit, 3), "t3");
         assert_eq!(erc_pin_direction(&subcircuit, 0), ErcPinDirection::Passive);
+    }
+
+    #[test]
+    fn erc_port_directions_reach_the_erc_netlist() {
+        // Every stored symbol direction maps one-to-one.
+        assert_eq!(
+            erc_port_direction(PinDirection::Input),
+            ErcPinDirection::Input
+        );
+        assert_eq!(
+            erc_port_direction(PinDirection::Output),
+            ErcPinDirection::Output
+        );
+        assert_eq!(
+            erc_port_direction(PinDirection::Bidirectional),
+            ErcPinDirection::Bidirectional
+        );
+        assert_eq!(
+            erc_port_direction(PinDirection::Passive),
+            ErcPinDirection::Passive
+        );
+        assert_eq!(
+            erc_port_direction(PinDirection::Power),
+            ErcPinDirection::Power
+        );
+
+        let resistor = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["in".into(), "out".into()],
+            "1k",
+        )
+        .expect("R1");
+        let schematic = Schematic::new("ercports")
+            .expect("schematic")
+            .with_port("in")
+            .expect("in")
+            .with_port("out")
+            .expect("out")
+            .with_port("vdd")
+            .expect("vdd")
+            .with_port("gnd")
+            .expect("gnd")
+            .with_port("bias")
+            .expect("bias")
+            .with_instance(resistor)
+            .expect("add R1")
+            .with_port_direction("in", PinDirection::Input)
+            .expect("in direction")
+            .with_port_direction("out", PinDirection::Output)
+            .expect("out direction")
+            .with_port_direction("vdd", PinDirection::Power)
+            .expect("vdd direction")
+            .with_port_direction("gnd", PinDirection::Passive)
+            .expect("gnd direction");
+        // `bias` carries no record and stays Bidirectional.
+        let netlist = erc_netlist(&schematic);
+        let direction_of = |name: &str| {
+            netlist
+                .ports
+                .iter()
+                .find(|port| port.name == name)
+                .map(|port| port.direction)
+        };
+        assert_eq!(direction_of("in"), Some(ErcPinDirection::Input));
+        assert_ne!(direction_of("in"), Some(ErcPinDirection::Bidirectional));
+        assert_eq!(direction_of("out"), Some(ErcPinDirection::Output));
+        assert_eq!(direction_of("vdd"), Some(ErcPinDirection::Power));
+        assert_eq!(direction_of("gnd"), Some(ErcPinDirection::Passive));
+        assert_eq!(direction_of("bias"), Some(ErcPinDirection::Bidirectional));
     }
 
     #[gpui_kit::test]

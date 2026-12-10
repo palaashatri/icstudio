@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use icstudio_connectivity::Terminal;
 use icstudio_netlist::{DeviceKind, SpiceParser, SpiceWriter};
 use icstudio_schematic::{
-    Instance, MAX_WIRE_VIA_POINTS, NetLabel, Orientation, PatchOp, PinRef, Schematic,
+    Instance, MAX_WIRE_VIA_POINTS, NetLabel, Orientation, PatchOp, PinDirection, PinRef, Schematic,
     SchematicCodec, SchematicPatch, Wire, netlist,
 };
 
@@ -1303,5 +1303,373 @@ fn orientations_do_not_change_netlisting_or_connectivity() {
             SpiceWriter::canonical_text(&netlist(&plain_top, &lib).unwrap()).unwrap(),
             "orientation {orientation}"
         );
+    }
+}
+
+// --- Per-port electrical directions ---
+
+#[test]
+fn port_directions_default_to_bidirectional_and_validate_port_names() {
+    let base = Schematic::new("s")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", "out"], "1k"))
+        .unwrap();
+
+    // Absent means Bidirectional, for known and unknown ports alike.
+    assert_eq!(base.port_direction("in"), PinDirection::Bidirectional);
+    assert_eq!(base.port_direction("NOPE"), PinDirection::Bidirectional);
+    assert!(base.port_directions().is_empty());
+
+    let directed = base
+        .clone()
+        .with_port_direction("in", PinDirection::Input)
+        .unwrap()
+        .with_port_direction("out", PinDirection::Passive)
+        .unwrap();
+    assert_eq!(directed.port_direction("in"), PinDirection::Input);
+    assert_eq!(directed.port_direction("out"), PinDirection::Passive);
+    assert_eq!(
+        directed.port_directions(),
+        &BTreeMap::from([
+            ("in".to_string(), PinDirection::Input),
+            ("out".to_string(), PinDirection::Passive),
+        ])
+    );
+    directed.validate().unwrap();
+
+    // Setting Bidirectional again clears the record: absence and
+    // Bidirectional are one state.
+    let cleared = directed
+        .clone()
+        .with_port_direction("in", PinDirection::Bidirectional)
+        .unwrap()
+        .with_port_direction("out", PinDirection::Bidirectional)
+        .unwrap();
+    assert_eq!(cleared, base);
+    assert!(cleared.port_directions().is_empty());
+
+    // A direction may be recorded before its port (builder
+    // semantics, like orientations), but validating a schematic
+    // whose port never arrives names the unknown port.
+    let dangling = base
+        .clone()
+        .with_port_direction("NOPE", PinDirection::Output)
+        .unwrap();
+    let error = dangling.validate().unwrap_err();
+    assert!(error.0.contains("port direction"), "{error}");
+    assert!(error.0.contains("unknown port"), "{error}");
+    assert!(error.0.contains("NOPE"), "{error}");
+    // And an invalid port reference is rejected at build time.
+    assert!(
+        base.clone()
+            .with_port_direction("bad name", PinDirection::Input)
+            .is_err()
+    );
+    assert!(
+        base.clone()
+            .with_port_direction("", PinDirection::Input)
+            .is_err()
+    );
+}
+
+#[test]
+fn v2_codec_round_trips_port_directions_and_keeps_default_bytes() {
+    // Direction only (no graphical records): version 2 with
+    // portdir records, byte-stable through a round trip.
+    let schematic = Schematic::new("s")
+        .unwrap()
+        .with_revision(3)
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_port("vdd")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", "out"], "1k"))
+        .unwrap()
+        .with_port_direction("in", PinDirection::Input)
+        .unwrap()
+        .with_port_direction("out", PinDirection::Output)
+        .unwrap()
+        .with_port_direction("vdd", PinDirection::Power)
+        .unwrap();
+    let text = SchematicCodec::serialize(&schematic).unwrap();
+    assert!(text.starts_with("ICSTUDIO_SCHEMATIC\t2\n"), "{text}");
+    assert!(text.contains("portdir\tin\tinput\n"), "{text}");
+    assert!(text.contains("portdir\tout\toutput\n"), "{text}");
+    assert!(text.contains("portdir\tvdd\tpower\n"), "{text}");
+    let decoded = SchematicCodec::deserialize(&text).unwrap();
+    assert_eq!(decoded, schematic);
+    assert_eq!(decoded.port_direction("in"), PinDirection::Input);
+    assert_eq!(decoded.port_direction("vdd"), PinDirection::Power);
+    assert_eq!(SchematicCodec::serialize(&decoded).unwrap(), text);
+
+    // Every non-default token round-trips.
+    for direction in PinDirection::ALL {
+        if direction == PinDirection::Bidirectional {
+            continue;
+        }
+        let one = Schematic::new("s")
+            .unwrap()
+            .with_port("p")
+            .unwrap()
+            .with_instance(resistor("R1", &["p", "q"], "1k"))
+            .unwrap()
+            .with_port_direction("p", direction)
+            .unwrap();
+        let encoded = SchematicCodec::serialize(&one).unwrap();
+        assert!(
+            encoded.contains(&format!("portdir\tp\t{}\n", direction.text())),
+            "{encoded}"
+        );
+        assert_eq!(SchematicCodec::deserialize(&encoded).unwrap(), one);
+    }
+
+    // Portdir records follow orient records in canonical emission.
+    let both = schematic
+        .clone()
+        .with_instance(resistor("R2", &["out", "vdd"], "2k"))
+        .unwrap()
+        .with_orientation("R1", Orientation::R90)
+        .unwrap();
+    let both_text = SchematicCodec::serialize(&both).unwrap();
+    let orient_at = both_text.find("orient\tR1\tR90\n").expect("orient");
+    let portdir_at = both_text.find("portdir\tin\tinput\n").expect("portdir");
+    assert!(orient_at < portdir_at, "{both_text}");
+
+    // A direction-free schematic is byte-identical to the v1 bytes
+    // before port directions existed, whether the default was set
+    // explicitly or never touched.
+    let plain = Schematic::new("s")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", "out"], "1k"))
+        .unwrap();
+    let plain_text = SchematicCodec::serialize(&plain).unwrap();
+    assert!(
+        plain_text.starts_with("ICSTUDIO_SCHEMATIC\t1\n"),
+        "{plain_text}"
+    );
+    assert!(!plain_text.contains("portdir\t"), "{plain_text}");
+    let explicit_default = plain
+        .clone()
+        .with_port_direction("in", PinDirection::Bidirectional)
+        .unwrap();
+    assert_eq!(explicit_default, plain);
+    assert_eq!(
+        SchematicCodec::serialize(&explicit_default).unwrap(),
+        plain_text
+    );
+
+    // Hand-written v2: a portdir record may precede its port
+    // record (records apply once every port is known).
+    let head_first = "ICSTUDIO_SCHEMATIC\t2\n\
+        schematic\ts\t0\n\
+        portdir\tin\tpassive\n\
+        port\tin\n\
+        instance\tR1\tprimitive:resistor\tin,out\t1k\t\n";
+    let decoded = SchematicCodec::deserialize(head_first).unwrap();
+    assert_eq!(decoded.port_direction("in"), PinDirection::Passive);
+
+    // An explicit bidirectional record in a v2 file reads as the
+    // default and re-emits without a record (canonical absence).
+    let explicit_bi = "ICSTUDIO_SCHEMATIC\t2\n\
+        schematic\ts\t0\n\
+        port\tin\n\
+        instance\tR1\tprimitive:resistor\tin,out\t1k\t\n\
+        portdir\tin\tbidirectional\n";
+    let decoded = SchematicCodec::deserialize(explicit_bi).unwrap();
+    assert_eq!(decoded.port_direction("in"), PinDirection::Bidirectional);
+    assert!(decoded.port_directions().is_empty());
+    assert_eq!(
+        SchematicCodec::serialize(&decoded).unwrap(),
+        explicit_bi
+            .replacen("ICSTUDIO_SCHEMATIC\t2", "ICSTUDIO_SCHEMATIC\t1", 1)
+            .replacen("portdir\tin\tbidirectional\n", "", 1)
+    );
+
+    // A legacy v2 file with graphical records but no portdir lines
+    // re-emits byte-for-byte.
+    let legacy = graphical_sample();
+    let legacy_text = SchematicCodec::serialize(&legacy).unwrap();
+    assert!(!legacy_text.contains("portdir\t"), "{legacy_text}");
+    assert_eq!(
+        SchematicCodec::serialize(&SchematicCodec::deserialize(&legacy_text).unwrap()).unwrap(),
+        legacy_text
+    );
+}
+
+#[test]
+fn codec_rejects_v1_duplicate_malformed_and_dangling_port_directions() {
+    let v1_portdir = "ICSTUDIO_SCHEMATIC\t1\nschematic\ts\t0\nportdir\tin\tinput\n";
+    let error = SchematicCodec::deserialize(v1_portdir).unwrap_err();
+    assert!(error.0.contains("line 3"), "{error}");
+    assert!(error.0.contains("version 2"), "{error}");
+
+    let head = "ICSTUDIO_SCHEMATIC\t2\nschematic\ts\t0\nport\tin\n\
+                instance\tR1\tprimitive:resistor\tin,out\t1k\t\n";
+    // Duplicate record for one port (even a different token).
+    let duplicate = format!("{head}portdir\tin\tinput\nportdir\tin\toutput\n");
+    let error = SchematicCodec::deserialize(&duplicate).unwrap_err();
+    assert!(error.0.contains("line 6"), "{error}");
+    assert!(error.0.contains("duplicate port direction"), "{error}");
+    assert!(error.0.contains("in"), "{error}");
+    // Unknown token, wrong field counts, and a dangling port are
+    // all rejected (token/arity with the line number).
+    for bad in [
+        format!("{head}portdir\tin\tnope\n"),
+        format!("{head}portdir\tin\n"),
+        format!("{head}portdir\tin\tinput\textra\n"),
+        format!("{head}portdir\n"),
+        format!("{head}portdir\tin\tInput\n"),
+    ] {
+        let error = SchematicCodec::deserialize(&bad).unwrap_err();
+        assert!(error.0.contains("line 5"), "{error} in {bad:?}");
+    }
+    let dangling = format!("{head}portdir\tNOPE\tinput\n");
+    let error = SchematicCodec::deserialize(&dangling).unwrap_err();
+    assert!(error.0.contains("port direction"), "{error}");
+    assert!(error.0.contains("unknown port"), "{error}");
+    assert!(error.0.contains("NOPE"), "{error}");
+}
+
+#[test]
+fn set_port_direction_patch_applies_all_or_nothing() {
+    let base = Schematic::new("s")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_instance(resistor("R1", &["in", "out"], "1k"))
+        .unwrap();
+    let patch = SchematicPatch::new(vec![
+        PatchOp::set_port_direction("in", PinDirection::Input).unwrap(),
+    ]);
+    assert_eq!(patch.describe(), "1 operations: set_port_direction x1");
+    assert_eq!(
+        PatchOp::set_port_direction("in", PinDirection::Input)
+            .unwrap()
+            .kind(),
+        "set_port_direction"
+    );
+    let patched = patch.apply(&base).unwrap();
+    // Input untouched, revision not advanced.
+    assert_eq!(base.port_direction("in"), PinDirection::Bidirectional);
+    assert_eq!(patched.revision(), 0);
+    assert_eq!(patched.port_direction("in"), PinDirection::Input);
+    assert_eq!(patched.port_direction("out"), PinDirection::Bidirectional);
+    let text = SchematicCodec::serialize(&patched).unwrap();
+    assert!(text.contains("portdir\tin\tinput\n"), "{text}");
+
+    // Setting Bidirectional clears the record again.
+    let cleared = SchematicPatch::new(vec![
+        PatchOp::set_port_direction("in", PinDirection::Bidirectional).unwrap(),
+    ])
+    .apply(&patched)
+    .unwrap();
+    assert_eq!(cleared, base);
+
+    // The literal variant form applies the same way.
+    let literal = SchematicPatch::new(vec![PatchOp::SetPortDirection {
+        port: "out".to_string(),
+        direction: PinDirection::Passive,
+    }])
+    .apply(&base)
+    .unwrap();
+    assert_eq!(literal.port_direction("out"), PinDirection::Passive);
+
+    // An unknown port fails the whole patch: the valid first
+    // operation is discarded with it, and the input is untouched.
+    let atomic = SchematicPatch::new(vec![
+        PatchOp::set_port_direction("out", PinDirection::Output).unwrap(),
+        PatchOp::set_port_direction("NOPE", PinDirection::Input).unwrap(),
+    ]);
+    let error = atomic.apply(&base).unwrap_err();
+    assert!(error.0.contains("unknown port"), "{error}");
+    assert!(error.0.contains("NOPE"), "{error}");
+    assert_eq!(base.port_direction("out"), PinDirection::Bidirectional);
+    assert!(base.port_directions().is_empty());
+    assert_eq!(atomic.describe(), "2 operations: set_port_direction x2");
+
+    // describe() counts the operation kind among others.
+    let mixed = SchematicPatch::new(vec![
+        PatchOp::set_orientation("R1", Orientation::MY).unwrap(),
+        PatchOp::set_port_direction("in", PinDirection::Input).unwrap(),
+        PatchOp::set_port_direction("out", PinDirection::Output).unwrap(),
+    ]);
+    assert_eq!(
+        mixed.describe(),
+        "3 operations: set_orientation x1, set_port_direction x2"
+    );
+
+    // Removing a port cascades to its direction record.
+    let removed = SchematicPatch::new(vec![PatchOp::remove_port("in").unwrap()])
+        .apply(&patched)
+        .unwrap();
+    assert!(!removed.ports().contains(&"in".to_string()));
+    assert!(removed.port_directions().is_empty());
+    assert_eq!(removed.port_direction("in"), PinDirection::Bidirectional);
+    removed.validate().unwrap();
+}
+
+#[test]
+fn port_directions_do_not_change_netlisting_or_connectivity() {
+    let library = BTreeMap::new();
+    let plain = wire_divider();
+    let plain_flat = netlist(&plain, &library).unwrap();
+    let plain_text = SpiceWriter::canonical_text(&plain_flat).unwrap();
+
+    for direction in PinDirection::ALL {
+        let directed = plain
+            .clone()
+            .with_port_direction("in", direction)
+            .unwrap()
+            .with_port_direction("out", direction.rotate_for_test())
+            .unwrap();
+        let flattened = netlist(&directed, &library).unwrap();
+        assert_eq!(
+            SpiceWriter::canonical_text(&flattened).unwrap(),
+            plain_text,
+            "direction {direction:?}"
+        );
+        assert_eq!(
+            directed
+                .connectivity(&[])
+                .unwrap()
+                .iter()
+                .map(|net| net.name.clone())
+                .collect::<Vec<_>>(),
+            plain
+                .connectivity(&[])
+                .unwrap()
+                .iter()
+                .map(|net| net.name.clone())
+                .collect::<Vec<_>>(),
+            "direction {direction:?}"
+        );
+    }
+}
+
+/// Test-local rotation through the token list, so the netlister
+/// test pairs each direction with a different one on the other port.
+trait RotateForTest {
+    fn rotate_for_test(self) -> PinDirection;
+}
+
+impl RotateForTest for PinDirection {
+    fn rotate_for_test(self) -> PinDirection {
+        match self {
+            PinDirection::Input => PinDirection::Output,
+            PinDirection::Output => PinDirection::Bidirectional,
+            PinDirection::Bidirectional => PinDirection::Passive,
+            PinDirection::Passive => PinDirection::Power,
+            PinDirection::Power => PinDirection::Input,
+        }
     }
 }

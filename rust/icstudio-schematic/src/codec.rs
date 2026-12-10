@@ -27,6 +27,7 @@
 //! wire<TAB>FROM_INSTANCE<TAB>FROM_PIN<TAB>TO_INSTANCE<TAB>TO_PIN[<TAB>X,Y;X,Y,...]
 //! label<TAB>NET<TAB>X<TAB>Y
 //! orient<TAB>INSTANCE<TAB>TOKEN
+//! portdir<TAB>PORT<TAB>TOKEN
 //! ```
 //!
 //! The optional trailing wire field is the v2 via extension: editable
@@ -44,10 +45,15 @@
 //! An `orient` record is emitted only for a non-default orientation
 //! ([`Orientation::R0`](crate::Orientation::R0) is the absence of a
 //! record), so an orientation-free schematic serializes exactly as
-//! before this extension.
+//! before this extension. A `portdir` record is likewise emitted
+//! only for a non-default port direction
+//! ([`PinDirection::Bidirectional`](crate::PinDirection::Bidirectional)
+//! is the absence of a record, after the `orient` records), so a
+//! direction-free schematic serializes exactly as before.
 //!
 //! Serialization emits version 1 whenever the schematic carries no
-//! positions, wires, labels, or non-default orientations, and
+//! positions, wires, labels, non-default orientations, or
+//! non-default port directions, and
 //! version 2 otherwise; a v1 file
 //! therefore serializes byte-for-byte unchanged, and any v1 file the
 //! reader accepts re-emits as the same v1 bytes. The reader accepts
@@ -67,6 +73,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use crate::PinDirection;
 use crate::SchematicError;
 use crate::ir::{
     Instance, Master, NetLabel, Orientation, PinRef, Schematic, Wire, validate_via_list,
@@ -83,9 +90,10 @@ impl SchematicCodec {
     /// Serializes a schematic deterministically, always ending with a LF.
     ///
     /// Version 1 is emitted when the schematic carries no positions,
-    /// wires, labels, or non-default orientations; otherwise version
-    /// 2 with `pos`, `wire`, `label`, and `orient` records (in that
-    /// order, after the instance records).
+    /// wires, labels, non-default orientations, or non-default port
+    /// directions; otherwise version 2 with `pos`, `wire`, `label`,
+    /// `orient`, and `portdir` records (in that order, after the
+    /// instance records).
     pub fn serialize(schematic: &Schematic) -> Result<String, SchematicError> {
         schematic.validate()?;
         let graphical = !schematic.positions().is_empty()
@@ -94,7 +102,11 @@ impl SchematicCodec {
             || schematic
                 .orientations()
                 .values()
-                .any(|orientation| *orientation != Orientation::R0);
+                .any(|orientation| *orientation != Orientation::R0)
+            || schematic
+                .port_directions()
+                .values()
+                .any(|direction| *direction != PinDirection::Bidirectional);
         let version = if graphical {
             FORMAT_VERSION_2
         } else {
@@ -217,6 +229,15 @@ impl SchematicCodec {
                     );
                 }
             }
+            // Only non-default port directions are records;
+            // `Bidirectional` is the absence of one (the IR already
+            // stores it that way, and the filter keeps this true for
+            // any stored map).
+            for (port, direction) in schematic.port_directions() {
+                if *direction != PinDirection::Bidirectional {
+                    let _ = writeln!(output, "portdir\t{}\t{}", escape(port), direction.text());
+                }
+            }
         }
         Ok(output)
     }
@@ -235,6 +256,7 @@ impl SchematicCodec {
         let mut wires: Vec<(usize, Wire)> = Vec::new();
         let mut labels: Vec<(usize, NetLabel)> = Vec::new();
         let mut orientations: Vec<(usize, String, Orientation)> = Vec::new();
+        let mut port_directions: Vec<(usize, String, PinDirection)> = Vec::new();
         while let Some((index, raw)) = lines.next() {
             let line_number = index + 1;
             let is_last = lines.peek().is_none();
@@ -332,7 +354,7 @@ impl SchematicCodec {
                         current.with_instance(instance)
                     })?;
                 }
-                "pos" | "wire" | "label" | "orient" => {
+                "pos" | "wire" | "label" | "orient" | "portdir" => {
                     if version == Some(FORMAT_VERSION_1) {
                         return Err(invalid(
                             line_number,
@@ -402,6 +424,19 @@ impl SchematicCodec {
                             }
                             orientations.push((line_number, instance, orientation));
                         }
+                        "portdir" => {
+                            expect_fields(line_number, &fields, 3)?;
+                            let port = unescape(fields[1])?;
+                            let direction = PinDirection::parse(fields[2])
+                                .map_err(|error| invalid(line_number, &error.0))?;
+                            if port_directions.iter().any(|(_, seen, _)| *seen == port) {
+                                return Err(invalid(
+                                    line_number,
+                                    &format!("duplicate port direction for port '{port}'"),
+                                ));
+                            }
+                            port_directions.push((line_number, port, direction));
+                        }
                         _ => {
                             expect_fields(line_number, &fields, 4)?;
                             let label = NetLabel {
@@ -441,6 +476,9 @@ impl SchematicCodec {
         }
         for (_line, instance, orientation) in orientations {
             schematic = schematic.with_orientation(instance, orientation)?;
+        }
+        for (_line, port, direction) in port_directions {
+            schematic = schematic.with_port_direction(port, direction)?;
         }
         schematic.validate()?;
         Ok(schematic)
