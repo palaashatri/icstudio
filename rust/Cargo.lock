@@ -3551,6 +3551,7 @@ version = "0.1.0"
 dependencies = [
  "icstudio-command",
  "icstudio-drc",
+ "icstudio-experiment",
  "icstudio-lvs",
  "icstudio-netlist",
  "icstudio-pex",

@@ -58,6 +58,7 @@ Commands:\n\
 \x20 layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
+\x20 results stats --path PATH --run ID\n\
 \x20 results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst]\n\
 \x20 results import --path PATH --input FILE [--format vcd|fst]\n\
 \x20 lef inspect --input FILE\n\
@@ -3359,7 +3360,16 @@ fn results_export_fst_bytes(
     icstudio_results::write_fst(&digital).map_err(named)
 }
 
-/// `results list|show|export|import --path PATH ...`.
+/// `results list|show|stats|export|import --path PATH ...`.
+///
+/// `stats` prints one bounded JSON line,
+/// `{"runId":<manifest run id>,"signals":[{"name":...,"count":N,
+/// "mean":...,"stddev":...,"min":...,"max":...,"p05":...,"p50":...,
+/// "p95":...},...]}`, with one entry per signal in `ResultSet`
+/// (`BTreeMap`) order, computed verbatim over the signal's stored values
+/// by `icstudio_experiment::Summary::from_measurements` (nearest-rank
+/// percentiles, sample standard deviation; see
+/// [`bounded_result_stats_json`] for the failure and bounding rules).
 ///
 /// `export [--threshold N] [--format vcd|fst]` (default `vcd`) writes
 /// the stored run digitized by `float_signals_to_vcd_trace` at the
@@ -3412,6 +3422,16 @@ fn results_command(
             require_empty(args)?;
             let results = load_result_run(&path, &run)?;
             writeln!(out, "{}", bounded_result_json(&results))?;
+            Ok(())
+        }
+        "stats" => {
+            let run =
+                take_option(args, "--run")?.ok_or_else(|| usage("results stats requires --run"))?;
+            require_empty(args)?;
+            let results = load_result_run(&path, &run)?;
+            // The JSON is built (and every signal summarised) before
+            // anything is printed, so a failure prints nothing.
+            writeln!(out, "{}", bounded_result_stats_json(&results, &run)?)?;
             Ok(())
         }
         "export" => {
@@ -3613,6 +3633,93 @@ fn bounded_result_json(results: &icstudio_results::ResultSet) -> String {
         signal_count > MAX_RESULT_SIGNALS,
         signals.join(",")
     )
+}
+
+/// Bounded per-signal summary statistics for one stored run, as one JSON
+/// line `{"runId":...,"signals":[{...},...]}` (see `results_command`).
+///
+/// Every signal is summarised verbatim (no filtering) over its stored
+/// values in `ResultSet` (`BTreeMap`) order, and the whole command fails
+/// before anything is printed when any signal cannot be summarised:
+/// a non-finite sample names the signal and its first non-finite index,
+/// and any other `Summary` rejection (for example an empty signal)
+/// names the signal likewise. This whole-command failure (rather than
+/// skipping the offending signal) keeps a partial statistics line from
+/// ever looking like a complete one.
+///
+/// Display is bounded exactly as in [`bounded_result_json`]: at most
+/// [`MAX_RESULT_SIGNALS`] signals are shown, but every signal is
+/// summarised (and so validated) first, so a failure beyond the cap
+/// still fails the command and the `count` of each shown signal stays
+/// exact regardless of truncation. Numbers use the same
+/// [`result_json_number`] formatting as `results show`.
+///
+/// Finite inputs can still overflow inside the summary (for example the
+/// mean of two `f64::MAX` values is infinite), which would make the
+/// JSON invalid, so every computed statistic is checked finite first:
+/// a non-finite result names the signal and the statistic rather than
+/// ever emitting `NaN` or infinity. `runId` is the stored manifest's
+/// run id, as in `results show`.
+fn bounded_result_stats_json(
+    results: &icstudio_results::ResultSet,
+    run: &str,
+) -> Result<String, CliError> {
+    let mut computed: Vec<(String, icstudio_experiment::Summary)> = Vec::new();
+    for signal in results.signals().values() {
+        if let Some(index) = signal.values.iter().position(|value| !value.is_finite()) {
+            return Err(CliError::Failure(format!(
+                "cannot compute stats for run '{run}': signal '{}' has a non-finite sample at index {index} ({})",
+                signal.name, signal.values[index]
+            )));
+        }
+        let summary =
+            icstudio_experiment::Summary::from_measurements(&signal.values).map_err(|error| {
+                CliError::Failure(format!(
+                    "cannot compute stats for run '{run}': signal '{}': {error}",
+                    signal.name
+                ))
+            })?;
+        for (field, value) in [
+            ("mean", summary.mean),
+            ("stddev", summary.stddev),
+            ("min", summary.min),
+            ("max", summary.max),
+            ("p05", summary.p05),
+            ("p50", summary.p50),
+            ("p95", summary.p95),
+        ] {
+            if !value.is_finite() {
+                return Err(CliError::Failure(format!(
+                    "cannot compute stats for run '{run}': signal '{}' produces a non-finite {field} ({value})",
+                    signal.name
+                )));
+            }
+        }
+        computed.push((signal.name.clone(), summary));
+    }
+    let signals = computed
+        .iter()
+        .take(MAX_RESULT_SIGNALS)
+        .map(|(name, summary)| {
+            format!(
+                "{{\"name\":{},\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+                json_string(name),
+                summary.count,
+                result_json_number(summary.mean),
+                result_json_number(summary.stddev),
+                result_json_number(summary.min),
+                result_json_number(summary.max),
+                result_json_number(summary.p05),
+                result_json_number(summary.p50),
+                result_json_number(summary.p95)
+            )
+        })
+        .collect::<Vec<_>>();
+    Ok(format!(
+        "{{\"runId\":{},\"signals\":[{}]}}",
+        json_string(&results.manifest().run_id),
+        signals.join(",")
+    ))
 }
 
 fn result_manifest_json(manifest: &icstudio_results::RunManifest) -> String {
@@ -3906,6 +4013,7 @@ mod tests {
             "layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]",
             "results list --path PATH",
             "results show --path PATH --run ID",
+            "results stats --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst]",
             "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME --rules FILE [--persist]",
@@ -7791,6 +7899,333 @@ END DESIGN
         assert!(out.is_empty());
         assert!(err.contains("unknown result run 'missing'"), "{err}");
         assert!(!root.join("waves").join("nope.vcd").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn results_stats_reports_exact_per_signal_summaries() {
+        let root = new_commands_project("resultsstats");
+        let path = root.to_string_lossy().to_string();
+        let results_root = root.join(".icstudio").join("results");
+        let ramp: Vec<f64> = (1..=100).map(|value| value as f64).collect();
+        let constant = vec![2.5; 5];
+        let single = vec![7.0];
+        // Inserted out of order on purpose: the output follows the
+        // `ResultSet` (`BTreeMap`) signal order, not insertion order.
+        let set = sample_result_set(
+            "stats-run",
+            vec![
+                icstudio_results::Signal {
+                    name: "c-single".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0],
+                    values: single.clone(),
+                },
+                icstudio_results::Signal {
+                    name: "b-const".to_string(),
+                    unit: "V".to_string(),
+                    axis: (0..5).map(|sample| sample as f64).collect(),
+                    values: constant.clone(),
+                },
+                icstudio_results::Signal {
+                    name: "a-ramp".to_string(),
+                    unit: "V".to_string(),
+                    axis: (0..100).map(|sample| sample as f64).collect(),
+                    values: ramp.clone(),
+                },
+            ],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("stats-run"), &set)
+            .expect("save stats run");
+
+        let (status, out, err) =
+            run_capture(&["results", "stats", "--path", &path, "--run", "stats-run"]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.lines().count(), 1, "one JSON line: {out}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("runId").and_then(|value| value.as_str()),
+            Some("stats-run")
+        );
+        let signals = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals");
+        let names: Vec<Option<&str>> = signals
+            .iter()
+            .map(|signal| signal.get("name").and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(names, [Some("a-ramp"), Some("b-const"), Some("c-single")]);
+
+        // Every field equals an independently computed `Summary`.
+        for (signal, values) in signals.iter().zip([&ramp, &constant, &single]) {
+            let expected = icstudio_experiment::Summary::from_measurements(values).unwrap();
+            assert_eq!(
+                signal.get("count").and_then(|value| value.as_i64()),
+                Some(expected.count as i64),
+                "{signal:?}"
+            );
+            for (field, actual) in [
+                ("mean", expected.mean),
+                ("stddev", expected.stddev),
+                ("min", expected.min),
+                ("max", expected.max),
+                ("p05", expected.p05),
+                ("p50", expected.p50),
+                ("p95", expected.p95),
+            ] {
+                assert_eq!(
+                    signal.get(field).and_then(|value| value.as_f64()),
+                    Some(actual),
+                    "{field} in {signal:?}"
+                );
+            }
+        }
+
+        // The ramp's known values, independent of the shared `Summary`:
+        // mean 50.5, sample stddev sqrt(100 * 101 / 12), and nearest-rank
+        // percentiles of 1..=100 are the 5th, 50th and 95th smallest.
+        let ramp_signal = &signals[0];
+        assert_eq!(
+            ramp_signal.get("mean").and_then(|value| value.as_f64()),
+            Some(50.5)
+        );
+        let stddev = ramp_signal
+            .get("stddev")
+            .and_then(|value| value.as_f64())
+            .unwrap();
+        assert!(
+            (stddev - (100.0 * 101.0 / 12.0f64).sqrt()).abs() <= 1e-12,
+            "ramp stddev {stddev}"
+        );
+        assert_eq!(
+            ramp_signal.get("min").and_then(|value| value.as_f64()),
+            Some(1.0)
+        );
+        assert_eq!(
+            ramp_signal.get("max").and_then(|value| value.as_f64()),
+            Some(100.0)
+        );
+        assert_eq!(
+            ramp_signal.get("p05").and_then(|value| value.as_f64()),
+            Some(5.0)
+        );
+        assert_eq!(
+            ramp_signal.get("p50").and_then(|value| value.as_f64()),
+            Some(50.0)
+        );
+        assert_eq!(
+            ramp_signal.get("p95").and_then(|value| value.as_f64()),
+            Some(95.0)
+        );
+        // A constant signal has zero stddev; a single sample is its own
+        // mean, extrema and percentiles.
+        assert_eq!(
+            signals[1].get("stddev").and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        assert_eq!(
+            signals[2].get("count").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            signals[2].get("stddev").and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        assert_eq!(
+            signals[2].get("p50").and_then(|value| value.as_f64()),
+            Some(7.0)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn results_stats_fails_whole_command_on_a_non_finite_sample() {
+        let root = new_commands_project("resultsstatsnonfinite");
+        let path = root.to_string_lossy().to_string();
+        let results_root = root.join(".icstudio").join("results");
+        let nan_run = sample_result_set(
+            "stats-nan",
+            vec![
+                icstudio_results::Signal {
+                    name: "a-good".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 1.0, 2.0],
+                    values: vec![1.0, 2.0, 3.0],
+                },
+                icstudio_results::Signal {
+                    name: "b-bad".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 1.0, 2.0],
+                    values: vec![1.0, f64::NAN, 3.0],
+                },
+            ],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("stats-nan"), &nan_run)
+            .expect("save NaN run");
+        let inf_run = sample_result_set(
+            "stats-inf",
+            vec![icstudio_results::Signal {
+                name: "v(inf)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0],
+                values: vec![1.0, f64::INFINITY],
+            }],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("stats-inf"), &inf_run)
+            .expect("save infinite run");
+
+        // Nothing is printed: the failure is whole-command, naming the
+        // signal and its first non-finite index.
+        for (run, name, index) in [("stats-nan", "b-bad", 1), ("stats-inf", "v(inf)", 1)] {
+            let (status, out, err) =
+                run_capture(&["results", "stats", "--path", &path, "--run", run]);
+            assert_eq!(status, 1, "{run}");
+            assert!(out.is_empty(), "{run}: {out}");
+            assert!(
+                err.contains(&format!(
+                    "cannot compute stats for run '{run}': signal '{name}' has a non-finite sample at index {index}"
+                )),
+                "{err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn results_stats_unknown_run_is_the_named_error() {
+        let root = new_commands_project("resultsstatsunknown");
+        let path = root.to_string_lossy().to_string();
+        let results_root = root.join(".icstudio").join("results");
+        icstudio_results::ResultStore::save(
+            &results_root.join("stats-run"),
+            &sample_result_set(
+                "stats-run",
+                vec![icstudio_results::Signal {
+                    name: "v(out)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0],
+                    values: vec![1.0],
+                }],
+            ),
+        )
+        .expect("save stats run");
+
+        let (status, out, err) =
+            run_capture(&["results", "stats", "--path", &path, "--run", "missing"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown result run 'missing'"), "{err}");
+        assert!(err.contains("stats-run"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn results_stats_caps_display_validates_every_signal_and_guards_overflow() {
+        let root = new_commands_project("resultsstatscap");
+        let path = root.to_string_lossy().to_string();
+        let results_root = root.join(".icstudio").join("results");
+        let single_signal = |index: usize| icstudio_results::Signal {
+            name: format!("s{index:02}"),
+            unit: "V".to_string(),
+            axis: vec![0.0],
+            values: vec![index as f64],
+        };
+
+        // 20 signals: display is capped at MAX_RESULT_SIGNALS (16), in
+        // order, with exact counts for the shown signals.
+        let many: Vec<icstudio_results::Signal> = (0..20).map(single_signal).collect();
+        icstudio_results::ResultStore::save(
+            &results_root.join("stats-many"),
+            &sample_result_set("stats-many", many),
+        )
+        .expect("save many-signal run");
+        let (status, out, err) =
+            run_capture(&["results", "stats", "--path", &path, "--run", "stats-many"]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let signals = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals");
+        assert_eq!(signals.len(), MAX_RESULT_SIGNALS);
+        for (index, signal) in signals.iter().enumerate() {
+            assert_eq!(
+                signal.get("name").and_then(|value| value.as_str()),
+                Some(format!("s{index:02}").as_str()),
+                "{signal:?}"
+            );
+            assert_eq!(
+                signal.get("count").and_then(|value| value.as_i64()),
+                Some(1),
+                "{signal:?}"
+            );
+            assert_eq!(
+                signal.get("mean").and_then(|value| value.as_f64()),
+                Some(index as f64),
+                "{signal:?}"
+            );
+        }
+
+        // A non-finite sample beyond the display cap still fails the
+        // whole command (every signal is summarised before truncation).
+        let mut hidden_bad: Vec<icstudio_results::Signal> = (0..19).map(single_signal).collect();
+        hidden_bad.push(icstudio_results::Signal {
+            name: "s19".to_string(),
+            unit: "V".to_string(),
+            axis: vec![0.0, 1.0],
+            values: vec![1.0, f64::NAN],
+        });
+        icstudio_results::ResultStore::save(
+            &results_root.join("stats-hidden-bad"),
+            &sample_result_set("stats-hidden-bad", hidden_bad),
+        )
+        .expect("save hidden-bad run");
+        let (status, out, err) = run_capture(&[
+            "results",
+            "stats",
+            "--path",
+            &path,
+            "--run",
+            "stats-hidden-bad",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("signal 's19' has a non-finite sample at index 1"),
+            "{err}"
+        );
+
+        // Finite samples whose mean overflows to infinity are a named
+        // failure naming the signal, never an invalid JSON number.
+        icstudio_results::ResultStore::save(
+            &results_root.join("stats-overflow"),
+            &sample_result_set(
+                "stats-overflow",
+                vec![icstudio_results::Signal {
+                    name: "v(big)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 1.0],
+                    values: vec![f64::MAX, f64::MAX],
+                }],
+            ),
+        )
+        .expect("save overflow run");
+        let (status, out, err) = run_capture(&[
+            "results",
+            "stats",
+            "--path",
+            &path,
+            "--run",
+            "stats-overflow",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("signal 'v(big)' produces a non-finite mean"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
