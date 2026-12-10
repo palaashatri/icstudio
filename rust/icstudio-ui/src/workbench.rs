@@ -1890,6 +1890,13 @@ pub struct Workbench {
     waveform_level_input: Option<Entity<InputState>>,
     /// Last cursor or measurement input error.
     waveform_error: Option<String>,
+    /// Expression field for derived (expression-stack) signals in the
+    /// centre waveform panel, created on first render. The text is
+    /// session-only UI state: expressions are not persisted across reopen.
+    waveform_expr_input: Option<Entity<InputState>>,
+    /// Last expression error, rendered as `error: <message>` under the
+    /// expression controls; cleared by the next successful Add.
+    waveform_expr_error: Option<String>,
     /// Typed VCD path in the Signals panel, created on first render.
     vcd_path_input: Option<Entity<InputState>>,
     /// Typed VCD path in the centre waveform panel, created on first render.
@@ -2356,6 +2363,8 @@ impl Workbench {
             waveform_x_input: None,
             waveform_level_input: None,
             waveform_error: None,
+            waveform_expr_input: None,
+            waveform_expr_error: None,
             vcd_path_input: None,
             waveform_vcd_path_input: None,
             vcd_export_path_input: None,
@@ -2664,6 +2673,7 @@ impl Workbench {
             &self.waveform_vcd_path_input,
             &self.waveform_vcd_export_path_input,
             &self.waveform_vcd_export_threshold_input,
+            &self.waveform_expr_input,
             &self.label_input,
         ]
         .iter()
@@ -8397,6 +8407,9 @@ impl Workbench {
         if self.waveform_png_export_path_input.is_none() {
             self.waveform_png_export_path_input = Some(cx.new(|cx| InputState::new(window, cx)));
         }
+        if self.waveform_expr_input.is_none() {
+            self.waveform_expr_input = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
     }
 
     /// Text currently in the Signals panel VCD path field.
@@ -8637,6 +8650,66 @@ impl Workbench {
                     "level must be a fraction in [0, 1], found {text:?}"
                 ));
             }
+        }
+        cx.notify();
+    }
+
+    /// Text currently in the expression field.
+    fn waveform_expr_value(&self, cx: &Context<Self>) -> String {
+        self.waveform_expr_input
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Evaluates one expression and registers the result as a derived
+    /// signal on the waveform view (see
+    /// [`WaveformView::add_expression`]).
+    ///
+    /// Derived signals are session-only virtual signals held alongside the
+    /// result set in the view: they are listed and marked `(derived)` in
+    /// the Signals browser, are selectable/plottable/measurable like
+    /// ordinary signals, and are removable — but they are never written
+    /// into the result store, and neither they nor the expression text are
+    /// persisted across reopen. On success the derived signal is selected
+    /// and any stale expression error is cleared. On error the message is
+    /// recorded in `waveform_expr_error` (rendered as `error: <message>`
+    /// under the expression controls), returned as `Err`, and the waveform
+    /// view is left unchanged.
+    pub fn add_waveform_expression(&mut self, expression: &str) -> Result<String, String> {
+        let result = match self.waveform.as_mut() {
+            Some(view) => view.add_expression(expression).map_err(|error| error.0),
+            None => Err("no waveform results for an expression".to_string()),
+        };
+        match result {
+            Ok(name) => {
+                self.waveform_expr_error = None;
+                Ok(name)
+            }
+            Err(message) => {
+                self.waveform_expr_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Removes the derived signal `name` from the waveform view; returns
+    /// whether one was removed. Stored signals are unaffected.
+    pub fn remove_waveform_derived(&mut self, name: &str) -> bool {
+        self.waveform
+            .as_mut()
+            .is_some_and(|view| view.remove_derived(name))
+    }
+
+    /// Applies the expression field: an empty field is an error, otherwise
+    /// the text is evaluated through [`Self::add_waveform_expression`]
+    /// (which records the outcome in `waveform_expr_error`).
+    fn apply_waveform_expression(&mut self, cx: &mut Context<Self>) {
+        let text = self.waveform_expr_value(cx);
+        if text.trim().is_empty() {
+            self.waveform_expr_error = Some("enter an expression".to_string());
+        } else {
+            let _ = self.add_waveform_expression(&text);
         }
         cx.notify();
     }
@@ -9465,6 +9538,8 @@ impl Render for Workbench {
                     waveform_png_export_confirmation: self
                         .waveform_png_export_confirmation
                         .as_deref(),
+                    waveform_expr_input: self.waveform_expr_input.as_ref(),
+                    waveform_expr_error: self.waveform_expr_error.as_deref(),
                     project_open: self.project_root.is_some(),
                     wire_drag: self.wire_drag.clone(),
                     label_edit: self.label_edit.clone(),
@@ -11404,6 +11479,81 @@ fn vcd_export_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id(source.error_id())
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// Expression field and Add button for derived (expression-stack) signals
+/// in the centre waveform panel.
+///
+/// Evaluation follows [`crate::waveform_expr::evaluate_expression`] through
+/// [`Workbench::add_waveform_expression`]: on success the derived signal
+/// appears selected in the Signals browser (marked `(derived)` there); on
+/// error `error: <message>` is shown here and the view is unchanged.
+/// Derived signals are session-only virtual signals held alongside the
+/// result set — they are not written into the result store, and neither
+/// they nor the expression text are persisted across reopen (the hint
+/// says so next to the field).
+fn waveform_expression_controls(
+    expr_input: Option<&Entity<InputState>>,
+    expr_error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = expr_input {
+        row = row.child(
+            div()
+                .w(gpui_kit::px(metrics.signal_column * 1.5))
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("waveform-expression-input")
+                        .aria_label("Waveform expression"),
+                ),
+        );
+    }
+    row = row.child(
+        Button::new("waveform-expression-add")
+            .label("Add")
+            .compact()
+            .tooltip("Evaluate the expression and add it as a derived signal")
+            .accessibility_label("Add expression")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_waveform_expression(cx);
+                },
+            )),
+    );
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Expression"))
+        .child(row)
+        .child(
+            Label::new(
+                "session-only derived signals \u{00b7} not saved to the result \
+                 store or persisted across reopen",
+            )
+            .id("waveform-expression-hint")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.faint)),
+        );
+    if let Some(error) = expr_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("waveform-expression-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -13722,6 +13872,10 @@ struct CanvasPanels<'a> {
     waveform_png_export_error: Option<&'a str>,
     /// Confirmation of the last successful PNG export.
     waveform_png_export_confirmation: Option<&'a str>,
+    /// Expression field of the centre waveform panel (derived signals).
+    waveform_expr_input: Option<&'a Entity<InputState>>,
+    /// Last expression error, rendered under the expression controls.
+    waveform_expr_error: Option<&'a str>,
     /// Whether a project root is open (automatic VCD persist applies).
     project_open: bool,
     /// Press-drag-release wire gesture in progress, for its preview.
@@ -13769,6 +13923,8 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_csv_export_confirmation,
         waveform_png_export_error,
         waveform_png_export_confirmation,
+        waveform_expr_input,
+        waveform_expr_error,
         project_open,
         wire_drag,
         label_edit,
@@ -14106,6 +14262,8 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 csv_export_confirmation: waveform_csv_export_confirmation,
                 png_export_error: waveform_png_export_error,
                 png_export_confirmation: waveform_png_export_confirmation,
+                expr_input: waveform_expr_input,
+                expr_error: waveform_expr_error,
                 project_open,
             },
             cx,
@@ -15471,6 +15629,8 @@ struct WaveformPanels<'a> {
     csv_export_confirmation: Option<&'a str>,
     png_export_error: Option<&'a str>,
     png_export_confirmation: Option<&'a str>,
+    expr_input: Option<&'a Entity<InputState>>,
+    expr_error: Option<&'a str>,
     project_open: bool,
 }
 
@@ -15489,6 +15649,8 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         csv_export_confirmation,
         png_export_error,
         png_export_confirmation,
+        expr_input,
+        expr_error,
         project_open,
     } = panels;
     div()
@@ -15499,6 +15661,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         .child(waveform_plot(view, cx))
         .child(waveform_cursor_strip(view))
         .child(waveform_controls(view, cx))
+        .child(waveform_expression_controls(expr_input, expr_error, cx))
         .child(waveform_csv_png_export_controls(
             csv_export_path,
             png_export_path,
@@ -16475,6 +16638,7 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
     for name in view.signals() {
         let visible = view.is_visible(name);
         let selected = view.selected() == Some(name);
+        let derived = view.is_derived(name);
         let color = waveform_color(
             view.signals()
                 .iter()
@@ -16554,10 +16718,49 @@ fn waveform_signal_list(view: &WaveformView, cx: &mut Context<Workbench>) -> imp
                     .bg(ink(color)),
             )
             .child(
-                Label::new(name.to_string())
-                    .id(format!("waveform-signal-{name}"))
-                    .text_size(gpui_kit::px(type_.label)),
+                Label::new(if derived {
+                    format!("{name} (derived)")
+                } else {
+                    name.to_string()
+                })
+                .id(format!("waveform-signal-{name}"))
+                .text_size(gpui_kit::px(type_.label)),
             );
+        // Derived signals are session-only and removable from the browser;
+        // stored signals keep no remove control.
+        let row = if derived {
+            let remove_name = name.to_string();
+            row.child(
+                div()
+                    .id(format!("waveform-remove-derived-{name}"))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(format!("remove derived {name}"))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .h(gpui_kit::px(metrics.row_height_compact))
+                    .px(gpui_kit::px(space.xs))
+                    .rounded(gpui_kit::px(radii.sm))
+                    .border(gpui_kit::px(space.hairline))
+                    .border_color(ink(palette.border_strong))
+                    .bg(ink(palette.panel_raised))
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted))
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              window: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            this.remove_waveform_derived(&remove_name);
+                            this.focus_shell(window, cx);
+                            cx.notify();
+                        },
+                    ))
+                    .child(Label::new("Remove").id(format!("waveform-remove-derived-{name}-text"))),
+            )
+        } else {
+            row
+        };
         list = list.child(if selected {
             row.bg(ink(palette.selection))
         } else {
@@ -20468,6 +20671,145 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_expression_adds_lists_measures_and_removes_a_derived_signal(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, fixture_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("waveform-expression-input").visible());
+            assert!(window.find("waveform-expression-add").visible());
+
+            // Add: v(in)*2+v(out) = [1, 2.5, 1.25, 4].
+            type_into(window, cx, "waveform-expression-input", "v(in)*2+v(out)");
+            window.click("waveform-expression-add", cx);
+            let derived = "v(in)*2+v(out)";
+            let signal_id = format!("waveform-signal-{derived}");
+            let legend_id = format!("waveform-legend-{derived}");
+            let segment_id = format!("waveform-segment-{derived}-0");
+            let remove_id = format!("waveform-remove-derived-{derived}");
+            // Listed and marked as derived in the Signals browser, legended
+            // and plotted like an ordinary signal, and auto-selected.
+            assert_eq!(
+                window.find(signal_id.clone()).value(),
+                Some("v(in)*2+v(out) (derived)")
+            );
+            assert!(window.find(legend_id.clone()).visible());
+            assert!(window.try_find(segment_id.clone()).is_some());
+            assert_eq!(
+                window.find("inspector-waveform-signal").value(),
+                Some("signal: v(in)*2+v(out)")
+            );
+            assert!(window.try_find("waveform-expression-error").is_none());
+
+            // Measured like an ordinary signal (it is the selected one).
+            window.click("waveform-template-max", cx);
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 4 V")
+            );
+
+            // Removed from the browser: listing, legend, trace, and the
+            // derived measurement all go; measurement falls back to the
+            // first visible stored signal.
+            window.click(remove_id.clone(), cx);
+            assert!(window.try_find(signal_id.clone()).is_none());
+            assert!(window.try_find(legend_id.clone()).is_none());
+            assert!(window.try_find(segment_id.clone()).is_none());
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_expression_error_shows_the_message_and_keeps_the_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, fixture_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "waveform-expression-input", "v(in) + *");
+            window.click("waveform-expression-add", cx);
+
+            // `error: <message>` with the byte position of the bad '*'.
+            let error = window
+                .find("waveform-expression-error")
+                .value()
+                .expect("expression error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: parse error at byte 8:"),
+                "{error}"
+            );
+            // The view is unchanged: stored signals only, still measuring
+            // the primary stored signal, no derived row.
+            assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
+            assert!(window.try_find("waveform-signal-v(in) + *").is_none());
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 2 V")
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn waveform_expression_api_derives_without_touching_the_result_set() {
+        let mut workbench = Workbench::new(None, None).with_results(fixture_results());
+
+        // deriv(v(in)) over axis 0..3, values [0, 1, 0.5, 2].
+        let name = workbench
+            .add_waveform_expression("deriv(v(in))")
+            .expect("derived derivative");
+        assert_eq!(name, "deriv(v(in))");
+        assert_eq!(workbench.waveform_expr_error, None);
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        assert!(view.is_derived(&name));
+        assert_eq!(
+            view.signal(&name).expect("derived signal").values,
+            vec![1.0, 0.25, 0.5, 1.5]
+        );
+        // Session-only: the stored result set never gains the derived signal.
+        assert_eq!(view.results().signals().len(), 2);
+        assert!(!view.results().signals().contains_key(&name));
+
+        // An unknown signal is recorded, returned, and changes nothing.
+        let before: Vec<String> = view
+            .signals()
+            .iter()
+            .map(|signal_name| signal_name.to_string())
+            .collect();
+        let selected = view.selected().map(str::to_string);
+        let error = workbench.add_waveform_expression("v(in)+nope").unwrap_err();
+        assert!(error.contains("unknown signal 'nope'"), "{error}");
+        assert_eq!(
+            workbench.waveform_expr_error.as_deref(),
+            Some(error.as_str())
+        );
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        let after: Vec<String> = view
+            .signals()
+            .iter()
+            .map(|signal_name| signal_name.to_string())
+            .collect();
+        assert_eq!(after, before);
+        assert_eq!(view.selected().map(str::to_string), selected);
+
+        // Removal goes through the workbench API and refuses stored signals.
+        assert!(workbench.remove_waveform_derived(&name));
+        assert!(!workbench.remove_waveform_derived("v(in)"));
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        assert!(!view.is_derived(&name));
+        assert_eq!(view.results().signals().len(), 2);
     }
 
     // --- VCD import into the waveform view ---

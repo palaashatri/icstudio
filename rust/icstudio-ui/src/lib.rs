@@ -15,6 +15,7 @@ pub mod review;
 pub mod schematic_scene;
 pub mod staged;
 pub mod symbol_scene;
+pub mod waveform_expr;
 pub mod waveform_measure;
 pub mod waveform_view;
 pub mod workbench;
@@ -35,11 +36,13 @@ pub use layout_scene::{FlightLine, LayoutScene, ShapeKey, ShapeRef};
 pub use project::{ProjectSnapshot, ProjectStore};
 pub use schematic_scene::SchematicScene;
 pub use symbol_scene::{ScenePin, SceneShape, SymbolElement, SymbolScene};
+pub use waveform_expr::evaluate_expression;
 pub use waveform_measure::{
     MeasurementPreview, MeasurementTemplate, preview as measurement_preview,
 };
 pub use waveform_view::{
-    CursorId, CursorPair, CursorReadout, CursorSnap, Histogram, LayoutMode, MeasurementSelection,
-    ScaleMode, SignalStats, StripRange, WaveformPoint, WaveformView, histogram,
+    CursorId, CursorPair, CursorReadout, CursorSnap, DerivedSignal, Histogram, LayoutMode,
+    MeasurementSelection, ScaleMode, SignalStats, StripRange, WaveformPoint, WaveformView,
+    histogram,
 };
 pub use workbench::{DrcReportError, Workbench};

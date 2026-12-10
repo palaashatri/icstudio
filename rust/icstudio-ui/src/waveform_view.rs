@@ -3,6 +3,25 @@
 //! Visibility, selection, per-signal statistics, and normalized plotting are
 //! all computed here with no gpui types, so the model is fully unit-testable;
 //! the workbench only paints what it describes.
+//!
+//! ## Derived (expression) signals
+//!
+//! [`WaveformView::add_expression`] evaluates an expression with
+//! [`crate::waveform_expr::evaluate_expression`] and stores the result as a
+//! session-only *virtual* signal alongside the wrapped [`ResultSet`]
+//! (see [`DerivedSignal`]). Derived signals are listed, toggleable,
+//! selectable, plottable, and usable by cursors, measurements, the eye
+//! fold, and histograms exactly like stored signals — but they live only
+//! in this view: they are **not** written into the result set or the
+//! result store ([`WaveformView::results`] always returns the stored set
+//! alone, so exports and persistence never see them), and the expression
+//! text is **not persisted across reopen** — closing and reopening a result
+//! set starts with no derived signals. Adding the same expression again
+//! re-evaluates and replaces the previous derived signal of that name; an
+//! expression whose text collides with a *stored* signal name is kept under
+//! a uniquified `#2`, `#3`, … name so the stored signal is never shadowed.
+//! Derived values are materialized snapshots: removing an operand derived
+//! signal afterwards does not re-evaluate dependents.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,6 +29,8 @@ use icstudio_results::{ResultSet, Signal};
 use icstudio_waveform::{WaveformError, value_at};
 
 use crate::waveform_measure::{MeasurementTemplate, directional_crossing};
+
+pub use crate::waveform_expr::evaluate_expression;
 
 /// Inset kept between the plotted data and the edge of the plot rectangle.
 pub const PLOT_PADDING: f32 = 8.0;
@@ -296,10 +317,27 @@ impl Default for MeasurementSelection {
     }
 }
 
+/// One session-only derived signal: the expression that produced it and
+/// its materialized samples.
+///
+/// Stored alongside (never inside) the [`ResultSet`] the view wraps; see
+/// the module docs for the persistence boundary.
+#[derive(Debug, Clone)]
+pub struct DerivedSignal {
+    /// The trimmed expression text that was evaluated.
+    pub expression: String,
+    /// The materialized result; `signal.name` is its key in the view
+    /// (the expression text, uniquified with `#2`… on a stored-name
+    /// collision).
+    pub signal: Signal,
+}
+
 /// Visibility, selection, cursor, and plotting state over one result set.
 #[derive(Debug, Clone)]
 pub struct WaveformView {
     results: ResultSet,
+    /// Session-only derived signals by name, alongside `results`.
+    derived: BTreeMap<String, DerivedSignal>,
     hidden: BTreeSet<String>,
     selected: Option<String>,
     cursors: CursorPair,
@@ -331,6 +369,7 @@ impl WaveformView {
     pub fn new(results: ResultSet) -> Self {
         let mut view = WaveformView {
             results,
+            derived: BTreeMap::new(),
             hidden: BTreeSet::new(),
             selected: None,
             cursors: CursorPair::default(),
@@ -351,13 +390,33 @@ impl WaveformView {
     }
 
     /// The wrapped result set.
+    ///
+    /// Derived (expression) signals are deliberately not part of it: they
+    /// are session-only virtual signals held alongside the result set in
+    /// this view, so they never reach the result store or the exports that
+    /// serialize [`Self::results`].
     pub fn results(&self) -> &ResultSet {
         &self.results
     }
 
-    /// Every signal name, sorted (the result map is ordered).
+    /// Whether `name` is a stored or a derived signal of this view.
+    fn contains_signal(&self, name: &str) -> bool {
+        self.results.signals().contains_key(name) || self.derived.contains_key(name)
+    }
+
+    /// Every signal name, sorted: stored signals merged with the derived
+    /// ones (both maps are ordered; the merge is sorted as a whole).
     pub fn signals(&self) -> Vec<&str> {
-        self.results.signals().keys().map(String::as_str).collect()
+        let mut names: Vec<&str> = self
+            .results
+            .signals()
+            .keys()
+            .chain(self.derived.keys())
+            .map(String::as_str)
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
     }
 
     /// Visible signal names, sorted.
@@ -368,14 +427,14 @@ impl WaveformView {
             .collect()
     }
 
-    /// Whether `name` exists and has not been toggled off.
+    /// Whether `name` exists (stored or derived) and has not been toggled off.
     pub fn is_visible(&self, name: &str) -> bool {
-        self.results.signals().contains_key(name) && !self.hidden.contains(name)
+        self.contains_signal(name) && !self.hidden.contains(name)
     }
 
     /// Flips the visibility of a known signal; unknown names are a no-op.
     pub fn toggle(&mut self, name: &str) {
-        if !self.results.signals().contains_key(name) {
+        if !self.contains_signal(name) {
             return;
         }
         if !self.hidden.remove(name) {
@@ -388,22 +447,21 @@ impl WaveformView {
         self.hidden.clear();
     }
 
-    /// Hides every signal.
+    /// Hides every signal, derived ones included.
     pub fn hide_all(&mut self) {
-        self.hidden = self.results.signals().keys().cloned().collect();
+        self.hidden = self.signals().into_iter().map(str::to_string).collect();
     }
 
     /// Shows only `name`; unknown names are a no-op.
     pub fn show_only(&mut self, name: &str) {
-        if !self.results.signals().contains_key(name) {
+        if !self.contains_signal(name) {
             return;
         }
         self.hidden = self
-            .results
             .signals()
-            .keys()
-            .filter(|candidate| candidate.as_str() != name)
-            .cloned()
+            .into_iter()
+            .filter(|candidate| *candidate != name)
+            .map(str::to_string)
             .collect();
     }
 
@@ -412,16 +470,149 @@ impl WaveformView {
         self.selected.as_deref()
     }
 
-    /// Selects a known signal; unknown names are ignored.
+    /// Selects a known signal (stored or derived); unknown names are ignored.
     pub fn select(&mut self, name: &str) {
-        if self.results.signals().contains_key(name) {
+        if self.contains_signal(name) {
             self.selected = Some(name.to_string());
         }
     }
 
-    /// One stored signal by name.
+    /// One signal by name: a derived signal when `name` is derived, else
+    /// the stored signal of that name (the two name spaces are disjoint —
+    /// see [`Self::add_expression`]).
     pub fn signal(&self, name: &str) -> Option<&Signal> {
-        self.results.signals().get(name)
+        self.derived
+            .get(name)
+            .map(|derived| &derived.signal)
+            .or_else(|| self.results.signals().get(name))
+    }
+
+    /// Whether `name` is a session-only derived signal of this view.
+    pub fn is_derived(&self, name: &str) -> bool {
+        self.derived.contains_key(name)
+    }
+
+    /// Derived signal names, sorted. Empty until an expression is added.
+    pub fn derived_signals(&self) -> Vec<&str> {
+        self.derived.keys().map(String::as_str).collect()
+    }
+
+    /// Every derived signal by name (`expression` text plus samples).
+    pub fn derived(&self) -> &BTreeMap<String, DerivedSignal> {
+        &self.derived
+    }
+
+    /// The expression that produced the derived signal `name`, if any.
+    pub fn derived_expression(&self, name: &str) -> Option<&str> {
+        self.derived
+            .get(name)
+            .map(|derived| derived.expression.as_str())
+    }
+
+    /// Evaluates `expression` over every signal of this view (stored and
+    /// already-derived alike) and adds the result as a session-only derived
+    /// signal, visible and selected; returns its name.
+    ///
+    /// The derived name is the trimmed expression text. Adding the same
+    /// expression again re-evaluates and replaces that derived signal. When
+    /// the text collides with a *stored* signal name the derived signal is
+    /// kept under a uniquified `name#2`, `name#3`, … name instead, so stored
+    /// signals are never shadowed or mutated. On error (parse error, unknown
+    /// signal, axis mismatch — see [`evaluate_expression`]) the view is left
+    /// completely unchanged and the error is returned. The derived signal
+    /// is not written into [`Self::results`] or the result store, and is
+    /// not persisted across reopen (module docs).
+    pub fn add_expression(&mut self, expression: &str) -> Result<String, WaveformError> {
+        let trimmed = expression.trim();
+        if trimmed.is_empty() {
+            return Err(WaveformError(
+                "parse error at byte 0: empty expression".to_string(),
+            ));
+        }
+        let mut available: BTreeMap<String, &Signal> = self
+            .results
+            .signals()
+            .iter()
+            .map(|(name, signal)| (name.clone(), signal))
+            .collect();
+        for (name, derived) in &self.derived {
+            available.insert(name.clone(), &derived.signal);
+        }
+        // Evaluate before mutating anything: an error leaves the view as-is.
+        let mut evaluated = evaluate_expression(expression, &available)?;
+        let base_name = evaluated.name.clone();
+        // Re-adding the same expression text replaces the derived signal it
+        // produced before, even when that signal was uniquified against a
+        // stored name (so its key differs from the expression text).
+        let existing = self
+            .derived
+            .iter()
+            .find(|(_, derived)| derived.expression == trimmed)
+            .map(|(name, _)| name.clone());
+        let name = if let Some(existing) = existing {
+            existing
+        } else if self.derived.contains_key(&base_name) {
+            base_name
+        } else if self.results.signals().contains_key(&base_name) {
+            let mut suffix = 2u32;
+            loop {
+                let candidate = format!("{base_name}#{suffix}");
+                if !self.contains_signal(&candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            }
+        } else {
+            base_name
+        };
+        evaluated.name = name.clone();
+        self.derived.insert(
+            name.clone(),
+            DerivedSignal {
+                expression: trimmed.to_string(),
+                signal: evaluated,
+            },
+        );
+        self.hidden.remove(&name);
+        self.selected = Some(name.clone());
+        Ok(name)
+    }
+
+    /// Alias of [`Self::add_expression`].
+    pub fn add_derived(&mut self, expression: &str) -> Result<String, WaveformError> {
+        self.add_expression(expression)
+    }
+
+    /// Removes the derived signal `name`; returns whether one was removed.
+    ///
+    /// Stored signals cannot be removed this way. Removing the selected,
+    /// eye, histogram, or Smith target clears that state (the overlay mode
+    /// itself is left, rather than pointing at a vanished signal). Derived
+    /// signals built from the removed one keep their materialized samples:
+    /// they are snapshots, not live formulas.
+    pub fn remove_derived(&mut self, name: &str) -> bool {
+        if self.derived.remove(name).is_none() {
+            return false;
+        }
+        self.hidden.remove(name);
+        if self.selected.as_deref() == Some(name) {
+            self.selected = None;
+        }
+        if self.eye_signal.as_deref() == Some(name) {
+            self.eye = false;
+            self.eye_signal = None;
+        }
+        if self.histogram_signal.as_deref() == Some(name) {
+            self.histogram = false;
+            self.histogram_signal = None;
+        }
+        if let Some(base) = self.smith_base.as_deref()
+            && (name == base || name == format!("{base}.re") || name == format!("{base}.im"))
+        {
+            self.smith = false;
+            self.smith_base = None;
+        }
+        true
     }
 
     /// Min/max/mean/rms over a signal's samples, or `None` for an unknown or
@@ -1022,19 +1213,19 @@ impl WaveformView {
         self.smith_base()
     }
 
-    /// Bases of every complete complex pair in the result set, sorted.
+    /// Bases of every complete complex pair among the view's signals
+    /// (stored or derived), sorted.
     ///
     /// A complex quantity is stored as two signals named `<base>.re` and
     /// `<base>.im`; a base is listed only when both partners are present
     /// (visibility does not matter here). A lone `.re` or `.im` partner
     /// is not a pair.
     pub fn smith_pairs(&self) -> Vec<String> {
-        let mut pairs: Vec<String> = self
-            .results
-            .signals()
-            .keys()
+        let names = self.signals();
+        let mut pairs: Vec<String> = names
+            .iter()
             .filter_map(|name| name.strip_suffix(".re"))
-            .filter(|base| self.results.signals().contains_key(&format!("{base}.im")))
+            .filter(|base| names.iter().any(|name| *name == format!("{base}.im")))
             .map(str::to_string)
             .collect();
         pairs.sort();
@@ -3139,5 +3330,153 @@ mod tests {
         assert!(error.0.contains("no complete Smith pair"), "{error}");
         assert!(!pairless.in_smith_mode());
         assert_eq!(pairless.smith_base(), None);
+    }
+
+    #[test]
+    fn add_expression_adds_a_selected_visible_derived_signal() {
+        let mut view = fixture();
+        let name = view.add_expression("v(in)+v(out)").expect("add derived");
+        assert_eq!(name, "v(in)+v(out)");
+        assert!(view.is_derived(&name));
+        assert_eq!(view.derived_signals(), [name.as_str()]);
+        assert_eq!(view.derived_expression(&name), Some("v(in)+v(out)"));
+        // Listed, selected, visible, and plottable like a stored signal.
+        assert!(view.signals().contains(&name.as_str()));
+        assert_eq!(view.selected(), Some(name.as_str()));
+        assert!(view.is_visible(&name));
+        assert!(view.plot_rect(100.0, 100.0).contains_key(&name));
+        assert_eq!(
+            view.signal(&name).expect("derived").values,
+            vec![0.0, 2.0, 6.0]
+        );
+        // The stored result set is untouched: derived signals never enter it.
+        assert_eq!(view.results().signals().len(), 2);
+        assert!(!view.results().signals().contains_key(&name));
+        // Statistics and cursor readouts cover the derived signal too.
+        let stats = view.stats(&name).expect("derived stats");
+        assert_eq!(stats.max, 6.0);
+        assert!(view.cursor_readout().iter().any(|row| row.signal == name));
+    }
+
+    #[test]
+    fn derived_signals_work_in_eye_histogram_and_measurements() {
+        let mut view = eye_fixture();
+        let name = view.add_expression("v(clk)*2").expect("scaled sine");
+        // Eye fold over the derived (still periodic) signal.
+        assert!(view.eye_series(&name).expect("derived eye").len() >= 2);
+        assert_eq!(view.toggle_eye_mode(), Ok(true));
+        assert_eq!(view.eye_signal(), Some(name.as_str()));
+        assert_eq!(view.toggle_eye_mode(), Ok(false));
+        // Histogram over the derived signal.
+        let hist = view
+            .signal_histogram(&name, None)
+            .expect("derived histogram");
+        assert_eq!(hist.counts.iter().sum::<u64>(), 601);
+        assert_eq!(view.toggle_histogram_mode(), Ok(true));
+        assert_eq!(view.histogram_signal(), Some(name.as_str()));
+        assert_eq!(view.toggle_histogram_mode(), Ok(false));
+        // Measurement preview targets the (auto-selected) derived signal.
+        let preview = crate::waveform_measure::preview(
+            &view,
+            crate::waveform_measure::MeasurementTemplate::Max,
+        );
+        assert_eq!(preview.signal, name);
+        assert!((preview.value.expect("derived max") - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn add_expression_errors_leave_the_view_unchanged() {
+        let mut view = fixture();
+        view.select("v(out)");
+        let before_signals: Vec<String> =
+            view.signals().iter().map(|name| name.to_string()).collect();
+        let before_visible: Vec<String> =
+            view.visible().iter().map(|name| name.to_string()).collect();
+        for expression in ["v(in) + *", "v(in) + mystery", "  ", "v(in) +"] {
+            let error = view.add_expression(expression).unwrap_err();
+            assert!(!error.0.is_empty(), "{expression}");
+            let signals: Vec<String> = view.signals().iter().map(|name| name.to_string()).collect();
+            assert_eq!(signals, before_signals, "{expression}");
+            let visible: Vec<String> = view.visible().iter().map(|name| name.to_string()).collect();
+            assert_eq!(visible, before_visible, "{expression}");
+            assert_eq!(view.selected(), Some("v(out)"), "{expression}");
+            assert!(view.derived_signals().is_empty(), "{expression}");
+        }
+    }
+
+    #[test]
+    fn derived_name_collisions_uniquify_against_stored_signals() {
+        let mut view = fixture();
+        // The expression text is exactly a stored signal name: the derived
+        // copy is uniquified rather than shadowing the stored signal.
+        let name = view.add_expression("v(in)").expect("alias expression");
+        assert_eq!(name, "v(in)#2");
+        assert!(view.is_derived(&name));
+        assert!(!view.is_derived("v(in)"));
+        assert_eq!(
+            view.results().signals()["v(in)"].values,
+            vec![-1.0, 0.0, 3.0]
+        );
+        assert_eq!(
+            view.signal(&name).expect("derived copy").values,
+            vec![-1.0, 0.0, 3.0]
+        );
+        // Re-adding the same expression replaces the same derived signal.
+        assert_eq!(view.add_expression("v(in)").expect("re-add"), "v(in)#2");
+        assert_eq!(view.derived_signals(), ["v(in)#2"]);
+    }
+
+    #[test]
+    fn remove_derived_removes_only_derived_signals() {
+        let mut view = fixture();
+        let name = view.add_expression("v(in)*3").expect("derived");
+        assert!(view.is_visible(&name));
+        // Stored signals are not removable through the derived path.
+        assert!(!view.remove_derived("v(in)"));
+        assert!(view.signals().contains(&"v(in)"));
+        // Removing the derived signal clears selection and plotting.
+        assert!(view.remove_derived(&name));
+        assert!(!view.is_derived(&name));
+        assert_eq!(view.selected(), None);
+        assert!(!view.signals().contains(&name.as_str()));
+        assert!(!view.plot_rect(100.0, 100.0).contains_key(&name));
+        assert!(!view.remove_derived(&name), "second removal is a no-op");
+        assert_eq!(view.results().signals().len(), 2);
+    }
+
+    #[test]
+    fn derived_signals_follow_visibility_controls_and_readd_replaces() {
+        let mut view = fixture();
+        let name = view.add_expression("v(out)-v(in)").expect("derived");
+        view.toggle(&name);
+        assert!(!view.is_visible(&name));
+        view.show_all();
+        assert!(view.is_visible(&name));
+        view.hide_all();
+        assert!(view.visible().is_empty());
+        view.show_only(&name);
+        assert_eq!(view.visible(), [name.as_str()]);
+        // Same expression again: still one derived signal, re-selected.
+        assert_eq!(view.add_expression("v(out)-v(in)").expect("re-add"), name);
+        assert_eq!(view.derived_signals().len(), 1);
+        assert_eq!(view.selected(), Some(name.as_str()));
+    }
+
+    #[test]
+    fn expressions_can_build_on_earlier_derived_signals() {
+        let mut view = fixture();
+        let first = view.add_expression("v(in)+v(out)").expect("first derived");
+        assert_eq!(first, "v(in)+v(out)");
+        // Referencing the derived name verbatim: the longest-match rule
+        // resolves the whole parenthesised name where possible, and the
+        // grouped form re-evaluates the same operands — either way the
+        // values are the snapshot arithmetic.
+        let second = view
+            .add_expression("(v(in)+v(out))*2")
+            .expect("second derived");
+        assert_eq!(
+            view.signal(&second).expect("second values").values,
+            vec![0.0, 4.0, 12.0]
+        );
     }
 }
