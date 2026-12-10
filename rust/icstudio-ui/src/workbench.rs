@@ -31,9 +31,9 @@ use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
     DefDesign, Geometry, Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore,
     LayoutStoreError, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
-    RoutingLayer, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks, parse_def, parse_lef,
-    read_gds, read_oasis, route_net as route_layout_net, write_def, write_gds, write_lef,
-    write_oasis,
+    RoutingLayer, TechnologyStore, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks,
+    parse_def, parse_lef, read_gds, read_oasis, route_net as route_layout_net, write_def,
+    write_gds, write_lef, write_oasis,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst, read_vcd,
@@ -593,6 +593,10 @@ struct StoredDesigns {
     symbols: Vec<String>,
     results: Vec<String>,
     drc_runs: Vec<String>,
+    /// Stored technology names (`TechnologyStore::list`, sorted). Listed
+    /// beside the designs but excluded from [`StoredDesigns::is_empty`] and
+    /// [`StoredDesigns::total`]: a stored technology is not a design file.
+    technologies: Vec<String>,
     /// First listing error, shown in the Hierarchy panel.
     error: Option<String>,
 }
@@ -2749,6 +2753,41 @@ pub struct Workbench {
     /// Last LEF technology failure, rendered as `error: <message>` in the
     /// `lef-technology-error` label; cleared by the next success.
     lef_technology_error: Option<String>,
+    /// Stored-technology name entry of the Hierarchy panel's stored
+    /// technology controls, created on first render. Import stores the
+    /// LEF library named in the shared LEF input field (`lef_input_path`)
+    /// under this name (CLI `technology import --name`).
+    technology_name: Option<Entity<InputState>>,
+    /// Stored-technology export path entry, created on first render
+    /// (CLI `technology export --output`).
+    technology_export_path: Option<Entity<InputState>>,
+    /// Last successful stored-technology import confirmation, rendered in
+    /// the `technology-import-confirmation` label; cleared by the next
+    /// stored-technology failure or by a show/export success.
+    technology_import_confirmation: Option<String>,
+    /// Last successful stored-technology show confirmation, rendered in
+    /// the `technology-show-confirmation` label; cleared by the next
+    /// stored-technology failure or by an import/export success.
+    technology_show_confirmation: Option<String>,
+    /// Last successful stored-technology export confirmation, rendered in
+    /// the `technology-export-confirmation` label; cleared by the next
+    /// stored-technology failure or by an import/show success.
+    technology_export_confirmation: Option<String>,
+    /// Last stored-technology failure (import, show, or export), rendered
+    /// as `error: <message>` in the shared `technology-error` label;
+    /// cleared by the next stored-technology success. This one shared
+    /// error is deliberate (the three confirmations above stay distinct):
+    /// the controls are one compact block, so a single error line is the
+    /// latest outcome of whichever operation just ran.
+    technology_error: Option<String>,
+    /// Name of the stored technology most recently shown, remembered as
+    /// the export selection. Only a successful show sets this (import
+    /// does not select); failures leave it unchanged.
+    technology_selected: Option<String>,
+    /// Library opened from the store by the successful show above, held
+    /// so export serializes exactly the library that was shown
+    /// (CLI `technology export` opens the named stored technology).
+    technology_selected_library: Option<icstudio_project::LefLibrary>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -3171,6 +3210,14 @@ impl Workbench {
             lef_emit_error: None,
             lef_technology_confirmation: None,
             lef_technology_error: None,
+            technology_name: None,
+            technology_export_path: None,
+            technology_import_confirmation: None,
+            technology_show_confirmation: None,
+            technology_export_confirmation: None,
+            technology_error: None,
+            technology_selected: None,
+            technology_selected_library: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -3381,6 +3428,10 @@ impl Workbench {
             Err(error) => stored.error = Some(error.to_string()),
         }
         stored.drc_runs = list_runs(&root.join(DRC_DIRECTORY));
+        match TechnologyStore::list(&root) {
+            Ok(names) => stored.technologies = names,
+            Err(error) => stored.error = Some(error.to_string()),
+        }
         self.stored = stored;
     }
 
@@ -11237,6 +11288,18 @@ impl Workbench {
         }
     }
 
+    /// Creates the stored-technology name and export-path inputs on first
+    /// render. Import reuses the LEF input field created above, so no
+    /// third path input exists.
+    fn ensure_technology_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.technology_name.is_none() {
+            self.technology_name = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.technology_export_path.is_none() {
+            self.technology_export_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
     /// Resolves a typed layout import/export path against the project
     /// root: a relative path is joined to the open project root (as typed
     /// paths otherwise resolve), an absolute path is used as given, and
@@ -11312,6 +11375,22 @@ impl Workbench {
     /// Text currently in the LEF output path field.
     fn lef_output_path_value(&self, cx: &Context<Self>) -> String {
         self.lef_output_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the stored-technology name field.
+    fn technology_name_value(&self, cx: &Context<Self>) -> String {
+        self.technology_name
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the stored-technology export path field.
+    fn technology_export_path_value(&self, cx: &Context<Self>) -> String {
+        self.technology_export_path
             .as_ref()
             .map(|state| state.read(cx).value().to_string())
             .unwrap_or_default()
@@ -12266,6 +12345,284 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Stores the LEF library at `path` as a new stored technology
+    /// `name`, mirroring CLI `technology import` (and MCP
+    /// `technology.import`) exactly.
+    ///
+    /// Bounds: storage only. Nothing attaches a stored technology to any
+    /// library or cell, and storing is create-only with no
+    /// update/revisioning: a duplicate name is refused by
+    /// [`TechnologyStore::save_new`] and leaves the stored file
+    /// unchanged. The stored bytes are canonical: `save_new` persists
+    /// the [`write_lef`] re-emission of the parsed library, not the
+    /// original file text. Importing does not select the technology for
+    /// export; only a successful [`Workbench::show_technology`] does.
+    ///
+    /// With no project root open this is the named error
+    /// `no project root is open` (the stored-technology buttons stay
+    /// enabled like the LEF file buttons above them, so the click
+    /// surfaces this error instead of doing nothing silently). The LEF
+    /// file is then read and parsed first, with the same named errors
+    /// as [`Workbench::inspect_lef`] (`enter a lef file path`,
+    /// `cannot read lef library '<path-as-given>': ...`,
+    /// `invalid lef library '<path-as-given>': ...`; a relative path
+    /// resolves against the project root), so a missing or malformed
+    /// input stores nothing. Only then does `save_new` validate the
+    /// (trimmed) name and refuse a clobber
+    /// (`technology '<name>' already exists`), so invalid-name errors
+    /// are the store's own named messages.
+    ///
+    /// On success the one-line confirmation (`imported technology
+    /// '<name>': <n> layers, <n> vias, <n> macros, dbuPerMicron <n>`)
+    /// is recorded in `technology_import_confirmation` — rendered in
+    /// the `technology-import-confirmation` label — the shared
+    /// `technology_error` and the show/export confirmations are
+    /// cleared, and the stored listing is refreshed so the new
+    /// technology appears as a `technology-show-<name>` button. On any
+    /// failure the message is recorded in `technology_error` —
+    /// rendered as `error: <message>` in the `technology-error` label —
+    /// all three confirmations are cleared, and nothing is stored.
+    pub fn import_technology(&mut self, path: &Path, name: &str) -> Result<String, String> {
+        match self.import_technology_inner(path, name) {
+            Ok(confirmation) => {
+                self.technology_error = None;
+                self.technology_import_confirmation = Some(confirmation.clone());
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.refresh_stored();
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Parses `path` first, then the create-only
+    /// [`TechnologyStore::save_new`] of [`Workbench::import_technology`],
+    /// in CLI order.
+    fn import_technology_inner(&self, path: &Path, name: &str) -> Result<String, String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let (_, library) = self.load_typed_lef_library(path)?;
+        let name = name.trim();
+        TechnologyStore::save_new(&root, name, &library).map_err(|error| error.to_string())?;
+        Ok(format!(
+            "imported technology '{name}': {} layers, {} vias, {} macros, \
+             dbuPerMicron {}",
+            library.layers.len(),
+            library.vias.len(),
+            library.macros.len(),
+            library.dbu_per_micron
+        ))
+    }
+
+    /// Opens the stored technology `name` and shows its exact-count
+    /// summary, mirroring CLI `technology show` (and MCP
+    /// `technology.show`).
+    ///
+    /// Bounds: storage/display only, as in
+    /// [`Workbench::import_technology`] — nothing is attached to any
+    /// library or cell, nothing is written, and the stored bytes stay
+    /// the canonical [`write_lef`] re-emission held by the store.
+    ///
+    /// With no project root open this is the named error
+    /// `no project root is open`. An unknown name is the store's named
+    /// `unknown technology '<name>'` (names are trimmed, then validated
+    /// by [`TechnologyStore::open`], so an invalid name is the store's
+    /// named message). On success the opened library is remembered
+    /// (name and library) as the export selection, the shared
+    /// `technology_error` and the import/export confirmations are
+    /// cleared, and the one-line confirmation (`showed technology
+    /// '<name>': <n> layers, <n> vias, <n> macros, dbuPerMicron <n>`,
+    /// the inspect-style exact counts, never truncated lists) is
+    /// recorded in `technology_show_confirmation` — rendered in the
+    /// `technology-show-confirmation` label — and returned. On failure
+    /// the message is recorded in `technology_error`, all three
+    /// confirmations are cleared, and the previous export selection
+    /// (if any) is kept unchanged.
+    pub fn show_technology(&mut self, name: &str) -> Result<String, String> {
+        match self.show_technology_inner(name) {
+            Ok((name, library, confirmation)) => {
+                self.technology_selected = Some(name);
+                self.technology_selected_library = Some(library);
+                self.technology_error = None;
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = Some(confirmation.clone());
+                self.technology_export_confirmation = None;
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Opens `name` from the store and formats the show confirmation,
+    /// returning the trimmed name and the opened library beside it for
+    /// the export selection (see [`Workbench::show_technology`]).
+    fn show_technology_inner(
+        &self,
+        name: &str,
+    ) -> Result<(String, icstudio_project::LefLibrary, String), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let name = name.trim().to_string();
+        let library = TechnologyStore::open(&root, &name).map_err(|error| error.to_string())?;
+        let confirmation = format!(
+            "showed technology '{name}': {} layers, {} vias, {} macros, \
+             dbuPerMicron {}",
+            library.layers.len(),
+            library.vias.len(),
+            library.macros.len(),
+            library.dbu_per_micron
+        );
+        Ok((name, library, confirmation))
+    }
+
+    /// Exports the currently shown (selected) stored technology to
+    /// `output`, mirroring CLI `technology export` (and MCP
+    /// `technology.export`) exactly.
+    ///
+    /// Bounds: as in [`Workbench::import_technology`] — the exported
+    /// bytes are the canonical [`write_lef`] re-emission of the library
+    /// opened from the store by the last successful
+    /// [`Workbench::show_technology`]; exporting attaches nothing and
+    /// writes nothing back to the store. With no technology shown this
+    /// is the named error `no technology is selected to export` (the
+    /// Export button stays enabled like the LEF file buttons, so the
+    /// click surfaces it); an empty/blank output is
+    /// `enter a technology export path`, checked after the selection
+    /// as the CLI checks `--output` after `--name`. The selection check
+    /// comes first also because a selection can only exist when a
+    /// project was open to show from.
+    ///
+    /// Serialization with [`write_lef`] is completed fully before
+    /// anything is written (`cannot emit lef library '<name>': ...` on
+    /// failure, as in the CLI), then the destination — resolved against
+    /// the project root when relative (see
+    /// [`Workbench::resolve_typed_layout_path`]) — is written with
+    /// [`std::fs::write`], truncating and replacing any existing file
+    /// (parent directories created first; write failures are
+    /// `cannot write lef library '<output-as-given>': ...`), exactly as
+    /// [`Workbench::emit_lef`] does.
+    ///
+    /// On success the shared `technology_error` and the import/show
+    /// confirmations are cleared and the confirmation (`exported
+    /// technology '<name>' to '<output>' (<n> bytes, <n> layers, <n>
+    /// vias, <n> macros)`) is recorded in
+    /// `technology_export_confirmation` — rendered in the
+    /// `technology-export-confirmation` label — and returned. On any
+    /// failure the message is recorded in `technology_error`, all three
+    /// confirmations are cleared, nothing is written, and the export
+    /// selection is kept so the export can be retried.
+    pub fn export_technology(&mut self, output: &Path) -> Result<String, String> {
+        match self.export_technology_inner(output) {
+            Ok(confirmation) => {
+                self.technology_error = None;
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Selection and empty-path checks, full serialization, parent
+    /// creation, and the truncate/replace write of
+    /// [`Workbench::export_technology`], in CLI order.
+    fn export_technology_inner(&self, output: &Path) -> Result<String, String> {
+        let (name, library) = match (&self.technology_selected, &self.technology_selected_library) {
+            (Some(name), Some(library)) => (name, library),
+            _ => return Err("no technology is selected to export".to_string()),
+        };
+        let output_display = output.display().to_string();
+        let output_display = output_display.trim();
+        if output_display.is_empty() {
+            return Err("enter a technology export path".to_string());
+        }
+        // Serialize the opened store library fully before writing, as
+        // `technology export`/`lef emit` do.
+        let text = write_lef(library)
+            .map_err(|error| format!("cannot emit lef library '{name}': {error}"))?;
+        let destination = self.resolve_typed_layout_path(output_display);
+        if let Some(parent) = destination.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot write lef library '{output_display}': {error}"))?;
+        }
+        std::fs::write(&destination, &text)
+            .map_err(|error| format!("cannot write lef library '{output_display}': {error}"))?;
+        Ok(format!(
+            "exported technology '{name}' to '{output_display}' ({} bytes, {} layers, \
+             {} vias, {} macros)",
+            text.len(),
+            library.layers.len(),
+            library.vias.len(),
+            library.macros.len()
+        ))
+    }
+
+    /// Applies the name typed into the stored-technology controls plus
+    /// the LEF input path typed into the "LEF file" controls above them
+    /// to Import.
+    ///
+    /// Both texts are passed as typed (the programmatic surface trims
+    /// them and resolves the LEF path against the project root) and the
+    /// outcome lands in `technology_import_confirmation` /
+    /// `technology_error`. Both inputs are kept on success and on
+    /// failure, mirroring the LEF file controls: re-clicking Import
+    /// with the same name is then the duplicate-name error, and a
+    /// failed name/path can be corrected in place.
+    fn apply_technology_import(&mut self, cx: &mut Context<Self>) {
+        let name_text = self.technology_name_value(cx);
+        let path_text = self.lef_input_path_value(cx);
+        let _ = self.import_technology(Path::new(path_text.trim()), &name_text);
+        cx.notify();
+    }
+
+    /// Applies a stored-technology list button click to Show. The
+    /// outcome lands in `technology_show_confirmation` /
+    /// `technology_error` (see [`Workbench::show_technology`]).
+    fn apply_technology_show(&mut self, name: &str, cx: &mut Context<Self>) {
+        let _ = self.show_technology(name);
+        cx.notify();
+    }
+
+    /// Applies the export path typed into the stored-technology
+    /// controls to Export. The typed text is passed as given (trimmed)
+    /// so errors quote the path as typed;
+    /// [`Workbench::export_technology`] resolves it against the project
+    /// root when relative and records the outcome in
+    /// `technology_export_confirmation` / `technology_error`. The input
+    /// is kept on success and on failure, so re-exporting truncates and
+    /// replaces the file.
+    fn apply_technology_export(&mut self, cx: &mut Context<Self>) {
+        let text = self.technology_export_path_value(cx);
+        let _ = self.export_technology(Path::new(text.trim()));
+        cx.notify();
+    }
+
     /// Name currently typed into the workspace field.
     fn workspace_name_value(&self, cx: &Context<Self>) -> String {
         self.workspace_name
@@ -12680,6 +13037,7 @@ impl Render for Workbench {
         self.ensure_schematic_import_input(window, cx);
         self.ensure_schematic_export_input(window, cx);
         self.ensure_lef_file_inputs(window, cx);
+        self.ensure_technology_inputs(window, cx);
         self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
@@ -14088,6 +14446,9 @@ struct HierarchyPanels<'a> {
     schematic_file: SchematicFileControls<'a>,
     /// LEF inspect/emit controls of the Stored designs section.
     lef_file: LefFileControls<'a>,
+    /// Stored-technology import/show/export controls of the Stored
+    /// designs section (after the LEF file controls).
+    technology_controls: StoredTechnologyControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -14116,6 +14477,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         layout_file,
         schematic_file,
         lef_file,
+        technology_controls,
         display_resources,
         display_error,
         probed_net,
@@ -14156,6 +14518,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 layout_file,
                 schematic_file,
                 lef_file,
+                technology_controls,
                 cx,
             ));
 
@@ -14230,6 +14593,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 layout_file,
                 schematic_file,
                 lef_file,
+                technology_controls,
                 cx,
             ));
             content = content.child(empty_state(
@@ -14376,6 +14740,33 @@ struct LefFileControls<'a> {
     emit_error: Option<&'a str>,
 }
 
+/// Borrowed state the stored-technology import/show/export controls
+/// render (see [`Workbench::import_technology`],
+/// [`Workbench::show_technology`], and
+/// [`Workbench::export_technology`]). Storage only: nothing here
+/// attaches a stored technology to a library or cell.
+struct StoredTechnologyControls<'a> {
+    /// Stored technology names, sorted (`TechnologyStore::list` via
+    /// [`Workbench::refresh_stored`]); the render bounds how many become
+    /// buttons (see `stored_technology_controls`).
+    technologies: &'a [String],
+    /// Stored-technology name entry (Import only).
+    name_input: Option<&'a Entity<InputState>>,
+    /// Last import confirmation, shown in
+    /// `technology-import-confirmation`.
+    import_confirmation: Option<&'a str>,
+    /// Last show confirmation, shown in `technology-show-confirmation`.
+    show_confirmation: Option<&'a str>,
+    /// Stored-technology export path entry (Export only).
+    export_path: Option<&'a Entity<InputState>>,
+    /// Last export confirmation, shown in
+    /// `technology-export-confirmation`.
+    export_confirmation: Option<&'a str>,
+    /// Last failure of any of the three operations, shown as
+    /// `error: <message>` in the shared `technology-error` label.
+    error: Option<&'a str>,
+}
+
 /// Stored design files beside the project DB: listed by name, opened on click.
 ///
 /// This Hierarchy section is the workbench's single surface that lists and
@@ -14386,7 +14777,8 @@ struct LefFileControls<'a> {
 /// the "Layout file" OASIS/GDS/DEF export and OASIS/GDS/DEF import controls sit
 /// beside those create forms under the same list. The "Schematic file" CDL/Spectre
 /// export/import controls sit beside the layout file controls, and the
-/// "LEF file" inspect/emit controls sit beside those.
+/// "LEF file" inspect/emit controls sit beside those, and the
+/// stored-technology import/show/export controls sit beside those.
 #[allow(clippy::too_many_arguments)]
 fn stored_designs_section(
     stored: &StoredDesigns,
@@ -14397,6 +14789,7 @@ fn stored_designs_section(
     layout_file: LayoutFileControls<'_>,
     schematic_file: SchematicFileControls<'_>,
     lef_file: LefFileControls<'_>,
+    technology_controls: StoredTechnologyControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut section = div()
@@ -14446,6 +14839,7 @@ fn stored_designs_section(
         .child(layout_file_controls(layout_file, cx))
         .child(schematic_file_controls(schematic_file, cx))
         .child(lef_file_controls(lef_file, cx))
+        .child(stored_technology_controls(technology_controls, cx))
 }
 
 /// Typed name plus Create button for a new empty layout, under the stored
@@ -15290,6 +15684,223 @@ fn lef_file_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("lef-emit-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// Maximum stored-technology buttons rendered in the stored-technology
+/// list. The store list itself is unbounded and sorted
+/// ([`TechnologyStore::list`]); only the rendering is bounded, and a
+/// truncation is always visible in the exact-count
+/// `technology-list-count` note (see `stored_technology_controls`).
+const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
+
+/// Stored-technology import/show/export controls under the "LEF file"
+/// controls (see [`Workbench::import_technology`],
+/// [`Workbench::show_technology`], and
+/// [`Workbench::export_technology`] for the CLI/MCP-mirroring
+/// semantics). Storage only: nothing here attaches a stored technology
+/// to a library or cell, storing is create-only, and the stored bytes
+/// are canonical.
+///
+/// Element ids: name input `technology-name-input`, Import button
+/// `technology-import-button` (imports the LEF library named in the
+/// shared `lef-input-path-input` field above, under the typed name),
+/// import confirmation `technology-import-confirmation`; one Show
+/// button per rendered technology, `technology-show-<name>`, plus the
+/// exact total in `technology-list-count` when the list is truncated
+/// (below); show confirmation `technology-show-confirmation`; export
+/// path `technology-export-path-input`, Export button
+/// `technology-export-button` (exports the technology most recently
+/// shown, remembered by Show), export confirmation
+/// `technology-export-confirmation`; and the one shared failure label
+/// `technology-error` (`error: <message>`) for all three operations.
+/// Paths are typed only (no native dialog) and resolve against the
+/// project root when relative. With no project open the list is empty
+/// (no placeholder row) and the buttons stay enabled like the LEF file
+/// buttons above, so a click surfaces the named error
+/// (`no project root is open` / `no technology is selected to export`)
+/// in `technology-error` instead of doing nothing silently.
+///
+/// List bound: at most the first [`MAX_STORED_TECHNOLOGIES_SHOWN`]
+/// names of the sorted store list become buttons, in one wrapping row;
+/// when the store holds more, a `technology-list-count` note gives the
+/// exact total (`showing first 8 of <n> technologies`), so the bound
+/// is never silent. An empty store renders no list row at all.
+///
+/// Compactness: no header row (like the schematic/LEF file controls
+/// above, a header here would push the Hierarchy panel's
+/// fold-sensitive rows below further down) — one import row (name +
+/// Import; the LEF path field is reused, not duplicated), the
+/// conditional wrapping list row, and one export row (path + Export).
+/// Only the one-line confirmation/error labels are conditional.
+fn stored_technology_controls(
+    controls_state: StoredTechnologyControls<'_>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let StoredTechnologyControls {
+        technologies,
+        name_input,
+        import_confirmation,
+        show_confirmation,
+        export_path,
+        export_confirmation,
+        error,
+    } = controls_state;
+    let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+
+    // Import row: typed technology name, Import button. The LEF path
+    // comes from the shared LEF input field in the row above.
+    let mut import_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = name_input {
+        import_row = import_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("technology-name-input")
+                        .aria_label("Stored technology name"),
+                ),
+        );
+    }
+    import_row = import_row.child(
+        Button::new("technology-import-button")
+            .label("Import")
+            .compact()
+            .tooltip(
+                "Store the LEF library named in the LEF file path above \
+                 under the typed technology name (create-only)",
+            )
+            .accessibility_label("Import stored technology")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_technology_import(cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(import_row);
+    if let Some(confirmation) = import_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("technology-import-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+
+    // Stored list: one Show button per technology, bounded to the
+    // first MAX_STORED_TECHNOLOGIES_SHOWN sorted names (see the
+    // function docs). An empty store renders nothing here.
+    if !technologies.is_empty() {
+        let mut list_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(gpui_kit::px(space.xs));
+        for technology in technologies.iter().take(MAX_STORED_TECHNOLOGIES_SHOWN) {
+            let technology_name = technology.clone();
+            list_row = list_row.child(
+                Button::new(format!("technology-show-{technology}"))
+                    .label(technology.clone())
+                    .compact()
+                    .tooltip(format!("Show stored technology '{technology}'"))
+                    .accessibility_label(format!("Show stored technology {technology}"))
+                    .on_click(cx.listener(
+                        move |this: &mut Workbench,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Workbench>| {
+                            this.apply_technology_show(&technology_name, cx);
+                            cx.notify();
+                        },
+                    )),
+            );
+        }
+        controls = controls.child(list_row);
+        if technologies.len() > MAX_STORED_TECHNOLOGIES_SHOWN {
+            controls = controls.child(
+                Label::new(format!(
+                    "showing first {MAX_STORED_TECHNOLOGIES_SHOWN} of {} technologies",
+                    technologies.len()
+                ))
+                .id("technology-list-count")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+            );
+        }
+    }
+    if let Some(confirmation) = show_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("technology-show-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+
+    // Export row: typed output path, Export button (exports the
+    // technology most recently shown by a list button above).
+    let mut export_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = export_path {
+        export_row = export_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("technology-export-path-input")
+                        .aria_label("Stored technology export path"),
+                ),
+        );
+    }
+    export_row = export_row.child(
+        Button::new("technology-export-button")
+            .label("Export")
+            .compact()
+            .tooltip(
+                "Export the shown stored technology to the typed path \
+                 (replaces any existing file)",
+            )
+            .accessibility_label("Export stored technology")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_technology_export(cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(export_row);
+    if let Some(confirmation) = export_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("technology-export-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("technology-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -17593,6 +18204,19 @@ fn dock_content(
                             output_path: workbench.lef_output_path.as_ref(),
                             emit_confirmation: workbench.lef_emit_confirmation.as_deref(),
                             emit_error: workbench.lef_emit_error.as_deref(),
+                        },
+                        technology_controls: StoredTechnologyControls {
+                            technologies: &workbench.stored.technologies,
+                            name_input: workbench.technology_name.as_ref(),
+                            import_confirmation: workbench
+                                .technology_import_confirmation
+                                .as_deref(),
+                            show_confirmation: workbench.technology_show_confirmation.as_deref(),
+                            export_path: workbench.technology_export_path.as_ref(),
+                            export_confirmation: workbench
+                                .technology_export_confirmation
+                                .as_deref(),
+                            error: workbench.technology_error.as_deref(),
                         },
                         display_resources: workbench.display_resources.as_ref(),
                         display_error: workbench.display_error.as_deref(),
@@ -27499,7 +28123,13 @@ mod tests {
     /// would leave the editor's bottom buttons outside the visible area
     /// the test harness clicks in. The Hierarchy panel's layout tree
     /// (stored designs and the new-layout form above the PCell fields)
-    /// needs the same headroom in the PCell tests.
+    /// needs the same headroom in the PCell tests. The height also
+    /// covers the stored-designs file controls (layout/schematic/LEF)
+    /// and the stored-technology import/export rows below them, which
+    /// sit above the layout tree: at the previous height the PCell
+    /// parameter fields fell below the visible fold once those rows
+    /// landed, so the helper grows rather than the assertions in the
+    /// tests using it changing.
     fn open_tall_workbench(
         cx: &mut TestAppContext,
         workbench: Workbench,
@@ -27509,7 +28139,7 @@ mod tests {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds {
                         origin: Point::default(),
-                        size: size(px(ds::window::EDITOR.0), px(1500.0)),
+                        size: size(px(ds::window::EDITOR.0), px(1800.0)),
                     })),
                     ..Default::default()
                 },
@@ -31052,6 +31682,497 @@ END LIBRARY
                 .expect("list layouts")
                 .is_empty()
         );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_stored_technology_import_show_and_export_round_trip(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let original = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        let canonical = icstudio_project::write_lef(&original).expect("serialize fixture LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls sit below
+        // the stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF file
+        // controls in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-name-input").is_some());
+            assert!(window.try_find("technology-export-path-input").is_some());
+            assert!(window.try_find("technology-import-button").is_some());
+            assert!(window.try_find("technology-export-button").is_some());
+            assert!(window.try_find("technology-import-confirmation").is_none());
+            assert!(window.try_find("technology-show-confirmation").is_none());
+            assert!(window.try_find("technology-export-confirmation").is_none());
+            assert!(window.try_find("technology-error").is_none());
+            // Empty store: no technology button and no placeholder row.
+            assert!(window.try_find("technology-show-tech1").is_none());
+            assert!(window.try_find("technology-list-count").is_none());
+
+            // Import reuses the LEF input field above the
+            // stored-technology name field.
+            type_into(window, cx, "lef-input-path-input", "design.lef");
+            type_into(window, cx, "technology-name-input", "tech1");
+            window.click("technology-import-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("technology-error").is_none());
+            let confirmation = window
+                .find("technology-import-confirmation")
+                .value()
+                .expect("technology-import confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "imported technology 'tech1': 3 layers, 1 vias, 2 macros, \
+                 dbuPerMicron 2000"
+            );
+            // The stored listing refreshed: the technology is now a
+            // Show button.
+            assert!(window.try_find("technology-show-tech1").is_some());
+
+            // Stored bytes are canonical before the duplicate attempt.
+            let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1")
+                .expect("stored technology path");
+            assert_eq!(
+                std::fs::read_to_string(&stored_path).expect("read stored technology"),
+                canonical
+            );
+
+            // A duplicate import (here of a different valid library,
+            // swapped into the same typed LEF path) is refused and
+            // leaves the stored bytes unchanged.
+            std::fs::write(
+                root.path().join("design.lef"),
+                "VERSION 5.8 ;\nUNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+                 LAYER metal1\n  TYPE ROUTING ;\nEND metal1\nEND LIBRARY\n",
+            )
+            .expect("write alternate LEF");
+            window.click("technology-import-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(error, "error: technology 'tech1' already exists");
+            assert!(window.try_find("technology-import-confirmation").is_none());
+            assert_eq!(
+                std::fs::read_to_string(&stored_path).expect("reread stored technology"),
+                canonical
+            );
+
+            // Show: exact-count summary, inspect style.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            assert!(window.try_find("technology-import-confirmation").is_none());
+            let confirmation = window
+                .find("technology-show-confirmation")
+                .value()
+                .expect("technology-show confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "showed technology 'tech1': 3 layers, 1 vias, 2 macros, \
+                 dbuPerMicron 2000"
+            );
+
+            // Export the shown technology to a nested typed path.
+            type_into(
+                window,
+                cx,
+                "technology-export-path-input",
+                "nested/exported.lef",
+            );
+            window.click("technology-export-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            assert!(window.try_find("technology-show-confirmation").is_none());
+            let confirmation = window
+                .find("technology-export-confirmation")
+                .value()
+                .expect("technology-export confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                format!(
+                    "exported technology 'tech1' to 'nested/exported.lef' \
+                     ({} bytes, 3 layers, 1 vias, 2 macros)",
+                    canonical.len()
+                )
+            );
+        })
+        .unwrap();
+
+        // On disk: the stored technology is the canonical re-emission
+        // of the imported fixture, and the export parses back to
+        // exactly the imported model.
+        assert_eq!(
+            icstudio_project::TechnologyStore::list(root.path()).expect("list technologies"),
+            ["tech1"]
+        );
+        let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1").unwrap();
+        let stored_text = std::fs::read_to_string(&stored_path).expect("read stored technology");
+        assert_eq!(stored_text, canonical);
+        assert_eq!(
+            icstudio_project::parse_lef(&stored_text).expect("parse stored technology"),
+            original
+        );
+        assert_eq!(
+            icstudio_project::TechnologyStore::open(root.path(), "tech1")
+                .expect("open stored technology"),
+            original
+        );
+        let exported = std::fs::read_to_string(root.path().join("nested/exported.lef"))
+            .expect("read exported technology");
+        assert_eq!(exported.len(), canonical.len());
+        assert_eq!(
+            icstudio_project::parse_lef(&exported).expect("parse exported technology"),
+            original
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_stored_technology_malformed_import_stores_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // Unterminated LAYER, as in the CLI malformed fixture.
+        std::fs::write(
+            root.path().join("bad.lef"),
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        )
+        .expect("write malformed LEF");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls sit below
+        // the stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF file
+        // controls in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "lef-input-path-input", "bad.lef");
+            type_into(window, cx, "technology-name-input", "tech1");
+            window.click("technology-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: invalid lef library 'bad.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("technology-import-confirmation").is_none());
+            assert!(window.try_find("technology-show-tech1").is_none());
+        })
+        .unwrap();
+
+        // Parse-first: the malformed input stored nothing, not even
+        // the technology directory.
+        assert!(
+            icstudio_project::TechnologyStore::list(root.path())
+                .expect("list technologies")
+                .is_empty()
+        );
+        assert!(!icstudio_project::TechnologyStore::root(root.path()).exists());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_stored_technology_export_without_a_selection_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        // A technology is stored before the workbench opens, so its
+        // Show button appears on first render; it is never shown, so
+        // nothing is selected for export.
+        let library = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &library)
+            .expect("store fixture technology");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls sit below
+        // the stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF file
+        // controls in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-show-tech1").is_some());
+            assert!(window.try_find("technology-error").is_none());
+
+            type_into(
+                window,
+                cx,
+                "technology-export-path-input",
+                "nested/exported.lef",
+            );
+            window.click("technology-export-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(error, "error: no technology is selected to export");
+            assert!(window.try_find("technology-export-confirmation").is_none());
+            assert!(window.try_find("technology-show-confirmation").is_none());
+        })
+        .unwrap();
+
+        // The failed export wrote nothing (no parent, no file).
+        assert!(!root.path().join("nested").exists());
+        assert!(!root.path().join("nested/exported.lef").exists());
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_stored_technology_list_is_bounded_with_an_exact_count_note(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let library = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        for index in 0..10 {
+            icstudio_project::TechnologyStore::save_new(
+                root.path(),
+                &format!("tech{index:02}"),
+                &library,
+            )
+            .expect("store technology");
+        }
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology list sits below
+        // the stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, the LEF file
+        // controls, and the stored-technology import row in the
+        // Hierarchy panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The first 8 sorted names become buttons; the rest do not.
+            assert!(window.try_find("technology-show-tech00").is_some());
+            assert!(window.try_find("technology-show-tech07").is_some());
+            assert!(window.try_find("technology-show-tech08").is_none());
+            assert!(window.try_find("technology-show-tech09").is_none());
+            let note = window
+                .find("technology-list-count")
+                .value()
+                .expect("technology list count label")
+                .to_string();
+            assert_eq!(note, "showing first 8 of 10 technologies");
+        })
+        .unwrap();
+
+        assert_eq!(
+            icstudio_project::TechnologyStore::list(root.path())
+                .expect("list technologies")
+                .len(),
+            10
+        );
+    }
+
+    #[test]
+    fn stored_technology_import_show_and_export_record_state_and_store_canonically() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        std::fs::write(
+            root.path().join("bad.lef"),
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        )
+        .expect("write malformed LEF");
+        std::fs::write(
+            root.path().join("other.lef"),
+            "VERSION 5.8 ;\nUNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n  TYPE ROUTING ;\nEND metal1\nEND LIBRARY\n",
+        )
+        .expect("write alternate LEF");
+        let original = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        let canonical = icstudio_project::write_lef(&original).expect("serialize fixture LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        // Export with nothing shown is the named no-selection error
+        // and writes nothing.
+        let error = workbench
+            .export_technology(Path::new("nested/out.lef"))
+            .unwrap_err();
+        assert_eq!(error, "no technology is selected to export");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("no technology is selected to export")
+        );
+        assert!(workbench.technology_export_confirmation.is_none());
+        assert!(!root.path().join("nested").exists());
+
+        // Import parses and stores canonically, refreshes the list,
+        // and does not select the technology for export.
+        let confirmation = workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .expect("import fixture technology");
+        assert_eq!(
+            confirmation,
+            "imported technology 'tech1': 3 layers, 1 vias, 2 macros, \
+             dbuPerMicron 2000"
+        );
+        assert_eq!(
+            workbench.technology_import_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert!(workbench.technology_error.is_none());
+        assert!(workbench.technology_show_confirmation.is_none());
+        assert!(workbench.technology_export_confirmation.is_none());
+        assert!(workbench.technology_selected.is_none());
+        assert!(workbench.technology_selected_library.is_none());
+        assert_eq!(workbench.stored.technologies, ["tech1"]);
+        let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&stored_path).expect("read stored technology"),
+            canonical
+        );
+
+        // Duplicate import of a different library is refused and
+        // leaves the stored bytes unchanged.
+        let error = workbench
+            .import_technology(Path::new("other.lef"), "tech1")
+            .unwrap_err();
+        assert_eq!(error, "technology 'tech1' already exists");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("technology 'tech1' already exists")
+        );
+        assert!(workbench.technology_import_confirmation.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&stored_path).expect("reread stored technology"),
+            canonical
+        );
+
+        // Malformed import under a fresh name stores nothing.
+        let error = workbench
+            .import_technology(Path::new("bad.lef"), "tech2")
+            .unwrap_err();
+        assert!(
+            error.starts_with("invalid lef library 'bad.lef':"),
+            "{error}"
+        );
+        assert_eq!(
+            icstudio_project::TechnologyStore::list(root.path()).expect("list technologies"),
+            ["tech1"]
+        );
+
+        // Show of an unknown name is the store's named error and, with
+        // nothing shown yet, still selects nothing.
+        let error = workbench.show_technology("missing").unwrap_err();
+        assert_eq!(error, "unknown technology 'missing'");
+        assert!(workbench.technology_selected.is_none());
+
+        // Show records the exact-count confirmation and remembers the
+        // opened library as the export selection.
+        let confirmation = workbench
+            .show_technology("tech1")
+            .expect("show stored technology");
+        assert_eq!(
+            confirmation,
+            "showed technology 'tech1': 3 layers, 1 vias, 2 macros, \
+             dbuPerMicron 2000"
+        );
+        assert_eq!(
+            workbench.technology_show_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert!(workbench.technology_error.is_none());
+        assert_eq!(workbench.technology_selected.as_deref(), Some("tech1"));
+        assert_eq!(
+            workbench.technology_selected_library.as_ref(),
+            Some(&original)
+        );
+
+        // A failed show keeps the previous selection unchanged.
+        let error = workbench.show_technology("missing").unwrap_err();
+        assert_eq!(error, "unknown technology 'missing'");
+        assert_eq!(workbench.technology_selected.as_deref(), Some("tech1"));
+        assert_eq!(
+            workbench.technology_selected_library.as_ref(),
+            Some(&original)
+        );
+        assert!(workbench.technology_show_confirmation.is_none());
+
+        // Export with an empty output names the path (after the
+        // selection check) and writes nothing.
+        let error = workbench.export_technology(Path::new("")).unwrap_err();
+        assert_eq!(error, "enter a technology export path");
+
+        // Export serializes the opened store library to a nested
+        // typed path; the result parses back to the imported model.
+        let confirmation = workbench
+            .export_technology(Path::new("nested/out.lef"))
+            .expect("export shown technology");
+        assert_eq!(
+            confirmation,
+            format!(
+                "exported technology 'tech1' to 'nested/out.lef' \
+                 ({} bytes, 3 layers, 1 vias, 2 macros)",
+                canonical.len()
+            )
+        );
+        assert_eq!(
+            workbench.technology_export_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert!(workbench.technology_error.is_none());
+        let exported = std::fs::read_to_string(root.path().join("nested/out.lef"))
+            .expect("read exported technology");
+        assert_eq!(
+            icstudio_project::parse_lef(&exported).expect("parse exported technology"),
+            original
+        );
+    }
+
+    #[test]
+    fn stored_technology_without_a_project_root_is_a_named_error_and_stores_nothing() {
+        let mut workbench = Workbench::new(None, None);
+
+        // Import and show need a project root to store under / open
+        // from; export needs a shown selection, which a project-less
+        // workbench can never have acquired.
+        let error = workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .unwrap_err();
+        assert_eq!(error, "no project root is open");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("no project root is open")
+        );
+        assert!(workbench.technology_import_confirmation.is_none());
+
+        let error = workbench.show_technology("tech1").unwrap_err();
+        assert_eq!(error, "no project root is open");
+        assert!(workbench.technology_show_confirmation.is_none());
+
+        let error = workbench
+            .export_technology(Path::new("out.lef"))
+            .unwrap_err();
+        assert_eq!(error, "no technology is selected to export");
+        assert!(workbench.technology_export_confirmation.is_none());
+
+        assert!(workbench.stored.technologies.is_empty());
+        assert!(workbench.technology_selected.is_none());
+        assert!(workbench.technology_selected_library.is_none());
     }
 
     #[gpui_kit::test]
@@ -37564,7 +38685,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             1
         );
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window (assertions unchanged): the layout-tree
+        // rows sit below the stored-designs forms and file controls
+        // (including the stored-technology rows) in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -37632,7 +38757,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let root = root_with_layout_fixture();
         let layout = fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window (assertions unchanged): the layout-tree
+        // rows sit below the stored-designs forms and file controls
+        // (including the stored-technology rows) in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
