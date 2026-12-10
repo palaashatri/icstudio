@@ -1363,6 +1363,127 @@ impl SimulateOptimizeReadout {
     }
 }
 
+/// The step scale of a Simulation-section sensitivity run: the CLI
+/// `experiment sensitivity` default (`--step-scale` is optional there and
+/// defaults to 1.0). This GUI slice deliberately has no step-scale field
+/// (see [`Workbench::run_sensitivity`]); the perturbation is
+/// `h = SIMULATE_SENSITIVITY_STEP_SCALE * 1e-6 * (1 + |x|)`.
+const SIMULATE_SENSITIVITY_STEP_SCALE: f64 = 1.0;
+
+/// Parses the Simulation section's sensitivity params field.
+///
+/// Format: a comma-separated list of parameter names, mirroring CLI
+/// `experiment sensitivity --param PARAM` (repeatable) on a single line:
+/// entries are split on `,` and whitespace around each entry is trimmed
+/// (so `rval, r2val` works, unlike the verbatim corners values field --
+/// a parameter name has no meaningful leading/trailing whitespace).
+/// An empty field, any entry that is empty after trimming (including a
+/// trailing comma), and a duplicate parameter are all named errors
+/// echoing the field text, reported before any simulation (see
+/// [`Workbench::run_sensitivity`]), exactly as the CLI refuses a missing
+/// or duplicate `--param` because reporting one parameter twice would
+/// make the output ambiguous. The declared-parameter check itself is in
+/// [`run_simulate_sensitivity`], again before any simulation.
+fn parse_simulate_sensitivity_params(text: &str) -> Result<Vec<String>, String> {
+    if text.trim().is_empty() {
+        return Err("simulate sensitivity requires at least one --param PARAM".to_string());
+    }
+    let mut params: Vec<String> = Vec::new();
+    for raw_entry in text.split(',') {
+        let parameter = raw_entry.trim();
+        if parameter.is_empty() {
+            return Err(format!(
+                "simulate sensitivity requires a non-empty --param value in '{text}'"
+            ));
+        }
+        if params.iter().any(|name| name == parameter) {
+            return Err(format!(
+                "simulate sensitivity: duplicate --param '{parameter}' in '{text}'; \
+                 each parameter may be measured only once"
+            ));
+        }
+        params.push(parameter.to_string());
+    }
+    Ok(params)
+}
+
+/// Last Simulation-section sensitivity run (`Workbench::run_sensitivity`):
+/// the nominal (unperturbed) output of the measure node, each requested
+/// parameter's nominal value, its central-difference gradient, and its
+/// relative sensitivity, plus the step scale in effect.
+///
+/// Session-only UI state on the schematic canvas: never persisted, and
+/// the single-run Simulate summary/annotations and the corners, Monte
+/// Carlo, and optimize readouts are never touched by a sensitivity run.
+/// Mirrors the CLI `experiment sensitivity` JSON members (`measure`,
+/// `nominal`, `stepScale`, and per-parameter `value`/`gradient`/
+/// `nominal`): unlike corners/Monte Carlo/optimize there is no
+/// structured-partial result -- every nominal or perturbed failure is a
+/// whole-action error with no readout at all (see
+/// [`run_simulate_sensitivity`]), so a stored readout is always a
+/// complete answer for the parameters it names. `sensitivities`,
+/// `gradient`, and `nominal_parameters` are `BTreeMap`s, so they iterate
+/// in the library's sorted parameter order (not field order), exactly
+/// as the CLI output does. A sensitivity is stored exactly as the
+/// library computes it, including a non-finite value when the nominal
+/// output is zero (IEEE division in
+/// [`icstudio_experiment::optimize::sensitivity`]); the readout renders
+/// that one case as the literal `non-finite` marker (see
+/// [`Self::line`]), the GUI analogue of the CLI's `null` +
+/// `"nonFinite":true`.
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateSensitivityReadout {
+    /// Measure node the nominal output and gradients were taken at.
+    measure: String,
+    /// Nominal output `f(x)` at the declared parameter values.
+    nominal_output: f64,
+    /// Step scale in effect ([`SIMULATE_SENSITIVITY_STEP_SCALE`]; the GUI
+    /// slice has no step-scale field, so this is always the CLI default).
+    step_scale: f64,
+    /// Declared nominal value `x` of each requested parameter, parsed
+    /// from its declared SPICE string.
+    nominal_parameters: BTreeMap<String, f64>,
+    /// Central-difference gradient `d(output)/d(param)` at `x` per
+    /// parameter; always finite in a stored readout (a non-finite
+    /// gradient fails the whole action).
+    gradient: BTreeMap<String, f64>,
+    /// Relative sensitivity `gradient * x / nominal_output` per
+    /// parameter, from [`icstudio_experiment::optimize::sensitivity`];
+    /// may be non-finite when `nominal_output` is zero.
+    sensitivities: BTreeMap<String, f64>,
+}
+
+impl SimulateSensitivityReadout {
+    /// The nominal readout line: `nominal <measure> = <output>`, the
+    /// output through the GUI's [`metric`] formatting like the corners
+    /// rows.
+    fn nominal_line(&self) -> String {
+        format!("nominal {} = {}", self.measure, metric(self.nominal_output))
+    }
+
+    /// One compact readout line for a parameter, in CLI JSON field
+    /// order: `<parameter> = <sensitivity> · gradient <gradient> ·
+    /// nominal <nominal parameter value>`. Every number goes through
+    /// [`metric`] except a non-finite sensitivity, which renders as the
+    /// exact literal marker `non-finite` in the value slot (documented
+    /// choice: the GUI analogue of the CLI's `"value":null` +
+    /// `"nonFinite":true`, so a zero nominal output -- e.g. measuring
+    /// ground -- reads as `rval = non-finite · gradient 0 · nominal
+    /// 1000` rather than printing `NaN`/`inf`).
+    fn line(parameter: &str, sensitivity: f64, gradient: f64, nominal: f64) -> String {
+        let value = if sensitivity.is_finite() {
+            metric(sensitivity)
+        } else {
+            "non-finite".to_string()
+        };
+        format!(
+            "{parameter} = {value} \u{00b7} gradient {} \u{00b7} nominal {}",
+            metric(gradient),
+            metric(nominal)
+        )
+    }
+}
+
 /// Runs one simulation with run-only parameter `overrides` applied to the
 /// current session copy of a stored schematic, mirroring the CLI/MCP
 /// overridden path (`overridden_flattened` in `icstudio-cli`, the
@@ -1569,10 +1690,12 @@ fn run_simulate_corners(
 /// Measures one node of one operating-point run with run-only parameter
 /// `overrides` applied to a copy of the session schematic, shared by the
 /// corners sweep ([`run_simulate_corners`]), the Monte Carlo run
-/// ([`run_simulate_montecarlo`]), and the optimize run
+/// ([`run_simulate_montecarlo`]), the optimize run
 /// ([`run_simulate_optimize`], whose objective closure denormalizes its
-/// unit-box candidate into `overrides` before calling this helper) --
-/// the per-corner closure the CLI experiment commands carry inline.
+/// unit-box candidate into `overrides` before calling this helper), and
+/// the sensitivity run ([`run_simulate_sensitivity`], nominal and
+/// perturbed evaluations alike) -- the per-corner closure the CLI
+/// experiment commands carry inline.
 ///
 /// The overridden copy (never persisted) is flattened over the project
 /// library (`base_library`, every stored schematic with the named one
@@ -1934,6 +2057,180 @@ fn run_simulate_optimize(
     })
 }
 
+/// Computes the relative sensitivities of one node's operating-point
+/// voltage with respect to `parameters` at their declared nominal
+/// values on the session schematic, mirroring CLI
+/// `experiment sensitivity` (`experiment_sensitivity_command` in
+/// `icstudio-cli`) step for step.
+///
+/// Every requested parameter must be declared on the session schematic
+/// (checked for all of them before any simulation, with a named error
+/// listing the declared parameters, exactly as the CLI refuses a
+/// parameter the netlister would ignore; `parameters` comes from
+/// [`parse_simulate_sensitivity_params`], so empties and duplicates are
+/// already refused by the caller). Nominal values are the declared
+/// parameter strings parsed as SPICE literals with
+/// [`icstudio_spice::parse_spice_value`] (so `"1k"` is 1000.0); an
+/// unparseable declared value is a named error naming the parameter
+/// and its string, before any simulation. The nominal output `f(x)` is
+/// measured with no overrides, then each parameter's gradient is the
+/// CENTRAL finite difference `(f(x+h) - f(x-h)) / (2h)` with
+/// `h = step_scale * 1e-6 * (1 + |x|)` and `step_scale` the documented
+/// GUI default [`SIMULATE_SENSITIVITY_STEP_SCALE`] (1.0, the CLI
+/// default; this slice has no step-scale field). Every evaluation goes
+/// through the shared [`measure_op_with_overrides`] helper --
+/// operating point, Moderate accuracy, dense solver, no persistence,
+/// the GUI exposing no accuracy/solver choice for a run, documented
+/// like the CLI -- with the perturbed value as the override's
+/// [`std::fmt::Display`] text in absolute base units (no suffix
+/// scaling). Sensitivities come from
+/// [`icstudio_experiment::optimize::sensitivity`], iterated in sorted
+/// parameter order, and the stored schematic file/revision are never
+/// modified and no result set is persisted.
+///
+/// Unlike corners/Monte Carlo/optimize there is deliberately no
+/// structured-partial contract: ANY nominal or perturbed evaluation
+/// failure (a missing or non-finite measure node, a non-finite
+/// perturbed value or step, or a non-finite gradient) fails the WHOLE
+/// action with a named error and no readout, because a subset of the
+/// requested parameters must never be mistaken for the full answer --
+/// exactly the CLI's whole-command failure. The one non-failure the
+/// library produces, a non-finite sensitivity from a zero nominal
+/// output, is not an error: it is stored as computed and rendered as
+/// the `non-finite` marker (see [`SimulateSensitivityReadout::line`]).
+fn run_simulate_sensitivity(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    parameters: &[String],
+    measure: &str,
+) -> Result<SimulateSensitivityReadout, String> {
+    let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
+    for parameter in parameters {
+        if !session_schematic.parameters().contains_key(parameter) {
+            return Err(format!(
+                "simulate sensitivity --param '{parameter}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                bounded_store_names(&declared)
+            ));
+        }
+    }
+    // Nominal values: the declared strings, parsed as SPICE literals so
+    // suffixes such as `1k` scale correctly. An unparseable declared
+    // value is a named error before any simulation, because there is
+    // no nominal point to perturb around without silently inventing
+    // one. Inserted into a BTreeMap, so the perturbation loop below
+    // runs in the library's sorted parameter order, not field order.
+    let mut nominal_parameters: BTreeMap<String, f64> = BTreeMap::new();
+    for parameter in parameters {
+        let declared_text = &session_schematic.parameters()[parameter];
+        let value = icstudio_spice::parse_spice_value(declared_text).map_err(|error| {
+            format!(
+                "simulate sensitivity: declared parameter '{parameter}' on schematic \
+                 '{schematic_name}' has unparseable nominal value '{declared_text}': {error}"
+            )
+        })?;
+        nominal_parameters.insert(parameter.clone(), value);
+    }
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            )
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            )
+        })?;
+    let base_library =
+        icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
+    let step_scale = SIMULATE_SENSITIVITY_STEP_SCALE;
+    // The nominal output first: if the measure node is missing or
+    // non-finite there, the whole action fails named before any
+    // perturbed evaluation is attempted.
+    let nominal_output = measure_op_with_overrides(
+        root,
+        schematic_name,
+        session_schematic,
+        &base_library,
+        &devices,
+        &models,
+        &BTreeMap::new(),
+        measure,
+    )
+    .map_err(|error| {
+        format!(
+            "simulate sensitivity: nominal evaluation failed for schematic \
+             '{schematic_name}' measuring '{measure}': {error}"
+        )
+    })?;
+    // Central-difference gradient per parameter, in sorted order. Any
+    // perturbed failure aborts the whole action (see the docs): no
+    // partial sensitivities are ever returned.
+    let mut gradient: BTreeMap<String, f64> = BTreeMap::new();
+    for (parameter, &nominal) in &nominal_parameters {
+        let h = step_scale * 1e-6 * (1.0 + nominal.abs());
+        if !h.is_finite() || h <= 0.0 {
+            return Err(format!(
+                "simulate sensitivity: perturbation step for parameter '{parameter}' \
+                 at nominal {nominal} with step-scale {step_scale} is not a positive \
+                 finite number (h = {h})"
+            ));
+        }
+        let mut perturbed_values = Vec::with_capacity(2);
+        for perturbed in [nominal + h, nominal - h] {
+            if !perturbed.is_finite() {
+                return Err(format!(
+                    "simulate sensitivity: perturbed value {perturbed} for parameter \
+                     '{parameter}' at nominal {nominal} (h = {h}) is not finite"
+                ));
+            }
+            let overrides = BTreeMap::from([(parameter.clone(), format!("{perturbed}"))]);
+            let value = measure_op_with_overrides(
+                root,
+                schematic_name,
+                session_schematic,
+                &base_library,
+                &devices,
+                &models,
+                &overrides,
+                measure,
+            )
+            .map_err(|error| {
+                format!(
+                    "simulate sensitivity: perturbed evaluation failed for parameter \
+                     '{parameter}' at {perturbed} (nominal {nominal}, h = {h}) measuring \
+                     '{measure}' in schematic '{schematic_name}': {error}"
+                )
+            })?;
+            perturbed_values.push(value);
+        }
+        let component = (perturbed_values[0] - perturbed_values[1]) / (2.0 * h);
+        if !component.is_finite() {
+            return Err(format!(
+                "simulate sensitivity: gradient for parameter '{parameter}' at nominal \
+                 {nominal} measuring '{measure}' in schematic '{schematic_name}' is \
+                 non-finite ({component})"
+            ));
+        }
+        gradient.insert(parameter.clone(), component);
+    }
+    let sensitivities =
+        icstudio_experiment::optimize::sensitivity(&gradient, &nominal_parameters, nominal_output);
+    Ok(SimulateSensitivityReadout {
+        measure: measure.to_string(),
+        nominal_output,
+        step_scale,
+        nominal_parameters,
+        gradient,
+        sensitivities,
+    })
+}
+
 /// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
@@ -1968,6 +2265,12 @@ struct SchematicCanvas {
     /// failure, and replaced only by the next completed run -- see
     /// [`Workbench::run_optimize`].
     simulation_optimize: Option<SimulateOptimizeReadout>,
+    /// Last sensitivity readout of the Simulation section; `None` until
+    /// a run completes. Kept (not cleared) by a later whole-action
+    /// failure (mismatched/undeclared/unparseable params, or any
+    /// nominal/perturbed evaluation failure), and replaced only by the
+    /// next completed run -- see [`Workbench::run_sensitivity`].
+    simulation_sensitivity: Option<SimulateSensitivityReadout>,
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
@@ -3592,11 +3895,12 @@ struct SchematicForm {
     /// every Corners run.
     corners_values: Entity<InputState>,
     /// Corners sweep measure node, read by every Corners run. The
-    /// Monte Carlo run and the optimize run reuse this same field as
-    /// their measure node (the documented coupling: one `measure node`
-    /// field in the shared param/measure row serves all three experiment
-    /// actions, so their rows need no second measure field of their own
-    /// -- see `Workbench::run_montecarlo` and `Workbench::run_optimize`).
+    /// Monte Carlo run, the optimize run, and the sensitivity run reuse
+    /// this same field as their measure node (the documented coupling:
+    /// one `measure node` field in the shared param/measure row serves
+    /// all four experiment actions, so their rows need no second
+    /// measure field of their own -- see `Workbench::run_montecarlo`,
+    /// `Workbench::run_optimize`, and `Workbench::run_sensitivity`).
     corners_measure: Entity<InputState>,
     /// Monte Carlo seed (a `u64` decimal), read by every Monte Carlo run.
     monte_carlo_seed: Entity<InputState>,
@@ -3613,6 +3917,13 @@ struct SchematicForm {
     optimize_params: Entity<InputState>,
     /// Optimize target (a finite number), read by every Optimize run.
     optimize_target: Entity<InputState>,
+    /// Sensitivity parameters (comma-separated parameter names), read
+    /// by every Sensitivity run. The measure node is the shared
+    /// `corners_measure` field above, not a field of its own, and there
+    /// is deliberately no step-scale field in this slice (the library/
+    /// CLI default 1.0 always applies; see
+    /// [`SIMULATE_SENSITIVITY_STEP_SCALE`]).
+    sensitivity_params: Entity<InputState>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -4749,6 +5060,7 @@ impl Workbench {
             simulation_corners: None,
             simulation_monte_carlo: None,
             simulation_optimize: None,
+            simulation_sensitivity: None,
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
@@ -4819,6 +5131,7 @@ impl Workbench {
                 simulation_corners: None,
                 simulation_monte_carlo: None,
                 simulation_optimize: None,
+                simulation_sensitivity: None,
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
@@ -8997,6 +9310,99 @@ impl Workbench {
         }
     }
 
+    /// Runs the Simulation section's sensitivity experiment from its
+    /// field (`inspector-simulate-sensitivity-params-input`, on its own
+    /// row below the optimize controls) plus the corners measure field
+    /// (`inspector-simulate-corners-measure-input`), mirroring CLI
+    /// `experiment sensitivity` through [`run_simulate_sensitivity`].
+    ///
+    /// Measure-node coupling (documented choice, the same as Monte
+    /// Carlo and optimize): sensitivity reuses the corners measure
+    /// field instead of a dedicated field. The field is the shared
+    /// `measure node` input of the param/measure row, so one typed
+    /// node serves all four experiment actions and the sensitivity
+    /// surface needs only its params row (see the render-site comment
+    /// for why joining the existing rows is not feasible at the
+    /// inspector width). There is deliberately no step-scale field in
+    /// this slice: the perturbation always uses the library/CLI
+    /// default step scale 1.0 ([`SIMULATE_SENSITIVITY_STEP_SCALE`],
+    /// `h = 1e-6 * (1 + |x|)`).
+    ///
+    /// Like Simulate, Corners, Monte Carlo, and Optimize, this requires
+    /// an editable store-backed session schematic (the session copy is
+    /// the override receiver, so unsaved session edits run exactly as
+    /// Simulate sees them); without one it reports the same
+    /// `no editable schematic is open` named error. Ephemeral/read-only
+    /// canvases have no Simulation sensitivity controls at all. The run
+    /// is operating-point only (dense, Moderate, no persistence -- see
+    /// [`run_simulate_sensitivity`]); the analysis/solver chips of the
+    /// single-run controls do not apply to it.
+    ///
+    /// Whole-action failures -- an empty measure field, a bad params
+    /// field ([`parse_simulate_sensitivity_params`]), an undeclared or
+    /// unparseable-nominal parameter, a pre-run library/package
+    /// failure, or ANY nominal/perturbed evaluation failure (a missing
+    /// or non-finite measure node) -- land in `last_error` (the
+    /// inspector error slot shared with Simulate, Corners, Monte
+    /// Carlo, and Optimize) naming the problem, simulate nothing
+    /// further, and leave any previous sensitivity readout untouched,
+    /// exactly as Corners keeps its readout on input failure. That is
+    /// also the CLI's whole-command contract: no partial sensitivities
+    /// are ever shown. A completed run replaces the readout (nominal
+    /// line plus one sorted row per parameter, with the literal
+    /// `non-finite` marker when a sensitivity is non-finite) and clears
+    /// `last_error`. The single-run summary, pin annotations, and the
+    /// corners, Monte Carlo, and optimize readouts are never touched,
+    /// and the stored schematic is never modified.
+    fn run_sensitivity(&mut self, cx: &mut Context<Self>) {
+        let Some((root, name, session_schematic, params_text, measure_text)) =
+            self.schematic.as_ref().and_then(|canvas| {
+                let session = canvas.session.as_ref()?;
+                let form = session.form.as_ref()?;
+                Some((
+                    session.root.clone(),
+                    session.name.clone(),
+                    session.schematic.clone(),
+                    form.sensitivity_params.read(cx).value().to_string(),
+                    // The shared corners measure field (see the docs above).
+                    form.corners_measure.read(cx).value().to_string(),
+                ))
+            })
+        else {
+            self.last_error = Some("no editable schematic is open".to_string());
+            return;
+        };
+        // Whole-action validation, in the CLI's order: non-empty
+        // measure, then the params list (empties/duplicates), then
+        // (inside the runner) the declared-parameter and nominal-value
+        // checks before any simulation. Any failure keeps the previous
+        // readout (see the docs above).
+        let measure = measure_text.trim();
+        if measure.is_empty() {
+            self.last_error =
+                Some("simulate sensitivity requires a non-empty measure value".to_string());
+            return;
+        }
+        let parameters = match parse_simulate_sensitivity_params(&params_text) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        match run_simulate_sensitivity(&root, &name, &session_schematic, &parameters, measure) {
+            Ok(readout) => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.simulation_sensitivity = Some(readout);
+                }
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
     /// Creates the editing form on first render; an [`InputState`] needs a window.
     fn ensure_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self
@@ -9023,6 +9429,7 @@ impl Workbench {
                 monte_carlo_variations: cx.new(|cx| InputState::new(window, cx)),
                 optimize_params: cx.new(|cx| InputState::new(window, cx)),
                 optimize_target: cx.new(|cx| InputState::new(window, cx)),
+                sensitivity_params: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -26098,6 +26505,30 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // tooltip and the field labels rather than a separate hint row,
         // and is documented in full on
         // `parse_simulate_optimize_parameters`.
+        //
+        // The sensitivity controls (CLI `experiment sensitivity`:
+        // comma-separated parameter names, one measure node, central
+        // differences at the declared nominal values, operating point
+        // per perturbed evaluation, no step-scale field in this slice)
+        // get one dedicated row below the optimize row, for the same
+        // width reason: every existing experiment row already fills
+        // the 288 px inspector's inner width at the fields' min-content
+        // widths (the Monte Carlo row alone does, and joining it into
+        // the corners rows was verified to push the Corners button
+        // outside the panel), and the Sensitivity button's long label
+        // would face the same overflow in any of them -- one row is
+        // the minimum for a readable labelled field plus its button,
+        // so this row stands alone and the sensitivity tests (like the
+        // optimize, Monte Carlo, and drag-move tests above) use the
+        // taller window helper, assertions unchanged. The measure
+        // node is again the corners measure field reused as-is (the
+        // documented coupling in `Workbench::run_sensitivity`): the
+        // `measure node` label above serves all four experiment
+        // actions, keeping this surface to one row with no second
+        // measure field. The comma-separated grammar rides on the
+        // Sensitivity button tooltip and the field label rather than a
+        // separate hint row, and is documented in full on
+        // `parse_simulate_sensitivity_params`.
         if let Some(form) = canvas
             .session
             .as_ref()
@@ -26229,6 +26660,38 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-simulate-sensitivity-params-input",
+                        "sensitivity params",
+                        &form.sensitivity_params,
+                    ))
+                    .child(
+                        Button::new("inspector-simulate-sensitivity-button")
+                            .label("Sensitivity")
+                            .compact()
+                            .tooltip(
+                                "Run sensitivity (operating point): sensitivity params are \
+                                 comma-separated parameter names measured at their declared \
+                                 nominal values (central differences, step scale 1.0), at \
+                                 the measure node field above",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_sensitivity(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
         }
         // Corners readout: one row per attempted corner
         // (`inspector-simulate-corners-<index>`, following the net-voltage
@@ -26316,6 +26779,38 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 .flex_col()
                 .gap(gpui_kit::px(space.hairline))
                 .child(info_row("inspector-simulate-opt-summary", optimize.line()));
+            simulation = simulation.child(readout);
+        }
+        // Sensitivity readout: the nominal line
+        // (`inspector-simulate-sensitivity-nominal`: measure node and
+        // nominal output) plus one row per parameter in sorted order
+        // (`inspector-simulate-sensitivity-<parameter>`: sensitivity
+        // value or the literal `non-finite` marker, then gradient and
+        // nominal parameter value). Rendered only after a completed
+        // run; any whole-action failure keeps it untouched (see
+        // `Workbench::run_sensitivity`).
+        if let Some(sensitivity) = canvas.simulation_sensitivity.as_ref() {
+            let mut readout = div()
+                .id("inspector-simulate-sensitivity-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline))
+                .child(info_row(
+                    "inspector-simulate-sensitivity-nominal",
+                    sensitivity.nominal_line(),
+                ));
+            for (parameter, value) in &sensitivity.sensitivities {
+                readout = readout.child(info_row(
+                    format!("inspector-simulate-sensitivity-{parameter}"),
+                    SimulateSensitivityReadout::line(
+                        parameter,
+                        *value,
+                        sensitivity.gradient[parameter],
+                        sensitivity.nominal_parameters[parameter],
+                    ),
+                ));
+            }
             simulation = simulation.child(readout);
         }
     }
@@ -33833,6 +34328,576 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn simulate_sensitivity_params_parse_comma_list_with_cli_discipline() {
+        // One entry, exactly the CLI `experiment sensitivity --param`
+        // name; the field order is preserved in the parsed list (the
+        // readout order is the runner's sorted map order, not this).
+        assert_eq!(
+            parse_simulate_sensitivity_params("rval").expect("one param"),
+            vec!["rval".to_string()]
+        );
+        // Comma-separated entries in one field, whitespace around each
+        // entry trimmed.
+        assert_eq!(
+            parse_simulate_sensitivity_params("rval, r2val").expect("two params"),
+            vec!["rval".to_string(), "r2val".to_string()]
+        );
+        assert_eq!(
+            parse_simulate_sensitivity_params(" rval ,r2val ").expect("trimmed params"),
+            vec!["rval".to_string(), "r2val".to_string()]
+        );
+
+        // An empty field is a named error before anything simulates,
+        // in the CLI's wording.
+        for text in ["", "   "] {
+            let error = parse_simulate_sensitivity_params(text)
+                .expect_err("empty sensitivity field must fail");
+            assert!(
+                error.contains("simulate sensitivity requires at least one --param PARAM"),
+                "{error}"
+            );
+        }
+        // An empty entry (including a trailing comma) echoes the whole
+        // field text.
+        for text in ["rval,,r2val", "rval,", ",rval", ","] {
+            let error =
+                parse_simulate_sensitivity_params(text).expect_err("empty param entry must fail");
+            assert!(
+                error.contains("simulate sensitivity requires a non-empty --param value"),
+                "{text}: {error}"
+            );
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+        }
+        // A parameter listed twice (also after trimming) is a named
+        // duplicate error naming the parameter and echoing the field.
+        for text in ["rval,rval", "rval, rval"] {
+            let error =
+                parse_simulate_sensitivity_params(text).expect_err("duplicate param must fail");
+            assert!(
+                error.contains("duplicate --param 'rval'"),
+                "{text}: {error}"
+            );
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+            assert!(
+                error.contains("each parameter may be measured only once"),
+                "{text}: {error}"
+            );
+        }
+    }
+
+    /// Temp project holding the parameterized divider, opened with its
+    /// session form created (two frames) in the taller window, for the
+    /// sensitivity tests.
+    ///
+    /// Tall-window rationale: the sensitivity row sits below the
+    /// optimize row (one added inspector row -- joining the existing
+    /// experiment rows overflowed the inspector width, see the
+    /// render-site comment), and its readout adds a nominal line plus
+    /// one row per parameter below that. At the default window height
+    /// that pushes the Sensitivity button and readout toward/below
+    /// the visible fold the headless harness clicks and reads in. The
+    /// taller window (see `open_tall_workbench`) keeps them in view
+    /// without touching any assertion, the same approach as
+    /// `editable_tall_window` for the drag-move tests and
+    /// `optimize_workbench` for the optimize tests.
+    fn sensitivity_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    /// The sensitivity field state of the open session form, plus the
+    /// shared measure state (the corners measure field sensitivity
+    /// reuses): `(params, measure)`.
+    fn sensitivity_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (Entity<InputState>, Entity<InputState>) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.sensitivity_params.clone(),
+                form.corners_measure.clone(),
+            )
+        })
+    }
+
+    /// Sets both sensitivity fields (params, shared measure) in one call.
+    fn set_sensitivity_fields(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        params_state: &Entity<InputState>,
+        measure_state: &Entity<InputState>,
+        params: &str,
+        measure: &str,
+    ) {
+        set_input_value(window, cx, params_state, params);
+        set_input_value(window, cx, measure_state, measure);
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_reports_sorted_analytic_divider_sensitivities(cx: &mut TestAppContext) {
+        let (root, window, content) = sensitivity_workbench(cx, "simulate-sensitivity-demo");
+        let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+        let saved = SchematicStore::open(root.path(), "divider").expect("stored divider");
+        let revision_before = saved.revision();
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-params-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-button")
+                    .is_some()
+            );
+            // No readout until a run completes.
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-readout")
+                    .is_none()
+            );
+
+            // The parameters are requested in reverse sorted order to
+            // prove the readout follows the library's sorted order,
+            // not the field order (the CLI fixture discipline).
+            set_sensitivity_fields(
+                window,
+                cx,
+                &params_state,
+                &measure_state,
+                "rval,r2val",
+                "out",
+            );
+            window.click("inspector-simulate-sensitivity-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            // A sensitivity run never touches the single-run summary or
+            // the corners/Monte Carlo/optimize readouts.
+            assert!(window.try_find("inspector-simulate-run").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-readout")
+                    .is_none()
+            );
+            assert!(window.try_find("inspector-simulate-mc-readout").is_none());
+            assert!(window.try_find("inspector-simulate-opt-readout").is_none());
+
+            // Nominal line: measure node + nominal output. The 1k/1k
+            // divider at 1 V in gives out = 0.5.
+            let nominal_line = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("sensitivity nominal line")
+                .to_string();
+            let nominal_text = nominal_line
+                .strip_prefix("nominal out = ")
+                .unwrap_or_else(|| panic!("nominal line names its measure: {nominal_line}"));
+            let nominal: f64 = nominal_text
+                .parse()
+                .unwrap_or_else(|_| panic!("nominal line shows a number: {nominal_line}"));
+            assert!(
+                (nominal - 0.5).abs() < 1e-6,
+                "nominal {nominal} vs analytic 0.5: {nominal_line}"
+            );
+
+            // Analytic sensitivities (CLI fixture): d(out)/d(rval) =
+            // -2.5e-4 so rval's relative sensitivity is -0.5;
+            // d(out)/d(r2val) = +2.5e-4 so r2val's is +0.5. The CLI
+            // measured deviations from analytic on this fixture are
+            // ~3e-10 (largest: the rval sensitivity), so the
+            // assertions use 1e-6, a >1000x margin.
+            for (parameter, expected_gradient, expected_value) in
+                [("r2val", 2.5e-4, 0.5), ("rval", -2.5e-4, -0.5)]
+            {
+                let line = window
+                    .find(format!("inspector-simulate-sensitivity-{parameter}"))
+                    .value()
+                    .expect("sensitivity row")
+                    .to_string();
+                let rest = line
+                    .strip_prefix(&format!("{parameter} = "))
+                    .unwrap_or_else(|| panic!("row {parameter} names its parameter: {line}"));
+                let (value_text, gradient_and_nominal) = rest
+                    .split_once(" \u{00b7} gradient ")
+                    .unwrap_or_else(|| panic!("row {parameter} shows a gradient: {line}"));
+                let (gradient_text, nominal_text) = gradient_and_nominal
+                    .split_once(" \u{00b7} nominal ")
+                    .unwrap_or_else(|| panic!("row {parameter} shows a nominal: {line}"));
+                let value: f64 = value_text
+                    .parse()
+                    .unwrap_or_else(|_| panic!("row {parameter} shows a number: {line}"));
+                assert!(
+                    (value - expected_value).abs() < 1e-6,
+                    "row {parameter}: {value} vs analytic {expected_value}: {line}"
+                );
+                let gradient: f64 = gradient_text
+                    .parse()
+                    .unwrap_or_else(|_| panic!("row {parameter} gradient: {line}"));
+                assert!(
+                    (gradient - expected_gradient).abs() < 1e-6,
+                    "row {parameter}: gradient {gradient} vs analytic {expected_gradient}: {line}"
+                );
+                let entry_nominal: f64 = nominal_text
+                    .parse()
+                    .unwrap_or_else(|_| panic!("row {parameter} nominal: {line}"));
+                assert!(
+                    (entry_nominal - 1000.0).abs() < 1e-9,
+                    "row {parameter}: nominal {entry_nominal}: {line}"
+                );
+            }
+        })
+        .unwrap();
+
+        // The stored readout is the CLI-shaped result, in sorted order.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_sensitivity
+                    .clone()
+            })
+            .expect("sensitivity readout");
+        assert_eq!(readout.measure, "out");
+        assert_eq!(readout.step_scale, 1.0);
+        assert!(
+            (readout.nominal_output - 0.5).abs() < 1e-6,
+            "nominal output {} (CLI measured 0.49999999975)",
+            readout.nominal_output
+        );
+        let sorted: Vec<&str> = readout.sensitivities.keys().map(String::as_str).collect();
+        assert_eq!(sorted, ["r2val", "rval"], "sorted parameter order");
+        for (parameter, expected_gradient, expected_value) in
+            [("r2val", 2.5e-4, 0.5), ("rval", -2.5e-4, -0.5)]
+        {
+            let gradient = readout.gradient[parameter];
+            assert!(
+                (gradient - expected_gradient).abs() < 1e-6,
+                "{parameter}: gradient {gradient} vs analytic {expected_gradient} \
+                 (CLI measured deviations ~3e-10)"
+            );
+            assert!(
+                (readout.nominal_parameters[parameter] - 1000.0).abs() < 1e-9,
+                "{parameter}: nominal {}",
+                readout.nominal_parameters[parameter]
+            );
+            let value = readout.sensitivities[parameter];
+            assert!(
+                value.is_finite() && (value - expected_value).abs() < 1e-6,
+                "{parameter}: sensitivity {value} vs analytic {expected_value}"
+            );
+        }
+
+        // The stored schematic is untouched by the run: same bytes,
+        // same revision, same declared parameter values.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
+        let stored = SchematicStore::open(root.path(), "divider").expect("reopen stored divider");
+        assert_eq!(stored.revision(), revision_before);
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_zero_output_renders_the_non_finite_marker(cx: &mut TestAppContext) {
+        let (_root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-zero-output");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Measuring the ground node `0` gives a nominal output of
+            // exactly 0 V and a zero gradient, so the library's
+            // relative sensitivity is 0 * 1000 / 0 = NaN (IEEE): the
+            // whole action still completes, and the row renders the
+            // literal `non-finite` marker in the value slot (the GUI
+            // analogue of the CLI's null + nonFinite).
+            set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "0");
+            window.click("inspector-simulate-sensitivity-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-nominal")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some("nominal 0 = 0".to_string())
+            );
+            let line = window
+                .find("inspector-simulate-sensitivity-rval")
+                .value()
+                .expect("sensitivity row")
+                .to_string();
+            assert_eq!(
+                line,
+                "rval = non-finite \u{00b7} gradient 0 \u{00b7} nominal 1000"
+            );
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_sensitivity
+                    .clone()
+            })
+            .expect("sensitivity readout");
+        assert_eq!(readout.measure, "0");
+        assert_eq!(readout.nominal_output, 0.0);
+        assert_eq!(readout.gradient["rval"], 0.0);
+        assert_eq!(readout.nominal_parameters["rval"], 1000.0);
+        assert!(
+            readout.sensitivities["rval"].is_nan(),
+            "0 * 1000 / 0 is NaN: {}",
+            readout.sensitivities["rval"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_bad_params_are_named_errors_keeping_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-input-errors");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A good run establishes the readout the failures must keep.
+            set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-sensitivity-rval")
+                .value()
+                .expect("good sensitivity line")
+                .to_string();
+            assert!(good_line.starts_with("rval = -0.5"), "{good_line}");
+
+            // (case label, params, expected error substrings). Every
+            // case is a whole-action failure: a named inspector error,
+            // nothing simulated further, and the previous readout kept
+            // untouched.
+            let cases: [(&str, &str, &[&str]); 4] = [
+                (
+                    "undeclared parameter",
+                    "nope",
+                    &[
+                        "--param 'nope' is not declared on schematic 'divider'",
+                        "declared parameters:",
+                        "rval",
+                        "r2val",
+                    ],
+                ),
+                (
+                    "duplicate parameter",
+                    "rval,rval",
+                    &[
+                        "duplicate --param 'rval'",
+                        "'rval,rval'",
+                        "each parameter may be measured only once",
+                    ],
+                ),
+                (
+                    "empty field",
+                    "",
+                    &["simulate sensitivity requires at least one --param PARAM"],
+                ),
+                (
+                    "empty entry",
+                    "rval,,r2val",
+                    &[
+                        "simulate sensitivity requires a non-empty --param value",
+                        "'rval,,r2val'",
+                    ],
+                ),
+            ];
+            for (label, params, expected) in cases {
+                set_sensitivity_fields(window, cx, &params_state, &measure_state, params, "out");
+                window.click("inspector-simulate-sensitivity-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .unwrap_or_else(|| panic!("{label}: named error expected"))
+                    .to_string();
+                for needle in expected {
+                    assert!(
+                        error.contains(needle),
+                        "{label}: error {error:?} must contain {needle:?}"
+                    );
+                }
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-sensitivity-rval")
+                        .value()
+                        .map(|v| v.to_string()),
+                    Some(good_line.clone()),
+                    "{label}: a bad input must keep the previous readout"
+                );
+            }
+
+            // An empty measure field is likewise a whole-action failure
+            // keeping the readout.
+            set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("empty-measure error")
+                .to_string();
+            assert!(
+                error.contains("simulate sensitivity requires a non-empty measure value"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-rval")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_unknown_measure_node_fails_the_whole_action(cx: &mut TestAppContext) {
+        let (_root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-missing-node");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A good run establishes the readout the failure must keep.
+            set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-sensitivity-rval")
+                .value()
+                .expect("good sensitivity line")
+                .to_string();
+
+            // Unlike corners/MC/optimize there is no structured-partial
+            // result: the nominal evaluation fails on the unknown
+            // node, the whole action is a named inspector error, and
+            // the previous readout is kept untouched (no partial
+            // sensitivities).
+            set_sensitivity_fields(
+                window,
+                cx,
+                &params_state,
+                &measure_state,
+                "rval",
+                "missing-node",
+            );
+            window.click("inspector-simulate-sensitivity-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unknown-measure-node error")
+                .to_string();
+            assert!(
+                error.contains("simulate sensitivity: nominal evaluation failed"),
+                "{error}"
+            );
+            assert!(
+                error.contains("unknown measure node 'missing-node'"),
+                "{error}"
+            );
+            assert!(error.contains("available:"), "{error}");
+            assert!(error.contains("out"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-rval")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_controls_require_an_editable_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Ephemeral (non-store) schematic: no Simulation section
+        // sensitivity controls at all, mirroring Corners/Monte
+        // Carlo/Optimize/Simulate's session requirement.
+        let workbench = Workbench::new(None, None).with_schematic(divider_fixture());
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-button")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-params-input")
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn adds_instance_through_the_form_and_saves_a_new_revision(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -40881,12 +41946,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     /// Like [`editable_window`] in the taller window, for the drag-move
     /// coordinate tests only: the Simulation section's corners row (one
-    /// added inspector row, and now the Monte Carlo row below it) shifts
-    /// the headless canvas fit at the default window height enough to
-    /// move the dragged instance's Y by a few pixels, failing their
-    /// exact-Y assertions. The taller window keeps the fit stable
-    /// without touching those assertions; every other `editable_window`
-    /// test still runs at the default height.
+    /// added inspector row, and now the Monte Carlo, optimize, and
+    /// sensitivity rows below it) shifts the headless canvas fit at
+    /// the default window height enough to move the dragged instance's
+    /// Y by a few pixels, failing their exact-Y assertions. The taller
+    /// window keeps the fit stable without touching those assertions;
+    /// every other `editable_window` test still runs at the default
+    /// height.
     fn editable_tall_window(cx: &mut TestAppContext) -> (TempRoot, gpui_kit::AnyWindowHandle) {
         cx.update(gpui_kit::init);
         let root = root_with_fixture();
@@ -40911,7 +41977,8 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     /// Like [`schematic_window`] in the taller window, for the
     /// pending-via drag tests only: the Simulation section's Monte
-    /// Carlo row (one added inspector row below the corners rows)
+    /// Carlo row (one added inspector row below the corners rows; the
+    /// optimize and sensitivity rows have since landed below it)
     /// shifts the headless canvas fit at the default window height
     /// enough that the drag preview dot stops following the pointer,
     /// failing those tests' exact coordinate assertions. The taller
@@ -43373,7 +44440,12 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     #[gpui_kit::test]
     fn escape_cancels_via_drag_without_a_revision_change(cx: &mut TestAppContext) {
-        let (root, window) = schematic_window(cx, wire_via_fixture());
+        // The taller window: see `schematic_tall_window` (the
+        // sensitivity row below the optimize row shifts the headless
+        // canvas fit at the default height enough to move the via
+        // point's Y by a pixel, failing the exact-coordinate assertion
+        // below; assertions unchanged).
+        let (root, window) = schematic_tall_window(cx, wire_via_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -46264,7 +47336,12 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     #[gpui_kit::test]
     fn palette_places_a_device_at_the_last_canvas_position(cx: &mut TestAppContext) {
-        let (root, window) = editable_window(cx);
+        // The taller window: see `editable_tall_window` (the
+        // sensitivity row below the optimize row shifts the headless
+        // canvas fit at the default height enough to move the placed
+        // instance's Y away from the canvas click, failing the
+        // placement assertion below; assertions unchanged).
+        let (root, window) = editable_tall_window(cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
