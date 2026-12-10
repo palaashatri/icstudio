@@ -56,6 +56,9 @@ const MAX_EXPORT_PNG_DIMENSION: usize = 4096;
 const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// Maximum samples drawn by one `experiment.montecarlo` call (the CLI bound).
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
+/// Maximum objective-history entries shown by one `experiment.optimize`
+/// call (the CLI bound); the exact length is reported separately.
+const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
 impl McpServer {
     /// `schematic.create`: persist a new empty schematic at revision 1,
@@ -1430,6 +1433,321 @@ impl McpServer {
                 summary.as_ref(),
                 failed,
             ),
+        )
+    }
+
+    /// `experiment.optimize`: minimize the squared error between the
+    /// operating-point voltage of a measure node and a target over
+    /// bounded schematic parameters, mirroring the CLI
+    /// `experiment optimize` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners`/`experiment.montecarlo` and
+    /// `simulate`): `schematic` and `measure` are required non-empty
+    /// strings, `target` is a required finite number, `parameters` is a
+    /// required non-empty array of `{name, low, high, start?}` objects
+    /// (see [`experiment_optimize_parameters`]), `maxIterations` is an
+    /// optional positive integer, and `tolerance` is an optional positive
+    /// finite number. With no active project the tool reports `-32003`.
+    /// An unknown schematic is a named `-32001`
+    /// (`unknown schematic '<name>'; available: ...`, the CLI
+    /// `open_stored_schematic` wording) before any simulation, and an
+    /// undeclared optimized parameter is a `-32602` naming the parameter,
+    /// the schematic, and the declared parameters, as the CLI does.
+    ///
+    /// # Normalized coordinates
+    ///
+    /// The library minimizer ([`icstudio_experiment::minimize`]) takes raw
+    /// `-gradient` descent steps (the Armijo backtracking line search
+    /// starts at step 1.0 and only halves), so its steps are in whatever
+    /// units the parameters carry. In absolute schematic units that
+    /// progress is negligible: for a 1k/1k divider targeting 1/3 at the
+    /// 1000-ohm start, the objective gradient with respect to ohms is
+    /// only about -8.3e-5, so steps are ~1e-4 ohms and even the default
+    /// 1000 iterations move the value by well under an ohm. This tool
+    /// therefore runs the minimizer over normalized unit-box coordinates
+    /// `u = (actual - low) / (high - low)` with bounds `(0.0, 1.0)`,
+    /// converting each candidate back with
+    /// `actual = low + u * (high - low)` for the simulation override, and
+    /// denormalizing the best values for the output.
+    /// [`icstudio_experiment::Parameters::new`] builds the normalized
+    /// vector from the validated actual bounds. `tolerance` consequently
+    /// applies in normalized coordinates (gradient and step sizes over
+    /// the unit box), while the objective, iterations, converged flag,
+    /// and history keep their usual meanings. The finite-difference
+    /// `step_scale` stays at the library default; there is deliberately
+    /// no argument for it in this slice.
+    ///
+    /// The objective closure mirrors the CLI exactly: an in-memory copy
+    /// via [`Schematic::with_overridden_parameters`] with every
+    /// optimized parameter overridden by its current denormalized value
+    /// (formatted with `Display` in ABSOLUTE base units, no suffix
+    /// scaling, so 500 to 3000 for a resistor is ohms), flattened over
+    /// the project library with the named schematic replaced by its
+    /// overridden copy, MOSFET model checks against the default device
+    /// and model packages, operating point via
+    /// `run_netlist_simulation_with_solver` at [`AccuracyMode::Moderate`]
+    /// with the dense solver and no persistence (the CLI consistency
+    /// choice; this slice has no `accuracy`/`solver`/`persist`
+    /// arguments, so nothing is stored and the stored schematic is
+    /// never modified), and node-voltage extraction. The objective is
+    /// `(voltage - target)^2`. A missing or non-finite measure node is
+    /// an `Err` naming the node and the available nodes, so `minimize`
+    /// stops the run keeping the accepted state, exactly as the library
+    /// documents.
+    ///
+    /// On success (including total objective failure, the CLI's exit-0
+    /// structured-partial choice) the structured result has the
+    /// CLI-identical keys
+    /// `{schematic,measure,target,parameters,objective,iterations,converged,history,historyLength}`:
+    /// `parameters` are the best accepted values denormalized back to
+    /// absolute base units, `objective` is their squared error or `null`
+    /// when the objective errored before any value was accepted (with
+    /// `converged` false), `history` shows at most the first
+    /// [`MAX_EXPERIMENT_OPTIMIZE_HISTORY`] accepted objective values
+    /// (the initial value, then one per accepted step), and
+    /// `historyLength` is the exact history length.
+    pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let target = match required_number(arguments, "target") {
+            Ok(target) => target,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let parameters = match experiment_optimize_parameters(arguments) {
+            Ok(parameters) => parameters,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let defaults = icstudio_experiment::OptimizeOptions::default();
+        let max_iterations =
+            match optional_usize(arguments, "maxIterations", defaults.max_iterations) {
+                Ok(value) => value,
+                Err(message) => return error_response(id, -32602, &message),
+            };
+        let tolerance = match optional_number(arguments, "tolerance", defaults.tolerance) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.optimize requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.optimize requires a non-empty 'measure' value",
+            );
+        }
+        if !target.is_finite() {
+            return error_response(
+                id,
+                -32602,
+                &format!("experiment.optimize 'target' must be a finite number; got {target}"),
+            );
+        }
+        if max_iterations == 0 {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.optimize 'maxIterations' must be a positive integer; \
+                     got {max_iterations}"
+                ),
+            );
+        }
+        if !tolerance.is_finite() || tolerance <= 0.0 {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.optimize 'tolerance' must be a positive finite number; \
+                     got {tolerance}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let ExperimentOptimizeParameters {
+            normalized: initial,
+            actual_bounds,
+        } = parameters;
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for name in actual_bounds.keys() {
+            if !stored.parameters().contains_key(name) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.optimize parameter '{name}' is not declared on schematic \
+                         '{schematic_name}'; declared parameters: {}",
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // The objective: override every optimized parameter on an
+        // in-memory copy, flatten over the project library with the
+        // named schematic replaced by its overridden copy, run one
+        // operating point (Moderate accuracy, dense solver, no
+        // persistence), read the measure node's voltage, and square its
+        // error against the target. A missing or non-finite node is an
+        // `Err`, so `minimize` stops the run keeping the accepted state,
+        // exactly as the library documents.
+        let objective = |candidate: &icstudio_experiment::Parameters| -> Result<f64, String> {
+            // The minimizer works in normalized unit-box coordinates
+            // (see the method docs): denormalize each coordinate
+            // back to the parameter's absolute base units, whose `{}`
+            // Display text is the override string (no suffix scaling).
+            let overrides: BTreeMap<String, String> = candidate
+                .values
+                .iter()
+                .map(|(name, u)| {
+                    let (low, high) = actual_bounds[name];
+                    let actual = low + u * (high - low);
+                    (name.clone(), format!("{actual}"))
+                })
+                .collect();
+            let top = stored
+                .with_overridden_parameters(&overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = run_netlist_simulation_with_solver(
+                active,
+                &flattened,
+                &schematic_name,
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                false,
+                SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            let voltage = match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => *voltage,
+                Some((_, voltage)) => {
+                    return Err(format!(
+                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                             '{schematic_name}'"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                             available: {}",
+                        bounded_names(
+                            &run_summary
+                                .node_voltages()
+                                .iter()
+                                .map(|(node, _)| node.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    ));
+                }
+            };
+            let error = voltage - target;
+            Ok(error * error)
+        };
+        // `initial` is the normalized unit-box vector built by the
+        // parser; the library minimizes over it unchanged.
+        let result = icstudio_experiment::minimize(
+            objective,
+            initial,
+            icstudio_experiment::OptimizeOptions {
+                max_iterations,
+                tolerance,
+                // `step_scale` stays at the library default; see the
+                // method docs above.
+                step_scale: defaults.step_scale,
+            },
+        );
+        // A failed run reports a `NaN` objective and still succeeds as a
+        // structured result (see the method docs): the JSON carries the
+        // outcome.
+        tool_result(
+            id,
+            &experiment_optimize_json(&schematic_name, &measure, target, &result, &actual_bounds),
         )
     }
 
@@ -2927,6 +3245,61 @@ fn experiment_montecarlo_json(
     )
 }
 
+/// The bounded JSON body of `experiment.optimize`, with the
+/// CLI-identical keys
+/// `{schematic,measure,target,parameters,objective,iterations,converged,history,historyLength}`
+/// (see the CLI `experiment optimize` output). The result's parameters
+/// are the minimizer's normalized unit-box coordinates;
+/// `actual_bounds` denormalizes them back to absolute base units for
+/// the output. Numbers are rendered exactly as `experiment.corners`
+/// renders them ([`experiment_corner_number`]: `0` for zero, otherwise
+/// the full `Display` text), so parsed values equal the direct
+/// computation; a non-finite objective or history entry (the objective
+/// errored before any value was accepted) becomes `null`, as JSON
+/// cannot represent it. `history` shows at most the first
+/// [`MAX_EXPERIMENT_OPTIMIZE_HISTORY`] entries; `historyLength` is the
+/// exact length.
+fn experiment_optimize_json(
+    schematic_name: &str,
+    measure: &str,
+    target: f64,
+    result: &icstudio_experiment::OptimizeResult,
+    actual_bounds: &BTreeMap<String, (f64, f64)>,
+) -> String {
+    let parameters = result
+        .parameters
+        .values
+        .iter()
+        .map(|(name, u)| {
+            let (low, high) = actual_bounds[name];
+            let actual = low + u * (high - low);
+            format!("{}:{}", json_string(name), experiment_corner_number(actual))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let objective = if result.objective.is_finite() {
+        experiment_corner_number(result.objective)
+    } else {
+        "null".to_string()
+    };
+    let history = result
+        .history
+        .iter()
+        .take(MAX_EXPERIMENT_OPTIMIZE_HISTORY)
+        .map(|value| experiment_corner_number(*value))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":{{{parameters}}},\"objective\":{objective},\"iterations\":{},\"converged\":{},\"history\":[{history}],\"historyLength\":{}}}",
+        json_string(schematic_name),
+        json_string(measure),
+        experiment_corner_number(target),
+        result.iterations,
+        result.converged,
+        result.history.len()
+    )
+}
+
 /// The `summary` member shared by `experiment.corners` and
 /// `experiment.montecarlo`: the [`icstudio_experiment::Summary`] fields,
 /// or `null` when there are no successful measurements.
@@ -3054,6 +3427,107 @@ fn finite_variation_number(object: &JsonValue, key: &str, context: &str) -> Resu
             .filter(|number| number.is_finite())
             .ok_or_else(|| format!("{context}: '{key}' must be a finite number")),
         None => Err(format!("missing JSON number field '{key}'")),
+    }
+}
+
+/// The parsed `experiment.optimize` `parameters`: the normalized
+/// unit-box vector the minimizer runs over, plus each parameter's actual
+/// `(low, high)` bounds for denormalizing candidates and the best values.
+struct ExperimentOptimizeParameters {
+    normalized: icstudio_experiment::Parameters,
+    actual_bounds: BTreeMap<String, (f64, f64)>,
+}
+
+/// Parses the `experiment.optimize` `parameters` array.
+///
+/// The chosen shape (documented in the tool schema) is one object per
+/// optimized parameter: `{name, low, high, start?}` with finite `low`,
+/// `high`, and optional `start` in the ABSOLUTE base units of the
+/// parameter (a current value is formatted with `Display` and passed
+/// verbatim as the override string, with no suffix scaling, so
+/// `low` 500 to `high` 3000 for a resistor searches ohms). Unknown
+/// fields, a missing or empty `name`, missing or non-finite numbers,
+/// `low >= high`, and a duplicate parameter are all refused; a
+/// parameter may be optimized only once, because two boxes for one
+/// parameter would make the search ambiguous to the caller.
+/// `start` defaults to the midpoint of the bounds (halved before
+/// summing so huge finite bounds cannot overflow), mirroring the CLI
+/// `PARAM=LOW:HIGH[:START]` grammar. The collected vector is built
+/// through [`icstudio_experiment::Parameters::new`] with normalized
+/// unit-box values `(start - low) / (high - low)` and bounds
+/// `(0.0, 1.0)`, so finiteness is enforced by
+/// [`icstudio_experiment::Parameters::validate`] as well; the returned
+/// `actual_bounds` carries the actual `(low, high)` per parameter for
+/// denormalizing candidates during the run and the best values for the
+/// output.
+fn experiment_optimize_parameters(
+    arguments: &JsonValue,
+) -> Result<ExperimentOptimizeParameters, String> {
+    let member = arguments
+        .get("parameters")
+        .ok_or_else(|| "missing JSON array field 'parameters'".to_string())?;
+    let items = member
+        .as_array()
+        .ok_or_else(|| "JSON value is not an array".to_string())?;
+    if items.is_empty() {
+        return Err("experiment.optimize 'parameters' requires at least one parameter".to_string());
+    }
+    let mut values = BTreeMap::new();
+    let mut bounds = BTreeMap::new();
+    let mut actual_bounds = BTreeMap::new();
+    for (index, item) in items.iter().enumerate() {
+        let context = format!("parameter {index}");
+        reject_unknown_fields(item, &["name", "low", "high", "start"], &context)?;
+        let parameter = required_string(item, "name")?;
+        if parameter.is_empty() {
+            return Err(format!("{context}: 'name' must be a non-empty string"));
+        }
+        let named_context = format!("{context} ('{parameter}')");
+        let low = finite_parameter_number(item, "low", &named_context)?;
+        let high = finite_parameter_number(item, "high", &named_context)?;
+        if low >= high {
+            return Err(format!(
+                "bounds for '{parameter}' must satisfy low < high, got ({low}, {high})"
+            ));
+        }
+        let start = match item.get("start") {
+            Some(_) => finite_parameter_number(item, "start", &named_context)?,
+            // The documented default start: the midpoint of the bounds
+            // (halved before summing so huge finite bounds cannot
+            // overflow).
+            None => low / 2.0 + high / 2.0,
+        };
+        if values.contains_key(&parameter) {
+            return Err(format!(
+                "duplicate parameter '{parameter}' in {context}; \
+                 each parameter may be optimized only once"
+            ));
+        }
+        // Normalize the start into the unit box; `minimize` clamps it
+        // back into [0, 1] before evaluating, as it clamped the absolute
+        // start into its bounds before normalization.
+        let normalized_start = (start - low) / (high - low);
+        values.insert(parameter.clone(), normalized_start);
+        bounds.insert(parameter.clone(), (0.0, 1.0));
+        actual_bounds.insert(parameter, (low, high));
+    }
+    let normalized = icstudio_experiment::Parameters::new(values, bounds)
+        .map_err(|error| format!("invalid parameters for experiment.optimize: {error}"))?;
+    Ok(ExperimentOptimizeParameters {
+        normalized,
+        actual_bounds,
+    })
+}
+
+/// Reads one required finite number of an optimized parameter, naming
+/// the parameter in `context` so a bad bound or start is attributable.
+fn finite_parameter_number(object: &JsonValue, key: &str, context: &str) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .ok_or_else(|| format!("{context}: '{key}' must be a finite number")),
+        None => Err(format!("{context}: missing JSON number field '{key}'")),
     }
 }
 

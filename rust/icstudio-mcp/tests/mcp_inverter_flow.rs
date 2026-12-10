@@ -251,7 +251,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "technology.export",
             "technology.update",
             "experiment.corners",
-            "experiment.montecarlo"
+            "experiment.montecarlo",
+            "experiment.optimize"
         ]
     );
 

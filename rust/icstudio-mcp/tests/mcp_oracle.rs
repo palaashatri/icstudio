@@ -79,7 +79,7 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 /// `schematic.import`, `schematic.export`, `lef.inspect`, `lef.emit`,
 /// `lef.technology`, `technology.list`, `technology.show`,
 /// `technology.import`, `technology.export`, `technology.update`,
-/// `experiment.corners`, `experiment.montecarlo`).
+/// `experiment.corners`, `experiment.montecarlo`, `experiment.optimize`).
 /// They are validated as JSON
 /// here; nothing else in the recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
@@ -154,7 +154,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "technology.export",
             "technology.update",
             "experiment.corners",
-            "experiment.montecarlo"
+            "experiment.montecarlo",
+            "experiment.optimize"
         ]
     );
 }
