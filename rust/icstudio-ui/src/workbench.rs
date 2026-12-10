@@ -26,8 +26,8 @@ use icstudio_connectivity::{
 };
 use icstudio_drc::DrcReport;
 use icstudio_experiment::{
-    Corner, Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, Summary, Variation,
-    run_corners_checked,
+    Corner, Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, OptimizeOptions, Parameters,
+    Summary, Variation, minimize, run_corners_checked,
 };
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
@@ -1195,6 +1195,174 @@ impl SimulateMonteCarloReadout {
     }
 }
 
+/// The parsed Simulation-section optimize specs: the normalized unit-box
+/// vector the minimizer runs over, plus each parameter's actual
+/// `(low, high)` bounds for denormalizing candidates and the best values.
+///
+/// Mirrors the CLI's `ExperimentOptimizeParameters` in `icstudio-cli`
+/// (`parse_experiment_optimize_parameters`): each value is
+/// `(start - low) / (high - low)` and each bound is `(0.0, 1.0)`, while
+/// `actual_bounds` carries the absolute base units the user typed.
+#[derive(Debug)]
+struct SimulateOptimizeParameters {
+    normalized: Parameters,
+    actual_bounds: BTreeMap<String, (f64, f64)>,
+}
+
+/// Parses the Simulation section's optimize specs field.
+///
+/// Format: semicolon-separated CLI grammar entries `name=low:high[:start]`,
+/// mirroring CLI `experiment optimize --param PARAM=LOW:HIGH[:START]`
+/// (`parse_experiment_optimize_parameters` in `icstudio-cli`, where each
+/// entry is a repeatable option) on a single line. Whitespace around an
+/// entry is trimmed; each entry then follows the CLI discipline exactly:
+/// a non-empty parameter name before the first `=`, exactly two or three
+/// `:`-separated parts whose bounds (and optional start) are finite `f64`s
+/// (argument whitespace trimmed, as in the CLI), `low < high`, and no
+/// parameter optimized twice. `start` defaults to the bounds midpoint
+/// (halved before summing, so huge finite bounds cannot overflow).
+///
+/// Errors name the offending entry: an empty field, bad grammar,
+/// non-finite or non-numeric arguments, `low >= high`, and a duplicate
+/// parameter are all rejected here so nothing is simulated.
+///
+/// The collected vector is normalized into unit-box coordinates
+/// `u = (actual - low) / (high - low)` with bounds `(0.0, 1.0)` and built
+/// through [`Parameters::new`], exactly as the CLI does: the library
+/// minimizer takes raw `-gradient` steps whose size is negligible in
+/// absolute units (see [`run_simulate_optimize`] for the rationale), so
+/// it must run over the unit box, with the tolerance consequently
+/// applying in normalized coordinates.
+fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizeParameters, String> {
+    if text.trim().is_empty() {
+        return Err(
+            "simulate optimize requires at least one param PARAM=LOW:HIGH[:START]".to_string(),
+        );
+    }
+    let mut values: BTreeMap<String, f64> = BTreeMap::new();
+    let mut bounds: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut actual_bounds: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    for raw_entry in text.split(';') {
+        let spec = raw_entry.trim();
+        let invalid = |reason: String| {
+            format!(
+                "invalid simulate optimize param '{spec}': {reason}; expected \
+                 PARAM=LOW:HIGH[:START]"
+            )
+        };
+        let finite_arg = |text: &str, what: &str| -> Result<f64, String> {
+            let text = text.trim();
+            text.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| invalid(format!("{what} must be a finite number")))
+        };
+        let Some((parameter, range_text)) = spec.split_once('=') else {
+            return Err(invalid("missing '='".to_string()));
+        };
+        if parameter.is_empty() {
+            return Err(invalid("parameter name is empty".to_string()));
+        }
+        let parts: Vec<&str> = range_text.split(':').collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Err(invalid(format!(
+                "expected LOW:HIGH or LOW:HIGH:START, found {} part(s)",
+                parts.len()
+            )));
+        }
+        let low = finite_arg(parts[0], "low bound")?;
+        let high = finite_arg(parts[1], "high bound")?;
+        if low >= high {
+            return Err(invalid(format!(
+                "bounds for {parameter:?} must satisfy low < high, got ({low}, {high})"
+            )));
+        }
+        let start = match parts.get(2) {
+            Some(text) => finite_arg(text, "start value")?,
+            // The documented default start: the midpoint of the bounds
+            // (halved before summing so huge finite bounds cannot overflow).
+            None => low / 2.0 + high / 2.0,
+        };
+        if values.contains_key(parameter) {
+            return Err(format!(
+                "duplicate simulate optimize param '{parameter}' in '{spec}'; \
+                 each parameter may be optimized only once"
+            ));
+        }
+        // Normalize the start into the unit box; `minimize` clamps it back
+        // into [0, 1] before evaluating, as it clamped the absolute start
+        // into its bounds in the CLI's pre-normalization behaviour.
+        let normalized_start = (start - low) / (high - low);
+        values.insert(parameter.to_string(), normalized_start);
+        bounds.insert(parameter.to_string(), (0.0, 1.0));
+        actual_bounds.insert(parameter.to_string(), (low, high));
+    }
+    let normalized = Parameters::new(values, bounds)
+        .map_err(|error| format!("invalid simulate optimize params: {error}"))?;
+    Ok(SimulateOptimizeParameters {
+        normalized,
+        actual_bounds,
+    })
+}
+
+/// Last Simulation-section optimize run (`Workbench::run_optimize`): the
+/// best (denormalized) parameters, the objective at them, and the
+/// minimizer's iteration/convergence/history accounting.
+///
+/// Session-only UI state on the schematic canvas: never persisted, and
+/// the single-run Simulate summary/annotations and the corners and
+/// Monte Carlo readouts are never touched by an optimize run. Mirrors
+/// the CLI `experiment optimize` JSON members (`parameters`, `objective`,
+/// `iterations`, `converged`, `historyLength`): `objective` is `NaN`
+/// exactly when the run failed before any objective value was accepted
+/// (for example an unknown measure node on the first evaluation), and
+/// the readout then carries that `NaN`, `converged = false`, and a zero
+/// history length, matching the CLI's `objective: null` structured-
+/// partial result. Parameters are stored denormalized, in absolute base
+/// units, in sorted name order.
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateOptimizeReadout {
+    /// Best accepted parameters, denormalized to absolute base units.
+    parameters: BTreeMap<String, f64>,
+    /// Squared error at `parameters`; `NaN` when the objective failed.
+    objective: f64,
+    /// Number of accepted descent steps.
+    iterations: usize,
+    /// Whether a convergence test was met (never true after a failure).
+    converged: bool,
+    /// Objective values accepted: the initial value, then one per
+    /// accepted step (0 when the first evaluation failed).
+    history_length: usize,
+}
+
+impl SimulateOptimizeReadout {
+    /// The one compact readout line: the best parameters as a
+    /// `name=value` list (values through [`std::fmt::Display`], the same
+    /// absolute-base-unit text the CLI JSON numbers carry and the Monte
+    /// Carlo drawn parameters use), then `objective`, `iterations`,
+    /// `converged`, and the history length, in CLI JSON field order.
+    /// A non-finite objective (a failed run) renders as the literal
+    /// `objective: none`, mirroring the CLI's `objective: null`.
+    fn line(&self) -> String {
+        let parameters = self
+            .parameters
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let objective = if self.objective.is_finite() {
+            format!("objective {}", self.objective)
+        } else {
+            "objective: none".to_string()
+        };
+        format!(
+            "{parameters} \u{00b7} {objective} \u{00b7} iterations {} \
+             \u{00b7} converged {} \u{00b7} history {}",
+            self.iterations, self.converged, self.history_length
+        )
+    }
+}
+
 /// Runs one simulation with run-only parameter `overrides` applied to the
 /// current session copy of a stored schematic, mirroring the CLI/MCP
 /// overridden path (`overridden_flattened` in `icstudio-cli`, the
@@ -1400,9 +1568,11 @@ fn run_simulate_corners(
 
 /// Measures one node of one operating-point run with run-only parameter
 /// `overrides` applied to a copy of the session schematic, shared by the
-/// corners sweep ([`run_simulate_corners`]) and the Monte Carlo run
-/// ([`run_simulate_montecarlo`]) -- the per-corner closure both CLI
-/// experiment commands carry inline.
+/// corners sweep ([`run_simulate_corners`]), the Monte Carlo run
+/// ([`run_simulate_montecarlo`]), and the optimize run
+/// ([`run_simulate_optimize`], whose objective closure denormalizes its
+/// unit-box candidate into `overrides` before calling this helper) --
+/// the per-corner closure the CLI experiment commands carry inline.
 ///
 /// The overridden copy (never persisted) is flattened over the project
 /// library (`base_library`, every stored schematic with the named one
@@ -1618,6 +1788,152 @@ fn run_simulate_montecarlo(
     })
 }
 
+/// Minimizes the squared error between the operating-point voltage of
+/// `measure` and `target` over the session schematic's parameters in
+/// `specs` (from [`parse_simulate_optimize_parameters`]), mirroring CLI
+/// `experiment optimize` (`experiment_optimize_command` in
+/// `icstudio-cli`).
+///
+/// Every optimized parameter must be declared on the session schematic
+/// (checked for all of them before any simulation, with a named error
+/// listing the declared parameters, exactly as the CLI refuses to
+/// optimize a parameter the netlister would ignore). The minimizer runs
+/// over the normalized unit-box coordinates in `specs` (bounds `(0, 1)`,
+/// start `(start - low) / (high - low)`, midpoint start by default); the
+/// objective denormalizes each candidate back with
+/// `actual = low + u * (high - low)`, overrides every optimized
+/// parameter on an in-memory copy of the session schematic by its
+/// [`std::fmt::Display`] text in ABSOLUTE base units (no suffix scaling,
+/// so `rval=500:3000:1000` searches resistor values between 500 and 3000
+/// ohms), flattens it over the project library, and measures the node
+/// through [`measure_op_with_overrides`] (operating point, Moderate
+/// accuracy, dense solver, no persistence -- the GUI exposes no
+/// accuracy/solver choice for a run, documented like the CLI). The
+/// objective is `(voltage - target)^2`. The stored schematic
+/// file/revision are never modified and no result set is persisted.
+///
+/// # Normalized coordinates (why)
+///
+/// [`minimize`] takes raw `-gradient` descent steps (the Armijo
+/// backtracking line search starts at step 1.0 and only halves), so its
+/// steps are in whatever units the parameters carry. In absolute
+/// schematic units that progress is negligible: for a 1k/1k divider
+/// targeting 1/3 at the 1000-ohm start, the objective gradient with
+/// respect to ohms is only about -8.3e-5, so steps are ~1e-4 ohms and
+/// even the default 1000 iterations move the value by well under an ohm.
+/// The GUI therefore runs the minimizer over normalized unit-box
+/// coordinates `u = (actual - low) / (high - low)` with bounds
+/// `(0.0, 1.0)`, converting each candidate back for the simulation
+/// override and denormalizing the best values for the readout -- the
+/// library's semantics are unchanged, only the coordinates fed to it
+/// differ. [`OptimizeOptions::default`]'s tolerance (1e-8) consequently
+/// applies in normalized coordinates (gradient and step sizes over the
+/// unit box), while `objective`, `iterations`, `converged`, and the
+/// history keep their usual meanings; `max_iterations` and `step_scale`
+/// stay at the library defaults, as in the CLI.
+///
+/// A missing or non-finite measure node makes the objective `Err`
+/// (naming the node and, when missing, the available nodes, through
+/// [`measure_op_with_overrides`]), which stops the minimization keeping
+/// the accepted parameters and history, exactly as the library
+/// documents: a run whose first evaluation fails reports a `NaN`
+/// objective with `converged = false` and no history. This returns `Ok`
+/// with that readout even when the objective failed, matching the CLI's
+/// structured-partial contract (`objective: null`, exit 0). Only
+/// pre-run failures -- an undeclared optimized parameter, an unknown
+/// default package, or a project-library load failure -- return `Err`,
+/// and the caller reports those in the inspector error slot without
+/// touching any previous readout.
+#[allow(clippy::too_many_arguments)]
+fn run_simulate_optimize(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    specs: &SimulateOptimizeParameters,
+    target: f64,
+    measure: &str,
+) -> Result<SimulateOptimizeReadout, String> {
+    let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
+    for name in specs.actual_bounds.keys() {
+        if !session_schematic.parameters().contains_key(name) {
+            return Err(format!(
+                "simulate optimize --param '{name}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                bounded_store_names(&declared)
+            ));
+        }
+    }
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            )
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            )
+        })?;
+    let base_library =
+        icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
+    let actual_bounds = &specs.actual_bounds;
+    // The objective: denormalize each unit-box coordinate back to the
+    // parameter's absolute base units, override on an in-memory copy,
+    // flatten, run one operating point through the shared
+    // `measure_op_with_overrides` helper (Moderate/dense/no-persist; its
+    // missing/non-finite-node errors propagate as the objective `Err`
+    // that stops minimization), and square the error against the target.
+    let objective = |parameters: &Parameters| -> Result<f64, String> {
+        let overrides: BTreeMap<String, String> = parameters
+            .values
+            .iter()
+            .map(|(name, u)| {
+                let (low, high) = actual_bounds[name];
+                let actual = low + u * (high - low);
+                (name.clone(), format!("{actual}"))
+            })
+            .collect();
+        let voltage = measure_op_with_overrides(
+            root,
+            schematic_name,
+            session_schematic,
+            &base_library,
+            &devices,
+            &models,
+            &overrides,
+            measure,
+        )?;
+        let error = voltage - target;
+        Ok(error * error)
+    };
+    // `specs.normalized` is the unit-box vector built by the parser; the
+    // library minimizes over it unchanged (see the docs above).
+    let result = minimize(
+        objective,
+        specs.normalized.clone(),
+        OptimizeOptions::default(),
+    );
+    let parameters = result
+        .parameters
+        .values
+        .iter()
+        .map(|(name, u)| {
+            let (low, high) = actual_bounds[name];
+            (name.clone(), low + u * (high - low))
+        })
+        .collect();
+    Ok(SimulateOptimizeReadout {
+        parameters,
+        objective: result.objective,
+        iterations: result.iterations,
+        converged: result.converged,
+        history_length: result.history.len(),
+    })
+}
+
 /// Schematic canvas state: the laid-out scene plus the selected instances.
 struct SchematicCanvas {
     scene: SchematicScene,
@@ -1647,6 +1963,11 @@ struct SchematicCanvas {
     /// failure, and replaced only by the next completed run -- see
     /// [`Workbench::run_montecarlo`].
     simulation_monte_carlo: Option<SimulateMonteCarloReadout>,
+    /// Last optimize readout of the Simulation section; `None` until a
+    /// run completes. Kept (not cleared) by a later whole-action input
+    /// failure, and replaced only by the next completed run -- see
+    /// [`Workbench::run_optimize`].
+    simulation_optimize: Option<SimulateOptimizeReadout>,
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
@@ -3271,11 +3592,11 @@ struct SchematicForm {
     /// every Corners run.
     corners_values: Entity<InputState>,
     /// Corners sweep measure node, read by every Corners run. The
-    /// Monte Carlo run reuses this same field as its measure node (the
-    /// documented coupling: one `measure node` field in the shared
-    /// param/measure row serves both experiment actions, so the
-    /// Monte Carlo row needs no second measure field of its own --
-    /// see `Workbench::run_montecarlo`).
+    /// Monte Carlo run and the optimize run reuse this same field as
+    /// their measure node (the documented coupling: one `measure node`
+    /// field in the shared param/measure row serves all three experiment
+    /// actions, so their rows need no second measure field of their own
+    /// -- see `Workbench::run_montecarlo` and `Workbench::run_optimize`).
     corners_measure: Entity<InputState>,
     /// Monte Carlo seed (a `u64` decimal), read by every Monte Carlo run.
     monte_carlo_seed: Entity<InputState>,
@@ -3286,6 +3607,12 @@ struct SchematicForm {
     /// by every Monte Carlo run. The measure node is the shared
     /// `corners_measure` field above, not a field of its own.
     monte_carlo_variations: Entity<InputState>,
+    /// Optimize specs (semicolon-separated `name=low:high[:start]`
+    /// entries), read by every Optimize run. The measure node is the
+    /// shared `corners_measure` field above, not a field of its own.
+    optimize_params: Entity<InputState>,
+    /// Optimize target (a finite number), read by every Optimize run.
+    optimize_target: Entity<InputState>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -4421,6 +4748,7 @@ impl Workbench {
             simulation_controls: SimulationControls::default(),
             simulation_corners: None,
             simulation_monte_carlo: None,
+            simulation_optimize: None,
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
@@ -4490,6 +4818,7 @@ impl Workbench {
                 simulation_controls: SimulationControls::default(),
                 simulation_corners: None,
                 simulation_monte_carlo: None,
+                simulation_optimize: None,
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
@@ -8560,6 +8889,114 @@ impl Workbench {
         }
     }
 
+    /// Runs the Simulation section's optimize experiment from its fields
+    /// (`inspector-simulate-opt-params-input` and
+    /// `inspector-simulate-opt-target-input`, on their own row below the
+    /// Monte Carlo controls) plus the corners measure field
+    /// (`inspector-simulate-corners-measure-input`), mirroring CLI
+    /// `experiment optimize` through [`run_simulate_optimize`].
+    ///
+    /// Measure-node coupling (documented choice, the same as Monte
+    /// Carlo): optimize reuses the corners measure field instead of a
+    /// dedicated field. The field is the shared `measure node` input of
+    /// the param/measure row, so one typed node serves all three
+    /// experiment actions and the optimize surface needs only its
+    /// specs/target row (see the render-site comment for why joining
+    /// the existing rows is not feasible at the inspector width).
+    ///
+    /// Like Simulate, Corners, and Monte Carlo, this requires an
+    /// editable store-backed session schematic (the session copy is the
+    /// override receiver, so unsaved session edits run exactly as
+    /// Simulate sees them); without one it reports the same
+    /// `no editable schematic is open` named error. Ephemeral/read-only
+    /// canvases have no Simulation optimize controls at all. The run is
+    /// operating-point only (dense, Moderate, no persistence -- see
+    /// [`run_simulate_optimize`]); the analysis/solver chips of the
+    /// single-run controls do not apply to it. The minimization runs in
+    /// normalized unit-box coordinates (see
+    /// [`run_simulate_optimize`] for why raw absolute-unit steps would
+    /// be negligible), with the library-default
+    /// [`OptimizeOptions`] (1000 iterations, tolerance 1e-8 in
+    /// normalized space) -- the GUI exposes no iteration/tolerance
+    /// fields in this slice.
+    ///
+    /// Whole-action input failures -- an empty measure field, a bad
+    /// target (not a finite number), a bad specs field
+    /// ([`parse_simulate_optimize_parameters`]), an undeclared optimized
+    /// parameter, or a pre-run library/package failure -- land in
+    /// `last_error` (the inspector error slot shared with Simulate,
+    /// Corners, and Monte Carlo) naming the problem, simulate nothing,
+    /// and leave any previous optimize readout untouched, exactly as
+    /// Corners and Monte Carlo keep their readouts on input failure. A
+    /// completed run -- including one where the objective failed (an
+    /// unknown or non-finite measure node, so the readout carries
+    /// `objective: none` and `converged false`) or one that merely did
+    /// not converge -- replaces the readout with its one summary line
+    /// and clears `last_error`, matching the CLI's structured-partial
+    /// contract. The single-run summary, pin annotations, corners
+    /// readout, and Monte Carlo readout are never touched by a run, and
+    /// the stored schematic is never modified.
+    fn run_optimize(&mut self, cx: &mut Context<Self>) {
+        let Some((root, name, session_schematic, params_text, target_text, measure_text)) =
+            self.schematic.as_ref().and_then(|canvas| {
+                let session = canvas.session.as_ref()?;
+                let form = session.form.as_ref()?;
+                Some((
+                    session.root.clone(),
+                    session.name.clone(),
+                    session.schematic.clone(),
+                    form.optimize_params.read(cx).value().to_string(),
+                    form.optimize_target.read(cx).value().to_string(),
+                    // The shared corners measure field (see the docs above).
+                    form.corners_measure.read(cx).value().to_string(),
+                ))
+            })
+        else {
+            self.last_error = Some("no editable schematic is open".to_string());
+            return;
+        };
+        // Whole-action validation, in the CLI's order: non-empty
+        // measure, then the finite target, then the specs grammar, then
+        // (inside the runner) the declared-parameter check before any
+        // simulation. Any failure keeps the previous readout (see the
+        // docs above).
+        let measure = measure_text.trim();
+        if measure.is_empty() {
+            self.last_error =
+                Some("simulate optimize requires a non-empty measure value".to_string());
+            return;
+        }
+        let target_text = target_text.trim();
+        let target: f64 = match target_text.parse::<f64>() {
+            Ok(target) if target.is_finite() => target,
+            _ => {
+                self.last_error = Some(format!(
+                    "simulate optimize --target requires a finite number, \
+                     found '{target_text}'"
+                ));
+                return;
+            }
+        };
+        let specs = match parse_simulate_optimize_parameters(&params_text) {
+            Ok(specs) => specs,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        match run_simulate_optimize(&root, &name, &session_schematic, &specs, target, measure) {
+            Ok(readout) => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.simulation_optimize = Some(readout);
+                }
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
     /// Creates the editing form on first render; an [`InputState`] needs a window.
     fn ensure_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self
@@ -8584,6 +9021,8 @@ impl Workbench {
                 monte_carlo_seed: cx.new(|cx| InputState::new(window, cx)),
                 monte_carlo_samples: cx.new(|cx| InputState::new(window, cx)),
                 monte_carlo_variations: cx.new(|cx| InputState::new(window, cx)),
+                optimize_params: cx.new(|cx| InputState::new(window, cx)),
+                optimize_target: cx.new(|cx| InputState::new(window, cx)),
             });
         }
     }
@@ -25638,6 +26077,27 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // tooltip hint and the field labels rather than a separate hint
         // row, and is documented in full on
         // `parse_simulate_montecarlo_variations`.
+        //
+        // The optimize controls (CLI `experiment optimize`:
+        // semicolon-separated `param=low:high[:start]` specs in absolute
+        // units, a finite target, one measure node, operating point per
+        // objective evaluation) get one dedicated row below the Monte
+        // Carlo row, for the same width reason: joining them into the
+        // corners or Monte Carlo rows exceeds the 288 px inspector's
+        // inner width at the fields' min-content widths (the Monte
+        // Carlo row alone already fills its row), pushing a button
+        // outside the panel -- one row is the minimum for readable
+        // labelled fields, so this row stands alone and the optimize
+        // tests (like the Monte Carlo and drag-move tests above) use
+        // the taller window helper, assertions unchanged. The measure
+        // node is again the corners measure field reused as-is (the
+        // documented coupling in `Workbench::run_optimize`): the
+        // `measure node` label above serves all three experiment
+        // actions, keeping this surface to one row with no second
+        // measure field. The specs grammar rides on the Optimize button
+        // tooltip and the field labels rather than a separate hint row,
+        // and is documented in full on
+        // `parse_simulate_optimize_parameters`.
         if let Some(form) = canvas
             .session
             .as_ref()
@@ -25731,6 +26191,44 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-simulate-opt-params-input",
+                        "opt params",
+                        &form.optimize_params,
+                    ))
+                    .child(text_field(
+                        "inspector-simulate-opt-target-input",
+                        "opt target",
+                        &form.optimize_target,
+                    ))
+                    .child(
+                        Button::new("inspector-simulate-opt-button")
+                            .label("Optimize")
+                            .compact()
+                            .tooltip(
+                                "Run optimize (operating point): opt params are \
+                                 semicolon-separated param=low:high[:start] in absolute \
+                                 units (start defaults to the bounds midpoint), opt \
+                                 target is the finite voltage to match at the measure \
+                                 node field above",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_optimize(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
         }
         // Corners readout: one row per attempted corner
         // (`inspector-simulate-corners-<index>`, following the net-voltage
@@ -25802,6 +26300,22 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 "inspector-simulate-mc-algorithm",
                 format!("algorithm: {}", monte_carlo.algorithm),
             ));
+            simulation = simulation.child(readout);
+        }
+        // Optimize readout: the one result line
+        // (`inspector-simulate-opt-summary`: best denormalized
+        // parameters, objective or `objective: none`, iterations,
+        // converged, history length). Rendered only after a completed
+        // run; a whole-action input failure keeps it untouched (see
+        // `Workbench::run_optimize`).
+        if let Some(optimize) = canvas.simulation_optimize.as_ref() {
+            let readout = div()
+                .id("inspector-simulate-opt-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline))
+                .child(info_row("inspector-simulate-opt-summary", optimize.line()));
             simulation = simulation.child(readout);
         }
     }
@@ -32696,6 +33210,629 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn simulate_optimize_params_parse_semicolon_grammar_with_cli_discipline() {
+        // One entry, exactly the CLI `experiment optimize --param`
+        // grammar, normalized into the unit box: start 1000 in
+        // [500, 3000] is u = (1000 - 500) / 2500 = 0.2 with bounds
+        // (0.0, 1.0), and the actual bounds ride along for
+        // denormalizing.
+        let parsed =
+            parse_simulate_optimize_parameters("rval=500:3000:1000").expect("one optimize spec");
+        assert_eq!(
+            parsed.actual_bounds,
+            BTreeMap::from([("rval".to_string(), (500.0, 3000.0))])
+        );
+        assert_eq!(
+            parsed.normalized.bounds,
+            BTreeMap::from([("rval".to_string(), (0.0, 1.0))])
+        );
+        let u = parsed.normalized.values["rval"];
+        assert!((u - 0.2).abs() < 1e-15, "normalized start {u}");
+        // Semicolon-separated entries in one field, in order, with the
+        // CLI's argument trimming; a missing `:START` defaults to the
+        // bounds midpoint (here 1250 of [500, 2000], i.e. u = 0.5).
+        let parsed = parse_simulate_optimize_parameters("rval=500:2000:1000; r2val=500:2000")
+            .expect("two optimize specs");
+        assert_eq!(parsed.actual_bounds.len(), 2);
+        let u = parsed.normalized.values["r2val"];
+        assert!((u - 0.5).abs() < 1e-15, "midpoint default start {u}");
+
+        // An empty field is a named error before anything simulates.
+        for text in ["", "   "] {
+            let error = parse_simulate_optimize_parameters(text)
+                .expect_err("empty optimize field must fail");
+            assert!(error.contains("at least one param"), "{error}");
+            assert!(
+                error.contains("PARAM=LOW:HIGH[:START]"),
+                "empty field names the grammar: {error}"
+            );
+        }
+
+        // Bad grammar and non-finite or non-numeric arguments: every
+        // failure echoes the offending entry and the expected grammar,
+        // exactly as the CLI does.
+        for spec in [
+            "rval",
+            "=500:3000",
+            "rval=500",
+            "rval=500:",
+            "rval=:3000",
+            "rval=500:3000:",
+            "rval=500:3000:1000:5",
+            "rval=abc:3000",
+            "rval=500:xyz",
+            "rval=inf:3000",
+            "rval=500:NaN",
+            "rval=500:3000:inf",
+        ] {
+            let error = parse_simulate_optimize_parameters(spec).expect_err("bad spec must fail");
+            assert!(
+                error.contains(&format!("invalid simulate optimize param '{spec}'")),
+                "{spec}: {error}"
+            );
+            assert!(error.contains("PARAM=LOW:HIGH[:START]"), "{spec}: {error}");
+        }
+        let non_finite = parse_simulate_optimize_parameters("rval=inf:3000")
+            .expect_err("non-finite bound must fail");
+        assert!(
+            non_finite.contains("low bound must be a finite number"),
+            "{non_finite}"
+        );
+        // `low >= high` (both orders) names the bounds.
+        for spec in ["rval=3000:500", "rval=500:500"] {
+            let error =
+                parse_simulate_optimize_parameters(spec).expect_err("low >= high must fail");
+            assert!(
+                error.contains(&format!("invalid simulate optimize param '{spec}'")),
+                "{spec}: {error}"
+            );
+            assert!(error.contains("must satisfy low < high"), "{spec}: {error}");
+        }
+        // A trailing separator leaves an empty entry, which is bad
+        // grammar for that (empty) entry, not silently dropped.
+        let trailing =
+            parse_simulate_optimize_parameters("rval=500:3000;").expect_err("trailing ;");
+        assert!(
+            trailing.contains("invalid simulate optimize param ''"),
+            "{trailing}"
+        );
+        // A parameter optimized twice is a named duplicate error naming
+        // the parameter and the second spec.
+        let duplicate = parse_simulate_optimize_parameters("rval=500:3000;rval=600:3000")
+            .expect_err("duplicate parameter must fail");
+        assert!(
+            duplicate.contains("duplicate simulate optimize param 'rval'"),
+            "{duplicate}"
+        );
+        assert!(duplicate.contains("rval=600:3000"), "{duplicate}");
+    }
+
+    /// Temp project holding the parameterized divider, opened with its
+    /// session form created (two frames) in the taller window, for the
+    /// optimize tests.
+    ///
+    /// Tall-window rationale: the optimize row sits below the Monte
+    /// Carlo row (one added inspector row -- joining the existing rows
+    /// overflowed the inspector width, see the render-site comment),
+    /// and its readout adds one line below that. At the default window
+    /// height that pushes the Optimize button and readout toward/below
+    /// the visible fold the headless harness clicks and reads in. The
+    /// taller window (see `open_tall_workbench`) keeps them in view
+    /// without touching any assertion, the same approach as
+    /// `editable_tall_window` for the drag-move tests and
+    /// `montecarlo_workbench` for the Monte Carlo tests.
+    fn optimize_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    /// The optimize field states of the open session form, plus the
+    /// shared measure state (the corners measure field optimize
+    /// reuses): `(params, target, measure)`.
+    fn optimize_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (Entity<InputState>, Entity<InputState>, Entity<InputState>) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.optimize_params.clone(),
+                form.optimize_target.clone(),
+                form.corners_measure.clone(),
+            )
+        })
+    }
+
+    /// Sets all three optimize fields (params, target, shared measure)
+    /// in one call.
+    #[allow(clippy::too_many_arguments)]
+    fn set_optimize_fields(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        params_state: &Entity<InputState>,
+        target_state: &Entity<InputState>,
+        measure_state: &Entity<InputState>,
+        params: &str,
+        target: &str,
+        measure: &str,
+    ) {
+        set_input_value(window, cx, params_state, params);
+        set_input_value(window, cx, target_state, target);
+        set_input_value(window, cx, measure_state, measure);
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_converges_on_the_divider_toward_the_target(cx: &mut TestAppContext) {
+        let (root, window, content) = optimize_workbench(cx, "simulate-optimize-demo");
+        let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+        let saved = SchematicStore::open(root.path(), "divider").expect("stored divider");
+        let revision_before = saved.revision();
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-opt-params-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-opt-target-input")
+                    .is_some()
+            );
+            assert!(window.try_find("inspector-simulate-opt-button").is_some());
+            // No readout until a run completes.
+            assert!(window.try_find("inspector-simulate-opt-readout").is_none());
+
+            // One parameter, `rval` in absolute ohms starting at 1000
+            // against the fixed 1k `r2val`: the start output is 0.5 and
+            // the target 1/3 is met at rval=2000. The GUI minimizes over
+            // normalized unit-box coordinates exactly as the CLI does;
+            // the CLI measured best rval 1999.9997824785112 in 85
+            // iterations on this fixture, so the assertions below use a
+            // 1.0-ohm tolerance (the task's bound) rather than the
+            // CLI's tighter measured margin.
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000:1000",
+                "0.3333333333333333",
+                "out",
+            );
+            window.click("inspector-simulate-opt-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            // An optimize run never touches the single-run summary or
+            // the corners/Monte Carlo readouts.
+            assert!(window.try_find("inspector-simulate-run").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-readout")
+                    .is_none()
+            );
+            assert!(window.try_find("inspector-simulate-mc-readout").is_none());
+
+            let line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            let best_text = line
+                .strip_prefix("rval=")
+                .unwrap_or_else(|| panic!("line names the best parameter: {line}"));
+            let best_text = best_text
+                .split(" \u{00b7} ")
+                .next()
+                .expect("best parameter segment");
+            let best: f64 = best_text
+                .parse()
+                .unwrap_or_else(|_| panic!("line shows a number: {line}"));
+            assert!(
+                (best - 2000.0).abs() < 1.0,
+                "best rval {best} within 1.0 of the 2000 optimum: {line}"
+            );
+            assert!(line.contains("objective "), "{line}");
+            assert!(!line.contains("objective: none"), "{line}");
+            assert!(line.contains("iterations "), "{line}");
+            assert!(line.contains("converged true"), "{line}");
+            assert!(line.contains("history "), "{line}");
+        })
+        .unwrap();
+
+        // The stored readout is the CLI-shaped result, denormalized.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_optimize
+                    .clone()
+            })
+            .expect("optimize readout");
+        assert!(readout.converged, "readout: {readout:?}");
+        let best = readout.parameters["rval"];
+        assert!(
+            (best - 2000.0).abs() < 1.0,
+            "best rval {best} within 1.0 of the 2000 optimum"
+        );
+        assert!(readout.objective.is_finite());
+        assert!(
+            readout.objective < 1e-9,
+            "objective {} (CLI measured ~5.7e-16)",
+            readout.objective
+        );
+        assert!(
+            readout.iterations > 0,
+            "iterations {} (CLI measured 85)",
+            readout.iterations
+        );
+        assert!(!readout.parameters.contains_key("r2val"));
+        assert_eq!(readout.history_length, readout.iterations + 1);
+
+        // The stored schematic is untouched by the run: same bytes,
+        // same revision, same declared parameter values.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
+        let stored = SchematicStore::open(root.path(), "divider").expect("reopen stored divider");
+        assert_eq!(stored.revision(), revision_before);
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_converges_immediately_when_the_start_is_already_optimal(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = optimize_workbench(cx, "simulate-optimize-already-optimal");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Both resistors start at 1k, so the output is already the
+            // target 0.5: the projected gradient is ~0 and the run
+            // converges at iteration 0 with a zero objective (the CLI
+            // already-optimal fixture).
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:2000:1000;r2val=500:2000:1000",
+                "0.5",
+                "out",
+            );
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            assert!(line.contains("converged true"), "{line}");
+            assert!(line.contains("iterations 0"), "{line}");
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_optimize
+                    .clone()
+            })
+            .expect("optimize readout");
+        assert!(readout.converged);
+        assert_eq!(readout.iterations, 0);
+        assert_eq!(readout.history_length, 1);
+        assert!(readout.objective.abs() < 1e-12, "{}", readout.objective);
+        for name in ["rval", "r2val"] {
+            assert!(
+                (readout.parameters[name] - 1000.0).abs() < 1e-9,
+                "{name} best {}",
+                readout.parameters[name]
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_bad_inputs_are_named_errors_without_changing_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = optimize_workbench(cx, "simulate-optimize-input-errors");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A good (already-optimal, so fast) run establishes the
+            // readout the failures must keep.
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:2000:1000",
+                "0.5",
+                "out",
+            );
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("good optimize line")
+                .to_string();
+            assert!(good_line.contains("converged true"), "{good_line}");
+
+            // (case label, params, target, measure, expected error
+            // substrings). Every case is a whole-action input failure:
+            // a named inspector error, nothing simulated, and the
+            // previous readout kept untouched.
+            let cases: [(&str, &str, &str, &str, &[&str]); 6] = [
+                (
+                    "low >= high",
+                    "rval=3000:500",
+                    "0.5",
+                    "out",
+                    &[
+                        "invalid simulate optimize param 'rval=3000:500'",
+                        "must satisfy low < high",
+                    ],
+                ),
+                (
+                    "non-finite bound",
+                    "rval=inf:3000",
+                    "0.5",
+                    "out",
+                    &[
+                        "invalid simulate optimize param 'rval=inf:3000'",
+                        "must be a finite number",
+                    ],
+                ),
+                (
+                    "duplicate parameter",
+                    "rval=500:3000;rval=600:3000",
+                    "0.5",
+                    "out",
+                    &["duplicate simulate optimize param 'rval'", "rval=600:3000"],
+                ),
+                (
+                    "undeclared parameter",
+                    "nope=1:2",
+                    "0.5",
+                    "out",
+                    &[
+                        "--param 'nope' is not declared on schematic 'divider'",
+                        "declared parameters:",
+                        "rval",
+                        "r2val",
+                    ],
+                ),
+                (
+                    "bad target",
+                    "rval=500:3000",
+                    "abc",
+                    "out",
+                    &[
+                        "simulate optimize --target requires a finite number",
+                        "'abc'",
+                    ],
+                ),
+                (
+                    "non-finite target",
+                    "rval=500:3000",
+                    "inf",
+                    "out",
+                    &[
+                        "simulate optimize --target requires a finite number",
+                        "'inf'",
+                    ],
+                ),
+            ];
+            for (label, params, target, measure, expected) in cases {
+                set_optimize_fields(
+                    window,
+                    cx,
+                    &params_state,
+                    &target_state,
+                    &measure_state,
+                    params,
+                    target,
+                    measure,
+                );
+                window.click("inspector-simulate-opt-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .unwrap_or_else(|| panic!("{label}: named error expected"))
+                    .to_string();
+                for needle in expected {
+                    assert!(
+                        error.contains(needle),
+                        "{label}: error {error:?} must contain {needle:?}"
+                    );
+                }
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-opt-summary")
+                        .value()
+                        .map(|v| v.to_string()),
+                    Some(good_line.clone()),
+                    "{label}: a bad input must keep the previous readout"
+                );
+            }
+
+            // An empty measure field is likewise a whole-action failure
+            // keeping the readout.
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000",
+                "0.5",
+                "",
+            );
+            window.click("inspector-simulate-opt-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("empty-measure error")
+                .to_string();
+            assert!(
+                error.contains("simulate optimize requires a non-empty measure value"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-summary")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line)
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_unknown_measure_node_reports_objective_none(cx: &mut TestAppContext) {
+        let (_root, window, content) = optimize_workbench(cx, "simulate-optimize-missing-node");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000:1000",
+                "0.3333333333333333",
+                "missing-node",
+            );
+            window.click("inspector-simulate-opt-button", cx);
+
+            // The action itself succeeds (structured partial results, as
+            // in the CLI): no inspector error, and the readout line
+            // carries `objective: none` with `converged false`.
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            assert!(line.contains("objective: none"), "{line}");
+            assert!(line.contains("converged false"), "{line}");
+            assert!(line.contains("iterations 0"), "{line}");
+            assert!(line.contains("history 0"), "{line}");
+            assert!(line.starts_with("rval=1000"), "{line}");
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_optimize
+                    .clone()
+            })
+            .expect("optimize readout");
+        assert!(!readout.converged);
+        assert!(readout.objective.is_nan(), "{}", readout.objective);
+        assert_eq!(readout.iterations, 0);
+        assert_eq!(readout.history_length, 0);
+        assert!(
+            (readout.parameters["rval"] - 1000.0).abs() < 1e-9,
+            "clamped start is the best parameter: {}",
+            readout.parameters["rval"]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_controls_require_an_editable_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Ephemeral (non-store) schematic: no Simulation section
+        // optimize controls at all, mirroring Corners/Monte
+        // Carlo/Simulate's session requirement.
+        let workbench = Workbench::new(None, None).with_schematic(divider_fixture());
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-simulate-opt-button").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-opt-params-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-opt-target-input")
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
     #[gpui_kit::test]
     fn adds_instance_through_the_form_and_saves_a_new_revision(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
@@ -32848,7 +33985,11 @@ mod tests {
         let bumped = SchematicStore::save(root.path(), 1, &external).expect("external save");
         assert_eq!(bumped.revision(), 2);
 
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: see `open_tall_workbench` (the optimize
+        // row below the Monte Carlo row pushes the inspector's
+        // parameter editor below the default-height fold, so its apply
+        // button is no longer visible to click).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
