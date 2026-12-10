@@ -3726,6 +3726,7 @@ dependencies = [
  "icstudio-cli",
  "icstudio-connectivity",
  "icstudio-drc",
+ "icstudio-experiment",
  "icstudio-lvs",
  "icstudio-mcp",
  "icstudio-models",

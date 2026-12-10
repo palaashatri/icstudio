@@ -15,6 +15,9 @@ gpui-kit = { version = "=0.12.0" }
 icstudio-project = { path = "../icstudio-project" }
 # Persisted DRC reports rendered by the marker browser (M3).
 icstudio-drc = { path = "../icstudio-drc" }
+# Summary statistics behind the waveform statistics readout (same
+# computation as CLI `results stats` / MCP `waveform.stats`).
+icstudio-experiment = { path = "../icstudio-experiment" }
 # Authoritative schematic IR rendered by the canvas (M2).
 icstudio-schematic = { path = "../icstudio-schematic" }
 # CDL/Spectre netlist subsets parsed by the schematic file import (M2).

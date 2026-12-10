@@ -25,6 +25,7 @@ use icstudio_connectivity::{
     PinMap, Port, Terminal, check as erc_check,
 };
 use icstudio_drc::DrcReport;
+use icstudio_experiment::Summary;
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
@@ -97,6 +98,15 @@ pub const MAX_DRC_MARKERS: usize = 200;
 /// instead of rendered (each port costs four chips), mirroring the
 /// bounded marker list.
 pub const MAX_PORT_DIRECTION_ROWS: usize = 32;
+/// Maximum signals shown by the waveform statistics readout: the same
+/// display cap as CLI `results stats` and MCP `waveform.stats`
+/// (`MAX_RESULT_SIGNALS`). Every signal of the open results is still
+/// summarised and validated before this cap applies (see
+/// [`Workbench::show_waveform_stats`]), so a failure beyond the cap
+/// fails the whole action; when the result set has more signals than
+/// this, the readout carries an exact
+/// `showing first 16 of N signals` note naming the omitted tail.
+const MAX_WAVEFORM_STATS_SIGNALS: usize = 16;
 /// Directory of persisted DRC reports under a project root.
 const DRC_DIRECTORY: &str = ".icstudio/drc";
 /// Directory of persisted result sets under a project root.
@@ -2505,6 +2515,44 @@ struct SchematicForm {
     parameter_value: Entity<InputState>,
 }
 
+/// Per-signal [`Summary`] statistics computed for the waveform
+/// statistics readout (`Workbench::show_waveform_stats`).
+///
+/// `signals` holds only the first [`MAX_WAVEFORM_STATS_SIGNALS`] entries
+/// (in `ResultSet` `BTreeMap` order), but every signal of the result set
+/// was summarised and validated before that display bound was applied,
+/// so `total` is the exact summarised count the displayed rows were
+/// truncated from. Session-only UI state: never persisted.
+#[derive(Debug, Clone, PartialEq)]
+struct WaveformStatsReadout {
+    /// Displayed `(signal name, summary)` pairs, at most
+    /// [`MAX_WAVEFORM_STATS_SIGNALS`].
+    signals: Vec<(String, Summary)>,
+    /// Total signals of the open results that were summarised.
+    total: usize,
+}
+
+impl WaveformStatsReadout {
+    /// One compact readout line for a signal, in the CLI/MCP field
+    /// order: `name: count N · mean X · stddev X · min X · max X ·
+    /// p05 X · p50 X · p95 X`, numbers through the GUI's [`metric`]
+    /// formatting helper (the same helper the cursor readouts use).
+    fn line(name: &str, summary: &Summary) -> String {
+        format!(
+            "{name}: count {} \u{00b7} mean {} \u{00b7} stddev {} \u{00b7} min {} \
+             \u{00b7} max {} \u{00b7} p05 {} \u{00b7} p50 {} \u{00b7} p95 {}",
+            summary.count,
+            metric(summary.mean),
+            metric(summary.stddev),
+            metric(summary.min),
+            metric(summary.max),
+            metric(summary.p05),
+            metric(summary.p50),
+            metric(summary.p95),
+        )
+    }
+}
+
 /// The top-level workbench view.
 pub struct Workbench {
     snapshot: Option<ProjectSnapshot>,
@@ -2534,6 +2582,12 @@ pub struct Workbench {
     /// `error: <message>` under the Families controls; cleared by the
     /// next successful family add. Failed adds change no family state.
     waveform_family_error: Option<String>,
+    /// Last successful waveform statistics readout, shown under the
+    /// waveform controls. Cleared when new results are opened and when
+    /// a statistics computation fails (whole-failure: no partial or
+    /// stale readout is ever shown); see
+    /// [`Workbench::show_waveform_stats`].
+    waveform_stats: Option<WaveformStatsReadout>,
     /// Typed VCD path in the Signals panel, created on first render.
     vcd_path_input: Option<Entity<InputState>>,
     /// Format chosen by the Signals panel import chips (default VCD;
@@ -3193,6 +3247,7 @@ impl Workbench {
             waveform_expr_input: None,
             waveform_expr_error: None,
             waveform_family_error: None,
+            waveform_stats: None,
             vcd_path_input: None,
             vcd_import_format: WaveformImportFormat::default(),
             waveform_vcd_path_input: None,
@@ -3879,7 +3934,9 @@ impl Workbench {
     /// that is what lets a user collect one run with "Add to family", open
     /// the next stored run, and add it too, ending with an overlay of both
     /// resampled onto the newest primary run's axis. Cursors, selections,
-    /// derived signals, and plot modes still start fresh for the new run.
+    /// derived signals, plot modes, and any waveform statistics readout
+    /// still start fresh for the new run (the readout described the
+    /// previous run's signals, so keeping it would mislabel them).
     fn open_results(&mut self, results: ResultSet) {
         let previous_families: Vec<(String, ResultSet, bool)> = self
             .waveform
@@ -3907,6 +3964,7 @@ impl Workbench {
             }
         }
         self.waveform = Some(view);
+        self.waveform_stats = None;
         self.workspace.activate(PanelKind::Signals);
     }
 
@@ -10845,6 +10903,65 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Computes the waveform statistics readout over every signal of
+    /// the currently open waveform results: the "Stats" button.
+    ///
+    /// Semantics mirror CLI `results stats` and MCP `waveform.stats`
+    /// (`bounded_result_stats_json`), over the stored signals of the
+    /// open result set in `ResultSet` (`BTreeMap`) order, values
+    /// verbatim, through
+    /// [`Summary::from_measurements`](icstudio_experiment::Summary::from_measurements)
+    /// (nearest-rank percentiles, sample standard deviation). Derived
+    /// (expression-stack) signals are session-only virtual signals and
+    /// are not part of the stored results, so they are not summarised —
+    /// exactly as the stored-run CLI/MCP surfaces cannot see them.
+    ///
+    /// Bounds and failure (whole-failure, never partial):
+    ///
+    /// - Every signal is summarised (and so validated) *before* display
+    ///   is bounded to [`MAX_WAVEFORM_STATS_SIGNALS`] rows, so a bad
+    ///   signal beyond the cap still fails the whole computation.
+    /// - A non-finite sample fails naming the signal and its first
+    ///   non-finite index; any other `Summary` rejection (for example
+    ///   an empty signal) names the signal likewise; a non-finite
+    ///   computed statistic (finite inputs can still overflow) names
+    ///   the signal and the statistic. All three use the CLI/MCP
+    ///   wording `cannot compute stats for run '<runId>': ...`.
+    /// - On any failure the message is recorded in `waveform_error`
+    ///   (the existing waveform error slot, rendered as
+    ///   `error: <message>`), returned as `Err`, and any previous
+    ///   readout is *cleared* — a failed computation shows no partial
+    ///   readout and no stale readout from an earlier run.
+    /// - With no waveform results open the named error
+    ///   `no waveform results to compute statistics for` is recorded in
+    ///   `waveform_error` the same way (mirroring the neighbouring
+    ///   export/expression/family actions) and returned as `Err`.
+    ///
+    /// On success any stale `waveform_error` is cleared and the readout
+    /// (at most [`MAX_WAVEFORM_STATS_SIGNALS`] rows, each
+    /// `name: count · mean · stddev · min/max · p05 · p50 · p95`, plus
+    /// an exact `showing first 16 of N signals` note when truncated)
+    /// replaces the previous one. Clicking "Stats" again simply
+    /// recomputes over the open results.
+    pub fn show_waveform_stats(&mut self) -> Result<(), String> {
+        let result = match self.waveform.as_ref() {
+            Some(view) => compute_waveform_stats(view.results()),
+            None => Err("no waveform results to compute statistics for".to_string()),
+        };
+        match result {
+            Ok(readout) => {
+                self.waveform_error = None;
+                self.waveform_stats = Some(readout);
+                Ok(())
+            }
+            Err(message) => {
+                self.waveform_stats = None;
+                self.waveform_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
     /// Removes the family run `id` from the waveform overlay; returns
     /// whether one was removed. Removing the run matching the primary
     /// leaves the primary plot alone (single-run fallback when no second
@@ -13539,6 +13656,7 @@ impl Render for Workbench {
                     waveform_expr_input: self.waveform_expr_input.as_ref(),
                     waveform_expr_error: self.waveform_expr_error.as_deref(),
                     waveform_family_error: self.waveform_family_error.as_deref(),
+                    waveform_stats: self.waveform_stats.as_ref(),
                     project_open: self.project_root.is_some(),
                     wire_drag: self.wire_drag.clone(),
                     wire_creation_preview: self.pending_wire_preview(),
@@ -19666,6 +19784,9 @@ struct CanvasPanels<'a> {
     waveform_expr_error: Option<&'a str>,
     /// Last family-add error, rendered under the Families controls.
     waveform_family_error: Option<&'a str>,
+    /// Last successful waveform statistics readout, shown under the
+    /// waveform controls (`None` until "Stats" succeeds).
+    waveform_stats: Option<&'a WaveformStatsReadout>,
     /// Whether a project root is open (automatic VCD persist applies).
     project_open: bool,
     /// Press-drag-release wire gesture in progress, for its preview.
@@ -19720,6 +19841,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_expr_input,
         waveform_expr_error,
         waveform_family_error,
+        waveform_stats,
         project_open,
         wire_drag,
         wire_creation_preview,
@@ -20133,6 +20255,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 expr_input: waveform_expr_input,
                 expr_error: waveform_expr_error,
                 family_error: waveform_family_error,
+                stats: waveform_stats,
                 project_open,
             },
             cx,
@@ -21603,6 +21726,7 @@ struct WaveformPanels<'a> {
     expr_input: Option<&'a Entity<InputState>>,
     expr_error: Option<&'a str>,
     family_error: Option<&'a str>,
+    stats: Option<&'a WaveformStatsReadout>,
     project_open: bool,
 }
 
@@ -21626,16 +21750,24 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
         expr_input,
         expr_error,
         family_error,
+        stats,
         project_open,
     } = panels;
-    div()
+    // The statistics readout sits directly under the controls row and
+    // renders only after a successful "Stats" computation, so the
+    // panel's height is unchanged until the user asks for it.
+    let mut panel = div()
         .flex()
         .flex_col()
         .gap(gpui_kit::px(space.md))
         .p(gpui_kit::px(space.lg))
         .child(waveform_plot(view, cx))
         .child(waveform_cursor_strip(view))
-        .child(waveform_controls(view, cx))
+        .child(waveform_controls(view, stats.is_some(), cx));
+    if let Some(stats) = stats {
+        panel = panel.child(waveform_stats_readout(stats));
+    }
+    panel
         .child(waveform_family_controls(view, family_error, cx))
         .child(waveform_expression_controls(expr_input, expr_error, cx))
         .child(waveform_csv_png_export_controls(
@@ -21665,6 +21797,102 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
             VcdExportSource::WaveformPanel,
             cx,
         ))
+}
+
+/// Summary statistics of every signal of `results`, mirroring CLI
+/// `results stats` / MCP `waveform.stats` exactly (see
+/// [`Workbench::show_waveform_stats`] for the full contract): every
+/// signal is summarised verbatim before display is bounded to
+/// [`MAX_WAVEFORM_STATS_SIGNALS`], and any failure (non-finite sample
+/// naming the signal and its first index, another `Summary` rejection
+/// naming the signal, or a non-finite computed statistic naming the
+/// signal and the statistic) fails the whole computation.
+fn compute_waveform_stats(results: &ResultSet) -> Result<WaveformStatsReadout, String> {
+    let run = results.manifest().run_id.as_str();
+    let mut computed: Vec<(String, Summary)> = Vec::new();
+    for signal in results.signals().values() {
+        if let Some(index) = signal.values.iter().position(|value| !value.is_finite()) {
+            return Err(format!(
+                "cannot compute stats for run '{run}': signal '{}' has a non-finite sample at index {index} ({})",
+                signal.name, signal.values[index]
+            ));
+        }
+        let summary = Summary::from_measurements(&signal.values).map_err(|error| {
+            format!(
+                "cannot compute stats for run '{run}': signal '{}': {error}",
+                signal.name
+            )
+        })?;
+        for (field, value) in [
+            ("mean", summary.mean),
+            ("stddev", summary.stddev),
+            ("min", summary.min),
+            ("max", summary.max),
+            ("p05", summary.p05),
+            ("p50", summary.p50),
+            ("p95", summary.p95),
+        ] {
+            if !value.is_finite() {
+                return Err(format!(
+                    "cannot compute stats for run '{run}': signal '{}' produces a non-finite {field} ({value})",
+                    signal.name
+                ));
+            }
+        }
+        computed.push((signal.name.clone(), summary));
+    }
+    let total = computed.len();
+    computed.truncate(MAX_WAVEFORM_STATS_SIGNALS);
+    Ok(WaveformStatsReadout {
+        signals: computed,
+        total,
+    })
+}
+
+/// Labelled waveform statistics readout under the controls row: a
+/// "Statistics" header, one compact [`WaveformStatsReadout::line`] row
+/// per displayed signal (`waveform-stats-<signal>`, following the
+/// cursor-readout row pattern in the inspector), and — when the open
+/// results hold more signals than the display cap — the exact note
+/// `showing first 16 of N signals` (`waveform-stats-truncation`).
+/// An empty result set reads `stats: no signals`. Rendered only after
+/// a successful [`Workbench::show_waveform_stats`]; failures clear the
+/// readout and report through the existing `waveform_error` slot.
+fn waveform_stats_readout(stats: &WaveformStatsReadout) -> impl IntoElement {
+    let mut readout = div()
+        .id("waveform-stats-readout")
+        .test_support()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.hairline))
+        .child(
+            Label::new("Statistics")
+                .id("waveform-stats-header")
+                .text_size(gpui_kit::px(type_.caption))
+                .font_weight(type_.weight_semibold.into())
+                .text_color(ink(palette.muted)),
+        );
+    if stats.signals.is_empty() {
+        readout = readout.child(info_row("waveform-stats-empty", "stats: no signals"));
+    }
+    for (name, summary) in &stats.signals {
+        readout = readout.child(info_row(
+            format!("waveform-stats-{name}"),
+            WaveformStatsReadout::line(name, summary),
+        ));
+    }
+    if stats.total > MAX_WAVEFORM_STATS_SIGNALS {
+        readout = readout.child(
+            Label::new(format!(
+                "showing first {MAX_WAVEFORM_STATS_SIGNALS} of {} signals",
+                stats.total
+            ))
+            .id("waveform-stats-truncation")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+        );
+    }
+    readout
 }
 
 /// Cursor X values, their distance, and the placement mode under the plot.
@@ -21831,7 +22059,21 @@ fn waveform_chip(
 /// cursors are hidden until the mode is left, with their positions
 /// preserved); the layout/scale chips still select the mode the plot
 /// returns to when the overlay mode is toggled off.
-fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl IntoElement {
+///
+/// The trailing "Stats" chip is an action, not a mode toggle: it runs
+/// [`Workbench::show_waveform_stats`] over the open results (validating
+/// every signal before the [`MAX_WAVEFORM_STATS_SIGNALS`] display cap,
+/// whole-failure with no partial readout), and it renders selected
+/// exactly while a successful readout is on screen below the row.
+/// It lives in this existing wrapping row, so it adds no panel row of
+/// its own (the row wraps in a narrower canvas instead of growing the
+/// panel below the fold); the readout itself renders only after a
+/// successful computation.
+fn waveform_controls(
+    view: &WaveformView,
+    stats_shown: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
     let pair = view.cursors();
     let active = pair.active();
     let shared = pair.shared();
@@ -21984,6 +22226,15 @@ fn waveform_controls(view: &WaveformView, cx: &mut Context<Workbench>) -> impl I
             cx,
             |workbench| {
                 workbench.toggle_waveform_smith();
+            },
+        ))
+        .child(waveform_chip(
+            "waveform-stats".to_string(),
+            "Stats".to_string(),
+            stats_shown,
+            cx,
+            |workbench| {
+                let _ = workbench.show_waveform_stats();
             },
         ))
 }
@@ -26670,6 +26921,232 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    /// Two signals for the statistics readout: the exact-decimal ramp
+    /// of [`linear_waveform_results`] and a constant signal.
+    fn stats_fixture_results() -> icstudio_results::ResultSet {
+        waveform_results([
+            icstudio_results::Signal {
+                name: "v(in)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0, 2.0, 3.0],
+                values: vec![0.0, 10.0, 20.0, 30.0],
+            },
+            icstudio_results::Signal {
+                name: "v(const)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0, 2.0, 3.0, 4.0],
+                values: vec![2.5, 2.5, 2.5, 2.5, 2.5],
+            },
+        ])
+    }
+
+    #[gpui_kit::test]
+    fn waveform_stats_lines_match_direct_summary_computations(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, stats_fixture_results());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // No readout until "Stats" is clicked; the chip is unselected.
+            assert!(window.try_find("waveform-stats-readout").is_none());
+            assert_eq!(window.find("waveform-stats").selected(), Some(false));
+
+            window.click("waveform-stats", cx);
+            window.render_frame(cx);
+
+            // Direct anchors: ramp mean 15, nearest-rank p50 10; the
+            // constant signal has stddev 0 and every percentile 2.5.
+            let ramp = Summary::from_measurements(&[0.0, 10.0, 20.0, 30.0]).expect("ramp");
+            assert_eq!(ramp.mean, 15.0);
+            assert_eq!(ramp.p50, 10.0);
+            let constant = Summary::from_measurements(&[2.5, 2.5, 2.5, 2.5, 2.5]).expect("const");
+            assert_eq!(constant.stddev, 0.0);
+            assert_eq!(
+                window.find("waveform-stats-v(in)").value(),
+                Some(WaveformStatsReadout::line("v(in)", &ramp).as_str())
+            );
+            assert_eq!(
+                window.find("waveform-stats-v(in)").value(),
+                Some(
+                    "v(in): count 4 \u{00b7} mean 15 \u{00b7} stddev 12.909944 \u{00b7} min 0 \
+                     \u{00b7} max 30 \u{00b7} p05 0 \u{00b7} p50 10 \u{00b7} p95 30"
+                )
+            );
+            assert_eq!(
+                window.find("waveform-stats-v(const)").value(),
+                Some(
+                    "v(const): count 5 \u{00b7} mean 2.5 \u{00b7} stddev 0 \u{00b7} min 2.5 \
+                     \u{00b7} max 2.5 \u{00b7} p05 2.5 \u{00b7} p50 2.5 \u{00b7} p95 2.5"
+                )
+            );
+            assert_eq!(
+                window.find("waveform-stats-header").value(),
+                Some("Statistics")
+            );
+            assert!(window.try_find("waveform-stats-truncation").is_none());
+            assert!(window.try_find("waveform-error").is_none());
+            assert_eq!(window.find("waveform-stats").selected(), Some(true));
+        })
+        .unwrap();
+    }
+
+    /// `count` signals `sig00..`, each `[i, i + 1]` on axis `[0, 1]`;
+    /// the last signal's values are replaced when `hidden_nan` holds.
+    fn many_signal_stats_results(count: usize, hidden_nan: bool) -> icstudio_results::ResultSet {
+        let signals: Vec<icstudio_results::Signal> = (0..count)
+            .map(|index| icstudio_results::Signal {
+                name: format!("sig{index:02}"),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0],
+                values: if hidden_nan && index + 1 == count {
+                    vec![1.0, f64::NAN]
+                } else {
+                    vec![index as f64, (index + 1) as f64]
+                },
+            })
+            .collect();
+        waveform_results(signals)
+    }
+
+    #[gpui_kit::test]
+    fn waveform_stats_caps_display_at_16_with_exact_truncation_note(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workbench =
+            Workbench::new(None, None).with_results(many_signal_stats_results(18, false));
+        // The taller window: the expanded readout (16 rows plus the
+        // truncation note) sits below the plot and controls, outside
+        // the wide window's fold, so its last rows need the headroom.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("waveform-stats", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("waveform-stats-sig00").value(),
+                Some(
+                    "sig00: count 2 \u{00b7} mean 0.5 \u{00b7} stddev 0.707107 \u{00b7} min 0 \
+                     \u{00b7} max 1 \u{00b7} p05 0 \u{00b7} p50 0 \u{00b7} p95 1"
+                )
+            );
+            assert!(window.try_find("waveform-stats-sig15").is_some());
+            // Signals beyond the cap are validated but not displayed.
+            assert!(window.try_find("waveform-stats-sig16").is_none());
+            assert!(window.try_find("waveform-stats-sig17").is_none());
+            assert_eq!(
+                window.find("waveform-stats-truncation").value(),
+                Some("showing first 16 of 18 signals")
+            );
+            assert!(window.try_find("waveform-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_stats_hidden_non_finite_beyond_cap_fails_whole_action(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let (window, _content) = open_waveform_window(cx, many_signal_stats_results(18, true));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("waveform-stats", cx);
+            window.render_frame(cx);
+
+            // The NaN sits in sig17, beyond the 16-signal display cap,
+            // yet validation covers every signal first: the whole
+            // action fails, naming the signal and its first bad index,
+            // and no partial readout (not even sig00) is shown.
+            let error = window
+                .find("waveform-error")
+                .value()
+                .expect("waveform error label")
+                .to_string();
+            assert_eq!(
+                error,
+                "error: cannot compute stats for run 'run-cursors': \
+                 signal 'sig17' has a non-finite sample at index 1 (NaN)"
+            );
+            assert!(window.try_find("waveform-stats-readout").is_none());
+            assert!(window.try_find("waveform-stats-sig00").is_none());
+            assert_eq!(window.find("waveform-stats").selected(), Some(false));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn waveform_stats_failure_clears_previous_readout() {
+        // A good computation records a readout and clears the error slot.
+        let mut workbench = Workbench::new(None, None).with_results(stats_fixture_results());
+        workbench.show_waveform_stats().expect("stats");
+        assert!(workbench.waveform_stats.is_some());
+        assert_eq!(workbench.waveform_error, None);
+
+        // Swap in results whose second signal holds a NaN at index 1
+        // (directly, bypassing `open_results`, so only the failure
+        // path can clear the good readout): whole-failure clears it.
+        let bad = waveform_results([
+            icstudio_results::Signal {
+                name: "v(in)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0],
+                values: vec![0.0, 10.0],
+            },
+            icstudio_results::Signal {
+                name: "v(bad)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 1.0, 2.0],
+                values: vec![1.0, f64::NAN, 3.0],
+            },
+        ]);
+        workbench.waveform = Some(WaveformView::new(bad));
+        let error = workbench.show_waveform_stats().unwrap_err();
+        assert_eq!(
+            error,
+            "cannot compute stats for run 'run-cursors': \
+             signal 'v(bad)' has a non-finite sample at index 1 (NaN)"
+        );
+        assert_eq!(workbench.waveform_error.as_deref(), Some(error.as_str()));
+        assert_eq!(
+            workbench.waveform_stats, None,
+            "a failed computation clears the previous readout (no partial, no stale)"
+        );
+
+        // Finite inputs can still overflow a computed statistic: two
+        // f64::MAX samples make the mean infinite, named by field.
+        let overflow = waveform_results([icstudio_results::Signal {
+            name: "v(ovf)".to_string(),
+            unit: "V".to_string(),
+            axis: vec![0.0, 1.0],
+            values: vec![f64::MAX, f64::MAX],
+        }]);
+        let error = compute_waveform_stats(&overflow).unwrap_err();
+        assert!(
+            error.contains("signal 'v(ovf)' produces a non-finite mean"),
+            "{error}"
+        );
+
+        // An empty signal is a `Summary` rejection naming the signal.
+        let empty = waveform_results([icstudio_results::Signal {
+            name: "v(empty)".to_string(),
+            unit: "V".to_string(),
+            axis: Vec::new(),
+            values: Vec::new(),
+        }]);
+        let error = compute_waveform_stats(&empty).unwrap_err();
+        assert!(
+            error.contains("signal 'v(empty)': summary needs at least one measurement"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn waveform_stats_without_results_records_named_error() {
+        let mut workbench = Workbench::new(None, None);
+        let error = workbench.show_waveform_stats().unwrap_err();
+        assert_eq!(error, "no waveform results to compute statistics for");
+        assert_eq!(workbench.waveform_error.as_deref(), Some(error.as_str()));
+        assert_eq!(workbench.waveform_stats, None);
     }
 
     #[gpui_kit::test]
