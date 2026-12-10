@@ -431,6 +431,7 @@ pub struct InstanceRow {
     shape_count: usize,
     layer_counts: BTreeMap<(u16, u16), usize>,
     origin: Point,
+    transform: Option<Transform>,
 }
 
 impl InstanceRow {
@@ -480,6 +481,12 @@ impl InstanceRow {
     /// net's name but holds no associated shape.
     pub fn origin(&self) -> Point {
         self.origin
+    }
+
+    /// GDS `STRANS` transform of the instance that placed this occurrence;
+    /// `None` for the top row, which no instance placed.
+    pub fn transform(&self) -> Option<Transform> {
+        self.transform
     }
 }
 
@@ -571,7 +578,14 @@ impl LayoutScene {
         };
         if layout.cells.contains_key(top_cell) {
             let mut path = vec![top_cell.to_string()];
-            builder.visit(top_cell, &mut path, &mut Vec::new(), Affine::IDENTITY, 0);
+            builder.visit(
+                top_cell,
+                &mut path,
+                &mut Vec::new(),
+                Affine::IDENTITY,
+                0,
+                None,
+            );
         }
 
         let layers: Vec<(u16, u16)> = builder
@@ -741,6 +755,7 @@ impl Builder<'_> {
         instance_path: &mut Vec<String>,
         transform: Affine,
         depth: usize,
+        own_transform: Option<Transform>,
     ) {
         let Some(cell) = self.layout.cells.get(cell_name) else {
             return;
@@ -762,6 +777,7 @@ impl Builder<'_> {
             shape_count: cell.shapes.len(),
             layer_counts,
             origin: self.viewport.screen(origin_x, origin_y),
+            transform: own_transform,
         });
 
         for (shape_index, shape) in cell.shapes.iter().enumerate() {
@@ -788,7 +804,14 @@ impl Builder<'_> {
             let child = transform.then(&Affine::from_instance(instance));
             cell_path.push(instance.cell.clone());
             instance_path.push(instance.name.clone());
-            self.visit(&instance.cell, cell_path, instance_path, child, depth + 1);
+            self.visit(
+                &instance.cell,
+                cell_path,
+                instance_path,
+                child,
+                depth + 1,
+                Some(instance.transform),
+            );
             instance_path.pop();
             cell_path.pop();
         }
@@ -1246,6 +1269,16 @@ mod tests {
         );
         let scene = LayoutScene::build(&layout("TOP", vec![leaf, top]), "TOP", centered());
         assert_eq!(scene.shapes().len(), 8);
+        // Each occurrence row (after the top row) carries its own transform.
+        assert_eq!(scene.instances().len(), 9);
+        assert_eq!(scene.instances()[0].transform(), None);
+        for (index, transform) in transforms.iter().enumerate() {
+            assert_eq!(
+                scene.instances()[index + 1].transform(),
+                Some(*transform),
+                "occurrence row for inst{index}"
+            );
+        }
 
         // Expected layout-space bboxes (before the +250 canvas offset).
         let expected = [
@@ -1442,11 +1475,13 @@ mod tests {
         assert_eq!(rows[0].path_text(), "TOP");
         assert_eq!(rows[0].cell(), "TOP");
         assert_eq!(rows[0].instance(), None);
+        assert_eq!(rows[0].transform(), None, "the top row is placed by none");
         assert_eq!(rows[0].shape_count(), 1);
         assert_eq!(rows[1].path_text(), "TOP/mid");
         assert_eq!(rows[1].cell(), "MID");
         assert_eq!(rows[1].depth(), 1);
         assert_eq!(rows[1].instance(), Some("mid"));
+        assert_eq!(rows[1].transform(), Some(Transform::R0));
         assert_eq!(rows[1].layer_counts().get(&(2, 5)), Some(&1));
         assert_eq!(scene.visible_layers().to_vec(), [(1, 0), (2, 5)]);
     }

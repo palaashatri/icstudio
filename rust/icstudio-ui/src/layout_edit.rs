@@ -153,6 +153,30 @@ pub enum LayoutOperation {
         /// Index of the second shape inside `cell`.
         second: usize,
     },
+    /// Set the transform of one existing instance to an absolute value.
+    ///
+    /// Addressing: `cell` is the *defining* cell — the cell whose
+    /// `instances` list holds the instance — and `instance` is that
+    /// instance's name inside `cell` (unique within a cell by layout
+    /// validation). This differs from [`LayoutOperation::MoveShape`]'s
+    /// `instance_path`, which walks instance names from the top cell down
+    /// to the *owning* cell to address a *shape* inside a leaf cell: an
+    /// instance occurrence carries no shape index, so the UI translates a
+    /// selected occurrence path (`["mid", "leaf"]`) into the defining cell
+    /// reached by all but the last element (`MID`) plus the last element
+    /// as the instance name (`leaf`).
+    ///
+    /// The operation sets the transform absolutely; successive rotations
+    /// and mirrors are composed by the caller computing the next value
+    /// (see [`rotated_transform`] and [`mirrored_transform`]).
+    SetInstanceTransform {
+        /// Name of the cell defining the instance.
+        cell: String,
+        /// Name of the instance inside `cell`.
+        instance: String,
+        /// Absolute GDS `STRANS` transform to set (one of the eight).
+        transform: Transform,
+    },
 }
 
 impl LayoutOperation {
@@ -217,6 +241,14 @@ impl LayoutOperation {
                 first,
                 second,
             } => format!("merge shapes {first} and {second} in {cell}"),
+            LayoutOperation::SetInstanceTransform {
+                cell,
+                instance,
+                transform,
+            } => format!(
+                "set instance {instance} in {cell} transform to {}",
+                transform_name(*transform)
+            ),
         }
     }
 }
@@ -250,6 +282,67 @@ pub fn geometry_kind(geometry: &Geometry) -> &'static str {
         Geometry::Path { .. } => "path",
         Geometry::Polygon(_) => "polygon",
     }
+}
+
+/// Short name of one of the eight GDS `STRANS` transforms (`R0`, `R90`,
+/// `R180`, `R270`, `MX`, `MY`, `MXR90`, `MYR90`).
+pub fn transform_name(transform: Transform) -> &'static str {
+    match transform {
+        Transform::R0 => "R0",
+        Transform::R90 => "R90",
+        Transform::R180 => "R180",
+        Transform::R270 => "R270",
+        Transform::MX => "MX",
+        Transform::MY => "MY",
+        Transform::MXR90 => "MXR90",
+        Transform::MYR90 => "MYR90",
+    }
+}
+
+/// The transform one step (+90 degrees counter-clockwise) from `current`:
+/// the GDS `STRANS` angle advances by 90 degrees and the mirror bit is
+/// preserved, so rotations cycle `R0 -> R90 -> R180 -> R270 -> R0` for an
+/// unmirrored instance and `MX -> MXR90 -> MY -> MYR90 -> MX` for a
+/// mirrored one.
+pub fn rotated_transform(current: Transform) -> Transform {
+    match current {
+        Transform::R0 => Transform::R90,
+        Transform::R90 => Transform::R180,
+        Transform::R180 => Transform::R270,
+        Transform::R270 => Transform::R0,
+        Transform::MX => Transform::MXR90,
+        Transform::MXR90 => Transform::MY,
+        Transform::MY => Transform::MYR90,
+        Transform::MYR90 => Transform::MX,
+    }
+}
+
+/// `current` with the GDS `STRANS` mirror bit toggled and the angle
+/// preserved: `R0 <-> MX`, `R90 <-> MXR90`, `R180 <-> MY` and
+/// `R270 <-> MYR90`.
+pub fn mirrored_transform(current: Transform) -> Transform {
+    match current {
+        Transform::R0 => Transform::MX,
+        Transform::MX => Transform::R0,
+        Transform::R90 => Transform::MXR90,
+        Transform::MXR90 => Transform::R90,
+        Transform::R180 => Transform::MY,
+        Transform::MY => Transform::R180,
+        Transform::R270 => Transform::MYR90,
+        Transform::MYR90 => Transform::R270,
+    }
+}
+
+/// Current transform of the instance named `instance` in the defining cell
+/// `cell`, when both resolve.
+pub fn instance_transform(layout: &Layout, cell: &str, instance: &str) -> Option<Transform> {
+    layout
+        .cells
+        .get(cell)?
+        .instances
+        .iter()
+        .find(|candidate| candidate.name == instance)
+        .map(|candidate| candidate.transform)
 }
 
 /// Centre of a rectangle in database units: `min + (max - min) / 2` per
@@ -627,6 +720,34 @@ pub fn apply_layout_operation(
                 geometry: Geometry::Rectangle(union),
             };
             shapes.remove(drop);
+            Ok(next)
+        }
+        LayoutOperation::SetInstanceTransform {
+            cell,
+            instance,
+            transform,
+        } => {
+            // `Transform` has exactly the eight variants matched
+            // exhaustively by `transform_name`, so any value reaching
+            // here is one of the eight by construction.
+            let _ = transform_name(*transform);
+            let mut next = layout.clone();
+            let target = next.cells.get_mut(cell).ok_or_else(|| {
+                LayoutError(format!(
+                    "cell '{cell}' does not exist in layout '{}'",
+                    next.name
+                ))
+            })?;
+            let existing = target
+                .instances
+                .iter_mut()
+                .find(|candidate| &candidate.name == instance)
+                .ok_or_else(|| {
+                    LayoutError(format!(
+                        "instance '{instance}' does not exist in cell '{cell}'"
+                    ))
+                })?;
+            existing.transform = *transform;
             Ok(next)
         }
         LayoutOperation::InsertPcell {
@@ -1787,6 +1908,138 @@ mod tests {
             (-1, 5),
             "extreme spans do not overflow"
         );
+    }
+
+    #[test]
+    fn set_instance_transform_sets_each_of_the_eight_transforms() {
+        let layout = fixture();
+        let all = [
+            Transform::R0,
+            Transform::R90,
+            Transform::R180,
+            Transform::R270,
+            Transform::MX,
+            Transform::MY,
+            Transform::MXR90,
+            Transform::MYR90,
+        ];
+        for transform in all {
+            let updated = apply_layout_operation(
+                &layout,
+                &LayoutOperation::SetInstanceTransform {
+                    cell: "TOP".to_string(),
+                    instance: "leaf".to_string(),
+                    transform,
+                },
+            )
+            .unwrap();
+            let instance = &updated.cells["TOP"].instances[0];
+            assert_eq!(instance.transform, transform, "{transform:?}");
+            assert_eq!(instance.name, "leaf", "identity is preserved");
+            assert_eq!(instance.cell, "LEAF", "placed cell is preserved");
+            assert_eq!(instance.origin, (300, 0), "origin is preserved");
+            assert_eq!(
+                instance_transform(&updated, "TOP", "leaf"),
+                Some(transform),
+                "the lookup helper reads the new transform back"
+            );
+        }
+        assert_eq!(
+            layout.cells["TOP"].instances[0].transform,
+            Transform::R0,
+            "input is untouched"
+        );
+    }
+
+    #[test]
+    fn set_instance_transform_rejects_unknown_cell_and_instance() {
+        let layout = fixture();
+        // Unknown defining cell.
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::SetInstanceTransform {
+                cell: "GHOST".to_string(),
+                instance: "leaf".to_string(),
+                transform: Transform::R90,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("GHOST"), "{error}");
+
+        // Unknown instance name inside a known cell.
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::SetInstanceTransform {
+                cell: "TOP".to_string(),
+                instance: "ghost".to_string(),
+                transform: Transform::MX,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("ghost"), "{error}");
+        assert!(error.0.contains("TOP"), "{error}");
+
+        // The instance name alone is not enough: `leaf` is defined in
+        // TOP, not in LEAF, so addressing it through LEAF is an error.
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::SetInstanceTransform {
+                cell: "LEAF".to_string(),
+                instance: "leaf".to_string(),
+                transform: Transform::R180,
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("leaf"), "{error}");
+        assert!(error.0.contains("LEAF"), "{error}");
+
+        assert_eq!(
+            layout.cells["TOP"].instances[0].transform,
+            Transform::R0,
+            "input is untouched after every rejection"
+        );
+    }
+
+    #[test]
+    fn set_instance_transform_describes_itself_and_helpers_cycle() {
+        let operation = LayoutOperation::SetInstanceTransform {
+            cell: "TOP".to_string(),
+            instance: "leaf".to_string(),
+            transform: Transform::R90,
+        };
+        assert_eq!(
+            operation.describe(),
+            "set instance leaf in TOP transform to R90"
+        );
+
+        // Rotation advances the angle by 90 degrees, mirror bit preserved.
+        assert_eq!(rotated_transform(Transform::R0), Transform::R90);
+        assert_eq!(rotated_transform(Transform::R90), Transform::R180);
+        assert_eq!(rotated_transform(Transform::R180), Transform::R270);
+        assert_eq!(rotated_transform(Transform::R270), Transform::R0);
+        assert_eq!(rotated_transform(Transform::MX), Transform::MXR90);
+        assert_eq!(rotated_transform(Transform::MXR90), Transform::MY);
+        assert_eq!(rotated_transform(Transform::MY), Transform::MYR90);
+        assert_eq!(rotated_transform(Transform::MYR90), Transform::MX);
+
+        // Mirroring toggles the mirror bit, angle preserved: R0 <-> MX.
+        assert_eq!(mirrored_transform(Transform::R0), Transform::MX);
+        assert_eq!(mirrored_transform(Transform::MX), Transform::R0);
+        assert_eq!(mirrored_transform(Transform::R90), Transform::MXR90);
+        assert_eq!(mirrored_transform(Transform::MXR90), Transform::R90);
+        assert_eq!(mirrored_transform(Transform::R180), Transform::MY);
+        assert_eq!(mirrored_transform(Transform::MY), Transform::R180);
+        assert_eq!(mirrored_transform(Transform::R270), Transform::MYR90);
+        assert_eq!(mirrored_transform(Transform::MYR90), Transform::R270);
+
+        assert_eq!(transform_name(Transform::R0), "R0");
+        assert_eq!(transform_name(Transform::R90), "R90");
+        assert_eq!(transform_name(Transform::R180), "R180");
+        assert_eq!(transform_name(Transform::R270), "R270");
+        assert_eq!(transform_name(Transform::MX), "MX");
+        assert_eq!(transform_name(Transform::MY), "MY");
+        assert_eq!(transform_name(Transform::MXR90), "MXR90");
+        assert_eq!(transform_name(Transform::MYR90), "MYR90");
     }
 
     #[test]

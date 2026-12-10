@@ -30,7 +30,7 @@ use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, LinkKind, Rect as LayoutRect,
-    ViewLink, ViewLinks,
+    Transform as LayoutTransform, ViewLink, ViewLinks,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
@@ -50,8 +50,9 @@ use crate::design_system::{
 use crate::draw_list::{FLIGHT_LINE_WIDTH, layer_color_with_display, layer_display_name};
 use crate::layout_edit::{
     ChopAxis, LayoutOperation, StretchEdge, apply_layout_operation as edit_layout,
-    first_touching_neighbor, path_shape, pcell_top_bounds, polygon_shape, rectangle_center,
-    rectangle_of, rectangle_shape, snap_dbu, snap_point, via_shape,
+    first_touching_neighbor, instance_transform, mirrored_transform, path_shape, pcell_top_bounds,
+    polygon_shape, rectangle_center, rectangle_of, rectangle_shape, rotated_transform, snap_dbu,
+    snap_point, transform_name, via_shape,
 };
 use crate::layout_scene::{
     LayoutScene, MAX_DEPTH, Point as LayoutPoint, Rect as CanvasRect, SceneGeometry, ShapeKey,
@@ -848,6 +849,21 @@ impl HighlightGroups {
     fn active_net(&self) -> Option<&str> {
         self.net(self.active)
     }
+}
+
+/// Whether an instance occurrence path (instance names only) is still
+/// present in `scene`.
+///
+/// Scene rows carry `[top, instances...]` paths, so the comparison runs
+/// against each row's instance suffix: an occurrence selected by its full
+/// instance path (`["mid", "leaf"]`) or by a top-level prefix (`["mid"]`)
+/// both match the row that places them.
+fn instance_occurrence_present(scene: &LayoutScene, path: &[String]) -> bool {
+    scene.instances().iter().any(|row| {
+        row.path()
+            .get(1..)
+            .is_some_and(|suffix| suffix.starts_with(path))
+    })
 }
 
 /// Resolves a layout shape click under the hierarchy policy.
@@ -4103,22 +4119,16 @@ impl Workbench {
                     .as_ref()
                     .is_some_and(|selection| match selection {
                         LayoutSelection::Shape(key) => canvas.scene.shape(key).is_none(),
-                        LayoutSelection::Instance(path) => !canvas
-                            .scene
-                            .instances()
-                            .iter()
-                            .any(|row| row.path().starts_with(path)),
+                        LayoutSelection::Instance(path) => {
+                            !instance_occurrence_present(&canvas.scene, path)
+                        }
                     })
             {
                 canvas.selected = None;
             }
             canvas.secondary.retain(|selection| match selection {
                 LayoutSelection::Shape(key) => canvas.scene.shape(key).is_some(),
-                LayoutSelection::Instance(path) => canvas
-                    .scene
-                    .instances()
-                    .iter()
-                    .any(|row| row.path().starts_with(path)),
+                LayoutSelection::Instance(path) => instance_occurrence_present(&canvas.scene, path),
             });
             let history = canvas
                 .session
@@ -5110,6 +5120,94 @@ impl Workbench {
         }
         self.probe_layout_shape(&union_key);
         Ok(())
+    }
+
+    /// Selected instance occurrence for a transform edit: the defining
+    /// cell, the instance name inside it, and its current transform.
+    ///
+    /// The occurrence path holds instance names from the top cell; all but
+    /// the last element resolve to the defining cell and the last element
+    /// is the instance name (see
+    /// [`LayoutOperation::SetInstanceTransform`]). The error names why
+    /// the edit is unavailable, so the inspector can show it verbatim and
+    /// no commit is attempted.
+    fn selected_instance_for_transform_op(
+        &self,
+    ) -> Result<(String, String, LayoutTransform), String> {
+        let path = match self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.selected.as_ref())
+        {
+            Some(LayoutSelection::Instance(path)) => path.clone(),
+            _ => {
+                return Err(
+                    "no instance selected: rotate/mirror requires a selected instance occurrence"
+                        .to_string(),
+                );
+            }
+        };
+        let layout = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+            .map(|session| &session.layout)
+            .ok_or_else(|| "no editable layout is open".to_string())?;
+        let instance = path.last().cloned().ok_or_else(|| {
+            "no instance selected: rotate/mirror requires a selected instance occurrence"
+                .to_string()
+        })?;
+        let cell =
+            crate::layout_edit::cell_name_at(layout, &path[..path.len() - 1]).ok_or_else(|| {
+                format!(
+                    "defining cell of instance '{}' does not exist",
+                    path.join("/")
+                )
+            })?;
+        let current = instance_transform(layout, &cell, &instance).ok_or_else(|| {
+            format!("selected instance '{instance}' in cell '{cell}' no longer exists")
+        })?;
+        Ok((cell, instance, current))
+    }
+
+    /// Rotates the selected instance occurrence by +90 degrees through the
+    /// revision-checked store: exactly one revision on success (the UI
+    /// computes the next absolute transform, the operation sets it), and
+    /// an error with no change when no instance is selected or the store
+    /// rejects the commit.
+    fn rotate_selected_instance(&mut self) -> Result<(), String> {
+        let (cell, instance, current) = match self.selected_instance_for_transform_op() {
+            Ok(selected) => selected,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.commit_layout_operation(LayoutOperation::SetInstanceTransform {
+            cell,
+            instance,
+            transform: rotated_transform(current),
+        })
+    }
+
+    /// Mirrors the selected instance occurrence (toggles the GDS
+    /// `STRANS` mirror bit, angle preserved: `R0 <-> MX`) through the
+    /// revision-checked store: exactly one revision on success, and an
+    /// error with no change when no instance is selected or the store
+    /// rejects the commit.
+    fn mirror_selected_instance(&mut self) -> Result<(), String> {
+        let (cell, instance, current) = match self.selected_instance_for_transform_op() {
+            Ok(selected) => selected,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.commit_layout_operation(LayoutOperation::SetInstanceTransform {
+            cell,
+            instance,
+            transform: mirrored_transform(current),
+        })
     }
 
     /// Adds an instance through the semantic patch path and saves it.
@@ -15860,6 +15958,22 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                         "inspector-layout-instance-shapes",
                         format!("shapes: {}", shapes.len()),
                     ));
+                if let Some(transform) = canvas
+                    .scene
+                    .instances()
+                    .iter()
+                    .find(|row| {
+                        row.path()
+                            .get(1..)
+                            .is_some_and(|suffix| suffix == path.as_slice())
+                    })
+                    .and_then(|row| row.transform())
+                {
+                    properties = properties.child(info_row(
+                        "inspector-layout-instance-transform",
+                        format!("transform: {}", transform_name(transform)),
+                    ));
+                }
                 if let Some(bbox) = bbox {
                     properties = properties.child(info_row(
                         "inspector-layout-instance-bbox",
@@ -17026,8 +17140,44 @@ fn layout_shape_op_status(canvas: &LayoutCanvas) -> (bool, String) {
     }
 }
 
+/// Availability of the rotate/mirror actions for the layout selection:
+/// whether they are enabled, and the status text explaining why not (no
+/// editable layout, no instance occurrence selected, or a stale
+/// selection). For a resolvable instance occurrence the text is its
+/// current transform (`instance transform: R90`).
+fn layout_instance_op_status(canvas: &LayoutCanvas) -> (bool, String) {
+    let Some(session) = canvas.session.as_ref() else {
+        return (false, "no editable layout is open".to_string());
+    };
+    let Some(LayoutSelection::Instance(path)) = canvas.selected.as_ref() else {
+        return (
+            false,
+            "Rotate/mirror unavailable: no instance selected".to_string(),
+        );
+    };
+    let Some(instance) = path.last() else {
+        return (
+            false,
+            "Rotate/mirror unavailable: no instance selected".to_string(),
+        );
+    };
+    let resolved = crate::layout_edit::cell_name_at(&session.layout, &path[..path.len() - 1])
+        .and_then(|cell| instance_transform(&session.layout, &cell, instance));
+    match resolved {
+        Some(transform) => (
+            true,
+            format!("instance transform: {}", transform_name(transform)),
+        ),
+        None => (
+            false,
+            "Rotate/mirror unavailable: selected instance no longer exists".to_string(),
+        ),
+    }
+}
+
 /// Editing controls for the opened layout: add rectangle, move,
-/// stretch/chop/merge the selected rectangle, remove.
+/// stretch/chop/merge the selected rectangle, rotate/mirror the selected
+/// instance, remove.
 ///
 /// The forms are real gpui-kit [`Input`] fields bound to the session's
 /// [`InputState`]s; every button reads them and runs the corresponding
@@ -17055,6 +17205,7 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
     };
     let top = session.layout.top.clone();
     let (shape_ops_enabled, shape_ops_status) = layout_shape_op_status(canvas);
+    let (instance_ops_enabled, instance_ops_status) = layout_instance_op_status(canvas);
 
     section
         .child(
@@ -17336,6 +17487,53 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
                         cx.notify();
                     },
                 )),
+        )
+        // Instance rotate/mirror sits last in the editor: putting it
+        // above the controls above would push them down the inspector.
+        .child(
+            Label::new(instance_ops_status)
+                .id("instance-transform-status")
+                .text_size(gpui_kit::px(type_.label))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(gpui_kit::px(space.xs))
+                .child(
+                    Button::new("layout-instance-rotate")
+                        .label("Rotate")
+                        .compact()
+                        .tooltip("Rotate selected instance 90 degrees counter-clockwise")
+                        .disabled(!instance_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.rotate_selected_instance();
+                                cx.notify();
+                            },
+                        )),
+                )
+                .child(
+                    Button::new("layout-instance-mirror")
+                        .label("Mirror")
+                        .compact()
+                        .tooltip("Toggle selected instance mirror (MX)")
+                        .disabled(!instance_ops_enabled)
+                        .on_click(cx.listener(
+                            |this: &mut Workbench,
+                             _: &ClickEvent,
+                             _: &mut Window,
+                             cx: &mut Context<Workbench>| {
+                                let _ = this.mirror_selected_instance();
+                                cx.notify();
+                            },
+                        )),
+                ),
         )
 }
 
@@ -19250,6 +19448,31 @@ mod tests {
         })
     }
 
+    /// Like [`open_workbench`] in a taller window: with an instance
+    /// selected, the inspector column (properties plus the layout editor
+    /// at its bottom) is taller than the default test window, which
+    /// would leave the editor's bottom buttons outside the visible area
+    /// the test harness clicks in.
+    fn open_tall_workbench(
+        cx: &mut TestAppContext,
+        workbench: Workbench,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Point::default(),
+                        size: size(px(ds::window::EDITOR.0), px(1500.0)),
+                    })),
+                    ..Default::default()
+                },
+                cx,
+                |_, cx| cx.new(|_| workbench),
+            )
+            .expect("open test window")
+        })
+    }
+
     /// Clicks a text field and types into it.
     fn type_into(window: &mut Window, cx: &mut gpui_kit::App, id: &'static str, text: &str) {
         window.click(id, cx);
@@ -19948,6 +20171,235 @@ mod tests {
         .unwrap();
 
         stored_layout(root.path(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn layout_instance_rotate_and_mirror_commit_one_revision_each(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No selection yet: rotate/mirror are disabled and say why,
+            // and no transform is shown for a nonexistent selection.
+            let status = window
+                .find("instance-transform-status")
+                .value()
+                .expect("instance transform status")
+                .to_string();
+            assert!(status.contains("no instance selected"), "{status}");
+            assert_eq!(window.find("layout-instance-rotate").disabled(), Some(true));
+            assert_eq!(window.find("layout-instance-mirror").disabled(), Some(true));
+            assert!(
+                window
+                    .try_find("inspector-layout-instance-transform")
+                    .is_none()
+            );
+
+            // Top-level hierarchy mode: clicking the LEAF rectangle
+            // selects the `leaf` instance occurrence (R0, origin
+            // (400, 100)) instead of the shape inside it.
+            window.click("hierarchy-mode-toggle", cx);
+            window.click("layout-shape-3", cx);
+            assert_eq!(
+                window.find("inspector-layout-instance").value(),
+                Some("instance: leaf")
+            );
+            assert_eq!(
+                window.find("inspector-layout-instance-transform").value(),
+                Some("transform: R0")
+            );
+            assert_ne!(window.find("layout-instance-rotate").disabled(), Some(true));
+            assert_ne!(window.find("layout-instance-mirror").disabled(), Some(true));
+            let bbox_before = window
+                .find("inspector-layout-instance-bbox")
+                .value()
+                .expect("instance bbox")
+                .to_string();
+
+            // Rotate: R0 -> R90, exactly one revision, verified from disk.
+            window.click("layout-instance-rotate", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            assert_eq!(
+                window.find("inspector-layout-instance-transform").value(),
+                Some("transform: R90")
+            );
+            assert_eq!(
+                stored_layout(root.path(), 2).cells["TOP"].instances[0].transform,
+                Transform::R90
+            );
+            let bbox_after_rotate = window
+                .find("inspector-layout-instance-bbox")
+                .value()
+                .expect("instance bbox after rotate")
+                .to_string();
+            assert_ne!(
+                bbox_after_rotate, bbox_before,
+                "the rebuilt scene reflects the new transform"
+            );
+
+            // Mirror: toggles the mirror bit, angle preserved
+            // (R90 -> MXR90), one more revision, verified from disk. The
+            // selection survives the commit, so editing can continue.
+            window.click("layout-instance-mirror", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 3")
+            );
+            assert_eq!(
+                window.find("inspector-layout-instance-transform").value(),
+                Some("transform: MXR90")
+            );
+            assert_eq!(
+                stored_layout(root.path(), 3).cells["TOP"].instances[0].transform,
+                Transform::MXR90
+            );
+
+            // Rotating again cycles on within the mirrored set
+            // (MXR90 -> MY), and mirroring again clears the mirror bit
+            // (MY -> R180): one revision each, verified from disk.
+            window.click("layout-instance-rotate", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 4")
+            );
+            assert_eq!(
+                window.find("inspector-layout-instance-transform").value(),
+                Some("transform: MY")
+            );
+            assert_eq!(
+                stored_layout(root.path(), 4).cells["TOP"].instances[0].transform,
+                Transform::MY
+            );
+
+            window.click("layout-instance-mirror", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 5")
+            );
+            assert_eq!(
+                window.find("inspector-layout-instance-transform").value(),
+                Some("transform: R180")
+            );
+            assert_eq!(
+                stored_layout(root.path(), 5).cells["TOP"].instances[0].transform,
+                Transform::R180
+            );
+        })
+        .unwrap();
+
+        // The final state on disk is exactly the last committed transform.
+        assert_eq!(
+            stored_layout(root.path(), 5).cells["TOP"].instances[0].transform,
+            Transform::R180
+        );
+    }
+
+    #[gpui_kit::test]
+    fn layout_instance_transform_is_unavailable_without_an_instance_selection(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A selected shape (Through mode, the TOP rectangle) is not
+            // an instance occurrence: rotate/mirror stay disabled, show
+            // no transform, and spend no revision.
+            window.click("layout-shape-0", cx);
+            let status = window
+                .find("instance-transform-status")
+                .value()
+                .expect("instance transform status")
+                .to_string();
+            assert!(status.contains("no instance selected"), "{status}");
+            assert_eq!(window.find("layout-instance-rotate").disabled(), Some(true));
+            assert_eq!(window.find("layout-instance-mirror").disabled(), Some(true));
+            assert!(
+                window
+                    .try_find("inspector-layout-instance-transform")
+                    .is_none()
+            );
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        let stored = stored_layout(root.path(), 1);
+        assert_eq!(
+            stored.cells["TOP"].instances[0].transform,
+            Transform::R0,
+            "nothing was committed for a shape selection"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn stale_layout_instance_rotate_is_rejected_without_a_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        // The workbench reads revision 1 first...
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        // ...then another writer advances the file behind its back.
+        let (mut external, revision) = LayoutStore::open(root.path(), "chip").expect("open");
+        assert_eq!(revision, 1);
+        external.cells.get_mut("TOP").unwrap().instances[0].transform = Transform::R180;
+        assert_eq!(LayoutStore::save_at(root.path(), 1, &external).unwrap(), 2);
+
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("hierarchy-mode-toggle", cx);
+            window.click("layout-shape-3", cx);
+            window.click("layout-instance-rotate", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.contains("revision conflict: expected 1, current 2"),
+                "unexpected error: {error}"
+            );
+            // In-memory state did not advance and the newer file survived.
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-layout-instance-transform").value(),
+                Some("transform: R0")
+            );
+            assert_eq!(LayoutStore::revision(root.path(), "chip").unwrap(), 2);
+        })
+        .unwrap();
+
+        assert_eq!(
+            stored_layout(root.path(), 2).cells["TOP"].instances[0].transform,
+            Transform::R180,
+            "the rejected rotate did not overwrite the newer file"
+        );
     }
 
     #[gpui_kit::test]
