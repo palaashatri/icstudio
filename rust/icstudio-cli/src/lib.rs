@@ -58,7 +58,7 @@ Commands:\n\
 \x20 layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
-\x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
+\x20 results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst]\n\
 \x20 results import --path PATH --input FILE [--format vcd|fst]\n\
 \x20 lef inspect --input FILE\n\
 \x20 lef emit --input FILE --output FILE\n\
@@ -3293,7 +3293,87 @@ impl ResultsImportFormat {
     }
 }
 
+/// Waveform interchange format selected by `--format` for
+/// `results export` (default `vcd`): the VCD writer and the bounded FST
+/// subset of `icstudio-results`, mirroring [`ResultsImportFormat`].
+///
+/// Both formats are threshold-digital only (see `results_command`): the
+/// stored analog signals are digitized by
+/// `icstudio_results::float_signals_to_vcd_trace` at the caller's
+/// `--threshold` or, without one, at each signal's midpoint, exactly as
+/// the VCD export digitizes them. Analog values are never written raw to
+/// either format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultsExportFormat {
+    Vcd,
+    Fst,
+}
+
+impl ResultsExportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            ResultsExportFormat::Vcd => "vcd",
+            ResultsExportFormat::Fst => "fst",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CliError> {
+        match text {
+            "vcd" => Ok(ResultsExportFormat::Vcd),
+            "fst" => Ok(ResultsExportFormat::Fst),
+            other => Err(usage(format!(
+                "unknown results export format '{other}'; expected 'vcd|fst'"
+            ))),
+        }
+    }
+}
+
+/// Serializes the threshold-digital form of a stored run as FST bytes.
+///
+/// Route: `float_signals_to_vcd_trace` (the same thresholding as the VCD
+/// export) -> `write_vcd` -> `read_vcd`, which re-materializes the trace
+/// as a digital [`icstudio_results::ResultSet`] on the union axis (with
+/// the usual `top.` name prefix and `logic` unit of a VCD import) ->
+/// `write_fst`. Going through the VCD text guarantees the FST signals
+/// are exactly the signals a VCD export of the same run and threshold
+/// imports as. The FST writer's documented bound therefore applies:
+/// at most 256 signals sharing one strictly increasing, finite,
+/// non-negative, integer-valued axis, with scalar 0.0/1.0/NaN values and
+/// non-empty dot-component names; anything outside it (for example a
+/// fractional axis) is refused. Every failure is named
+/// `cannot export run '<run>' as fst: ...`, and the bytes are fully
+/// serialized here, before the caller touches the output path, so a
+/// refused export writes nothing.
+fn results_export_fst_bytes(
+    results: &icstudio_results::ResultSet,
+    threshold: Option<f64>,
+    run: &str,
+) -> Result<Vec<u8>, CliError> {
+    let named = |error: icstudio_results::ResultError| {
+        CliError::Failure(format!("cannot export run '{run}' as fst: {error}"))
+    };
+    let text = icstudio_results::write_vcd(&icstudio_results::float_signals_to_vcd_trace(
+        results, threshold,
+    ));
+    let digital = icstudio_results::read_vcd(&text).map_err(named)?;
+    icstudio_results::write_fst(&digital).map_err(named)
+}
+
 /// `results list|show|export|import --path PATH ...`.
+///
+/// `export [--threshold N] [--format vcd|fst]` (default `vcd`) writes
+/// the stored run digitized by `float_signals_to_vcd_trace` at the
+/// caller's threshold or each signal's midpoint, so both formats are
+/// threshold-digital only and analog values are never written raw. The
+/// FST route and bound are documented on `results_export_fst_bytes`.
+/// The destination is `resolve(root, --output)` written with
+/// `std::fs::write` (parent directories created first, an existing file
+/// truncated and replaced), after the output bytes are fully serialized,
+/// so a refused FST export writes nothing. Success prints one JSON
+/// line: the legacy VCD shape
+/// `{"output":<as given>,"signals":N,"samples":N,"bytes":N}` unchanged
+/// whether `--format` is omitted or `vcd`, and the same shape with a
+/// `"format":"fst"` member after `output` for an FST export.
 ///
 /// `import [--format vcd|fst]` (default `vcd`) reads a VCD file through
 /// `icstudio_results::read_vcd` or an FST file through
@@ -3340,35 +3420,65 @@ fn results_command(
             let output = take_option(args, "--output")?
                 .ok_or_else(|| usage("results export requires --output"))?;
             let threshold = optional_threshold(args)?;
+            let export_format = take_option(args, "--format")?
+                .map(|text| ResultsExportFormat::parse(&text))
+                .transpose()?
+                .unwrap_or(ResultsExportFormat::Vcd);
             require_empty(args)?;
             let results = load_result_run(&path, &run)?;
-            let text = icstudio_results::write_vcd(&icstudio_results::float_signals_to_vcd_trace(
-                &results, threshold,
-            ));
+            // Serialize fully before opening the output (see
+            // `results_export_fst_bytes` for the FST route and bound):
+            // a refused FST export therefore writes nothing, not even a
+            // truncated destination or its parent directories. The
+            // upper-case label keeps the original VCD write-error
+            // wording byte-identical and gives FST the parallel wording.
+            let label = export_format.as_str().to_ascii_uppercase();
+            let bytes: Vec<u8> = match export_format {
+                ResultsExportFormat::Vcd => icstudio_results::write_vcd(
+                    &icstudio_results::float_signals_to_vcd_trace(&results, threshold),
+                )
+                .into_bytes(),
+                ResultsExportFormat::Fst => results_export_fst_bytes(&results, threshold, &run)?,
+            };
             let destination = resolve(root, &output);
             if let Some(parent) = destination.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent).map_err(|error| {
-                    CliError::Failure(format!("cannot write VCD '{output}': {error}"))
+                    CliError::Failure(format!("cannot write {label} '{output}': {error}"))
                 })?;
             }
-            std::fs::write(&destination, &text).map_err(|error| {
-                CliError::Failure(format!("cannot write VCD '{output}': {error}"))
+            std::fs::write(&destination, &bytes).map_err(|error| {
+                CliError::Failure(format!("cannot write {label} '{output}': {error}"))
             })?;
             let samples: usize = results
                 .signals()
                 .values()
                 .map(|signal| signal.values.len())
                 .sum();
-            writeln!(
-                out,
-                "{{\"output\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
-                json_string(&output),
-                results.signals().len(),
-                samples,
-                text.len()
-            )?;
+            // Success shapes are documented on `results_command`: the
+            // VCD line is the legacy shape byte-for-byte (with or
+            // without an explicit `--format vcd`); only FST gains the
+            // `format` member.
+            match export_format {
+                ResultsExportFormat::Vcd => writeln!(
+                    out,
+                    "{{\"output\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
+                    json_string(&output),
+                    results.signals().len(),
+                    samples,
+                    bytes.len()
+                )?,
+                ResultsExportFormat::Fst => writeln!(
+                    out,
+                    "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
+                    json_string(&output),
+                    json_string(export_format.as_str()),
+                    results.signals().len(),
+                    samples,
+                    bytes.len()
+                )?,
+            }
             Ok(())
         }
         "import" => {
@@ -3796,7 +3906,7 @@ mod tests {
             "layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]",
             "results list --path PATH",
             "results show --path PATH --run ID",
-            "results export --path PATH --run ID --output FILE [--threshold N]",
+            "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst]",
             "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME --rules FILE [--persist]",
             "lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]",
@@ -7681,6 +7791,337 @@ END DESIGN
         assert!(out.is_empty());
         assert!(err.contains("unknown result run 'missing'"), "{err}");
         assert!(!root.join("waves").join("nope.vcd").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn results_export_fst_matches_thresholded_vcd_and_rejects_bad_invocations() {
+        fn value_at(set: &icstudio_results::ResultSet, name: &str, time: f64) -> f64 {
+            let signal = &set.signals()[name];
+            let index = signal
+                .axis
+                .iter()
+                .position(|candidate| *candidate == time)
+                .unwrap_or_else(|| panic!("no sample at {time} for {name}"));
+            signal.values[index]
+        }
+
+        /// NaN-aware signal comparison (manifests differ by construction:
+        /// `vcd-import` versus `fst-import`, so only signals are compared).
+        fn assert_signals_equal(
+            expected: &icstudio_results::ResultSet,
+            actual: &icstudio_results::ResultSet,
+        ) {
+            assert_eq!(actual.signals().len(), expected.signals().len());
+            for (name, expected_signal) in expected.signals() {
+                let actual_signal = &actual.signals()[name];
+                assert_eq!(actual_signal.unit, expected_signal.unit, "{name}");
+                assert_eq!(actual_signal.axis, expected_signal.axis, "{name}");
+                assert_eq!(
+                    actual_signal.values.len(),
+                    expected_signal.values.len(),
+                    "{name}"
+                );
+                for (expected_value, actual_value) in
+                    expected_signal.values.iter().zip(&actual_signal.values)
+                {
+                    assert!(
+                        (expected_value.is_nan() && actual_value.is_nan())
+                            || expected_value == actual_value,
+                        "{name}: expected {expected_value}, got {actual_value}"
+                    );
+                }
+            }
+        }
+
+        let root = new_commands_project("resultsexportfst");
+        let path = root.to_string_lossy().to_string();
+        let results_root = root.join(".icstudio").join("results");
+        // A sine-ish analog run with known threshold crossings, plus a
+        // clock carrying a NaN (unknown) sample.
+        let sine = sample_result_set(
+            "sine-run",
+            vec![
+                icstudio_results::Signal {
+                    name: "v(out)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+                    values: vec![-1.0, -0.5, 0.25, 1.0, 0.5, -0.25],
+                },
+                icstudio_results::Signal {
+                    name: "clk".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+                    values: vec![0.0, 0.0, 1.0, 1.0, 0.0, f64::NAN],
+                },
+            ],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("sine-run"), &sine)
+            .expect("save sine run");
+        // A run whose fractional axis is outside the FST subset.
+        let fractional = sample_result_set(
+            "frac-run",
+            vec![icstudio_results::Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 0.5, 1.5],
+                values: vec![-1.0, 0.5, 1.0],
+            }],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("frac-run"), &fractional)
+            .expect("save fractional run");
+
+        // The default export (no --format) is byte-identical to the
+        // legacy VCD behaviour, summary line included.
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "sine-run",
+            "--output",
+            "waves/default.vcd",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let default_destination = root.join("waves").join("default.vcd");
+        let default_bytes = std::fs::read(&default_destination).expect("read default VCD export");
+        assert!(
+            summary(&out).get("format").is_none(),
+            "default summary gains no format member: {out}"
+        );
+        assert_eq!(
+            out.trim(),
+            format!(
+                "{{\"output\":\"waves/default.vcd\",\"signals\":2,\"samples\":12,\"bytes\":{}}}",
+                default_bytes.len()
+            )
+        );
+
+        // An explicit `--format vcd` writes the identical file bytes and
+        // keeps the legacy summary shape (no format member).
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "sine-run",
+            "--output",
+            "waves/explicit.vcd",
+            "--format",
+            "vcd",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(summary(&out).get("format").is_none(), "{out}");
+        assert_eq!(
+            std::fs::read(root.join("waves").join("explicit.vcd")).expect("read explicit VCD"),
+            default_bytes
+        );
+
+        // FST at the per-signal midpoint threshold (no --threshold):
+        // reading it back gives exactly the signals the VCD export of
+        // the same run imports as.
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "sine-run",
+            "--output",
+            "waves/default.fst",
+            "--format",
+            "fst",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let fst_destination = root.join("waves").join("default.fst");
+        let fst_bytes = std::fs::read(&fst_destination).expect("read FST export");
+        let exported = summary(&out);
+        assert_eq!(
+            exported.get("output").and_then(|value| value.as_str()),
+            Some("waves/default.fst")
+        );
+        assert_eq!(
+            exported.get("format").and_then(|value| value.as_str()),
+            Some("fst")
+        );
+        assert_eq!(
+            exported.get("signals").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            exported.get("samples").and_then(|value| value.as_i64()),
+            Some(12)
+        );
+        assert_eq!(
+            exported.get("bytes").and_then(|value| value.as_i64()),
+            Some(fst_bytes.len() as i64)
+        );
+        let fst_set = icstudio_results::read_fst(&fst_bytes).expect("import FST export");
+        let vcd_set = icstudio_results::read_vcd(
+            std::str::from_utf8(&default_bytes).expect("default export is text"),
+        )
+        .expect("import VCD export");
+        assert_signals_equal(&vcd_set, &fst_set);
+        // Midpoint of v(out) is 0.0, so it digitizes high from t=20 on
+        // until it falls at t=50; clk's NaN sample stays unknown.
+        assert_eq!(value_at(&fst_set, "top.v(out)", 0.0), 0.0);
+        assert_eq!(value_at(&fst_set, "top.v(out)", 10.0), 0.0);
+        assert_eq!(value_at(&fst_set, "top.v(out)", 20.0), 1.0);
+        assert_eq!(value_at(&fst_set, "top.v(out)", 30.0), 1.0);
+        assert_eq!(value_at(&fst_set, "top.v(out)", 40.0), 1.0);
+        assert_eq!(value_at(&fst_set, "top.v(out)", 50.0), 0.0);
+        assert_eq!(value_at(&fst_set, "top.clk", 20.0), 1.0);
+        assert!(value_at(&fst_set, "top.clk", 50.0).is_nan());
+
+        // The same pairing at an explicit threshold digitizes both
+        // formats identically (v(out) only crosses 0.75 at t=30).
+        let (status, _, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "sine-run",
+            "--output",
+            "waves/threshold.vcd",
+            "--threshold",
+            "0.75",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "sine-run",
+            "--output",
+            "waves/threshold.fst",
+            "--threshold",
+            "0.75",
+            "--format",
+            "fst",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out).get("format").and_then(|value| value.as_str()),
+            Some("fst")
+        );
+        let thresholded_fst = icstudio_results::read_fst(
+            &std::fs::read(root.join("waves").join("threshold.fst")).expect("read threshold FST"),
+        )
+        .expect("import threshold FST");
+        let thresholded_vcd = icstudio_results::read_vcd(
+            &std::fs::read_to_string(root.join("waves").join("threshold.vcd"))
+                .expect("read threshold VCD"),
+        )
+        .expect("import threshold VCD");
+        assert_signals_equal(&thresholded_vcd, &thresholded_fst);
+        assert_eq!(value_at(&thresholded_fst, "top.v(out)", 20.0), 0.0);
+        assert_eq!(value_at(&thresholded_fst, "top.v(out)", 30.0), 1.0);
+        assert_eq!(value_at(&thresholded_fst, "top.v(out)", 40.0), 0.0);
+
+        // An unknown format is a usage error listing `vcd|fst`, and
+        // writes nothing.
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "sine-run",
+            "--output",
+            "waves/bad.fst",
+            "--format",
+            "elf",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with(
+                "icstudio: unknown results export format 'elf'; expected 'vcd|fst'\n\n"
+            ),
+            "{err}"
+        );
+        assert!(!root.join("waves").join("bad.fst").exists());
+
+        // A missing --output is a usage error, also with --format fst.
+        let (status, out, err) = run_capture(&[
+            "results", "export", "--path", &path, "--run", "sine-run", "--format", "fst",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: results export requires --output\n\n"),
+            "{err}"
+        );
+
+        // A fractional axis is outside the FST subset: the writer's
+        // error is named by run, and nothing is written (a pre-existing
+        // destination is left untouched, proving serialization happens
+        // before the output is opened).
+        let frac_destination = root.join("waves").join("frac.fst");
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "frac-run",
+            "--output",
+            "waves/frac.fst",
+            "--format",
+            "fst",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot export run 'frac-run' as fst:"),
+            "{err}"
+        );
+        assert!(err.contains("fractional"), "{err}");
+        assert!(!frac_destination.exists());
+        std::fs::write(&frac_destination, b"sentinel").expect("write sentinel");
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "frac-run",
+            "--output",
+            "waves/frac.fst",
+            "--format",
+            "fst",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot export run 'frac-run' as fst:"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(&frac_destination).expect("read sentinel back"),
+            b"sentinel"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
