@@ -43,6 +43,7 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n\
@@ -251,6 +252,7 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         "license-check" => licence_check(&root, &mut args, out),
         "sbom" => sbom_command(&root, &mut args, out),
         "simulate" => simulate_command(&root, &mut args, out),
+        "experiment" => experiment_command(&root, &mut args, out),
         "drc" => drc_command(&root, &mut args, out),
         "lvs" => lvs_command(&root, &mut args, out),
         "pex" => pex_command(&root, &mut args, out),
@@ -723,6 +725,323 @@ fn simulate_command(
         }
         Err(error) => Err(CliError::Failure(error.message().to_string())),
     }
+}
+
+/// Maximum values swept by one `experiment corners` invocation.
+const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
+
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE`.
+///
+/// Sweeps one schematic parameter over literal values: for each value, in
+/// input order, an in-memory copy of the stored schematic with that one
+/// parameter overridden is flattened over the project schematics and run at
+/// an operating point, and the voltage of `--measure NODE` is read from the
+/// run summary. Corners are measured with
+/// [`icstudio_experiment::run_corners_checked`], so a failing corner (for
+/// example an unknown measure node) is reported in its own slot and does not
+/// abort the sweep.
+///
+/// `--values` is a non-empty comma-separated list of at most
+/// [`MAX_EXPERIMENT_CORNER_VALUES`] schematic parameter strings (mirroring
+/// [`MAX_SUMMARY_ENTRIES`]); empty entries and longer lists are usage
+/// errors. Each value is passed verbatim to
+/// [`icstudio_schematic::Schematic::with_overridden_parameters`]. `--param`
+/// must be declared on the stored schematic: sweeping an undeclared
+/// parameter is a usage-style error naming the parameter and the declared
+/// ones, reported before any simulation, rather than silently sweeping a
+/// parameter the netlister would ignore.
+///
+/// Each corner is an [`icstudio_experiment::Corner`] named
+/// `format!("{PARAM}={value}")`. Its `temperature_celsius` (27.0) and
+/// `supply_volts` (0.0) are carried at those defaults because the engine has
+/// no temperature/supply hooks and the swept variable is the named schematic
+/// parameter, not temperature or supply; `model_overrides` is empty. The
+/// operating-point run uses the same netlist entry point as the
+/// `simulate --param` path
+/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
+/// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
+/// solver and no persistence, so no result is stored and the stored
+/// schematic is never modified.
+///
+/// Prints one bounded JSON line:
+/// `{"schematic":NAME,"parameter":PARAM,"measure":NODE,"corners":[{"name":...,"value":number|null,"error":string|null}...],"summary":{...}|null,"failed":N}`
+/// where `summary` is the [`icstudio_experiment::Summary`] fields (`count`,
+/// `mean`, `stddev`, `min`, `max`, `p05`, `p50`, `p95`) computed by
+/// `Summary::from_measurements` over the successful corner values only, and
+/// `null` when no corner succeeds. The command exits 0 in that case too
+/// (with `summary: null` and `failed` counting every corner): structured
+/// partial results are the contract, matching the per-corner non-aborting
+/// semantics of `run_corners_checked`, and automation reads the outcome
+/// from the JSON rather than from the exit status. Usage and execution
+/// failures before the sweep (missing options, an unknown schematic, an
+/// undeclared `--param`) still exit 1 with a named error.
+fn experiment_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("experiment requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    match subcommand.as_str() {
+        "corners" => experiment_corners_command(root, args, out),
+        other => Err(usage(format!("unknown experiment command '{other}'"))),
+    }
+}
+
+fn experiment_corners_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment corners requires --path"))?;
+    let schematic_name = take_option(args, "--schematic")?
+        .ok_or_else(|| usage("experiment corners requires --schematic"))?;
+    let parameter = take_option(args, "--param")?
+        .ok_or_else(|| usage("experiment corners requires --param"))?;
+    let values_text = take_option(args, "--values")?
+        .ok_or_else(|| usage("experiment corners requires --values"))?;
+    let measure = take_option(args, "--measure")?
+        .ok_or_else(|| usage("experiment corners requires --measure"))?;
+    require_empty(args)?;
+    if schematic_name.is_empty() {
+        return Err(usage(
+            "experiment corners requires a non-empty --schematic value",
+        ));
+    }
+    if parameter.is_empty() {
+        return Err(usage(
+            "experiment corners requires a non-empty --param value",
+        ));
+    }
+    if measure.is_empty() {
+        return Err(usage(
+            "experiment corners requires a non-empty --measure value",
+        ));
+    }
+    let values = parse_experiment_corner_values(&values_text)?;
+    // The existing named error for a missing schematic, before the
+    // declared-parameter check and any simulation.
+    let stored = open_stored_schematic(&path, &schematic_name)?;
+    if !stored.parameters().contains_key(&parameter) {
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        return Err(usage(format!(
+            "experiment corners --param '{parameter}' is not declared on schematic \
+             '{schematic_name}'; declared parameters: {}",
+            bounded_names(&declared)
+        )));
+    }
+    // One corner per value, in input order. Temperature and supply are
+    // carried at their defaults (27.0 C, 0.0 V) because the engine has no
+    // temperature/supply hooks; the swept variable is the named schematic
+    // parameter, so there are no model overrides either.
+    let corners: Vec<icstudio_experiment::Corner> = values
+        .iter()
+        .map(|value| icstudio_experiment::Corner {
+            name: format!("{parameter}={value}"),
+            temperature_celsius: 27.0,
+            supply_volts: 0.0,
+            model_overrides: std::collections::BTreeMap::new(),
+        })
+        .collect();
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            ))
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            ))
+        })?;
+    let base_library = icstudio_spice::schematic_library(&path)?;
+    let results = icstudio_experiment::run_corners_checked(&corners, |corner| {
+        let prefix = format!("{parameter}=");
+        let value = corner
+            .name
+            .strip_prefix(&prefix)
+            .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
+        // The overridden copy, flattened over the project library with the
+        // named schematic replaced by its overridden copy (only the swept
+        // parameter changes), mirroring `overridden_flattened`.
+        let overrides = std::collections::BTreeMap::from([(parameter.clone(), value.to_string())]);
+        let top = stored
+            .with_overridden_parameters(&overrides)
+            .map_err(|error| error.to_string())?;
+        let mut library = base_library.clone();
+        library.insert(top.name().to_string(), top.clone());
+        let flattened =
+            icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+        let top_circuit = flattened
+            .circuits()
+            .get(flattened.top())
+            .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+        for instance in top_circuit.instances().values() {
+            if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+                continue;
+            }
+            if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+                return Err(format!(
+                    "unknown MOSFET model '{}' in package '{}'",
+                    instance.model_or_value,
+                    devices.name()
+                ));
+            }
+            if models.device(&instance.model_or_value).is_none() {
+                return Err(format!(
+                    "unknown MOSFET model '{}' in model package '{}'",
+                    instance.model_or_value, models.name
+                ));
+            }
+        }
+        // The same netlist entry point as `simulate --param`, at Moderate
+        // accuracy with the dense solver and no persistence.
+        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+            &path,
+            &flattened,
+            &schematic_name,
+            &models,
+            &icstudio_spice::Analysis::Op,
+            icstudio_spice::AccuracyMode::Moderate,
+            false,
+            icstudio_spice::SolverKind::Dense,
+            false,
+        )
+        .map_err(|error| error.message().to_string())?;
+        match run_summary
+            .node_voltages()
+            .iter()
+            .find(|(node, _)| node == &measure)
+        {
+            Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+            Some((_, voltage)) => Err(format!(
+                "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                 '{schematic_name}'"
+            )),
+            None => Err(format!(
+                "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                bounded_names(
+                    &run_summary
+                        .node_voltages()
+                        .iter()
+                        .map(|(node, _)| node.clone())
+                        .collect::<Vec<_>>()
+                )
+            )),
+        }
+    });
+    let successful: Vec<f64> = results
+        .iter()
+        .filter_map(|(_, result)| result.as_ref().ok().copied())
+        .collect();
+    let failed = results.iter().filter(|(_, result)| result.is_err()).count();
+    // Summary over the successful corners only; null when none succeed.
+    // The sweep still exits 0 (see the command docs): the per-corner
+    // errors in the JSON carry what failed.
+    let summary = if successful.is_empty() {
+        None
+    } else {
+        Some(
+            icstudio_experiment::Summary::from_measurements(&successful)
+                .map_err(CliError::Failure)?,
+        )
+    };
+    writeln!(
+        out,
+        "{}",
+        experiment_corners_json(
+            &schematic_name,
+            &parameter,
+            &measure,
+            &results,
+            summary.as_ref(),
+            failed
+        )
+    )?;
+    Ok(())
+}
+
+/// Parses the `--values` list of `experiment corners`.
+///
+/// The text must be a non-empty comma-separated list with no empty entries
+/// and at most [`MAX_EXPERIMENT_CORNER_VALUES`] values; violations are usage
+/// errors echoing the text. Entries are returned verbatim (no trimming):
+/// schematic-parameter validation happens per corner when the override is
+/// applied.
+fn parse_experiment_corner_values(text: &str) -> Result<Vec<String>, CliError> {
+    if text.is_empty() {
+        return Err(usage(
+            "experiment corners --values requires a non-empty comma-separated list",
+        ));
+    }
+    let values: Vec<String> = text.split(',').map(str::to_string).collect();
+    if values.iter().any(|value| value.is_empty()) {
+        return Err(usage(format!(
+            "invalid --values '{text}'; every value must be non-empty"
+        )));
+    }
+    if values.len() > MAX_EXPERIMENT_CORNER_VALUES {
+        return Err(usage(format!(
+            "experiment corners --values accepts at most {MAX_EXPERIMENT_CORNER_VALUES} values; got {}",
+            values.len()
+        )));
+    }
+    Ok(values)
+}
+
+/// The one bounded JSON line printed by `experiment corners` (see
+/// [`experiment_command`] for the documented shape).
+fn experiment_corners_json(
+    schematic_name: &str,
+    parameter: &str,
+    measure: &str,
+    results: &[(String, Result<f64, String>)],
+    summary: Option<&icstudio_experiment::Summary>,
+    failed: usize,
+) -> String {
+    let corners = results
+        .iter()
+        .map(|(name, result)| match result {
+            Ok(value) => format!(
+                "{{\"name\":{},\"value\":{},\"error\":null}}",
+                json_string(name),
+                json_number(*value)
+            ),
+            Err(error) => format!(
+                "{{\"name\":{},\"value\":null,\"error\":{}}}",
+                json_string(name),
+                json_string(error)
+            ),
+        })
+        .collect::<Vec<_>>();
+    let summary = match summary {
+        Some(summary) => format!(
+            "{{\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+            summary.count,
+            json_number(summary.mean),
+            json_number(summary.stddev),
+            json_number(summary.min),
+            json_number(summary.max),
+            json_number(summary.p05),
+            json_number(summary.p50),
+            json_number(summary.p95)
+        ),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"schematic\":{},\"parameter\":{},\"measure\":{},\"corners\":[{}],\"summary\":{summary},\"failed\":{failed}}}",
+        json_string(schematic_name),
+        json_string(parameter),
+        json_string(measure),
+        corners.join(",")
+    )
 }
 
 /// The circuit and sweep parameters of a DC analysis, kept so the CLI can name
@@ -4170,6 +4489,7 @@ mod tests {
             "license-check",
             "sbom",
             "simulate",
+            "experiment",
             "tapeout",
             "drc",
             "lvs",
@@ -4195,6 +4515,7 @@ mod tests {
             "--solver dense|sparse",
             "--adaptive",
             "[--param NAME=VALUE]...",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -5425,6 +5746,341 @@ mod tests {
         assert!(
             (output - 2.0 / 3.0).abs() < 1e-6,
             "transfer output {output}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `experiment corners` arguments for `path` and the given sweep.
+    fn experiment_corners_args<'a>(
+        path: &'a str,
+        schematic: &'a str,
+        parameter: &'a str,
+        values: &'a str,
+        measure: &'a str,
+    ) -> Vec<&'a str> {
+        vec![
+            "experiment",
+            "corners",
+            "--path",
+            path,
+            "--schematic",
+            schematic,
+            "--param",
+            parameter,
+            "--values",
+            values,
+            "--measure",
+            measure,
+        ]
+    }
+
+    #[test]
+    fn experiment_corners_sweeps_a_declared_parameter_and_summarizes() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Sweeping `rval` over 1k/2k/3k against the fixed 1k `r2val` moves
+        // the divider output through 1/2, 1/3, and 1/4 of the 1 V input.
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "rval", "1k,2k,3k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("schematic").and_then(|value| value.as_str()),
+            Some("divider")
+        );
+        assert_eq!(
+            parsed.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        assert_eq!(
+            parsed.get("measure").and_then(|value| value.as_str()),
+            Some("out")
+        );
+        let corners = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array");
+        assert_eq!(corners.len(), 3);
+        let names: Vec<&str> = corners
+            .iter()
+            .map(|corner| {
+                corner
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .expect("corner name")
+            })
+            .collect();
+        assert_eq!(names, ["rval=1k", "rval=2k", "rval=3k"]);
+        let values: Vec<f64> = corners
+            .iter()
+            .map(|corner| {
+                assert_eq!(
+                    corner.get("error"),
+                    Some(&icstudio_platform::json::JsonValue::Null)
+                );
+                corner
+                    .get("value")
+                    .and_then(|value| value.as_f64())
+                    .expect("corner value")
+            })
+            .collect();
+        for (actual, expected) in values.iter().zip([0.5, 1.0 / 3.0, 0.25]) {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "corner value {actual}, expected {expected}"
+            );
+        }
+        // The summary is exactly the direct summary of the corner values.
+        let expected_summary =
+            icstudio_experiment::Summary::from_measurements(&values).expect("direct summary");
+        let actual_summary = parsed.get("summary").expect("summary object");
+        assert_eq!(
+            actual_summary.get("count").and_then(|value| value.as_i64()),
+            Some(expected_summary.count as i64)
+        );
+        for (field, expected) in [
+            ("mean", expected_summary.mean),
+            ("stddev", expected_summary.stddev),
+            ("min", expected_summary.min),
+            ("max", expected_summary.max),
+            ("p05", expected_summary.p05),
+            ("p50", expected_summary.p50),
+            ("p95", expected_summary.p95),
+        ] {
+            let actual = actual_summary
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .expect("summary field");
+            assert!(
+                (actual - expected).abs() <= 1e-12,
+                "{field}: {actual} vs {expected}"
+            );
+        }
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        // No persistence was requested, and the stored schematic is untouched.
+        assert!(!root.join(".icstudio/results").exists());
+        let stored =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_unknown_measure_node_fails_every_corner_without_summary() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Documented choice (see `experiment_corners_command`): the sweep
+        // exits 0 with structured per-corner errors, a null summary, and
+        // failed=3, matching `run_corners_checked`'s non-aborting semantics.
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path,
+            "divider",
+            "rval",
+            "1k,2k,3k",
+            "missing-node",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        let corners = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array");
+        assert_eq!(corners.len(), 3);
+        for corner in corners {
+            assert_eq!(
+                corner.get("value"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+        }
+        assert_eq!(
+            parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_rejects_an_undeclared_parameter_before_simulating() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "nope", "1k,2k", "out",
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "experiment corners --param 'nope' is not declared on schematic 'divider'"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("rval"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_usage_errors_and_unknown_schematic() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Empty list and empty entries are usage errors naming `--values`.
+        for values in ["", "1k,,2k", "1k,", ",1k"] {
+            let (status, out, err) = run_capture(&experiment_corners_args(
+                &path, "divider", "rval", values, "out",
+            ));
+            assert_eq!(status, 1, "{values}");
+            assert!(out.is_empty(), "{values}");
+            assert!(err.contains("--values"), "{values}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{values}: {err}");
+        }
+
+        // More than the documented 64-value bound is a usage error.
+        let many = vec!["1k"; 65].join(",");
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "rval", &many, "out",
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("--values accepts at most 64 values; got 65"),
+            "{err}"
+        );
+
+        // Every missing option is a usage error naming that option.
+        let missing_path: Vec<&str> = vec![
+            "experiment",
+            "corners",
+            "--schematic",
+            "divider",
+            "--param",
+            "rval",
+            "--values",
+            "1k",
+            "--measure",
+            "out",
+        ];
+        let (status, out, err) = run_capture(&missing_path);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("experiment corners requires --path"), "{err}");
+        for (args, option) in [
+            (
+                vec![
+                    "experiment",
+                    "corners",
+                    "--path",
+                    path.as_str(),
+                    "--param",
+                    "rval",
+                    "--values",
+                    "1k",
+                    "--measure",
+                    "out",
+                ],
+                "--schematic",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "corners",
+                    "--path",
+                    path.as_str(),
+                    "--schematic",
+                    "divider",
+                    "--values",
+                    "1k",
+                    "--measure",
+                    "out",
+                ],
+                "--param",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "corners",
+                    "--path",
+                    path.as_str(),
+                    "--schematic",
+                    "divider",
+                    "--param",
+                    "rval",
+                    "--measure",
+                    "out",
+                ],
+                "--values",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "corners",
+                    "--path",
+                    path.as_str(),
+                    "--schematic",
+                    "divider",
+                    "--param",
+                    "rval",
+                    "--values",
+                    "1k",
+                ],
+                "--measure",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{option}");
+            assert!(out.is_empty(), "{option}");
+            assert!(
+                err.contains(&format!("experiment corners requires {option}")),
+                "{option}: {err}"
+            );
+            assert!(err.contains("Usage: icstudio"), "{option}: {err}");
+        }
+
+        // The group itself and its subcommands are usage-checked.
+        for (args, text) in [
+            (vec!["experiment"], "experiment requires a subcommand"),
+            (
+                vec!["experiment", "frobnicate"],
+                "unknown experiment command 'frobnicate'",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{text}");
+            assert!(out.is_empty(), "{text}");
+            assert!(err.contains(text), "{text}: {err}");
+        }
+
+        // A nonexistent schematic keeps the existing named error.
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "missing", "rval", "1k", "out",
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("unknown schematic 'missing'; available: divider"),
+            "{err}"
         );
         let _ = std::fs::remove_dir_all(root);
     }
