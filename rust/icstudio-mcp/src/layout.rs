@@ -1,5 +1,5 @@
 //! Layout tools: creation, bounded inspection, revision-checked semantic
-//! patches, and OASIS/GDSII file import and DEF export.
+//! patches, and OASIS/GDSII/DEF file import and export.
 //!
 //! `layout.create` persists a new empty layout (one top cell) at revision 1
 //! without clobbering an existing layout of the same name. `layout.inspect`
@@ -12,11 +12,13 @@
 //! any existing file, mirroring the CLI `layout export` / `results export`
 //! overwrite policy; DEF export goes through
 //! [`icstudio_project::DefDesign::from_layout`] and
-//! [`icstudio_project::write_def`]). `layout.import` reads an OASIS or GDSII
-//! file (DEF import is not offered: it needs a LEF library), renames the
-//! parsed layout to the requested name (the top cell is unchanged), and
-//! stores it at revision 1 without clobbering an existing layout of the
-//! same name, mirroring the CLI `layout import` semantics.
+//! [`icstudio_project::write_def`]). `layout.import` reads an OASIS, GDSII
+//! or DEF file (DEF import requires a `lef` path: converting a DEF design
+//! to a layout needs a LEF library), renames the parsed layout to the
+//! requested name (the top cell is unchanged; for DEF the top stays the
+//! DEF design name), and stores it at revision 1 without clobbering an
+//! existing layout of the same name, mirroring the CLI `layout import`
+//! semantics.
 //!
 //! Every response is bounded: at most [`MAX_CELLS`] cell rows and
 //! [`MAX_LAYERS`] layer entries are listed.
@@ -27,7 +29,7 @@ use std::path::{Component, Path};
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
     DefDesign, Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, Rect,
-    read_gds, read_oasis, write_def, write_gds, write_oasis,
+    parse_def, parse_lef, read_gds, read_oasis, write_def, write_gds, write_oasis,
 };
 
 use crate::tools::{
@@ -45,16 +47,18 @@ const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
 /// Interchange format selected by `format` for `layout.export` and
 /// `layout.import` (the OASIS/GDS subsets of `icstudio-project`, plus DEF
-/// export).
+/// in both directions).
 ///
-/// [`LayoutFormat::Def`] is export-only: `layout.export` with format
-/// `"def"` converts the stored layout with [`DefDesign::from_layout`] and
-/// writes it with [`write_def`]. DEF import is not offered — converting a
-/// DEF design to a layout needs a LEF library
-/// ([`DefDesign::to_layout`] requires a `LefLibrary`), and this tool has
-/// no LEF input — so `layout.import` with format `"def"` is a named
-/// invalid-parameter error (see [`LayoutFormat::parse_import`]), mirroring
-/// the CLI `LayoutFormat`.
+/// DEF export: `layout.export` with format `"def"` converts the stored
+/// layout with [`DefDesign::from_layout`] and writes it with [`write_def`].
+///
+/// DEF import: `layout.import` with format `"def"` requires the `lef`
+/// argument (the `layout.import` handler requires `lef` for `def` and
+/// rejects it for `oasis|gds`), parses the DEF with [`parse_def`], the LEF
+/// with [`parse_lef`], and converts with [`DefDesign::to_layout`], which
+/// needs the LEF library. See the `layout.import` handler for exactly what
+/// `to_layout` produces and what renaming the layout to `name` changes.
+/// This mirrors the CLI `LayoutFormat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutFormat {
     Oasis,
@@ -83,21 +87,16 @@ impl LayoutFormat {
         }
     }
 
-    /// Parse a `layout.import` `format` value: `oasis|gds` only. `"def"`
-    /// gets its own named error rather than the unknown-format message,
-    /// because it is a real format that this direction does not offer.
+    /// Parse a `layout.import` `format` value: `oasis|gds|def`. `def`
+    /// is accepted here; the `layout.import` handler additionally
+    /// requires `lef` for it (and rejects `lef` for the other formats).
     fn parse_import(text: &str) -> Result<Self, String> {
         match text {
             "oasis" => Ok(LayoutFormat::Oasis),
             "gds" => Ok(LayoutFormat::Gds),
-            "def" => Err(
-                "layout.import --format def is not supported: DEF import needs a LEF library \
-                 (DefDesign::to_layout requires a LefLibrary) and is not offered; \
-                 use format oasis|gds"
-                    .to_string(),
-            ),
+            "def" => Ok(LayoutFormat::Def),
             other => Err(format!(
-                "unknown layout format '{other}'; expected 'oasis|gds'"
+                "unknown layout format '{other}'; expected 'oasis|gds|def'"
             )),
         }
     }
@@ -118,18 +117,51 @@ impl LayoutFormat {
         }
     }
 
+    /// Bytes-only reader for `oasis|gds` import. DEF import does not go
+    /// through this reader: it needs the parsed LEF library, so the
+    /// `layout.import` handler handles `def` via [`def_layout_from_texts`].
+    /// The `Def` arm is therefore unreachable from `layout.import`
+    /// dispatch and stays an error rather than a silent mis-read.
     fn read(self, bytes: &[u8]) -> Result<Layout, icstudio_project::LayoutError> {
         match self {
             LayoutFormat::Oasis => read_oasis(bytes),
             LayoutFormat::Gds => read_gds(bytes),
             LayoutFormat::Def => Err(icstudio_project::LayoutError(
-                "DEF layout import needs a LEF library and is not offered".to_string(),
+                "DEF layout import needs a LEF library and is handled by \
+                 `layout.import --format def` with a \"lef\" path, not by the bytes reader"
+                    .to_string(),
             )),
         }
     }
 }
 
-/// Validates a `layout.export`/`layout.import` `path` argument: a non-empty
+/// Converts DEF text against LEF text for `layout.import` with format
+/// `"def"`.
+///
+/// Parse failures name the file as given (`invalid def layout '<path>'`
+/// / `invalid lef library '<lef>'`); a conversion failure (unknown
+/// macro, layer, or via in the DEF against the LEF, per
+/// [`DefDesign::to_layout`]) names both files and carries the conversion
+/// error verbatim. The returned message is complete: the caller reports
+/// it as the `-32001` message. Nothing is written by this helper: the
+/// caller stores only on success.
+fn def_layout_from_texts(
+    def_text: &str,
+    lef_text: &str,
+    path: &str,
+    lef: &str,
+) -> Result<Layout, String> {
+    let design =
+        parse_def(def_text).map_err(|error| format!("invalid def layout '{path}': {error}"))?;
+    let library =
+        parse_lef(lef_text).map_err(|error| format!("invalid lef library '{lef}': {error}"))?;
+    design.to_layout(&library).map_err(|error| {
+        format!("invalid def layout '{path}': cannot convert using lef library '{lef}': {error}")
+    })
+}
+
+/// Validates a `layout.export`/`layout.import` `path` argument (and the
+/// `layout.import` `lef` argument, with the same rules): a non-empty
 /// path relative to the active project, with no `..` component escaping it.
 /// Mirrors `validate_vcd_path` in `tools.rs`.
 fn validate_layout_path(value: &str) -> Result<(), String> {
@@ -722,19 +754,24 @@ impl McpServer {
         )
     }
 
-    /// `layout.import`: read a project-relative OASIS or GDSII file, rename
-    /// the parsed layout to `name` (the top cell is unchanged), and store it
-    /// at revision 1, mirroring the CLI `layout import` semantics.
+    /// `layout.import`: read a project-relative OASIS, GDSII or DEF file,
+    /// rename the parsed layout to `name` (the top cell is unchanged), and
+    /// store it at revision 1, mirroring the CLI `layout import` semantics.
     ///
     /// Absolute paths and any `..` component are invalid parameters
-    /// (`-32602`), as are missing or mistyped `name`/`format`/`path` fields
-    /// and an unknown format (only `"oasis"` and `"gds"` are accepted).
-    /// Format `"def"` is refused by name before any file is read: DEF
-    /// import needs a LEF library
-    /// (`DefDesign::to_layout` requires a `LefLibrary`) and is not offered.
-    /// With no active project the tool reports `-32003`. A missing file
-    /// (`cannot read layout '<path>': ...`), malformed bytes
-    /// (`invalid <format> layout '<path>': ...`), an invalid layout after
+    /// (`-32602`), as are missing or mistyped `name`/`format`/`path` fields,
+    /// a mistyped `lef` field, and an unknown format (only `"oasis"`,
+    /// `"gds"` and `"def"` are accepted). The optional `lef` argument is a
+    /// project-relative LEF library path validated the same way as `path`:
+    /// format `"def"` requires it (`-32602`), and it is rejected with
+    /// `"oasis"`/`"gds"` (`-32602`, a documented no-silent-ignore,
+    /// mirroring the CLI `--lef` discipline) before any file is read or
+    /// anything is stored. With no active project the tool reports
+    /// `-32003`. A missing file (`cannot read layout '<path>': ...` for the
+    /// DEF input, `cannot read lef library '<lef>': ...` for the LEF),
+    /// malformed bytes or text (`invalid <format> layout '<path>': ...`,
+    /// `invalid lef library '<lef>': ...`), a DEF-to-layout conversion
+    /// failure (named against both files), an invalid layout after
     /// renaming, and store failures are execution failures (`-32001`);
     /// nothing is written in those cases. An existing layout of the same
     /// name is refused by name (`-32001`) and left unchanged. On success
@@ -749,12 +786,12 @@ impl McpServer {
             Ok(format) => format,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // `parse_import` rejects `def` with a named invalid-parameter
-        // error before the path is validated, any file is read, or
-        // anything is stored: DEF import would need a LEF library and
-        // is not offered.
         let layout_format = match LayoutFormat::parse_import(&format_text) {
             Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let lef = match optional_string(arguments, "lef") {
+            Ok(lef) => lef,
             Err(message) => return error_response(id, -32602, &message),
         };
         let path = match required_string(arguments, "path") {
@@ -764,38 +801,124 @@ impl McpServer {
         if let Err(message) = validate_layout_path(&path) {
             return error_response(id, -32602, &message);
         }
+        if let Some(lef_path) = &lef
+            && let Err(message) = validate_layout_path(lef_path)
+        {
+            return error_response(id, -32602, &message);
+        }
+        // `lef` discipline, checked before any input is read or anything
+        // is stored: DEF import REQUIRES `lef` (the LEF library
+        // `DefDesign::to_layout` converts against), and `lef` with
+        // `oasis|gds` is an invalid-parameter error rather than a silent
+        // ignore.
+        match (layout_format, &lef) {
+            (LayoutFormat::Def, None) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "layout.import --format def requires --lef: format \"def\" requires a \
+                     \"lef\" path (the LEF library DefDesign::to_layout converts against)",
+                );
+            }
+            (LayoutFormat::Oasis | LayoutFormat::Gds, Some(_)) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "layout.import --lef requires --format def: \"lef\" is only accepted \
+                     with format \"def\"",
+                );
+            }
+            _ => {}
+        }
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
         let file = active.join(Path::new(&path));
-        let bytes = match std::fs::read(&file) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return error_response(
-                    id,
-                    -32001,
-                    &format!("cannot read layout '{path}': {error}"),
-                );
+        let mut layout = match layout_format {
+            LayoutFormat::Def => {
+                // The discipline check above guarantees `lef` is `Some`
+                // here; keep the invalid-parameter error (not a panic)
+                // as the guard.
+                let Some(lef_path) = lef.as_deref() else {
+                    return error_response(
+                        id,
+                        -32602,
+                        "layout.import --format def requires --lef: format \"def\" requires \
+                         a \"lef\" path (the LEF library DefDesign::to_layout converts \
+                         against)",
+                    );
+                };
+                // Read order per the CLI `layout import` contract: DEF
+                // first (`cannot read layout '<path>': ...`), then the
+                // LEF (`cannot read lef library '<lef>': ...`), then
+                // parse/convert in `def_layout_from_texts`
+                // (`invalid def layout '<path>': ...` /
+                // `invalid lef library '<lef>': ...`).
+                let def_text = match std::fs::read_to_string(&file) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            -32001,
+                            &format!("cannot read layout '{path}': {error}"),
+                        );
+                    }
+                };
+                let lef_file = active.join(Path::new(lef_path));
+                let lef_text = match std::fs::read_to_string(&lef_file) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            -32001,
+                            &format!("cannot read lef library '{lef_path}': {error}"),
+                        );
+                    }
+                };
+                match def_layout_from_texts(&def_text, &lef_text, &path, lef_path) {
+                    Ok(layout) => layout,
+                    Err(message) => return error_response(id, -32001, &message),
+                }
             }
-        };
-        let mut layout = match layout_format.read(&bytes) {
-            Ok(layout) => layout,
-            Err(error) => {
-                return error_response(
-                    id,
-                    -32001,
-                    &format!(
-                        "invalid {} layout '{path}': {}",
-                        layout_format.as_str(),
-                        error.0
-                    ),
-                );
+            LayoutFormat::Oasis | LayoutFormat::Gds => {
+                let bytes = match std::fs::read(&file) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            -32001,
+                            &format!("cannot read layout '{path}': {error}"),
+                        );
+                    }
+                };
+                match layout_format.read(&bytes) {
+                    Ok(layout) => layout,
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            -32001,
+                            &format!(
+                                "invalid {} layout '{path}': {}",
+                                layout_format.as_str(),
+                                error.0
+                            ),
+                        );
+                    }
+                }
             }
         };
         // The destination `name` wins: the parsed layout is renamed to it
         // before storing (the source library name in the file is discarded;
         // for OASIS the reader names the layout after its top cell). The
-        // top cell is unchanged.
+        // top cell is unchanged. For DEF, `DefDesign::to_layout` produces
+        // a layout whose `name` and `top` are both the DEF design name,
+        // with one cell per LEF macro (its OBS rectangles) plus a top cell
+        // named after the design holding the component instances and the
+        // routed-net path shapes; renaming here therefore changes only
+        // `layout.name` to `name`, leaving `layout.top` (the DEF design
+        // name), every cell name, and every instance's cell reference
+        // unchanged, so the stored layout name may differ from its top
+        // cell name.
         layout.name = name.clone();
         // Validate here so a bad name is a named execution error before
         // anything is written, as in `layout.create`.

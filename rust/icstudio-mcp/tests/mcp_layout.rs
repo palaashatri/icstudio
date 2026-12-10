@@ -1,6 +1,6 @@
 //! Layout MCP surface: `layout.create`, `layout.inspect`, dry-run and
 //! committed patches through the revision-checked store, stale revisions,
-//! bad operations, OASIS/GDSII `layout.import` and OASIS/GDSII/DEF
+//! bad operations, OASIS/GDSII/DEF `layout.import` and OASIS/GDSII/DEF
 //! `layout.export`, and the documented error codes.
 
 use std::collections::BTreeMap;
@@ -807,7 +807,8 @@ fn layout_export_and_import_reject_unknown_formats_and_bad_arguments() {
         error_message(&responses[0])
     );
     assert!(
-        error_message(&responses[1]).contains("unknown layout format 'dxf'; expected 'oasis|gds'"),
+        error_message(&responses[1])
+            .contains("unknown layout format 'dxf'; expected 'oasis|gds|def'"),
         "{}",
         error_message(&responses[1])
     );
@@ -922,7 +923,7 @@ fn layout_import_and_export_require_an_active_project() {
 }
 
 #[test]
-fn layout_export_def_writes_parseable_def_and_import_def_is_refused_by_name() {
+fn layout_export_def_writes_parseable_def_and_import_def_without_lef_is_refused_by_name() {
     let root = chip_project();
     let server = McpServer::new(root.clone(), Some(root.clone()));
     let (stored, stored_revision) = LayoutStore::open(&root, "chip").unwrap();
@@ -989,10 +990,10 @@ fn layout_export_def_writes_parseable_def_and_import_def_is_refused_by_name() {
         .expect("parse re-exported DEF");
     assert_eq!(reparsed, expected_def);
 
-    // DEF import is not offered: even the file just exported is a named
-    // invalid-parameter error, before any file is read (the second call
-    // names a missing file, so it would be a cannot-read execution error
-    // if a read were attempted), and nothing is stored.
+    // DEF import requires `lef`: even the file just exported is a named
+    // invalid-parameter error without it, before any file is read (the
+    // second call names a missing file, so it would be a cannot-read
+    // execution error if a read were attempted), and nothing is stored.
     let responses = serve(
         &server,
         &[
@@ -1012,15 +1013,14 @@ fn layout_export_def_writes_parseable_def_and_import_def_is_refused_by_name() {
         assert_eq!(error_code(response), -32602, "response {index}");
         let message = error_message(response);
         assert!(
-            message.contains("DEF import needs a LEF library"),
+            message.contains("layout.import --format def requires --lef"),
             "{message}"
         );
+        assert!(message.contains("\"lef\" path"), "{message}");
         assert!(
-            message.contains("DefDesign::to_layout requires a LefLibrary"),
+            message.contains("DefDesign::to_layout converts against"),
             "{message}"
         );
-        assert!(message.contains("not offered"), "{message}");
-        assert!(message.contains("oasis|gds"), "{message}");
     }
     assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
     assert!(LayoutStore::open(&root, "imported-def").is_err());
@@ -1059,11 +1059,418 @@ fn layout_export_and_import_unknown_format_errors_list_direction_formats() {
     );
     assert_eq!(error_code(&responses[1]), -32602);
     assert!(
-        error_message(&responses[1]).contains("unknown layout format 'lef'; expected 'oasis|gds'"),
+        error_message(&responses[1])
+            .contains("unknown layout format 'lef'; expected 'oasis|gds|def'"),
         "{}",
         error_message(&responses[1])
     );
     // None of the rejected calls wrote anything.
     assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
     assert!(!root.join("chip.dxf").exists());
+}
+
+/// One-macro LEF fixture for DEF import: `metal1`/`metal2` routing,
+/// `via1` cut, `VIA12`, and macro `INVX1` with one OBS rectangle on
+/// `metal1`. Grammar shapes copied from the CLI/project LEF/DEF tests.
+const DEF_IMPORT_LEF: &str = r#"VERSION 5.8 ;
+BUSBITCHARS "[]" ;
+DIVIDERCHAR "/" ;
+UNITS
+  DATABASE MICRONS 1000 ;
+END UNITS
+LAYER metal1
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal1
+LAYER metal2
+  TYPE ROUTING ;
+  WIDTH 0.20 ;
+END metal2
+LAYER via1
+  TYPE CUT ;
+  WIDTH 0.20 ;
+END via1
+VIA VIA12
+  LAYER metal1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER via1 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+  LAYER metal2 ;
+  RECT -0.10 -0.10 0.10 0.10 ;
+END VIA12
+MACRO INVX1
+  CLASS CORE ;
+  SIZE 1.0 BY 2.0 ;
+  ORIGIN 0 0 ;
+  OBS
+    LAYER metal1 ;
+    RECT 0.10 0.10 0.90 0.30 ;
+  END
+END INVX1
+END LIBRARY
+"#;
+
+/// Matching DEF fixture: design `top`, one `INVX1` component, and
+/// one routed net whose `metal1` run reaches `VIA12` at
+/// `(3000, 2000)` before continuing on `metal2`.
+const DEF_IMPORT_DEF: &str = r#"VERSION 5.8 ;
+DIVIDERCHAR "/" ;
+BUSBITCHARS "[]" ;
+DESIGN top ;
+UNITS DISTANCE MICRONS 1000 ;
+DIEAREA ( 0 0 ) ( 10000 10000 ) ;
+COMPONENTS 1 ;
+  - U1 INVX1 + PLACED ( 1000 2000 ) N ;
+END COMPONENTS
+NETS 1 ;
+  - n1 ( U1 A ) ( U1 Y ) + ROUTED metal1 ( 1000 2000 ) ( 3000 2000 ) VIA12 ( 3000 2000 ) metal2 ( 3000 2000 ) ( 3000 4000 ) ;
+END NETS
+END DESIGN
+"#;
+
+#[test]
+fn layout_import_def_with_lef_stores_converted_layout_and_inspect_agrees() {
+    let root = chip_project();
+    std::fs::write(root.join("design.lef"), DEF_IMPORT_LEF).unwrap();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                90,
+                "layout.import",
+                "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\",\"lef\":\"design.lef\"}",
+            ),
+            tool_call(91, "layout.inspect", "{\"name\":\"imported-def\"}"),
+        ],
+    );
+    let imported = structured(&responses[0]).clone();
+    // `name` wins for the layout name; `to_layout` named the top cell
+    // (and `top`) after the DEF design `top`, unchanged.
+    assert_eq!(imported.get("name").unwrap().as_str(), Some("imported-def"));
+    assert_eq!(imported.get("top").unwrap().as_str(), Some("top"));
+    assert_eq!(imported.get("revision").unwrap().as_i64(), Some(1));
+    assert_eq!(cell_counts(&imported, "INVX1"), (1, 0));
+    assert_eq!(cell_counts(&imported, "top"), (2, 1));
+    let layers: Vec<(i64, i64)> = imported
+        .get("layers")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|layer| {
+            (
+                layer.get("layer").unwrap().as_i64().unwrap(),
+                layer.get("datatype").unwrap().as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(layers, [(1, 0), (2, 1)]);
+    // The import summary is exactly the inspect summary of the stored layout.
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+
+    // Reopened layout: macro cell OBS shapes, top instances, and routed
+    // path shapes from `DefDesign::to_layout`.
+    let (layout, revision) = LayoutStore::open(&root, "imported-def").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(layout.name, "imported-def");
+    assert_eq!(layout.top, "top");
+    assert!((layout.dbu_in_meters - 1e-9).abs() < 1e-18);
+
+    let macro_cell = &layout.cells["INVX1"];
+    assert_eq!(macro_cell.instances.len(), 0);
+    assert_eq!(macro_cell.shapes.len(), 1);
+    assert_eq!(macro_cell.shapes[0].layer, 1);
+    assert_eq!(macro_cell.shapes[0].datatype, 0);
+    assert_eq!(
+        macro_cell.shapes[0].geometry,
+        Geometry::Rectangle(Rect::new(100, 100, 900, 300).unwrap())
+    );
+
+    let top = &layout.cells["top"];
+    assert_eq!(top.instances.len(), 1);
+    assert_eq!(top.instances[0].name, "U1");
+    assert_eq!(top.instances[0].cell, "INVX1");
+    assert_eq!(top.instances[0].origin, (1000, 2000));
+    assert_eq!(top.instances[0].transform, Transform::R0);
+    assert_eq!(top.shapes.len(), 2);
+    assert_eq!(
+        top.shapes[0].geometry,
+        Geometry::Path {
+            points: vec![(1000, 2000), (3000, 2000)],
+            width: 200,
+        }
+    );
+    assert_eq!(top.shapes[0].layer, 1);
+    assert_eq!(top.shapes[0].datatype, 0);
+    assert_eq!(
+        top.shapes[1].geometry,
+        Geometry::Path {
+            points: vec![(3000, 2000), (3000, 4000)],
+            width: 200,
+        }
+    );
+    assert_eq!(top.shapes[1].layer, 2);
+    assert_eq!(top.shapes[1].datatype, 1);
+
+    // A duplicate destination name is refused and leaves the stored
+    // layout byte-for-byte unchanged at revision 1.
+    let stored_file = LayoutStore::path(&root, "imported-def").unwrap();
+    let before = std::fs::read(&stored_file).unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            92,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\",\"lef\":\"design.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("layout 'imported-def' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(std::fs::read(&stored_file).unwrap(), before);
+    assert_eq!(LayoutStore::revision(&root, "imported-def").unwrap(), 1);
+    assert_eq!(
+        LayoutStore::list(&root).unwrap(),
+        vec!["chip".to_string(), "imported-def".to_string()]
+    );
+}
+
+#[test]
+fn layout_import_def_round_trip_from_exported_def() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Export the stored `chip` layout as DEF through the MCP surface.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            93,
+            "layout.export",
+            "{\"name\":\"chip\",\"format\":\"def\",\"path\":\"chip.def\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("format").unwrap().as_str(),
+        Some("def")
+    );
+
+    // Import the exported DEF back under a new name, with a LEF declaring
+    // the exported component's macro `LEAF`.
+    std::fs::write(
+        root.join("chip.lef"),
+        "VERSION 5.8 ;\n\
+         UNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+         LAYER metal1\n  TYPE ROUTING ;\n  WIDTH 0.20 ;\nEND metal1\n\
+         MACRO LEAF\n  CLASS CORE ;\n  SIZE 1.0 BY 1.0 ;\n  ORIGIN 0 0 ;\n\
+         OBS\n    LAYER metal1 ;\n    RECT 0.0 0.0 1.0 1.0 ;\n  END\n\
+         END LEAF\nEND LIBRARY\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                94,
+                "layout.import",
+                "{\"name\":\"restored-def\",\"format\":\"def\",\"path\":\"chip.def\",\"lef\":\"chip.lef\"}",
+            ),
+            tool_call(95, "layout.inspect", "{\"name\":\"restored-def\"}"),
+        ],
+    );
+    let restored = structured(&responses[0]).clone();
+    assert_eq!(restored.get("name").unwrap().as_str(), Some("restored-def"));
+    // The exported DEF design is the seeded layout name `chip`, which
+    // `to_layout` uses for `top`; `name` renames only the layout name.
+    assert_eq!(restored.get("top").unwrap().as_str(), Some("chip"));
+    assert_eq!(restored.get("revision").unwrap().as_i64(), Some(1));
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+
+    let (layout, revision) = LayoutStore::open(&root, "restored-def").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(layout.name, "restored-def");
+    assert_eq!(layout.top, "chip");
+    let top = &layout.cells["chip"];
+    assert_eq!(top.instances.len(), 1);
+    assert_eq!(top.instances[0].name, "leaf");
+    assert_eq!(top.instances[0].cell, "LEAF");
+    assert_eq!(top.instances[0].origin, (300, 0));
+    assert_eq!(top.instances[0].transform, Transform::R0);
+    let leaf = &layout.cells["LEAF"];
+    assert_eq!(leaf.shapes.len(), 1);
+    assert_eq!(
+        leaf.shapes[0].geometry,
+        Geometry::Rectangle(Rect::new(0, 0, 1000, 1000).unwrap())
+    );
+}
+
+#[test]
+fn layout_import_def_discipline_and_named_failures_store_nothing() {
+    let root = chip_project();
+    std::fs::write(root.join("design.lef"), DEF_IMPORT_LEF).unwrap();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Missing `lef` for format `def` is an invalid-parameter error.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            100,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+    assert!(
+        error_message(&responses[0]).contains("layout.import --format def requires --lef"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(error_message(&responses[0]).contains("\"lef\" path"));
+
+    // `lef` with a non-DEF format is an invalid-parameter error, not ignored.
+    for (id, format) in [(101, "gds"), (102, "oasis")] {
+        let arguments = format!(
+            "{{\"name\":\"imported-def\",\"format\":\"{format}\",\"path\":\"design.def\",\"lef\":\"design.lef\"}}"
+        );
+        let responses = serve(&server, &[tool_call(id, "layout.import", &arguments)]);
+        assert_eq!(error_code(&responses[0]), -32602, "{format}");
+        assert!(
+            error_message(&responses[0]).contains("layout.import --lef requires --format def"),
+            "{format}: {}",
+            error_message(&responses[0])
+        );
+    }
+
+    // A traversal `lef` path is rejected like any other layout path.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            103,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\",\"lef\":\"../design.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+    assert!(
+        error_message(&responses[0]).contains("must not contain '..'"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    // A missing DEF input names the input as given.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            104,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"missing.def\",\"lef\":\"design.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("cannot read layout 'missing.def':"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    // A missing LEF names the LEF path as given.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            105,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\",\"lef\":\"missing.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("cannot read lef library 'missing.lef':"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    // Malformed DEF is a named invalid-def error carrying the parser's
+    // line-numbered message.
+    std::fs::write(
+        root.join("bad.def"),
+        "DESIGN d ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( xx 10 ) ;\nEND DESIGN\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            106,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"bad.def\",\"lef\":\"design.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid def layout 'bad.def':"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(error_message(&responses[0]).contains("invalid integer 'xx'"));
+
+    // Malformed LEF is a named invalid-lef error carrying the parser's
+    // line-numbered message.
+    std::fs::write(
+        root.join("bad.lef"),
+        "LAYER metal1\n TYPE ROUTING ;\n WIDTH abc ;\nEND metal1\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            107,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\",\"lef\":\"bad.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid lef library 'bad.lef':"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(error_message(&responses[0]).contains("invalid number 'abc'"));
+
+    // An unknown macro parses as DEF but fails `to_layout` naming the
+    // macro and component, and stores nothing.
+    std::fs::write(
+        root.join("ghost.def"),
+        "DESIGN top ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n\
+         - U9 GHOST + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            108,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"ghost.def\",\"lef\":\"design.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid def layout 'ghost.def':"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[0]).contains("cannot convert using lef library 'design.lef'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(error_message(&responses[0]).contains("unknown macro 'GHOST'"));
+    assert!(error_message(&responses[0]).contains("component 'U9'"));
+
+    // None of the rejected imports stored anything.
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+    assert!(LayoutStore::open(&root, "imported-def").is_err());
 }
