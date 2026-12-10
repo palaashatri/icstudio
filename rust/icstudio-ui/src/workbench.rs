@@ -245,6 +245,19 @@ struct SchematicCanvas {
     /// that single pin. Instance and label selection clear it, and it
     /// clears them, so at most one selection kind is active.
     selected_pins: Vec<(String, usize)>,
+    /// Parent schematics while editing in place inside a descended
+    /// subcircuit master, outermost first. Commits inside the descended
+    /// schematic never touch this stack.
+    descend_stack: Vec<SchematicDescendFrame>,
+}
+
+/// One descended-into parent schematic: the instance that was entered,
+/// its master name, and the parent canvas (selection and placements
+/// included) restored verbatim on ascend.
+struct SchematicDescendFrame {
+    instance: String,
+    master: String,
+    canvas: SchematicCanvas,
 }
 
 impl SchematicCanvas {
@@ -1532,11 +1545,11 @@ fn pcell_parameter_map(
     parameters
 }
 
-/// First unused instance name for `choice` in the layout's top cell
-/// (`M1`, `R1`, \u{2026}), so a placed instance never needs a rename.
-fn next_pcell_instance_name(layout: &Layout, choice: PcellChoice) -> String {
+/// First unused instance name for `choice` in `cell` (`M1`, `R1`, \u{2026}),
+/// so a placed instance never needs a rename.
+fn next_pcell_instance_name(layout: &Layout, choice: PcellChoice, cell: &str) -> String {
     let prefix = choice.instance_prefix();
-    let Some(top) = layout.cells.get(&layout.top) else {
+    let Some(top) = layout.cells.get(cell) else {
         return format!("{prefix}1");
     };
     let mut number = 1_u32;
@@ -1873,6 +1886,23 @@ struct LayoutCanvas {
     pcell_cursor: Option<(i64, i64)>,
     /// Editable store binding; `None` for a read-only layout.
     session: Option<LayoutSession>,
+    /// Instance path from the top cell to the cell being edited in place
+    /// (empty at the top cell). The scene keeps absolute paths, so edits
+    /// commit to the defining cell through the usual operations.
+    descend_path: Vec<String>,
+    /// Parent layout contexts while descended, innermost last; each
+    /// frame restores its viewport and selection on ascend.
+    descend_stack: Vec<LayoutDescendFrame>,
+}
+
+/// Parent layout context saved while descending into an instance.
+struct LayoutDescendFrame {
+    path: Vec<String>,
+    viewport: Viewport,
+    fit: Viewport,
+    zoom: f32,
+    selected: Option<LayoutSelection>,
+    secondary: Vec<LayoutSelection>,
 }
 
 impl LayoutCanvas {
@@ -1900,6 +1930,26 @@ impl LayoutCanvas {
     /// Primary first, then the secondary selections.
     fn selected_entries(&self) -> Vec<&LayoutSelection> {
         self.selected.iter().chain(self.secondary.iter()).collect()
+    }
+
+    /// Drops every selection the current scene cannot resolve (a stale
+    /// shape key or instance occurrence left by a commit or a context
+    /// switch), keeping the survivors in order.
+    fn prune_selection(&mut self) {
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|selection| match selection {
+                LayoutSelection::Shape(key) => self.scene.shape(key).is_none(),
+                LayoutSelection::Instance(path) => !instance_occurrence_present(&self.scene, path),
+            })
+        {
+            self.selected = None;
+        }
+        self.secondary.retain(|selection| match selection {
+            LayoutSelection::Shape(key) => self.scene.shape(key).is_some(),
+            LayoutSelection::Instance(path) => instance_occurrence_present(&self.scene, path),
+        });
     }
 }
 
@@ -2409,6 +2459,7 @@ impl Workbench {
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
+            descend_stack: Vec::new(),
         });
         self.needs_fit = true;
         self
@@ -2429,6 +2480,19 @@ impl Workbench {
         self.drag_move = None;
         self.wire_drag = None;
         self.label_edit = None;
+        let (canvas, warning) = Self::schematic_canvas_for(root, name, schematic);
+        self.schematic = Some(canvas);
+        self.needs_fit = true;
+        self.last_error = warning;
+    }
+
+    /// Builds a store-backed schematic canvas (placement sidecar loaded,
+    /// corrupt sidecar keeps the auto-layout and surfaces its error).
+    fn schematic_canvas_for(
+        root: &Path,
+        name: &str,
+        schematic: Schematic,
+    ) -> (SchematicCanvas, Option<String>) {
         // Placement is UI session state; a corrupt sidecar keeps the
         // auto-layout and surfaces the error instead of failing the open.
         // The scene applies IR > sidecar > grid precedence, so sidecar
@@ -2439,25 +2503,27 @@ impl Workbench {
         };
         let scene = SchematicScene::layout_with_positions(&schematic, &placements);
         let scene_warning = scene.warnings().first().cloned();
-        self.schematic = Some(SchematicCanvas {
-            scene,
-            mode: CanvasMode::Select,
-            selected: SelectionSet::default(),
-            session: Some(SchematicSession {
-                root: root.to_path_buf(),
-                name: name.to_string(),
-                revision: schematic.revision(),
-                schematic,
-                form: None,
-            }),
-            ephemeral: None,
-            simulation: None,
-            placements,
-            selected_label: None,
-            selected_pins: Vec::new(),
-        });
-        self.needs_fit = true;
-        self.last_error = placement_error.or(scene_warning);
+        (
+            SchematicCanvas {
+                scene,
+                mode: CanvasMode::Select,
+                selected: SelectionSet::default(),
+                session: Some(SchematicSession {
+                    root: root.to_path_buf(),
+                    name: name.to_string(),
+                    revision: schematic.revision(),
+                    schematic,
+                    form: None,
+                }),
+                ephemeral: None,
+                simulation: None,
+                placements,
+                selected_label: None,
+                selected_pins: Vec::new(),
+                descend_stack: Vec::new(),
+            },
+            placement_error.or(scene_warning),
+        )
     }
 
     /// Opens a durable layout from a project root for editing.
@@ -2505,6 +2571,8 @@ impl Workbench {
             draw_cursor: None,
             pcell: None,
             pcell_cursor: None,
+            descend_path: Vec::new(),
+            descend_stack: Vec::new(),
             session: Some(LayoutSession {
                 pcell_cache: PcellCache::new(root.join(".icstudio/pcell-cache")),
                 root: root.to_path_buf(),
@@ -3372,8 +3440,12 @@ impl Workbench {
         layout.viewport.offset_y =
             layout.viewport.height / 2.0 - center_y as f32 * layout.viewport.scale;
         if let Some(session) = layout.session.as_ref() {
-            layout.scene =
-                LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+            layout.scene = LayoutScene::build_in_cell(
+                &session.layout,
+                &session.layout.top,
+                &layout.descend_path,
+                layout.viewport,
+            );
         }
     }
 
@@ -4108,28 +4180,20 @@ impl Workbench {
     fn adopt_layout_state(&mut self, layout: Layout, revision: u64, clear_selection: bool) {
         if let Some(canvas) = self.layout.as_mut() {
             let viewport = canvas.viewport;
-            canvas.scene = LayoutScene::build(&layout, &layout.top, viewport);
+            let descend_path = canvas.descend_path.clone();
+            canvas.scene =
+                LayoutScene::build_in_cell(&layout, &layout.top, &descend_path, viewport);
             if let Some(session) = canvas.session.as_mut() {
                 session.layout = layout;
                 session.revision = revision;
             }
-            if clear_selection
-                || canvas
-                    .selected
-                    .as_ref()
-                    .is_some_and(|selection| match selection {
-                        LayoutSelection::Shape(key) => canvas.scene.shape(key).is_none(),
-                        LayoutSelection::Instance(path) => {
-                            !instance_occurrence_present(&canvas.scene, path)
-                        }
-                    })
-            {
+            if clear_selection {
                 canvas.selected = None;
             }
-            canvas.secondary.retain(|selection| match selection {
-                LayoutSelection::Shape(key) => canvas.scene.shape(key).is_some(),
-                LayoutSelection::Instance(path) => instance_occurrence_present(&canvas.scene, path),
-            });
+            // The descend stack and surviving selections are kept: only
+            // selections the rebuilt (possibly descended) scene cannot
+            // resolve are pruned.
+            canvas.prune_selection();
             let history = canvas
                 .session
                 .as_ref()
@@ -4234,11 +4298,356 @@ impl Workbench {
 
     // --- Hierarchy-aware selection and net highlighting ---
 
+    // --- Hierarchy descend / edit in place ---
+
+    /// The cell currently being edited in the layout canvas: the defining
+    /// cell reached by the descend path (the top cell at top level).
+    fn layout_current_cell(&self) -> Option<String> {
+        let canvas = self.layout.as_ref()?;
+        let layout = &canvas.session.as_ref()?.layout;
+        crate::layout_edit::cell_name_at(layout, &canvas.descend_path)
+    }
+
+    /// Whether the layout canvas is below its top cell.
+    fn layout_descended(&self) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|canvas| !canvas.descend_path.is_empty())
+    }
+
+    /// Whether the schematic canvas is inside a descended master.
+    fn schematic_descended(&self) -> bool {
+        self.schematic
+            .as_ref()
+            .is_some_and(|canvas| !canvas.descend_stack.is_empty())
+    }
+
+    /// Whether the active canvas has a hierarchy context to ascend from.
+    fn active_descended(&self) -> bool {
+        match self.active_canvas() {
+            ActiveCanvas::Schematic => self.schematic_descended(),
+            ActiveCanvas::Layout => self.layout_descended(),
+        }
+    }
+
+    /// Rebuilds the layout scene for the current descend context.
+    fn rebuild_layout_scene(&mut self) {
+        if let Some(canvas) = self.layout.as_mut()
+            && let Some(session) = canvas.session.as_ref()
+        {
+            canvas.scene = LayoutScene::build_in_cell(
+                &session.layout,
+                &session.layout.top,
+                &canvas.descend_path,
+                canvas.viewport,
+            );
+        }
+    }
+
+    /// Descends the layout canvas into the instance occurrence at
+    /// `instance_path` (absolute from the top cell): the canvas shows
+    /// only that cell's local geometry, fitted to the view, and edits
+    /// commit to the defining cell. The path must extend the current
+    /// descend path; an unresolvable target records the error and
+    /// changes nothing.
+    fn descend_layout(&mut self, instance_path: Vec<String>) -> Result<(), String> {
+        let outcome = (|| -> Result<(Layout, String), String> {
+            let layout = self
+                .layout
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .map(|session| session.layout.clone())
+                .ok_or_else(|| "no editable layout is open".to_string())?;
+            let current = self
+                .layout
+                .as_ref()
+                .map(|canvas| canvas.descend_path.clone())
+                .unwrap_or_default();
+            if instance_path.len() <= current.len() || !instance_path.starts_with(&current) {
+                return Err(format!(
+                    "cannot descend to '{}' from the current cell",
+                    instance_path.join("/")
+                ));
+            }
+            let cell =
+                crate::layout_edit::cell_name_at(&layout, &instance_path).ok_or_else(|| {
+                    format!(
+                        "instance '{}' does not exist in layout '{}'",
+                        instance_path.join("/"),
+                        layout.name
+                    )
+                })?;
+            if !layout.cells.contains_key(&cell) {
+                return Err(format!(
+                    "instance '{}' references missing cell '{cell}'",
+                    instance_path.join("/")
+                ));
+            }
+            Ok((layout, cell))
+        })();
+        let (layout, cell) = match outcome {
+            Ok(pair) => pair,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.cancel_draw_gesture();
+        self.disarm_pcell();
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.descend_stack.push(LayoutDescendFrame {
+                path: canvas.descend_path.clone(),
+                viewport: canvas.viewport,
+                fit: canvas.fit,
+                zoom: canvas.zoom,
+                selected: canvas.selected.take(),
+                secondary: std::mem::take(&mut canvas.secondary),
+            });
+            canvas.descend_path = instance_path;
+            canvas.last_click = None;
+            let fit = fitted_viewport_for_cell(&layout, &cell);
+            canvas.fit = fit;
+            canvas.viewport = fit;
+            canvas.zoom = 1.0;
+        }
+        self.rebuild_layout_scene();
+        self.cross_probe = None;
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Ascends the layout canvas one level, restoring the parent
+    /// context's viewport and (pruned) selection. Ascending above the
+    /// top cell is blocked with a message and changes nothing.
+    fn ascend_layout(&mut self) -> Result<(), String> {
+        let frame = self
+            .layout
+            .as_mut()
+            .and_then(|canvas| canvas.descend_stack.pop());
+        let Some(frame) = frame else {
+            let top = self
+                .layout
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .map(|session| session.layout.top.clone())
+                .unwrap_or_default();
+            let message = format!("already at the top cell '{top}': cannot ascend above the top");
+            self.last_error = Some(message.clone());
+            return Err(message);
+        };
+        self.cancel_draw_gesture();
+        self.disarm_pcell();
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.descend_path = frame.path;
+            canvas.viewport = frame.viewport;
+            canvas.fit = frame.fit;
+            canvas.zoom = frame.zoom;
+            canvas.selected = frame.selected;
+            canvas.secondary = frame.secondary;
+            canvas.last_click = None;
+        }
+        self.rebuild_layout_scene();
+        if let Some(canvas) = self.layout.as_mut() {
+            canvas.prune_selection();
+        }
+        self.cross_probe = None;
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Descends the schematic canvas into the master schematic of the
+    /// subcircuit instance `name`. The master is opened from the same
+    /// project root; a missing master (or a primitive instance) records
+    /// the error and changes nothing.
+    fn descend_schematic(&mut self, name: &str) -> Result<(), String> {
+        // Validate everything before touching any state.
+        let outcome = (|| -> Result<(PathBuf, String, Schematic), String> {
+            let source = self
+                .schematic_source()
+                .ok_or_else(|| "no schematic is open".to_string())?;
+            let instance = source.instances().get(name).ok_or_else(|| {
+                format!(
+                    "instance '{name}' does not exist in schematic '{}'",
+                    source.name()
+                )
+            })?;
+            let master_name = match instance.master() {
+                Master::Subcircuit(master) => master.clone(),
+                Master::Primitive(kind) => {
+                    return Err(format!(
+                        "instance '{name}' is a primitive ({}) instance, not a subcircuit: \
+                         there is no master schematic to descend into",
+                        kind.canonical_name()
+                    ));
+                }
+            };
+            let root = self
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .map(|session| session.root.clone())
+                .or_else(|| self.project_root.clone())
+                .ok_or_else(|| {
+                    format!("no project root is open: cannot open master schematic '{master_name}'")
+                })?;
+            let schematic = SchematicStore::open(&root, &master_name).map_err(|error| {
+                format!(
+                    "cannot descend instance '{name}' into master schematic \
+                     '{master_name}': {error}"
+                )
+            })?;
+            Ok((root, master_name, schematic))
+        })();
+        let (root, master_name, schematic) = match outcome {
+            Ok(triple) => triple,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        let (canvas, warning) = Self::schematic_canvas_for(&root, &master_name, schematic);
+        self.drag_move = None;
+        self.wire_drag = None;
+        self.label_edit = None;
+        self.pending_pin = None;
+        self.pending_merge = None;
+        let Some(mut current) = self.schematic.take() else {
+            self.last_error = Some("no schematic is open".to_string());
+            return Err("no schematic is open".to_string());
+        };
+        let mut canvas = canvas;
+        let mut stack = std::mem::take(&mut current.descend_stack);
+        stack.push(SchematicDescendFrame {
+            instance: name.to_string(),
+            master: master_name,
+            canvas: current,
+        });
+        canvas.descend_stack = stack;
+        self.schematic = Some(canvas);
+        self.active_canvas = ActiveCanvas::Schematic;
+        self.selection = None;
+        self.cross_probe = None;
+        self.needs_fit = true;
+        self.last_error = warning;
+        Ok(())
+    }
+
+    /// Ascends the schematic canvas one level, restoring the parent
+    /// schematic with its selection and placements. Ascending above
+    /// the top schematic is blocked with a message.
+    fn ascend_schematic(&mut self) -> Result<(), String> {
+        if !self.schematic_descended() {
+            let message = "already at the top schematic: cannot ascend above the top".to_string();
+            self.last_error = Some(message.clone());
+            return Err(message);
+        }
+        let mut child = self.schematic.take().expect("descended canvas present");
+        self.drag_move = None;
+        self.wire_drag = None;
+        self.label_edit = None;
+        self.pending_pin = None;
+        self.pending_merge = None;
+        let frame = child
+            .descend_stack
+            .pop()
+            .expect("descended canvas has a frame");
+        let ancestors = std::mem::take(&mut child.descend_stack);
+        let mut parent = frame.canvas;
+        // The popped frame's canvas surrendered its own stack when it
+        // was descended from; the child's remaining stack is exactly
+        // the parent's ancestors.
+        parent.descend_stack = ancestors;
+        // Prune any selection the restored scene cannot resolve.
+        parent
+            .selected
+            .retain(|name| parent.scene.instance(name).is_some());
+        parent.selected_pins.retain(|pin| {
+            parent
+                .scene
+                .instance(&pin.0)
+                .is_some_and(|instance| pin.1 < instance.pins().len())
+        });
+        if parent
+            .selected_label
+            .is_some_and(|index| index >= parent.scene.labels().len())
+        {
+            parent.selected_label = None;
+        }
+        self.schematic = Some(parent);
+        self.active_canvas = ActiveCanvas::Schematic;
+        self.cross_probe = None;
+        self.needs_fit = true;
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Ascends the active canvas one hierarchy level when descended;
+    /// returns whether it ascended.
+    fn ascend_active_context(&mut self) -> bool {
+        // At the top level this is a silent no-op (Esc unwinding); the
+        // blocked-above-the-top message belongs to the explicit ascend
+        // actions (Up key at the top, the Up buttons).
+        match self.active_canvas() {
+            ActiveCanvas::Layout if self.layout_descended() => self.ascend_layout().is_ok(),
+            ActiveCanvas::Schematic if self.schematic_descended() => {
+                self.ascend_schematic().is_ok()
+            }
+            _ => false,
+        }
+    }
+
     /// Breadcrumb trail of the current selection.
     ///
     /// A hierarchy selection reads library/cell/view; a canvas selection
     /// reads document/object (or the full cell path for a layout shape).
+    /// While descended, the trail reads the instance path from the top
+    /// document to the cell or schematic being edited.
     fn breadcrumb(&self) -> Vec<String> {
+        // Descended contexts read their instance path from the top
+        // document, whatever else is selected.
+        if let Some(canvas) = &self.schematic
+            && !canvas.descend_stack.is_empty()
+        {
+            let mut trail = vec![
+                canvas
+                    .descend_stack
+                    .first()
+                    .map(|frame| frame.canvas.scene.name().to_string())
+                    .unwrap_or_else(|| canvas.scene.name().to_string()),
+            ];
+            for frame in &canvas.descend_stack {
+                trail.push(frame.instance.clone());
+                trail.push(frame.master.clone());
+            }
+            if let Some(primary) = canvas.selected.primary() {
+                trail.push(primary.to_string());
+            }
+            return trail;
+        }
+        if let Some(canvas) = &self.layout
+            && !canvas.descend_path.is_empty()
+        {
+            match &canvas.selected {
+                Some(LayoutSelection::Shape(key)) => {
+                    if let Some(shape) = canvas.scene.shape(key) {
+                        return shape
+                            .cell_path_text()
+                            .split(" / ")
+                            .map(str::to_string)
+                            .collect();
+                    }
+                }
+                Some(LayoutSelection::Instance(path)) => {
+                    return std::iter::once(canvas.scene.top().to_string())
+                        .chain(path.iter().cloned())
+                        .collect();
+                }
+                None => {}
+            }
+            return std::iter::once(canvas.scene.top().to_string())
+                .chain(canvas.descend_path.iter().cloned())
+                .collect();
+        }
         if let Some(selection) = &self.selection {
             return selection.path.split('/').map(str::to_string).collect();
         }
@@ -4448,7 +4857,7 @@ impl Workbench {
         self.layout.as_ref()?.session.as_ref()?.form.as_ref()
     }
 
-    /// Reads the add-rectangle form and applies it to the top cell.
+    /// Reads the add-rectangle form and applies it to the cell being edited.
     fn apply_add_rect_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((texts, states)) = self.layout_form().map(|form| {
             (
@@ -4484,11 +4893,10 @@ impl Workbench {
             let max_x = x.checked_add(width).ok_or("x + w overflows i64")?;
             let max_y = y.checked_add(height).ok_or("y + h overflows i64")?;
             let rect = LayoutRect::new(x, y, max_x, max_y).map_err(|error| error.to_string())?;
+            // The form adds to the cell being edited (the top cell, or the
+            // defining cell while descended into an instance).
             let cell = self
-                .layout
-                .as_ref()
-                .and_then(|canvas| canvas.session.as_ref())
-                .map(|session| session.layout.top.clone())
+                .layout_current_cell()
                 .ok_or("no editable layout is open")?;
             self.commit_layout_operation(LayoutOperation::AddShape {
                 cell,
@@ -4630,6 +5038,16 @@ impl Workbench {
             return Err(message);
         };
         let parameters = self.pcell_parameters(choice, cx);
+        // The PCell instances into the cell being edited (the defining
+        // cell while descended), at the canvas-local snapped origin.
+        let target_cell = match self.layout_current_cell() {
+            Some(cell) => cell,
+            None => {
+                let message = "no editable layout is open".to_string();
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
         let outcome = (|| -> Result<(Layout, String), String> {
             let registry = builtin_pcell_registry()?;
             let session = self
@@ -4648,7 +5066,7 @@ impl Workbench {
                 .pcell_cache
                 .evaluate(cell, &parameters)
                 .map_err(|error| error.to_string())?;
-            let instance_name = next_pcell_instance_name(&session.layout, choice);
+            let instance_name = next_pcell_instance_name(&session.layout, choice, &target_cell);
             Ok((fragment, instance_name))
         })();
         let (fragment, instance_name) = match outcome {
@@ -4660,11 +5078,14 @@ impl Workbench {
         };
         self.commit_layout_operation(LayoutOperation::InsertPcell {
             fragment,
+            cell: target_cell,
             instance_name: instance_name.clone(),
             origin,
         })?;
         if let Some(canvas) = self.layout.as_mut() {
-            canvas.selected = Some(LayoutSelection::Instance(vec![instance_name]));
+            let mut path = canvas.descend_path.clone();
+            path.push(instance_name);
+            canvas.selected = Some(LayoutSelection::Instance(path));
             canvas.secondary.clear();
         }
         Ok(())
@@ -4785,11 +5206,11 @@ impl Workbench {
         let outcome = (|| -> Result<(), String> {
             let (layer, datatype) = self.draw_layer_datatype(cx)?;
             let shape = make(layer, datatype).map_err(|error| error.to_string())?;
+            // Drawn geometry lands in the cell being edited (the defining
+            // cell while descended, whose local coordinates the canvas is
+            // showing).
             let cell = self
-                .layout
-                .as_ref()
-                .and_then(|canvas| canvas.session.as_ref())
-                .map(|session| session.layout.top.clone())
+                .layout_current_cell()
                 .ok_or("no editable layout is open")?;
             self.commit_layout_operation(LayoutOperation::AddShape { cell, shape })
         })();
@@ -6475,8 +6896,12 @@ impl Workbench {
         layout.viewport.offset_x += dx;
         layout.viewport.offset_y += dy;
         if let Some(session) = layout.session.as_ref() {
-            layout.scene =
-                LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+            layout.scene = LayoutScene::build_in_cell(
+                &session.layout,
+                &session.layout.top,
+                &layout.descend_path,
+                layout.viewport,
+            );
         }
     }
 
@@ -6500,8 +6925,12 @@ impl Workbench {
         layout.viewport.offset_x = center_x - world_x * layout.viewport.scale;
         layout.viewport.offset_y = center_y - world_y * layout.viewport.scale;
         if let Some(session) = layout.session.as_ref() {
-            layout.scene =
-                LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+            layout.scene = LayoutScene::build_in_cell(
+                &session.layout,
+                &session.layout.top,
+                &layout.descend_path,
+                layout.viewport,
+            );
         }
     }
 
@@ -6537,8 +6966,12 @@ impl Workbench {
             layout.zoom = 1.0;
             layout.viewport = layout.fit;
             if let Some(session) = layout.session.as_ref() {
-                layout.scene =
-                    LayoutScene::build(&session.layout, &session.layout.top, layout.viewport);
+                layout.scene = LayoutScene::build_in_cell(
+                    &session.layout,
+                    &session.layout.top,
+                    &layout.descend_path,
+                    layout.viewport,
+                );
             }
         }
     }
@@ -6839,13 +7272,36 @@ impl Workbench {
                     }
                 } else if self.mode() != CanvasMode::Select {
                     self.set_mode(CanvasMode::Select);
+                } else if self.ascend_active_context() {
+                    // Esc inside a descended cell/schematic ascends one
+                    // level (Up does the same); at the top it is a no-op
+                    // once there is nothing left to unwind.
                 } else if let Some(canvas) = self.schematic.as_mut() {
                     canvas.selected.clear();
                 }
             }
             "left" => self.nudge(-1, 0),
             "right" => self.nudge(1, 0),
-            "up" => self.nudge(0, -1),
+            "up" => {
+                // Up ascends one hierarchy level (and is blocked with a
+                // message above the top); in Move mode it keeps nudging.
+                if self.mode() == CanvasMode::Move
+                    || !(self.schematic.is_some() || self.layout.is_some())
+                {
+                    self.nudge(0, -1);
+                } else if self.active_descended() {
+                    self.ascend_active_context();
+                } else {
+                    match self.active_canvas() {
+                        ActiveCanvas::Layout => {
+                            let _ = self.ascend_layout();
+                        }
+                        ActiveCanvas::Schematic => {
+                            let _ = self.ascend_schematic();
+                        }
+                    }
+                }
+            }
             "down" => self.nudge(0, 1),
             "n" => self.set_mode(CanvasMode::Probe),
             "?" => self.help_open = !self.help_open,
@@ -8088,7 +8544,13 @@ fn list_runs(directory: &Path) -> Vec<String> {
 
 /// Fits the whole flattened layout into the fixed canvas viewport.
 fn fitted_layout_viewport(layout: &Layout) -> Viewport {
-    match layout_bounds(layout, &layout.top) {
+    fitted_viewport_for_cell(layout, &layout.top.clone())
+}
+
+/// Fits one cell's local subtree (in its own coordinates) into the fixed
+/// canvas viewport; used when descending into that cell.
+fn fitted_viewport_for_cell(layout: &Layout, cell: &str) -> Viewport {
+    match layout_bounds(layout, cell) {
         Some(bounds) => Viewport::fit(
             bounds,
             metrics.canvas_width,
@@ -9412,13 +9874,17 @@ fn empty_state(id: &'static str, title: &'static str, detail: &'static str) -> i
 
 /// Modal keyboard-shortcut sheet.
 fn help_overlay(cx: &mut Context<Workbench>) -> impl IntoElement {
-    let shortcuts: [(String, &str); 14] = [
+    let shortcuts: [(String, &str); 15] = [
         (command_shortcut("K"), "Command palette"),
         ("+ / \u{2212}".to_string(), "Zoom in / out"),
         ("0".to_string(), "Fit design to view"),
         (
             "Arrow keys".to_string(),
-            "Pan canvas / nudge selected shape",
+            "Pan / nudge (Move mode); Up ascends one hierarchy level",
+        ),
+        (
+            "Double-click".to_string(),
+            "Descend into an instance / subcircuit master",
         ),
         ("n".to_string(), "Probe mode"),
         ("0-7".to_string(), "Highlight group while probing"),
@@ -12012,6 +12478,46 @@ fn layout_tree(
         .mt(gpui_kit::px(space.md))
         .child(section_header("Layout"));
 
+    // Edit-in-place context: the instance path being edited, with an Up
+    // button (Esc and the Up key ascend too; above the top cell the
+    // ascend is blocked with a message).
+    let descend_text = if canvas.descend_path.is_empty() {
+        format!("editing: {} (top cell)", canvas.scene.top())
+    } else {
+        format!(
+            "editing: {} \u{00b7} Esc/Up ascends",
+            canvas
+                .scene
+                .instances()
+                .first()
+                .map(|row| row.path_text().replace('/', " / "))
+                .unwrap_or_else(|| canvas.scene.top().to_string())
+        )
+    };
+    panel = panel
+        .child(
+            Label::new(descend_text)
+                .id("layout-descend-path")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        )
+        .child(
+            Button::new("layout-ascend")
+                .label("Up one level")
+                .compact()
+                .tooltip("Ascend to the parent cell (Esc or Up key)")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     window: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.focus_shell(window, cx);
+                        let _ = this.ascend_layout();
+                        cx.notify();
+                    },
+                )),
+        );
+
     for row in canvas.scene.instances() {
         let row_id = format!("layout-tree-{}", row.path_text());
         let counts = if row.layer_counts().is_empty() {
@@ -12040,7 +12546,7 @@ fn layout_tree(
             .tab_index(0)
             .on_click(cx.listener(
                 move |this: &mut Workbench,
-                      _: &ClickEvent,
+                      event: &ClickEvent,
                       window: &mut Window,
                       cx: &mut Context<Workbench>| {
                     if !clickable {
@@ -12048,6 +12554,13 @@ fn layout_tree(
                     }
                     this.focus_shell(window, cx);
                     this.active_canvas = ActiveCanvas::Layout;
+                    // Double-clicking a row descends into that instance's
+                    // defining cell (edit in place).
+                    if event.click_count() >= 2 {
+                        let _ = this.descend_layout(instance_path.clone());
+                        cx.notify();
+                        return;
+                    }
                     if let Some(canvas) = this.layout.as_mut() {
                         canvas.selected = Some(LayoutSelection::Instance(instance_path.clone()));
                         canvas.last_click = None;
@@ -12545,6 +13058,29 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                         });
                         if empty {
                             this.open_label_edit(scene, window, cx);
+                        }
+                    }
+                    // Double-clicking a shape inside an instance in Select
+                    // mode descends into that instance's defining cell
+                    // (edit in place); Esc or Up ascends again.
+                    if event.click_count >= 2
+                        && this.mode() == CanvasMode::Select
+                        && active == ActiveCanvas::Layout
+                        && let Some(local) = this.layout_local_px(event.position)
+                    {
+                        let target = this.layout.as_ref().and_then(|canvas| {
+                            canvas
+                                .scene
+                                .hit_test(local.0, local.1)
+                                .map(|shape| shape.instance_path().to_vec())
+                        });
+                        if let Some(path) = target
+                            && this
+                                .layout
+                                .as_ref()
+                                .is_some_and(|canvas| path.len() > canvas.descend_path.len())
+                        {
+                            let _ = this.descend_layout(path);
                         }
                     }
                     if this.mode() == CanvasMode::Measure {
@@ -13490,6 +14026,11 @@ fn layout_canvas(
             // In Draw mode a click is a drawing press, never a selection;
             // in Place mode the press already placed the armed PCell.
             if this.layout_draw_active() || this.layout_place_active() {
+                return;
+            }
+            // The second click of a double-click descends (handled on
+            // mouse-down); it must not re-select in the new context.
+            if event.click_count() >= 2 && this.mode() == CanvasMode::Select {
                 return;
             }
             this.cycle_layout_selection(event.position(), event.modifiers().shift);
@@ -15360,6 +15901,15 @@ fn instance_box(
                 .as_ref()
                 .map(|canvas| canvas.mode)
                 .unwrap_or(CanvasMode::Select);
+            // Double-clicking a subcircuit instance in Select mode opens
+            // its master schematic in place; Esc or Up ascends again. A
+            // missing master or a primitive instance records the error
+            // and changes nothing.
+            if event.click_count() >= 2 && mode == CanvasMode::Select {
+                let _ = this.descend_schematic(&click_name);
+                cx.notify();
+                return;
+            }
             if mode != CanvasMode::Measure && mode != CanvasMode::Probe {
                 let shift = event.modifiers().shift && mode == CanvasMode::Select;
                 this.select_instance(&click_name, shift);
@@ -16998,26 +17548,44 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
         "inspector-schematic-revision",
         format!("revision: {}", session.revision),
     ));
-    section = section
-        .child(info_row(
-            "inspector-schematic-store",
-            format!("store: {}", session.name),
-        ))
-        .child(
-            // Fixed operating-point analysis with the shared default packages;
-            // the summary is kept in the canvas, not persisted to the store.
-            Button::new("simulate-schematic")
-                .label("Simulate")
+    section = section.child(info_row(
+        "inspector-schematic-store",
+        format!("store: {}", session.name),
+    ));
+    // While descended into a master schematic, offer the ascend action
+    // (Esc and the Up key do the same).
+    if let Some(frame) = schematic.descend_stack.last() {
+        section = section.child(
+            Button::new("schematic-ascend")
+                .label(format!("Up to {}", frame.canvas.scene.name()))
+                .compact()
+                .tooltip("Ascend to the parent schematic (Esc or Up key)")
                 .on_click(cx.listener(
                     |this: &mut Workbench,
                      _: &ClickEvent,
                      _: &mut Window,
                      cx: &mut Context<Workbench>| {
-                        this.simulate_open_schematic();
+                        let _ = this.ascend_schematic();
                         cx.notify();
                     },
                 )),
         );
+    }
+    section = section.child(
+        // Fixed operating-point analysis with the shared default packages;
+        // the summary is kept in the canvas, not persisted to the store.
+        Button::new("simulate-schematic")
+            .label("Simulate")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.simulate_open_schematic();
+                    cx.notify();
+                },
+            )),
+    );
     let Some(form) = session.form.as_ref() else {
         return section;
     };
@@ -17203,7 +17771,10 @@ fn layout_editor(canvas: &LayoutCanvas, cx: &mut Context<Workbench>) -> impl Int
     let Some(form) = session.form.as_ref() else {
         return section;
     };
-    let top = session.layout.top.clone();
+    // The form adds to the cell being edited (the top cell, or the
+    // defining cell while descended into an instance).
+    let top = crate::layout_edit::cell_name_at(&session.layout, &canvas.descend_path)
+        .unwrap_or_else(|| session.layout.top.clone());
     let (shape_ops_enabled, shape_ops_status) = layout_shape_op_status(canvas);
     let (instance_ops_enabled, instance_ops_status) = layout_instance_op_status(canvas);
 
@@ -23553,6 +24124,495 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert!(window.try_find("breadcrumb-2").is_none());
         })
         .unwrap();
+    }
+
+    /// TOP -> `leaf` -> LEAF (one rectangle) in the layout fixture: the
+    /// canvas double-click descends into LEAF, a stretch there commits
+    /// revision 2 to the defining cell on disk, Esc ascends, Esc at the
+    /// top is a no-op, and Up above the top is blocked with a message.
+    #[gpui_kit::test]
+    fn layout_descend_edit_in_place_and_ascend(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("layout-shape-3").visible());
+
+            // Double-click the LEAF shape inside its instance occurrence:
+            // the canvas now shows only LEAF's local geometry.
+            double_click_layout_dbu(window, cx, &fixture_layout(), (430, 120));
+            assert!(window.find("layout-shape-0").visible());
+            assert!(window.try_find("layout-shape-3").is_none());
+            assert_eq!(window.find("breadcrumb-0").value(), Some("TOP"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("leaf"));
+            let context = window
+                .find("layout-descend-path")
+                .value()
+                .expect("descend context label")
+                .to_string();
+            assert!(context.contains("TOP / leaf"), "{context}");
+
+            // Select the LEAF rectangle and stretch its right edge by one
+            // grid step: one revision, in the defining cell LEAF on disk.
+            window.click("layout-shape-0", cx);
+            assert_eq!(
+                window.find("inspector-shape-cell").value(),
+                Some("cell: TOP / LEAF")
+            );
+            window.click("stretch-plus-x", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            let on_disk = stored_layout(root.path(), 2);
+            assert_eq!(
+                on_disk.cells["LEAF"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(0, 0, 110, 40).unwrap()),
+                "the stretch landed in the defining cell LEAF"
+            );
+            assert_eq!(
+                on_disk.cells["TOP"].shapes[0].geometry,
+                Geometry::Rectangle(LayoutRect::new(100, 100, 300, 200).unwrap()),
+                "the top cell is untouched by the descended edit"
+            );
+            // The descend context survives the commit.
+            assert_eq!(window.find("breadcrumb-0").value(), Some("TOP"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("LEAF"));
+
+            // Esc ascends back to the flattened top view; the edit and
+            // the top-level shapes are all there again.
+            window.press("escape", cx);
+            assert!(window.find("layout-shape-3").visible());
+            let context = window
+                .find("layout-descend-path")
+                .value()
+                .expect("descend context label after ascend")
+                .to_string();
+            assert!(context.contains("top cell"), "{context}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+
+            // Esc at the top level is a no-op: no error, no revision.
+            window.press("escape", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+
+            // Up above the top cell is blocked with a message.
+            window.press("up", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blocked ascend error")
+                .to_string();
+            assert!(
+                error.contains("cannot ascend above the top"),
+                "unexpected error: {error}"
+            );
+            assert!(error.contains("TOP"), "{error}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        // Final disk state: exactly the LEAF stretch at revision 2.
+        let on_disk = stored_layout(root.path(), 2);
+        assert_eq!(
+            on_disk.cells["LEAF"].shapes[0].geometry,
+            Geometry::Rectangle(LayoutRect::new(0, 0, 110, 40).unwrap())
+        );
+    }
+
+    /// Nested descend accumulates the instance path, and each ascend
+    /// (the tree's Up button, then the Up key) unwinds one level.
+    #[gpui_kit::test]
+    fn layout_descend_nests_and_ascends_one_level_at_a_time(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![rectangle(10, 2, 0, 0, 60, 40)],
+            instances: Vec::new(),
+        };
+        let mid = LayoutCell {
+            name: "MID".to_string(),
+            shapes: vec![rectangle(2, 0, 0, 0, 20, 20)],
+            instances: vec![LayoutInstance {
+                name: "leaf".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (100, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let top_cell = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![rectangle(1, 0, 0, 0, 10, 10)],
+            instances: vec![LayoutInstance {
+                name: "mid".to_string(),
+                cell: "MID".to_string(),
+                origin: (400, 100),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("MID".to_string(), mid);
+        cells.insert("TOP".to_string(), top_cell);
+        let layout = Layout {
+            name: "chip".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        };
+        let root = TempRoot::new();
+        assert_eq!(
+            LayoutStore::save_at(root.path(), 0, &layout).expect("save fixture"),
+            1
+        );
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Double-click the `mid` hierarchy row: descend into MID.
+            window.click_with_options(
+                "layout-tree-TOP/mid",
+                gpui_kit::test::ClickOptions::new().with_count(2),
+                cx,
+            );
+            assert_eq!(window.find("breadcrumb-0").value(), Some("TOP"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("mid"));
+
+            // Double-click the nested `leaf` row inside MID: the path
+            // accumulates TOP / mid / leaf.
+            window.click_with_options(
+                "layout-tree-TOP/mid/leaf",
+                gpui_kit::test::ClickOptions::new().with_count(2),
+                cx,
+            );
+            assert_eq!(window.find("breadcrumb-0").value(), Some("TOP"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("mid"));
+            assert_eq!(window.find("breadcrumb-2").value(), Some("leaf"));
+            // Only LEAF's local shape remains on the canvas.
+            assert!(window.find("layout-shape-0").visible());
+            assert!(window.try_find("layout-shape-1").is_none());
+
+            // The Up button ascends one level, back into MID (its own
+            // shape plus the flattened LEAF instance below it). The
+            // selection from just before the nested descend (the leaf
+            // occurrence, selected by the double-click's first press)
+            // is restored, so the breadcrumb still ends at `leaf`.
+            window.click("layout-ascend", cx);
+            assert_eq!(window.find("breadcrumb-0").value(), Some("TOP"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("mid"));
+            assert_eq!(window.find("breadcrumb-2").value(), Some("leaf"));
+            assert!(window.find("layout-shape-1").visible());
+
+            // The Up key ascends the last level, back to the top cell.
+            window.press("up", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let context = window
+                .find("layout-descend-path")
+                .value()
+                .expect("context after ascending to top")
+                .to_string();
+            assert!(context.contains("TOP (top cell)"), "{context}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1"),
+                "descend/ascend never commits"
+            );
+        })
+        .unwrap();
+        stored_layout(root.path(), 1);
+    }
+
+    /// Drawing while descended commits the new shape to the defining
+    /// cell at canvas-local (unflattened) coordinates, never to the top
+    /// cell at flattened coordinates.
+    #[gpui_kit::test]
+    fn layout_draw_while_descended_lands_in_the_defining_cell(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let layout = fixture_layout();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Descend into LEAF via its hierarchy row.
+            window.click_with_options(
+                "layout-tree-TOP/leaf",
+                gpui_kit::test::ClickOptions::new().with_count(2),
+                cx,
+            );
+            assert_eq!(window.find("breadcrumb-1").value(), Some("leaf"));
+
+            // Place a via in LEAF-local coordinates: the descended
+            // canvas fits LEAF's own bounds, so screen points come from
+            // that viewport. The click at local (15, 42) snaps to
+            // (0, 50); LEAF's own rectangle is 100 dbu square-centred
+            // there, i.e. (-50,0)-(50,100) in LEAF, not in TOP.
+            type_into(window, cx, "add-rect-layer", "10");
+            type_into(window, cx, "add-rect-datatype", "2");
+            enter_draw_tool(window, cx, "draw-tool-via");
+            let viewport = fitted_viewport_for_cell(&layout, "LEAF");
+            let origin = window.find("layout-canvas").bounds().origin;
+            let at = point(
+                origin.x + px(15.0 * viewport.scale + viewport.offset_x),
+                origin.y + px(42.0 * viewport.scale + viewport.offset_y),
+            );
+            mouse_down_at(window, cx, at, 1);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+
+            let on_disk = stored_layout(root.path(), 2);
+            assert_eq!(on_disk.cells["LEAF"].shapes.len(), 2);
+            let added = on_disk.cells["LEAF"].shapes.last().expect("drawn shape");
+            assert_eq!((added.layer, added.datatype), (10, 2));
+            assert_eq!(
+                added.geometry,
+                Geometry::Rectangle(LayoutRect::new(-50, 0, 50, 100).unwrap())
+            );
+            assert_eq!(on_disk.cells["TOP"].shapes.len(), 3);
+
+            // Esc unwinds Draw first, then (second Esc) ascends.
+            window.press("escape", cx);
+            assert_eq!(window.find("status-mode").value(), Some("mode: Select"));
+            window.press("escape", cx);
+            let context = window
+                .find("layout-descend-path")
+                .value()
+                .expect("context after ascend")
+                .to_string();
+            assert!(context.contains("top cell"), "{context}");
+        })
+        .unwrap();
+
+        let on_disk = stored_layout(root.path(), 2);
+        assert_eq!(on_disk.cells["LEAF"].shapes.len(), 2);
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 3);
+    }
+
+    /// Parent `topamp` holds subcircuit X1 -> master `inv`; a
+    /// double-click descends into the child schematic, a parameter edit
+    /// there commits to the child's file only, and the ascend button
+    /// returns to the parent with its selection restored.
+    #[gpui_kit::test]
+    fn schematic_descend_edit_parameter_and_ascend(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let child = Schematic::new("inv")
+            .expect("child")
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    vec!["d".into(), "g".into(), "s".into(), "b".into()],
+                    "nmos",
+                )
+                .expect("M1")
+                .with_parameter("w", "1u")
+                .expect("w"),
+            )
+            .expect("add M1")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["out".into(), "gnd".into()],
+                    "10k",
+                )
+                .expect("R1"),
+            )
+            .expect("add R1");
+        assert_eq!(
+            SchematicStore::save(root.path(), 0, &child)
+                .expect("save child")
+                .revision(),
+            1
+        );
+        let parent = Schematic::new("topamp")
+            .expect("parent")
+            .with_instance(
+                Instance::subcircuit("X1", "inv", vec!["a".into(), "y".into()]).expect("X1"),
+            )
+            .expect("add X1")
+            .with_instance(
+                Instance::primitive(
+                    "R9",
+                    DeviceKind::Resistor,
+                    vec!["y".into(), "0".into()],
+                    "1k",
+                )
+                .expect("R9"),
+            )
+            .expect("add R9");
+        assert_eq!(
+            SchematicStore::save(root.path(), 0, &parent)
+                .expect("save parent")
+                .revision(),
+            1
+        );
+        let workbench =
+            Workbench::open_schematic(root.path(), "topamp").expect("open parent schematic");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("schematic-instance-X1").visible());
+
+            // Double-click X1: the child schematic `inv` replaces it.
+            window.click_with_options(
+                "schematic-instance-X1",
+                gpui_kit::test::ClickOptions::new().with_count(2),
+                cx,
+            );
+            assert!(window.try_find("schematic-instance-X1").is_none());
+            assert!(window.find("schematic-instance-M1").visible());
+            assert_eq!(
+                window.find("inspector-schematic-name").value(),
+                Some("schematic: inv")
+            );
+            assert_eq!(window.find("breadcrumb-0").value(), Some("topamp"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("X1"));
+            assert_eq!(window.find("breadcrumb-2").value(), Some("inv"));
+            assert!(window.find("schematic-ascend").visible());
+
+            // Edit M1's parameter inside the child: revision 2 on the
+            // child's file; the parent file is untouched.
+            window.click("schematic-instance-M1", cx);
+            type_into(window, cx, "parameter-key", "w");
+            type_into(window, cx, "parameter-value", "2u");
+            window.click("set-parameter-apply", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+            let child_disk = SchematicStore::open(root.path(), "inv").expect("reopen child");
+            assert_eq!(child_disk.revision(), 2);
+            assert_eq!(
+                child_disk.instances()["M1"]
+                    .parameters()
+                    .get("w")
+                    .map(String::as_str),
+                Some("2u")
+            );
+            let parent_disk = SchematicStore::open(root.path(), "topamp").expect("reopen parent");
+            assert_eq!(parent_disk.revision(), 1, "parent file untouched");
+            // The descend context (and the child selection) survives the
+            // commit.
+            assert_eq!(window.find("breadcrumb-0").value(), Some("topamp"));
+            assert_eq!(window.find("breadcrumb-2").value(), Some("inv"));
+            assert_eq!(window.find("breadcrumb-3").value(), Some("M1"));
+
+            // Ascend: the parent schematic, X1 selected as it was when
+            // the descend click landed.
+            window.click("schematic-ascend", cx);
+            assert!(window.find("schematic-instance-X1").visible());
+            assert_eq!(window.find("schematic-instance-X1").selected(), Some(true));
+            assert!(window.try_find("schematic-instance-M1").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-name").value(),
+                Some("schematic: topamp")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(window.find("breadcrumb-0").value(), Some("topamp"));
+            assert_eq!(window.find("breadcrumb-1").value(), Some("X1"));
+        })
+        .unwrap();
+
+        let child_disk = SchematicStore::open(root.path(), "inv").expect("reopen child");
+        assert_eq!(child_disk.revision(), 2);
+        assert_eq!(
+            SchematicStore::open(root.path(), "topamp")
+                .expect("reopen parent")
+                .revision(),
+            1
+        );
+    }
+
+    /// Descending into a subcircuit whose master schematic does not
+    /// exist errors by name and leaves the parent canvas untouched.
+    #[gpui_kit::test]
+    fn schematic_descend_into_missing_master_errors_without_state_change(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let parent = Schematic::new("topamp")
+            .expect("parent")
+            .with_instance(
+                Instance::subcircuit("X9", "ghost", vec!["a".into(), "y".into()]).expect("X9"),
+            )
+            .expect("add X9")
+            .with_instance(
+                Instance::primitive(
+                    "R9",
+                    DeviceKind::Resistor,
+                    vec!["y".into(), "0".into()],
+                    "1k",
+                )
+                .expect("R9"),
+            )
+            .expect("add R9");
+        let (root, window) = schematic_window(cx, parent);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click_with_options(
+                "schematic-instance-X9",
+                gpui_kit::test::ClickOptions::new().with_count(2),
+                cx,
+            );
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("missing master error")
+                .to_string();
+            assert!(error.contains("ghost"), "unexpected error: {error}");
+            assert!(
+                error.contains("cannot descend"),
+                "unexpected error: {error}"
+            );
+            // Still on the parent schematic, at revision 1, with no
+            // descend context entered.
+            assert!(window.find("schematic-instance-X9").visible());
+            assert!(window.find("schematic-instance-R9").visible());
+            assert!(window.try_find("schematic-ascend").is_none());
+            assert_eq!(
+                window.find("inspector-schematic-name").value(),
+                Some("schematic: topamp")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+        })
+        .unwrap();
+
+        let on_disk = SchematicStore::open(root.path(), "topamp").expect("reopen parent");
+        assert_eq!(on_disk.revision(), 1);
     }
 
     #[gpui_kit::test]

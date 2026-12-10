@@ -97,7 +97,10 @@ pub enum LayoutOperation {
     InsertPcell {
         /// Generated layout whose cells are merged in.
         fragment: Layout,
-        /// Name of the new instance in the target layout's top cell.
+        /// Cell that receives the new instance: the layout's top cell, or
+        /// the defining cell while editing in place inside `cell`.
+        cell: String,
+        /// Name of the new instance in `cell`.
         instance_name: String,
         /// Instance origin in the target layout's database units.
         origin: (i64, i64),
@@ -210,10 +213,11 @@ impl LayoutOperation {
             ),
             LayoutOperation::InsertPcell {
                 fragment,
+                cell,
                 instance_name,
                 origin,
             } => format!(
-                "insert PCell {} as instance {instance_name} at ({},{})",
+                "insert PCell {} as instance {instance_name} in {cell} at ({},{})",
                 fragment.top, origin.0, origin.1
             ),
             LayoutOperation::StretchShape {
@@ -752,27 +756,42 @@ pub fn apply_layout_operation(
         }
         LayoutOperation::InsertPcell {
             fragment,
+            cell,
             instance_name,
             origin,
-        } => insert_pcell(layout, fragment, instance_name, *origin).map_err(LayoutError),
+        } => insert_pcell_in_cell(layout, fragment, instance_name, *origin, cell)
+            .map_err(LayoutError),
     }
 }
 
 /// Merges a generated PCell `fragment` into `layout` and adds one instance of
 /// the fragment's top cell to `layout`'s top cell at `origin`.
+pub fn insert_pcell(
+    layout: &Layout,
+    fragment: &Layout,
+    instance_name: &str,
+    origin: (i64, i64),
+) -> Result<Layout, String> {
+    insert_pcell_in_cell(layout, fragment, instance_name, origin, &layout.top.clone())
+}
+
+/// Merges a generated PCell `fragment` into `layout` and adds one instance of
+/// the fragment's top cell to `target_cell` at `origin` (the top cell, or the
+/// defining cell while editing in place inside it).
 ///
 /// Pure: the input layout is left untouched and the merged layout is returned
 /// only when it validates. Every generated cell name must be new to `layout`;
 /// a collision fails with an error naming the colliding cell instead of
 /// renaming silently, because generated cell names are the PCell/cache
 /// identity of their contents. The instance name must likewise be unused in
-/// the top cell. A fragment whose database unit differs from the layout's by
+/// `target_cell`. A fragment whose database unit differs from the layout's by
 /// more than a relative `1e-6` is rejected rather than silently rescaled.
-pub fn insert_pcell(
+pub fn insert_pcell_in_cell(
     layout: &Layout,
     fragment: &Layout,
     instance_name: &str,
     origin: (i64, i64),
+    target_cell: &str,
 ) -> Result<Layout, String> {
     fragment.validate().map_err(|error| error.to_string())?;
     if instance_name.is_empty() {
@@ -793,10 +812,10 @@ pub fn insert_pcell(
             ));
         }
     }
-    let Some(top) = layout.cells.get(&layout.top) else {
+    let Some(top) = layout.cells.get(target_cell) else {
         return Err(format!(
-            "top cell '{}' is not defined in layout '{}'",
-            layout.top, layout.name
+            "target cell '{target_cell}' is not defined in layout '{}'",
+            layout.name
         ));
     };
     if top
@@ -805,8 +824,7 @@ pub fn insert_pcell(
         .any(|instance| instance.name == instance_name)
     {
         return Err(format!(
-            "instance name collision: instance '{instance_name}' already exists in top cell '{}'",
-            layout.top
+            "instance name collision: instance '{instance_name}' already exists in cell '{target_cell}'"
         ));
     }
 
@@ -814,10 +832,10 @@ pub fn insert_pcell(
     for (name, cell) in &fragment.cells {
         next.cells.insert(name.clone(), cell.clone());
     }
-    let Some(target) = next.cells.get_mut(&layout.top) else {
+    let Some(target) = next.cells.get_mut(target_cell) else {
         return Err(format!(
-            "top cell '{}' is not defined in layout '{}'",
-            layout.top, layout.name
+            "target cell '{target_cell}' is not defined in layout '{}'",
+            layout.name
         ));
     };
     target.instances.push(Instance {
@@ -1391,6 +1409,7 @@ mod tests {
             &layout,
             &LayoutOperation::InsertPcell {
                 fragment: fragment.clone(),
+                cell: "TOP".to_string(),
                 instance_name: "M1".to_string(),
                 origin: (1000, -500),
             },
@@ -1400,12 +1419,21 @@ mod tests {
         assert!(
             LayoutOperation::InsertPcell {
                 fragment,
+                cell: "TOP".to_string(),
                 instance_name: "M1".to_string(),
                 origin: (1000, -500),
             }
             .describe()
             .contains("nmos")
         );
+
+        // Placing into a non-top (defining) cell instances there instead.
+        let nested =
+            insert_pcell_in_cell(&layout, &pcell_fragment("nmos"), "M9", (10, 20), "LEAF").unwrap();
+        assert_eq!(nested.cells["LEAF"].instances.len(), 1);
+        assert_eq!(nested.cells["LEAF"].instances[0].name, "M9");
+        assert_eq!(nested.cells["LEAF"].instances[0].cell, "nmos");
+        assert_eq!(nested.cells["TOP"].instances.len(), 1);
     }
 
     #[test]

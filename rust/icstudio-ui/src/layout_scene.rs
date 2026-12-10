@@ -569,6 +569,75 @@ impl LayoutScene {
     /// Flattens `layout` from `top_cell` through the eight transforms, bounded
     /// by [`MAX_DEPTH`], and clips every element to `viewport`.
     pub fn build(layout: &Layout, top_cell: &str, viewport: Viewport) -> Self {
+        Self::build_from(
+            layout,
+            top_cell,
+            vec![top_cell.to_string()],
+            Vec::new(),
+            viewport,
+        )
+    }
+
+    /// Builds the scene rooted at the cell reached from `top_cell` by
+    /// following `instance_path` (descend / edit-in-place context).
+    ///
+    /// Only that cell's local subtree is drawn, in the cell's own
+    /// coordinates (the enclosing instance transforms are *not* applied),
+    /// but every shape and instance row keeps its full identity from
+    /// `top_cell` — [`ShapeKey`]s and row paths stay absolute, so the
+    /// existing revision-checked edit operations resolve exactly as they
+    /// do from the flattened top view. An unresolvable path yields an
+    /// empty scene rooted at `top_cell`.
+    pub fn build_in_cell(
+        layout: &Layout,
+        top_cell: &str,
+        instance_path: &[String],
+        viewport: Viewport,
+    ) -> Self {
+        let mut cell_path = vec![top_cell.to_string()];
+        let mut cell_name = top_cell.to_string();
+        for step in instance_path {
+            let Some(cell) = layout.cells.get(&cell_name) else {
+                return LayoutScene {
+                    top: top_cell.to_string(),
+                    viewport,
+                    shapes: Vec::new(),
+                    rows: Vec::new(),
+                    layers: Vec::new(),
+                    bounds: Rect::ZERO,
+                    truncated: false,
+                };
+            };
+            let Some(instance) = cell.instances.iter().find(|inst| &inst.name == step) else {
+                return LayoutScene {
+                    top: top_cell.to_string(),
+                    viewport,
+                    shapes: Vec::new(),
+                    rows: Vec::new(),
+                    layers: Vec::new(),
+                    bounds: Rect::ZERO,
+                    truncated: false,
+                };
+            };
+            cell_path.push(instance.cell.clone());
+            cell_name = instance.cell.clone();
+        }
+        Self::build_from(
+            layout,
+            top_cell,
+            cell_path,
+            instance_path.to_vec(),
+            viewport,
+        )
+    }
+
+    fn build_from(
+        layout: &Layout,
+        top_cell: &str,
+        cell_path_seed: Vec<String>,
+        instance_path_seed: Vec<String>,
+        viewport: Viewport,
+    ) -> Self {
         let mut builder = Builder {
             layout,
             viewport,
@@ -577,11 +646,13 @@ impl LayoutScene {
             truncated: false,
         };
         if layout.cells.contains_key(top_cell) {
-            let mut path = vec![top_cell.to_string()];
+            let mut path = cell_path_seed;
+            let mut instance_path = instance_path_seed;
+            let root_cell = path.last().cloned().unwrap_or_else(|| top_cell.to_string());
             builder.visit(
-                top_cell,
+                &root_cell,
                 &mut path,
-                &mut Vec::new(),
+                &mut instance_path,
                 Affine::IDENTITY,
                 0,
                 None,
@@ -1510,6 +1581,53 @@ mod tests {
                 ShapeKey::new(vec!["b".into()], 0),
             ]
         );
+    }
+
+    #[test]
+    fn build_in_cell_shows_only_the_local_subtree_with_absolute_keys() {
+        let leaf = cell("LEAF", vec![rectangle(1, 0, 10, 20, 30, 50)], Vec::new());
+        let mid = cell(
+            "MID",
+            vec![rectangle(2, 0, 0, 0, 5, 5)],
+            vec![instance("leaf", "LEAF", (100, 0), Transform::R90)],
+        );
+        let top = cell(
+            "TOP",
+            vec![rectangle(3, 0, 0, 0, 7, 7)],
+            vec![instance("mid", "MID", (500, 500), Transform::R0)],
+        );
+        let layout = layout("TOP", vec![leaf, mid, top]);
+        // Descended into MID: TOP's own shape is gone, MID's shape sits at
+        // its local coordinates, LEAF appears unflattened below it (still
+        // transformed by its own instance inside MID), and every key keeps
+        // its absolute instance path from TOP.
+        let scene = LayoutScene::build_in_cell(&layout, "TOP", &["mid".to_string()], centered());
+        assert_eq!(scene.shapes().len(), 2);
+        assert_eq!(
+            scene.shapes()[0].key(),
+            ShapeKey::new(vec!["mid".into()], 0)
+        );
+        assert_eq!(scene.shapes()[0].cell_path_text(), "TOP / MID");
+        assert_bbox(scene.shapes()[0].bbox(), 250.0, 250.0, 255.0, 255.0);
+        assert_eq!(
+            scene.shapes()[1].key(),
+            ShapeKey::new(vec!["mid".into(), "leaf".into()], 0)
+        );
+        assert_eq!(scene.shapes()[1].cell_path_text(), "TOP / MID / LEAF");
+        // LEAF local rect (10,20)-(30,50), R90 then +(100,0): (50,10)-(80,30).
+        assert_bbox(
+            scene.shapes()[1].bbox(),
+            50.0 + 250.0,
+            10.0 + 250.0,
+            80.0 + 250.0,
+            30.0 + 250.0,
+        );
+        assert_eq!(scene.instances()[0].path_text(), "TOP/mid");
+        assert_eq!(scene.instances()[1].path_text(), "TOP/mid/leaf");
+        // An unresolvable descend path yields an empty scene, not a panic.
+        let ghost = LayoutScene::build_in_cell(&layout, "TOP", &["ghost".to_string()], centered());
+        assert!(ghost.is_empty());
+        assert!(ghost.instances().is_empty());
     }
 
     #[test]
