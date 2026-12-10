@@ -59,7 +59,7 @@ Commands:\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
-\x20 results import --path PATH --input FILE\n\
+\x20 results import --path PATH --input FILE [--format vcd|fst]\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -2855,13 +2855,47 @@ fn patch_required_index(object: &JsonValue, key: &str) -> Result<usize, String> 
         .map_err(|_| format!("field '{key}' must be a non-negative index, found {value}"))
 }
 
+/// Waveform interchange format selected by `--format` for
+/// `results import` (default `vcd`): the VCD reader and the bounded FST
+/// subset of `icstudio-results`, mirroring [`SchematicImportFormat`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultsImportFormat {
+    Vcd,
+    Fst,
+}
+
+impl ResultsImportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            ResultsImportFormat::Vcd => "vcd",
+            ResultsImportFormat::Fst => "fst",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CliError> {
+        match text {
+            "vcd" => Ok(ResultsImportFormat::Vcd),
+            "fst" => Ok(ResultsImportFormat::Fst),
+            other => Err(usage(format!(
+                "unknown results import format '{other}'; expected 'vcd|fst'"
+            ))),
+        }
+    }
+}
+
 /// `results list|show|export|import --path PATH ...`.
 ///
-/// `import` reads a VCD file (path as given on the command line, with the
-/// usual project-relative fallback for relative input files) through
-/// `icstudio_results::read_vcd` and stores the exact result set at its
-/// manifest run id (`vcd-import`). An existing run directory is never
-/// clobbered: the import fails and the stored run is left untouched.
+/// `import [--format vcd|fst]` (default `vcd`) reads a VCD file through
+/// `icstudio_results::read_vcd` or an FST file through
+/// `icstudio_results::read_fst` (path as given on the command line, with
+/// the usual project-relative fallback for relative input files) and
+/// stores the exact result set at its manifest run id (`vcd-import` for
+/// VCD, `fst-import` for FST), printing the same bounded JSON as
+/// `results show`. The input is read and parsed first, and only then is
+/// the run id validated and checked against the store (in that order,
+/// matching the original VCD arm): a malformed duplicate therefore
+/// reports the parse error, and any refused import leaves a stored run
+/// untouched. An existing run directory is never clobbered.
 fn results_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -2930,27 +2964,52 @@ fn results_command(
         "import" => {
             let input = take_option(args, "--input")?
                 .ok_or_else(|| usage("results import requires --input"))?;
+            let import_format = take_option(args, "--format")?
+                .map(|text| ResultsImportFormat::parse(&text))
+                .transpose()?
+                .unwrap_or(ResultsImportFormat::Vcd);
             require_empty(args)?;
-            let text = read_input_text(root, &path, &input, "VCD")?;
-            let results = icstudio_results::read_vcd(&text)
-                .map_err(|error| CliError::Failure(format!("invalid VCD '{input}': {error}")))?;
-            // Store at the manifest run id (`vcd-import` for a VCD import),
-            // refusing to clobber a run that is already stored so an
-            // existing result is never silently overwritten.
+            // The upper-case label keeps the original VCD error wording
+            // byte-identical (`cannot read VCD ...`, `invalid VCD ...`,
+            // `cannot persist VCD ...`) and gives the FST arm the
+            // parallel `FST` wording.
+            let label = import_format.as_str().to_ascii_uppercase();
+            // Read and parse first, then validate the manifest run id
+            // and refuse to clobber: this ordering mirrors the original
+            // VCD arm, so a malformed input stores nothing (and reports
+            // the parse error even when the run would also clash).
+            let results = match import_format {
+                ResultsImportFormat::Vcd => {
+                    let text = read_input_text(root, &path, &input, "VCD")?;
+                    icstudio_results::read_vcd(&text).map_err(|error| {
+                        CliError::Failure(format!("invalid VCD '{input}': {error}"))
+                    })?
+                }
+                ResultsImportFormat::Fst => {
+                    let bytes = read_input_bytes(root, &path, &input, "FST")?;
+                    icstudio_results::read_fst(&bytes).map_err(|error| {
+                        CliError::Failure(format!("invalid FST '{input}': {error}"))
+                    })?
+                }
+            };
+            // Store at the manifest run id (`vcd-import` for a VCD
+            // import, `fst-import` for an FST import), refusing to
+            // clobber a run that is already stored so an existing
+            // result is never silently overwritten.
             let run_id = results.manifest().run_id.clone();
             if !valid_run_id(&run_id) {
                 return Err(CliError::Failure(format!(
-                    "cannot persist VCD '{input}': invalid run id '{run_id}'"
+                    "cannot persist {label} '{input}': invalid run id '{run_id}'"
                 )));
             }
             let destination = icstudio_spice::results_root(&path).join(&run_id);
             if destination.exists() {
                 return Err(CliError::Failure(format!(
-                    "cannot persist VCD '{input}': result run '{run_id}' already exists"
+                    "cannot persist {label} '{input}': result run '{run_id}' already exists"
                 )));
             }
             icstudio_results::ResultStore::save(&destination, &results).map_err(|error| {
-                CliError::Failure(format!("cannot persist VCD '{input}': {error}"))
+                CliError::Failure(format!("cannot persist {label} '{input}': {error}"))
             })?;
             writeln!(out, "{}", bounded_result_json(&results))?;
             Ok(())
@@ -3326,7 +3385,7 @@ mod tests {
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N]",
-            "results import --path PATH --input FILE",
+            "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME --rules FILE [--persist]",
             "lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]",
             "pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]",
@@ -7361,6 +7420,221 @@ $enddefinitions $end
             icstudio_results::ResultStore::open(&destination).expect("reopen after refusal");
         assert_eq!(reopened, expected);
         assert_eq!(value_at(&reopened, "top.clk", 10.0), 1.0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // Minimal valid FST stream (497 bytes) produced by the test-builder
+    // logic in `icstudio-results` (`vcd.rs` test helpers: big-endian block
+    // framing, a 321-byte header with timescale -9, a raw geometry block
+    // `[1]`, a zlib hierarchy block for scope `top` / wire var `clk`
+    // (length 1), and one `FST_BL_VCDATA_DYN_ALIAS2` block whose bits
+    // array is `0` at time 0 and whose single scalar wave changes `clk`
+    // to `1` at time 5). `icstudio-cli` has no FST writer and does not
+    // depend on `flate2`, so the builder's output bytes are embedded
+    // here as an escaped byte-string literal instead of being rebuilt
+    // in-test. Decoding it with `icstudio_results::read_fst` yields one
+    // signal, `top.clk`, on axis `[0, 5]` with values `[0, 1]`.
+    const FST_FIXTURE: &[u8] = b"\
+        \x00\x00\x00\x00\x00\x00\x00\x01\x49\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x05\x40\x05\xbf\x0a\x8b\x14\x57\
+        \x69\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\
+        \x01\x00\x00\x00\x00\x00\x00\x00\x01\xf7\x74\x65\x73\x74\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\
+        \x00\x00\x63\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x02\x01\x09\x01\x78\x9c\
+        \x33\x00\x00\x00\x31\x00\x31\x01\x5a\x01\x78\x9c\x63\x03\x00\x00\
+        \x07\x00\x07\x03\x00\x00\x00\x00\x00\x00\x00\x01\x78\x9c\x63\x60\
+        \x05\x00\x00\x07\x00\x06\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\
+        \x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x02\x03\x00\
+        \x00\x00\x00\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00\x00\x01\x00\
+        \x00\x00\x00\x00\x00\x00\x01\x01\x04\x00\x00\x00\x00\x00\x00\x00\
+        \x28\x00\x00\x00\x00\x00\x00\x00\x10\x78\x9c\xfb\xc7\x50\x92\x5f\
+        \xc0\xc0\x20\xc0\x90\x9c\x93\xcd\xc0\xc8\xf0\x1f\x00\x2a\x11\x04\
+        \x9c";
+
+    #[test]
+    fn results_import_fst_stores_refuses_clobber_and_rejects_bad_inputs() {
+        fn value_at(set: &icstudio_results::ResultSet, name: &str, time: f64) -> f64 {
+            let signal = &set.signals()[name];
+            let index = signal
+                .axis
+                .iter()
+                .position(|candidate| *candidate == time)
+                .unwrap_or_else(|| panic!("no sample at {time} for {name}"));
+            signal.values[index]
+        }
+
+        let root = new_commands_project("resultsfstimport");
+        let path = root.to_string_lossy().to_string();
+        let destination = icstudio_spice::results_root(&root).join("fst-import");
+
+        // A missing input names the path as given and stores nothing.
+        let (status, out, err) = run_capture(&[
+            "results",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            "missing.fst",
+            "--format",
+            "fst",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read FST 'missing.fst':"), "{err}");
+        assert!(!destination.exists());
+
+        // Malformed FST bytes are named as invalid and store nothing.
+        let malformed_file = root.join("bad.fst");
+        std::fs::write(&malformed_file, b"not an fst file").expect("write malformed fixture");
+        let malformed = malformed_file.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "results", "import", "--path", &path, "--input", &malformed, "--format", "fst",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid FST '{malformed}':")),
+            "{err}"
+        );
+        assert!(!destination.exists());
+
+        // An unknown format is a usage error listing `vcd|fst`, and
+        // stores nothing (it is rejected before the input is read).
+        let (status, out, err) = run_capture(&[
+            "results",
+            "import",
+            "--path",
+            &path,
+            "--input",
+            "missing.fst",
+            "--format",
+            "elf",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with(
+                "icstudio: unknown results import format 'elf'; expected 'vcd|fst'\n\n"
+            ),
+            "{err}"
+        );
+        assert!(!destination.exists());
+
+        // The embedded fixture imports successfully, prints the same
+        // bounded summary shape as `results show`, and stores at the
+        // FST manifest run id.
+        let input_file = root.join("wave.fst");
+        std::fs::write(&input_file, FST_FIXTURE).expect("write FST fixture");
+        let input = input_file.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "results", "import", "--path", &path, "--input", &input, "--format", "fst",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let shown = summary(&out);
+        assert_eq!(
+            shown
+                .get("manifest")
+                .and_then(|manifest| manifest.get("runId"))
+                .and_then(|value| value.as_str()),
+            Some("fst-import")
+        );
+        assert_eq!(
+            shown
+                .get("manifest")
+                .and_then(|manifest| manifest.get("solver"))
+                .and_then(|value| value.as_str()),
+            Some("fst")
+        );
+        assert_eq!(
+            shown.get("signalCount").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert!(matches!(
+            shown.get("truncated"),
+            Some(icstudio_platform::json::JsonValue::Bool(false))
+        ));
+        let signals = shown
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(signals.len(), 1);
+        let clk = signals
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("top.clk"))
+            .expect("clk signal");
+        assert_eq!(clk.get("samples").and_then(|value| value.as_i64()), Some(2));
+        assert_eq!(clk.get("min").and_then(|value| value.as_f64()), Some(0.0));
+        assert_eq!(clk.get("max").and_then(|value| value.as_f64()), Some(1.0));
+        assert_eq!(clk.get("first").and_then(|value| value.as_f64()), Some(0.0));
+        assert_eq!(clk.get("last").and_then(|value| value.as_f64()), Some(1.0));
+        let preview = clk
+            .get("preview")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].as_array().unwrap()[0].as_f64(), Some(0.0));
+        assert_eq!(preview[0].as_array().unwrap()[1].as_f64(), Some(0.0));
+        assert_eq!(preview[1].as_array().unwrap()[0].as_f64(), Some(5.0));
+        assert_eq!(preview[1].as_array().unwrap()[1].as_f64(), Some(1.0));
+
+        // The stored run reopens with identical signals and values.
+        let expected = icstudio_results::read_fst(FST_FIXTURE).expect("parse fixture FST");
+        let stored =
+            icstudio_results::ResultStore::open(&destination).expect("reopen imported run");
+        assert_eq!(stored, expected);
+        assert_eq!(stored.manifest().run_id, "fst-import");
+        assert_eq!(stored.signals().len(), 1);
+        assert_eq!(stored.signals()["top.clk"].axis, vec![0.0, 5.0]);
+        assert_eq!(value_at(&stored, "top.clk", 0.0), 0.0);
+        assert_eq!(value_at(&stored, "top.clk", 5.0), 1.0);
+        assert_eq!(stored.signals()["top.clk"].unit, "logic");
+
+        // `results show` agrees with the import summary for the stored run.
+        let (status, show_out, err) =
+            run_capture(&["results", "show", "--path", &path, "--run", "fst-import"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(show_out, out);
+
+        // A second import of the same file fails by name and leaves the
+        // stored run byte-for-byte unchanged.
+        let manifest_before =
+            std::fs::read_to_string(destination.join(icstudio_results::ResultStore::MANIFEST))
+                .expect("read stored manifest");
+        let (status, out, err) = run_capture(&[
+            "results", "import", "--path", &path, "--input", &input, "--format", "fst",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("result run 'fst-import' already exists"),
+            "{err}"
+        );
+        let manifest_after =
+            std::fs::read_to_string(destination.join(icstudio_results::ResultStore::MANIFEST))
+                .expect("read stored manifest after refused import");
+        assert_eq!(manifest_after, manifest_before);
+        let reopened =
+            icstudio_results::ResultStore::open(&destination).expect("reopen after refusal");
+        assert_eq!(reopened, expected);
+        assert_eq!(value_at(&reopened, "top.clk", 5.0), 1.0);
         let _ = std::fs::remove_dir_all(root);
     }
 
