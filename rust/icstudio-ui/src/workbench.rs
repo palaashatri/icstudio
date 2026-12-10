@@ -2763,31 +2763,44 @@ pub struct Workbench {
     technology_export_path: Option<Entity<InputState>>,
     /// Last successful stored-technology import confirmation, rendered in
     /// the `technology-import-confirmation` label; cleared by the next
-    /// stored-technology failure or by a show/export success.
+    /// stored-technology failure or by a show/update/export success.
     technology_import_confirmation: Option<String>,
     /// Last successful stored-technology show confirmation, rendered in
     /// the `technology-show-confirmation` label; cleared by the next
-    /// stored-technology failure or by an import/export success.
+    /// stored-technology failure or by an import/update/export success.
     technology_show_confirmation: Option<String>,
     /// Last successful stored-technology export confirmation, rendered in
     /// the `technology-export-confirmation` label; cleared by the next
-    /// stored-technology failure or by an import/show success.
+    /// stored-technology failure or by an import/show/update success.
     technology_export_confirmation: Option<String>,
-    /// Last stored-technology failure (import, show, or export), rendered
-    /// as `error: <message>` in the shared `technology-error` label;
-    /// cleared by the next stored-technology success. This one shared
-    /// error is deliberate (the three confirmations above stay distinct):
-    /// the controls are one compact block, so a single error line is the
-    /// latest outcome of whichever operation just ran.
+    /// Last successful stored-technology update confirmation, rendered in
+    /// the `technology-update-confirmation` label; cleared by the next
+    /// stored-technology failure or by an import/show/export success.
+    technology_update_confirmation: Option<String>,
+    /// Last stored-technology failure (import, show, export, or update),
+    /// rendered as `error: <message>` in the shared `technology-error`
+    /// label; cleared by the next stored-technology success. This one
+    /// shared error is deliberate (the four confirmations above stay
+    /// distinct): the controls are one compact block, so a single error
+    /// line is the latest outcome of whichever operation just ran.
     technology_error: Option<String>,
     /// Name of the stored technology most recently shown, remembered as
-    /// the export selection. Only a successful show sets this (import
-    /// does not select); failures leave it unchanged.
+    /// the export/update selection. Only a successful show sets this
+    /// (import does not select); failures leave it unchanged, and a
+    /// successful update keeps the same name.
     technology_selected: Option<String>,
     /// Library opened from the store by the successful show above, held
     /// so export serializes exactly the library that was shown
-    /// (CLI `technology export` opens the named stored technology).
+    /// (CLI `technology export` opens the named stored technology) and
+    /// so a successful update can replace it with the new library.
     technology_selected_library: Option<icstudio_project::LefLibrary>,
+    /// Revision captured when the technology above was shown
+    /// ([`TechnologyStore::open_with_revision`]). Update passes it as
+    /// the expected revision to [`TechnologyStore::save_at`]; a
+    /// successful update refreshes it to the new revision, while
+    /// failures leave it unchanged, so a stale revision stays stale
+    /// (and keeps conflicting) until the technology is shown again.
+    technology_selected_revision: Option<u64>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -3215,9 +3228,11 @@ impl Workbench {
             technology_import_confirmation: None,
             technology_show_confirmation: None,
             technology_export_confirmation: None,
+            technology_update_confirmation: None,
             technology_error: None,
             technology_selected: None,
             technology_selected_library: None,
+            technology_selected_revision: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -12350,13 +12365,14 @@ impl Workbench {
     /// `technology.import`) exactly.
     ///
     /// Bounds: storage only. Nothing attaches a stored technology to any
-    /// library or cell, and storing is create-only with no
-    /// update/revisioning: a duplicate name is refused by
-    /// [`TechnologyStore::save_new`] and leaves the stored file
-    /// unchanged. The stored bytes are canonical: `save_new` persists
-    /// the [`write_lef`] re-emission of the parsed library, not the
-    /// original file text. Importing does not select the technology for
-    /// export; only a successful [`Workbench::show_technology`] does.
+    /// library or cell, and storing is create-only: a duplicate name is
+    /// refused by [`TechnologyStore::save_new`] and leaves the stored
+    /// file unchanged (replacing a stored technology is the separate
+    /// revision-checked [`Workbench::update_technology`]). The stored
+    /// bytes are canonical: `save_new` persists the [`write_lef`]
+    /// re-emission of the parsed library, not the original file text.
+    /// Importing does not select the technology for export/update; only
+    /// a successful [`Workbench::show_technology`] does.
     ///
     /// With no project root open this is the named error
     /// `no project root is open` (the stored-technology buttons stay
@@ -12376,12 +12392,12 @@ impl Workbench {
     /// '<name>': <n> layers, <n> vias, <n> macros, dbuPerMicron <n>`)
     /// is recorded in `technology_import_confirmation` — rendered in
     /// the `technology-import-confirmation` label — the shared
-    /// `technology_error` and the show/export confirmations are
+    /// `technology_error` and the show/update/export confirmations are
     /// cleared, and the stored listing is refreshed so the new
     /// technology appears as a `technology-show-<name>` button. On any
     /// failure the message is recorded in `technology_error` —
     /// rendered as `error: <message>` in the `technology-error` label —
-    /// all three confirmations are cleared, and nothing is stored.
+    /// all four confirmations are cleared, and nothing is stored.
     pub fn import_technology(&mut self, path: &Path, name: &str) -> Result<String, String> {
         match self.import_technology_inner(path, name) {
             Ok(confirmation) => {
@@ -12389,6 +12405,7 @@ impl Workbench {
                 self.technology_import_confirmation = Some(confirmation.clone());
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
                 self.refresh_stored();
                 Ok(confirmation)
             }
@@ -12396,6 +12413,7 @@ impl Workbench {
                 self.technology_import_confirmation = None;
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -12435,61 +12453,69 @@ impl Workbench {
     /// With no project root open this is the named error
     /// `no project root is open`. An unknown name is the store's named
     /// `unknown technology '<name>'` (names are trimmed, then validated
-    /// by [`TechnologyStore::open`], so an invalid name is the store's
-    /// named message). On success the opened library is remembered
-    /// (name and library) as the export selection, the shared
-    /// `technology_error` and the import/export confirmations are
-    /// cleared, and the one-line confirmation (`showed technology
-    /// '<name>': <n> layers, <n> vias, <n> macros, dbuPerMicron <n>`,
-    /// the inspect-style exact counts, never truncated lists) is
+    /// by [`TechnologyStore::open_with_revision`], so an invalid name is
+    /// the store's named message). On success the opened library and
+    /// its stored revision are remembered (name, library, and revision)
+    /// as the export/update selection, the shared `technology_error`
+    /// and the import/update/export confirmations are cleared, and the
+    /// one-line confirmation (`showed technology '<name>': <n> layers,
+    /// <n> vias, <n> macros, dbuPerMicron <n>, revision <n>`, the
+    /// inspect-style exact counts plus the revision captured for a
+    /// later revision-checked update, never truncated lists) is
     /// recorded in `technology_show_confirmation` — rendered in the
     /// `technology-show-confirmation` label — and returned. On failure
-    /// the message is recorded in `technology_error`, all three
-    /// confirmations are cleared, and the previous export selection
-    /// (if any) is kept unchanged.
+    /// the message is recorded in `technology_error`, all four
+    /// confirmations are cleared, and the previous export/update
+    /// selection (if any) is kept unchanged.
     pub fn show_technology(&mut self, name: &str) -> Result<String, String> {
         match self.show_technology_inner(name) {
-            Ok((name, library, confirmation)) => {
+            Ok((name, library, revision, confirmation)) => {
                 self.technology_selected = Some(name);
                 self.technology_selected_library = Some(library);
+                self.technology_selected_revision = Some(revision);
                 self.technology_error = None;
                 self.technology_import_confirmation = None;
                 self.technology_show_confirmation = Some(confirmation.clone());
                 self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
                 self.technology_import_confirmation = None;
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
         }
     }
 
-    /// Opens `name` from the store and formats the show confirmation,
-    /// returning the trimmed name and the opened library beside it for
-    /// the export selection (see [`Workbench::show_technology`]).
+    /// Opens `name` (with its revision) from the store and formats the
+    /// show confirmation, returning the trimmed name, the opened
+    /// library, and the stored revision beside it for the
+    /// export/update selection (see [`Workbench::show_technology`]).
     fn show_technology_inner(
         &self,
         name: &str,
-    ) -> Result<(String, icstudio_project::LefLibrary, String), String> {
+    ) -> Result<(String, icstudio_project::LefLibrary, u64, String), String> {
         let root = self
             .project_root
             .clone()
             .ok_or_else(|| "no project root is open".to_string())?;
         let name = name.trim().to_string();
-        let library = TechnologyStore::open(&root, &name).map_err(|error| error.to_string())?;
+        let (library, revision) =
+            TechnologyStore::open_with_revision(&root, &name).map_err(|error| error.to_string())?;
         let confirmation = format!(
             "showed technology '{name}': {} layers, {} vias, {} macros, \
-             dbuPerMicron {}",
+             dbuPerMicron {}, revision {}",
             library.layers.len(),
             library.vias.len(),
             library.macros.len(),
-            library.dbu_per_micron
+            library.dbu_per_micron,
+            revision
         );
-        Ok((name, library, confirmation))
+        Ok((name, library, revision, confirmation))
     }
 
     /// Exports the currently shown (selected) stored technology to
@@ -12519,13 +12545,13 @@ impl Workbench {
     /// `cannot write lef library '<output-as-given>': ...`), exactly as
     /// [`Workbench::emit_lef`] does.
     ///
-    /// On success the shared `technology_error` and the import/show
-    /// confirmations are cleared and the confirmation (`exported
-    /// technology '<name>' to '<output>' (<n> bytes, <n> layers, <n>
-    /// vias, <n> macros)`) is recorded in
+    /// On success the shared `technology_error` and the
+    /// import/show/update confirmations are cleared and the
+    /// confirmation (`exported technology '<name>' to '<output>' (<n>
+    /// bytes, <n> layers, <n> vias, <n> macros)`) is recorded in
     /// `technology_export_confirmation` — rendered in the
     /// `technology-export-confirmation` label — and returned. On any
-    /// failure the message is recorded in `technology_error`, all three
+    /// failure the message is recorded in `technology_error`, all four
     /// confirmations are cleared, nothing is written, and the export
     /// selection is kept so the export can be retried.
     pub fn export_technology(&mut self, output: &Path) -> Result<String, String> {
@@ -12535,12 +12561,14 @@ impl Workbench {
                 self.technology_import_confirmation = None;
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = Some(confirmation.clone());
+                self.technology_update_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
                 self.technology_import_confirmation = None;
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -12583,6 +12611,121 @@ impl Workbench {
         ))
     }
 
+    /// Replaces the currently shown (selected) stored technology with
+    /// the LEF library at `path`, revision-checked against the revision
+    /// captured when it was shown, mirroring CLI `technology update
+    /// --expected-revision` (and MCP `technology.update`) exactly.
+    ///
+    /// Bounds: storage only, as in [`Workbench::import_technology`] —
+    /// nothing attaches a stored technology to any library or cell.
+    /// The update is revision-checked through
+    /// [`TechnologyStore::save_at`]: the `.lef`/`.rev` pair is renamed
+    /// `.lef` first, then `.rev`, with no journal, so the crash window
+    /// between the two renames mirrors the store docs (a crash there
+    /// can leave the new library beside the old revision). An external
+    /// change since the show is therefore a conflict, never a silent
+    /// clobber.
+    ///
+    /// Order mirrors the CLI: with no technology shown this is the
+    /// named error `no technology is selected to update` (the Update
+    /// button stays enabled like the Export button, so the click
+    /// surfaces it, and the selection check comes first as for export).
+    /// The LEF file is then read and parsed first — before any store
+    /// access — with the same named errors as
+    /// [`Workbench::import_technology`] (`enter a lef file path`,
+    /// `cannot read lef library '<path-as-given>': ...`,
+    /// `invalid lef library '<path-as-given>': ...`; a relative path
+    /// resolves against the project root), so a missing or malformed
+    /// input writes nothing. Only then does `save_at` run with the
+    /// shown revision as the expected revision: a stale expectation is
+    /// the store's verbatim `revision conflict: expected <shown>,
+    /// current <stored>` error containing those expected/current
+    /// numbers, an unknown name is `unknown technology '<name>'`, and
+    /// neither writes anything (the stored bytes stay unchanged).
+    ///
+    /// On success the confirmation — one line in words mirroring the
+    /// CLI JSON summary's fields (`name`, `revision`, `layers`,
+    /// `vias`, `macros`, `dbuPerMicron`): `updated technology '<name>'
+    /// to revision <n>: <n> layers, <n> vias, <n> macros,
+    /// dbuPerMicron <n>` — is recorded in
+    /// `technology_update_confirmation`, rendered in the
+    /// `technology-update-confirmation` label; the shared
+    /// `technology_error` and the import/show/export confirmations are
+    /// cleared; the shown selection stays the same technology but is
+    /// refreshed to the new library and new revision (so a further
+    /// update without re-showing checks against the new revision);
+    /// and the stored listing is refreshed. On any failure the message
+    /// is recorded in `technology_error`, all four confirmations are
+    /// cleared, nothing is written, and the selection (name, library,
+    /// and shown revision) is kept unchanged so the update can be
+    /// retried — a stale revision keeps conflicting until the user
+    /// shows the technology again to capture the current revision.
+    pub fn update_technology(&mut self, path: &Path) -> Result<String, String> {
+        match self.update_technology_inner(path) {
+            Ok((name, library, revision, confirmation)) => {
+                self.technology_selected = Some(name);
+                self.technology_selected_library = Some(library);
+                self.technology_selected_revision = Some(revision);
+                self.technology_error = None;
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = Some(confirmation.clone());
+                self.refresh_stored();
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
+                self.technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Selection check, parse-first LEF load, and the revision-checked
+    /// [`TechnologyStore::save_at`] of [`Workbench::update_technology`],
+    /// in CLI order, returning the (unchanged) name, the new library,
+    /// and the new revision beside the confirmation for the refreshed
+    /// selection.
+    fn update_technology_inner(
+        &self,
+        path: &Path,
+    ) -> Result<(String, icstudio_project::LefLibrary, u64, String), String> {
+        let (name, expected_revision) = match (
+            &self.technology_selected,
+            &self.technology_selected_library,
+            self.technology_selected_revision,
+        ) {
+            (Some(name), Some(_), Some(revision)) => (name.clone(), revision),
+            _ => return Err("no technology is selected to update".to_string()),
+        };
+        // Parse first, before any store access (and before the
+        // project-root check the store write needs), as the CLI does —
+        // a missing or malformed input leaves the stored bytes
+        // unchanged.
+        let (_, library) = self.load_typed_lef_library(path)?;
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        // The store's own named errors pass through verbatim, including
+        // `revision conflict: expected <shown>, current <stored>`.
+        let revision = TechnologyStore::save_at(&root, &name, expected_revision, &library)
+            .map_err(|error| error.to_string())?;
+        let confirmation = format!(
+            "updated technology '{name}' to revision {revision}: {} layers, \
+             {} vias, {} macros, dbuPerMicron {}",
+            library.layers.len(),
+            library.vias.len(),
+            library.macros.len(),
+            library.dbu_per_micron
+        );
+        Ok((name, library, revision, confirmation))
+    }
+
     /// Applies the name typed into the stored-technology controls plus
     /// the LEF input path typed into the "LEF file" controls above them
     /// to Import.
@@ -12620,6 +12763,21 @@ impl Workbench {
     fn apply_technology_export(&mut self, cx: &mut Context<Self>) {
         let text = self.technology_export_path_value(cx);
         let _ = self.export_technology(Path::new(text.trim()));
+        cx.notify();
+    }
+
+    /// Applies the LEF input path typed into the "LEF file" controls
+    /// above to Update. The typed text is passed as given (trimmed) so
+    /// errors quote the path as typed;
+    /// [`Workbench::update_technology`] resolves it against the project
+    /// root when relative, checks it against the shown selection's
+    /// captured revision, and records the outcome in
+    /// `technology_update_confirmation` / `technology_error`. The input
+    /// is kept on success and on failure, so the same path can be
+    /// corrected in place or re-applied after re-showing.
+    fn apply_technology_update(&mut self, cx: &mut Context<Self>) {
+        let text = self.lef_input_path_value(cx);
+        let _ = self.update_technology(Path::new(text.trim()));
         cx.notify();
     }
 
@@ -14446,8 +14604,8 @@ struct HierarchyPanels<'a> {
     schematic_file: SchematicFileControls<'a>,
     /// LEF inspect/emit controls of the Stored designs section.
     lef_file: LefFileControls<'a>,
-    /// Stored-technology import/show/export controls of the Stored
-    /// designs section (after the LEF file controls).
+    /// Stored-technology import/show/update/export controls of the
+    /// Stored designs section (after the LEF file controls).
     technology_controls: StoredTechnologyControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
@@ -14740,10 +14898,10 @@ struct LefFileControls<'a> {
     emit_error: Option<&'a str>,
 }
 
-/// Borrowed state the stored-technology import/show/export controls
-/// render (see [`Workbench::import_technology`],
-/// [`Workbench::show_technology`], and
-/// [`Workbench::export_technology`]). Storage only: nothing here
+/// Borrowed state the stored-technology import/show/update/export
+/// controls render (see [`Workbench::import_technology`],
+/// [`Workbench::show_technology`], [`Workbench::update_technology`],
+/// and [`Workbench::export_technology`]). Storage only: nothing here
 /// attaches a stored technology to a library or cell.
 struct StoredTechnologyControls<'a> {
     /// Stored technology names, sorted (`TechnologyStore::list` via
@@ -14762,7 +14920,10 @@ struct StoredTechnologyControls<'a> {
     /// Last export confirmation, shown in
     /// `technology-export-confirmation`.
     export_confirmation: Option<&'a str>,
-    /// Last failure of any of the three operations, shown as
+    /// Last update confirmation, shown in
+    /// `technology-update-confirmation`.
+    update_confirmation: Option<&'a str>,
+    /// Last failure of any of the four operations, shown as
     /// `error: <message>` in the shared `technology-error` label.
     error: Option<&'a str>,
 }
@@ -14778,7 +14939,7 @@ struct StoredTechnologyControls<'a> {
 /// beside those create forms under the same list. The "Schematic file" CDL/Spectre
 /// export/import controls sit beside the layout file controls, and the
 /// "LEF file" inspect/emit controls sit beside those, and the
-/// stored-technology import/show/export controls sit beside those.
+/// stored-technology import/show/update/export controls sit beside those.
 #[allow(clippy::too_many_arguments)]
 fn stored_designs_section(
     stored: &StoredDesigns,
@@ -15698,18 +15859,24 @@ fn lef_file_controls(
 /// `technology-list-count` note (see `stored_technology_controls`).
 const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 
-/// Stored-technology import/show/export controls under the "LEF file"
-/// controls (see [`Workbench::import_technology`],
-/// [`Workbench::show_technology`], and
-/// [`Workbench::export_technology`] for the CLI/MCP-mirroring
+/// Stored-technology import/show/update/export controls under the
+/// "LEF file" controls (see [`Workbench::import_technology`],
+/// [`Workbench::show_technology`], [`Workbench::update_technology`],
+/// and [`Workbench::export_technology`] for the CLI/MCP-mirroring
 /// semantics). Storage only: nothing here attaches a stored technology
-/// to a library or cell, storing is create-only, and the stored bytes
-/// are canonical.
+/// to a library or cell, importing is create-only, updating is
+/// revision-checked against the revision captured by Show (with the
+/// store's no-journal `.lef`-then-`.rev` crash window), and the stored
+/// bytes are canonical.
 ///
 /// Element ids: name input `technology-name-input`, Import button
 /// `technology-import-button` (imports the LEF library named in the
 /// shared `lef-input-path-input` field above, under the typed name),
-/// import confirmation `technology-import-confirmation`; one Show
+/// Update button `technology-update-button` (replaces the technology
+/// most recently shown, remembered by Show, with the LEF library named
+/// in that same shared field, at the shown revision; the typed name is
+/// ignored), import confirmation `technology-import-confirmation`,
+/// update confirmation `technology-update-confirmation`; one Show
 /// button per rendered technology, `technology-show-<name>`, plus the
 /// exact total in `technology-list-count` when the list is truncated
 /// (below); show confirmation `technology-show-confirmation`; export
@@ -15717,13 +15884,14 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// `technology-export-button` (exports the technology most recently
 /// shown, remembered by Show), export confirmation
 /// `technology-export-confirmation`; and the one shared failure label
-/// `technology-error` (`error: <message>`) for all three operations.
+/// `technology-error` (`error: <message>`) for all four operations.
 /// Paths are typed only (no native dialog) and resolve against the
 /// project root when relative. With no project open the list is empty
 /// (no placeholder row) and the buttons stay enabled like the LEF file
 /// buttons above, so a click surfaces the named error
-/// (`no project root is open` / `no technology is selected to export`)
-/// in `technology-error` instead of doing nothing silently.
+/// (`no project root is open` / `no technology is selected to export` /
+/// `no technology is selected to update`) in `technology-error`
+/// instead of doing nothing silently.
 ///
 /// List bound: at most the first [`MAX_STORED_TECHNOLOGIES_SHOWN`]
 /// names of the sorted store list become buttons, in one wrapping row;
@@ -15734,7 +15902,9 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// Compactness: no header row (like the schematic/LEF file controls
 /// above, a header here would push the Hierarchy panel's
 /// fold-sensitive rows below further down) — one import row (name +
-/// Import; the LEF path field is reused, not duplicated), the
+/// Import + Update; the LEF path field is reused, not duplicated, and
+/// Update joins this row rather than adding one because it is, like
+/// Import, a store-writing operation reading that shared field), the
 /// conditional wrapping list row, and one export row (path + Export).
 /// Only the one-line confirmation/error labels are conditional.
 fn stored_technology_controls(
@@ -15748,6 +15918,7 @@ fn stored_technology_controls(
         show_confirmation,
         export_path,
         export_confirmation,
+        update_confirmation,
         error,
     } = controls_state;
     let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
@@ -15790,11 +15961,45 @@ fn stored_technology_controls(
                 },
             )),
     );
+    // Update joins the import row (no new row — panel growth here would
+    // push the Hierarchy panel's fold-sensitive rows further down): it
+    // is the other store-writing operation and reads the same shared
+    // LEF input field above, but it acts on the technology most
+    // recently shown (name + revision captured by Show), not on the
+    // typed name in this row.
+    import_row = import_row.child(
+        Button::new("technology-update-button")
+            .label("Update")
+            .compact()
+            .tooltip(
+                "Replace the shown stored technology with the LEF library named in \
+                 the LEF file path above, checked against the revision captured \
+                 when it was shown",
+            )
+            .accessibility_label("Update shown stored technology")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_technology_update(cx);
+                    cx.notify();
+                },
+            )),
+    );
     controls = controls.child(import_row);
     if let Some(confirmation) = import_confirmation {
         controls = controls.child(
             Label::new(confirmation.to_string())
                 .id("technology-import-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(confirmation) = update_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("technology-update-confirmation")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.success)),
         );
@@ -18215,6 +18420,9 @@ fn dock_content(
                             export_path: workbench.technology_export_path.as_ref(),
                             export_confirmation: workbench
                                 .technology_export_confirmation
+                                .as_deref(),
+                            update_confirmation: workbench
+                                .technology_update_confirmation
                                 .as_deref(),
                             error: workbench.technology_error.as_deref(),
                         },
@@ -31705,8 +31913,10 @@ END LIBRARY
             assert!(window.try_find("technology-name-input").is_some());
             assert!(window.try_find("technology-export-path-input").is_some());
             assert!(window.try_find("technology-import-button").is_some());
+            assert!(window.try_find("technology-update-button").is_some());
             assert!(window.try_find("technology-export-button").is_some());
             assert!(window.try_find("technology-import-confirmation").is_none());
+            assert!(window.try_find("technology-update-confirmation").is_none());
             assert!(window.try_find("technology-show-confirmation").is_none());
             assert!(window.try_find("technology-export-confirmation").is_none());
             assert!(window.try_find("technology-error").is_none());
@@ -31780,7 +31990,7 @@ END LIBRARY
             assert_eq!(
                 confirmation,
                 "showed technology 'tech1': 3 layers, 1 vias, 2 macros, \
-                 dbuPerMicron 2000"
+                 dbuPerMicron 2000, revision 1"
             );
 
             // Export the shown technology to a nested typed path.
@@ -31941,6 +32151,310 @@ END LIBRARY
     }
 
     #[gpui_kit::test]
+    fn hierarchy_stored_technology_update_replaces_shown_library_at_next_revision(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let updated_text = "VERSION 5.8 ;\nUNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n  TYPE ROUTING ;\nEND metal1\nEND LIBRARY\n";
+        std::fs::write(root.path().join("updated.lef"), updated_text).expect("write updated LEF");
+        let original = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        let updated = icstudio_project::parse_lef(updated_text).expect("parse updated LEF");
+        // Import-equivalent store at revision 1, as GUI import stores it.
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &original)
+            .expect("store fixture technology");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls (including
+        // the Update button on the import row) sit below the
+        // stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF file
+        // controls in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-update-button").is_some());
+            assert!(window.try_find("technology-update-confirmation").is_none());
+            assert!(window.try_find("technology-error").is_none());
+
+            // Show captures revision 1 for the revision-checked update.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            let confirmation = window
+                .find("technology-show-confirmation")
+                .value()
+                .expect("technology-show confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "showed technology 'tech1': 3 layers, 1 vias, 2 macros, \
+                 dbuPerMicron 2000, revision 1"
+            );
+
+            // Type the new LEF path into the shared LEF input and Update.
+            type_into(window, cx, "lef-input-path-input", "updated.lef");
+            window.click("technology-update-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("technology-error").is_none());
+            assert!(window.try_find("technology-show-confirmation").is_none());
+            assert!(window.try_find("technology-import-confirmation").is_none());
+            assert!(window.try_find("technology-export-confirmation").is_none());
+            let confirmation = window
+                .find("technology-update-confirmation")
+                .value()
+                .expect("technology-update confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "updated technology 'tech1' to revision 2: 1 layers, 0 vias, \
+                 0 macros, dbuPerMicron 1000"
+            );
+            // The store now holds the new library at revision 2.
+            assert_eq!(
+                icstudio_project::TechnologyStore::open(root.path(), "tech1")
+                    .expect("reopen updated technology"),
+                updated
+            );
+            assert_eq!(
+                icstudio_project::TechnologyStore::open_with_revision(root.path(), "tech1")
+                    .expect("reopen updated technology with revision"),
+                (updated.clone(), 2)
+            );
+            assert_eq!(
+                std::fs::read(
+                    icstudio_project::TechnologyStore::revision_path(root.path(), "tech1")
+                        .expect("revision path")
+                )
+                .expect("read revision sidecar"),
+                b"2"
+            );
+
+            // The shown revision was refreshed: a second Update with no
+            // re-show checks against revision 2 and lands at revision 3.
+            // (The typed path is kept; the file it names is swapped, as
+            // in the duplicate-import step of the round-trip test.)
+            std::fs::write(root.path().join("updated.lef"), LEF_GUI_FIXTURE)
+                .expect("write third LEF");
+            window.click("technology-update-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            let confirmation = window
+                .find("technology-update-confirmation")
+                .value()
+                .expect("technology-update confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "updated technology 'tech1' to revision 3: 3 layers, 1 vias, \
+                 2 macros, dbuPerMicron 2000"
+            );
+        })
+        .unwrap();
+
+        assert_eq!(
+            icstudio_project::TechnologyStore::list(root.path()).expect("list technologies"),
+            ["tech1"]
+        );
+        assert_eq!(
+            icstudio_project::TechnologyStore::open(root.path(), "tech1")
+                .expect("open twice-updated technology"),
+            original
+        );
+        assert_eq!(
+            std::fs::read(
+                icstudio_project::TechnologyStore::revision_path(root.path(), "tech1").unwrap()
+            )
+            .unwrap(),
+            b"3"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_stored_technology_update_conflict_with_external_change_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let updated_text = "VERSION 5.8 ;\nUNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n  TYPE ROUTING ;\nEND metal1\nEND LIBRARY\n";
+        std::fs::write(root.path().join("updated.lef"), updated_text).expect("write updated LEF");
+        let original = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &original)
+            .expect("store fixture technology");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls sit below
+        // the stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF file
+        // controls in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Show captures revision 1.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+
+            // An external writer bumps the stored technology to
+            // revision 2 behind the GUI's back.
+            let mut external = original.clone();
+            external.dbu_per_micron = 1500;
+            assert_eq!(
+                icstudio_project::TechnologyStore::save_at(root.path(), "tech1", 1, &external)
+                    .expect("external bump"),
+                2
+            );
+            let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1")
+                .expect("stored technology path");
+            let bytes_after_bump =
+                std::fs::read(&stored_path).expect("read externally bumped technology");
+
+            // The GUI update still expects the shown revision 1.
+            type_into(window, cx, "lef-input-path-input", "updated.lef");
+            window.click("technology-update-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(error, "error: revision conflict: expected 1, current 2");
+            assert!(window.try_find("technology-update-confirmation").is_none());
+            assert!(window.try_find("technology-show-confirmation").is_none());
+            // The conflict wrote nothing: the externally bumped bytes
+            // and revision 2 sidecar are exactly as left.
+            assert_eq!(
+                std::fs::read(&stored_path).expect("reread stored technology"),
+                bytes_after_bump
+            );
+            assert_eq!(
+                std::fs::read(
+                    icstudio_project::TechnologyStore::revision_path(root.path(), "tech1")
+                        .expect("revision path")
+                )
+                .expect("read revision sidecar"),
+                b"2"
+            );
+        })
+        .unwrap();
+
+        let mut external = original.clone();
+        external.dbu_per_micron = 1500;
+        assert_eq!(
+            icstudio_project::TechnologyStore::open(root.path(), "tech1")
+                .expect("open externally bumped technology"),
+            external
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_stored_technology_update_without_a_selection_and_with_malformed_lef_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        std::fs::write(
+            root.path().join("updated.lef"),
+            "VERSION 5.8 ;\nUNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n  TYPE ROUTING ;\nEND metal1\nEND LIBRARY\n",
+        )
+        .expect("write updated LEF");
+        let original = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        let canonical = icstudio_project::write_lef(&original).expect("serialize fixture LEF");
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &original)
+            .expect("store fixture technology");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls sit below
+        // the stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, and the LEF file
+        // controls in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1")
+                .expect("stored technology path");
+
+            // Nothing shown yet: Update is the named no-selection error
+            // and writes nothing.
+            type_into(window, cx, "lef-input-path-input", "updated.lef");
+            window.click("technology-update-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(error, "error: no technology is selected to update");
+            assert!(window.try_find("technology-update-confirmation").is_none());
+            assert_eq!(
+                std::fs::read_to_string(&stored_path).expect("read stored technology"),
+                canonical
+            );
+
+            // Show, then swap the file the typed path names for a
+            // malformed LEF (unterminated LAYER): parse-first means the
+            // malformed update is the named invalid-library error and
+            // the stored bytes stay unchanged.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            std::fs::write(
+                root.path().join("updated.lef"),
+                "LAYER metal1\n  TYPE ROUTING ;\n",
+            )
+            .expect("write malformed LEF");
+            window.click("technology-update-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: invalid lef library 'updated.lef':"),
+                "{error}"
+            );
+            assert!(window.try_find("technology-update-confirmation").is_none());
+            assert!(window.try_find("technology-show-confirmation").is_none());
+            assert_eq!(
+                std::fs::read_to_string(&stored_path).expect("reread stored technology"),
+                canonical
+            );
+        })
+        .unwrap();
+
+        assert_eq!(
+            icstudio_project::TechnologyStore::open(root.path(), "tech1")
+                .expect("open stored technology"),
+            original
+        );
+        assert_eq!(
+            icstudio_project::TechnologyStore::revision(root.path(), "tech1")
+                .expect("stored revision"),
+            1
+        );
+        assert_eq!(
+            std::fs::read(
+                icstudio_project::TechnologyStore::revision_path(root.path(), "tech1").unwrap()
+            )
+            .unwrap(),
+            b"1"
+        );
+    }
+
+    #[gpui_kit::test]
     fn hierarchy_stored_technology_list_is_bounded_with_an_exact_count_note(
         cx: &mut TestAppContext,
     ) {
@@ -32039,6 +32553,8 @@ END LIBRARY
         assert!(workbench.technology_export_confirmation.is_none());
         assert!(workbench.technology_selected.is_none());
         assert!(workbench.technology_selected_library.is_none());
+        assert!(workbench.technology_selected_revision.is_none());
+        assert!(workbench.technology_update_confirmation.is_none());
         assert_eq!(workbench.stored.technologies, ["tech1"]);
         let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1").unwrap();
         assert_eq!(
@@ -32089,7 +32605,7 @@ END LIBRARY
         assert_eq!(
             confirmation,
             "showed technology 'tech1': 3 layers, 1 vias, 2 macros, \
-             dbuPerMicron 2000"
+             dbuPerMicron 2000, revision 1"
         );
         assert_eq!(
             workbench.technology_show_confirmation.as_deref(),
@@ -32101,6 +32617,7 @@ END LIBRARY
             workbench.technology_selected_library.as_ref(),
             Some(&original)
         );
+        assert_eq!(workbench.technology_selected_revision, Some(1));
 
         // A failed show keeps the previous selection unchanged.
         let error = workbench.show_technology("missing").unwrap_err();
@@ -32110,6 +32627,7 @@ END LIBRARY
             workbench.technology_selected_library.as_ref(),
             Some(&original)
         );
+        assert_eq!(workbench.technology_selected_revision, Some(1));
         assert!(workbench.technology_show_confirmation.is_none());
 
         // Export with an empty output names the path (after the
@@ -32144,6 +32662,171 @@ END LIBRARY
     }
 
     #[test]
+    fn stored_technology_update_is_revision_checked_and_refreshes_the_selection() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let updated_text = "VERSION 5.8 ;\nUNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n\
+             LAYER metal1\n  TYPE ROUTING ;\nEND metal1\nEND LIBRARY\n";
+        std::fs::write(root.path().join("updated.lef"), updated_text).expect("write updated LEF");
+        std::fs::write(
+            root.path().join("bad.lef"),
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        )
+        .expect("write malformed LEF");
+        let original = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        let updated = icstudio_project::parse_lef(updated_text).expect("parse updated LEF");
+        let canonical = icstudio_project::write_lef(&original).expect("serialize fixture LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1").unwrap();
+        let sidecar =
+            icstudio_project::TechnologyStore::revision_path(root.path(), "tech1").unwrap();
+
+        workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .expect("import fixture technology");
+
+        // No selection yet (import does not select): the named error,
+        // recorded in the shared technology-error, and nothing written.
+        let error = workbench
+            .update_technology(Path::new("updated.lef"))
+            .unwrap_err();
+        assert_eq!(error, "no technology is selected to update");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("no technology is selected to update")
+        );
+        assert!(workbench.technology_update_confirmation.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&stored_path).expect("read stored technology"),
+            canonical
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"1");
+
+        // Show captures revision 1.
+        let confirmation = workbench
+            .show_technology("tech1")
+            .expect("show stored technology");
+        assert_eq!(
+            confirmation,
+            "showed technology 'tech1': 3 layers, 1 vias, 2 macros, \
+             dbuPerMicron 2000, revision 1"
+        );
+        assert_eq!(workbench.technology_selected_revision, Some(1));
+
+        // Missing and malformed inputs are parse-first named errors and
+        // write nothing; the selection (library + revision) is kept.
+        let error = workbench
+            .update_technology(Path::new("missing.lef"))
+            .unwrap_err();
+        assert!(
+            error.starts_with("cannot read lef library 'missing.lef':"),
+            "{error}"
+        );
+        let error = workbench
+            .update_technology(Path::new("bad.lef"))
+            .unwrap_err();
+        assert!(
+            error.starts_with("invalid lef library 'bad.lef':"),
+            "{error}"
+        );
+        assert!(workbench.technology_update_confirmation.is_none());
+        assert_eq!(workbench.technology_selected_revision, Some(1));
+        assert_eq!(
+            workbench.technology_selected_library.as_ref(),
+            Some(&original)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stored_path).expect("reread stored technology"),
+            canonical
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"1");
+
+        // An external bump to revision 2 makes the shown revision 1
+        // stale: the store's verbatim conflict wording, recorded in
+        // technology-error, and the externally stored bytes unchanged.
+        let mut external = original.clone();
+        external.dbu_per_micron = 1500;
+        assert_eq!(
+            icstudio_project::TechnologyStore::save_at(root.path(), "tech1", 1, &external)
+                .expect("external bump"),
+            2
+        );
+        let bytes_after_bump = std::fs::read(&stored_path).unwrap();
+        let error = workbench
+            .update_technology(Path::new("updated.lef"))
+            .unwrap_err();
+        assert_eq!(error, "revision conflict: expected 1, current 2");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("revision conflict: expected 1, current 2")
+        );
+        assert!(workbench.technology_update_confirmation.is_none());
+        assert_eq!(std::fs::read(&stored_path).unwrap(), bytes_after_bump);
+        assert_eq!(
+            icstudio_project::TechnologyStore::open(root.path(), "tech1").unwrap(),
+            external
+        );
+        // The stale selection is kept: it keeps conflicting until the
+        // technology is shown again.
+        assert_eq!(workbench.technology_selected_revision, Some(1));
+        assert_eq!(
+            workbench.technology_selected_library.as_ref(),
+            Some(&original)
+        );
+
+        // Re-show captures revision 2 (and the external library).
+        let confirmation = workbench
+            .show_technology("tech1")
+            .expect("reshow externally bumped technology");
+        assert_eq!(
+            confirmation,
+            "showed technology 'tech1': 3 layers, 1 vias, 2 macros, \
+             dbuPerMicron 1500, revision 2"
+        );
+        assert_eq!(workbench.technology_selected_revision, Some(2));
+
+        // Update now succeeds to revision 3, refreshes the selection,
+        // and records the one-line confirmation mirroring the CLI
+        // summary fields in words.
+        let confirmation = workbench
+            .update_technology(Path::new("updated.lef"))
+            .expect("update shown technology");
+        assert_eq!(
+            confirmation,
+            "updated technology 'tech1' to revision 3: 1 layers, 0 vias, \
+             0 macros, dbuPerMicron 1000"
+        );
+        assert_eq!(
+            workbench.technology_update_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert!(workbench.technology_error.is_none());
+        assert!(workbench.technology_import_confirmation.is_none());
+        assert!(workbench.technology_show_confirmation.is_none());
+        assert!(workbench.technology_export_confirmation.is_none());
+        assert_eq!(workbench.technology_selected.as_deref(), Some("tech1"));
+        assert_eq!(
+            workbench.technology_selected_library.as_ref(),
+            Some(&updated)
+        );
+        assert_eq!(workbench.technology_selected_revision, Some(3));
+        assert_eq!(
+            icstudio_project::TechnologyStore::open(root.path(), "tech1").unwrap(),
+            updated
+        );
+        assert_eq!(
+            icstudio_project::TechnologyStore::open_with_revision(root.path(), "tech1").unwrap(),
+            (updated, 3)
+        );
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"3");
+        assert_eq!(
+            icstudio_project::TechnologyStore::list(root.path()).expect("list technologies"),
+            ["tech1"]
+        );
+        assert_eq!(workbench.stored.technologies, ["tech1"]);
+    }
+
+    #[test]
     fn stored_technology_without_a_project_root_is_a_named_error_and_stores_nothing() {
         let mut workbench = Workbench::new(None, None);
 
@@ -32170,9 +32853,24 @@ END LIBRARY
         assert_eq!(error, "no technology is selected to export");
         assert!(workbench.technology_export_confirmation.is_none());
 
+        // Update checks the selection first (as export does), so a
+        // project-less workbench — which can never have shown a
+        // technology — reports the no-selection error, not the
+        // no-project-root error.
+        let error = workbench
+            .update_technology(Path::new("design.lef"))
+            .unwrap_err();
+        assert_eq!(error, "no technology is selected to update");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("no technology is selected to update")
+        );
+        assert!(workbench.technology_update_confirmation.is_none());
+
         assert!(workbench.stored.technologies.is_empty());
         assert!(workbench.technology_selected.is_none());
         assert!(workbench.technology_selected_library.is_none());
+        assert!(workbench.technology_selected_revision.is_none());
     }
 
     #[gpui_kit::test]
