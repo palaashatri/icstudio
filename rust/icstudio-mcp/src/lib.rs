@@ -237,7 +237,11 @@ const TOOLS: &str = "{\"tools\":[\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"technology.update\",\"title\":\"Update stored technology\",\"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected) and replace the stored technology name under the active project (.icstudio/technology/<name>.lef) only when its current revision equals expectedRevision, bumping the revision by one; a stale or zero expectedRevision is a revision-conflict error and nothing is written, and an unknown name is a named error. The stored bytes are the canonical LEF re-emission, not the original file text. Storage only: nothing is attached to a library or cell. Returns {name, revision, layers, vias, macros, dbuPerMicron} with the new revision and the exact counts of the stored library.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored technology name\"},\"path\":{\"type\":\"string\",\"description\":\"Input LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"},\"expectedRevision\":{\"type\":\"integer\",\"description\":\"Expected current revision of the stored technology (non-negative integer; 0 always conflicts)\"}},\"required\":[\"name\",\"path\",\"expectedRevision\"],\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"experiment.corners\",\"title\":\"Sweep experiment corners\",\
+\"description\":\"Sweep one declared schematic parameter of a stored schematic over 1 to 64 literal string values: for each value, in input order, an in-memory overridden copy is flattened over the project library and run at an operating point (moderate accuracy, dense solver, no persistence; this slice has no accuracy, solver, or persist arguments and the stored schematic is unchanged), and the voltage of the measure node is read. Corners are carried at the documented defaults temperature 27 C and supply 0 V because the engine has no temperature or supply hooks and the swept variable is the named parameter, not temperature or supply. Returns {schematic,parameter,measure,corners:[{name,value,error}...],summary,failed}, with summary over the successful corners only and null when none succeed; a failing corner is reported in its own slot and does not abort the sweep.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"param\":{\"type\":\"string\",\"description\":\"Declared schematic parameter to sweep\"},\"values\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1,\"maxItems\":64,\"description\":\"Literal parameter values to sweep, 1 to 64 non-empty strings, in order\"},\"measure\":{\"type\":\"string\",\"description\":\"Node whose operating-point voltage is measured\"}},\"required\":[\"schematic\",\"param\",\"values\",\"measure\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -601,6 +605,7 @@ impl McpServer {
             | "schematic.export"
             | "schematic.patch"
             | "simulate"
+            | "experiment.corners"
             | "drc.run"
             | "lvs.run"
             | "pex.run"
@@ -645,6 +650,7 @@ impl McpServer {
                     "schematic.import" => self.schematic_import_tool(id, &arguments),
                     "schematic.export" => self.schematic_export_tool(id, &arguments),
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
+                    "experiment.corners" => self.experiment_corners_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
                     "pex.run" => self.pex_run_tool(id, &arguments),

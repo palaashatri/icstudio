@@ -213,7 +213,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "technology.show",
             "technology.import",
             "technology.export",
-            "technology.update"
+            "technology.update",
+            "experiment.corners"
         ]
     );
     for tool in &tools[2..] {

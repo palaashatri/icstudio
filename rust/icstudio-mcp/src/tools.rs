@@ -52,6 +52,8 @@ const DEFAULT_EXPORT_PNG_WIDTH: usize = 800;
 const DEFAULT_EXPORT_PNG_HEIGHT: usize = 600;
 /// Maximum width/height in pixels of a `waveform.export` PNG.
 const MAX_EXPORT_PNG_DIMENSION: usize = 4096;
+/// Maximum values swept by one `experiment.corners` call (the CLI bound).
+const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 
 impl McpServer {
     /// `schematic.create`: persist a new empty schematic at revision 1,
@@ -867,6 +869,286 @@ impl McpServer {
                 error.message(),
             ),
         }
+    }
+
+    /// `experiment.corners`: sweep one declared schematic parameter over
+    /// literal values and summarise the measured node voltage, mirroring
+    /// the CLI `experiment corners` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `simulate` and its neighbours): `schematic`, `param`,
+    /// and `measure` are required non-empty strings and `values` is a
+    /// required array of 1 to [`MAX_EXPERIMENT_CORNER_VALUES`] non-empty
+    /// strings. With no active project the tool reports `-32003`. An
+    /// unknown schematic is a named `-32001` (`unknown schematic '<name>';
+    /// available: ...`, the CLI `open_stored_schematic` wording) before any
+    /// simulation, and an undeclared `param` is a `-32602` naming the
+    /// parameter, the schematic, and the declared parameters, as the CLI
+    /// does.
+    ///
+    /// Each corner is an [`icstudio_experiment::Corner`] named
+    /// `format!("{param}={value}")`, in input order. Its
+    /// `temperature_celsius` (27.0) and `supply_volts` (0.0) are carried at
+    /// those documented defaults because the engine has no
+    /// temperature/supply hooks and the swept variable is the named
+    /// schematic parameter, not temperature or supply; `model_overrides`
+    /// is empty. Per value, the measure closure mirrors the CLI exactly:
+    /// overridden copy via
+    /// [`Schematic::with_overridden_parameters`], flattened over the
+    /// project library with the named schematic replaced by its overridden
+    /// copy, MOSFET model checks against the default device and model
+    /// packages, operating point via `run_netlist_simulation_with_solver`
+    /// at [`AccuracyMode::Moderate`] with the dense solver and no
+    /// persistence (the CLI consistency choice; unlike `simulate`, this
+    /// slice has no explicit `accuracy`/`solver`/`persist` arguments, so
+    /// nothing is stored and the stored schematic is never modified), and
+    /// node-voltage extraction with per-corner errors naming the measure
+    /// node and the available nodes. Corners are measured with
+    /// [`icstudio_experiment::run_corners_checked`], so a failing corner is
+    /// reported in its own slot and does not abort the sweep.
+    ///
+    /// On success (including total per-corner failure, the CLI's exit-0
+    /// choice) the structured result has the CLI-identical keys
+    /// `{schematic,parameter,measure,corners,summary,failed}`: each corner
+    /// is `{name,value,error}` with exactly one of `value`/`error` null,
+    /// `summary` is the [`icstudio_experiment::Summary`] over the
+    /// successful values only and `null` when none succeed, and `failed`
+    /// counts the failed corners.
+    pub(crate) fn experiment_corners_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let parameter = match required_string(arguments, "param") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let values = match string_array(arguments, "values") {
+            Ok(values) => values,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners requires a non-empty 'schematic' value",
+            );
+        }
+        if parameter.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners requires a non-empty 'param' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners requires a non-empty 'measure' value",
+            );
+        }
+        if values.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.corners 'values' requires at least one value",
+            );
+        }
+        if values.iter().any(|value| value.is_empty()) {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'values'; every value must be a non-empty string",
+            );
+        }
+        if values.len() > MAX_EXPERIMENT_CORNER_VALUES {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.corners 'values' accepts at most {MAX_EXPERIMENT_CORNER_VALUES} values; got {}",
+                    values.len()
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !stored.parameters().contains_key(&parameter) {
+            let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.corners 'param' '{parameter}' is not declared on schematic \
+                     '{schematic_name}'; declared parameters: {}",
+                    bounded_names(&declared)
+                ),
+            );
+        }
+        // One corner per value, in input order. Temperature and supply are
+        // carried at their defaults (27.0 C, 0.0 V) because the engine has
+        // no temperature/supply hooks; the swept variable is the named
+        // schematic parameter, so there are no model overrides either.
+        let corners: Vec<icstudio_experiment::Corner> = values
+            .iter()
+            .map(|value| icstudio_experiment::Corner {
+                name: format!("{parameter}={value}"),
+                temperature_celsius: 27.0,
+                supply_volts: 0.0,
+                model_overrides: BTreeMap::new(),
+            })
+            .collect();
+        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let results = icstudio_experiment::run_corners_checked(&corners, |corner| {
+            let prefix = format!("{parameter}=");
+            let value = corner
+                .name
+                .strip_prefix(&prefix)
+                .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
+            // The overridden copy, flattened over the project library with
+            // the named schematic replaced by its overridden copy (only the
+            // swept parameter changes), mirroring the CLI measure closure.
+            let overrides = BTreeMap::from([(parameter.clone(), value.to_string())]);
+            let top = stored
+                .with_overridden_parameters(&overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            // The same netlist entry point as `simulate` with parameters,
+            // at Moderate accuracy with the dense solver and no
+            // persistence (consistent with the CLI; this tool has no
+            // explicit accuracy argument in this slice).
+            let run_summary = run_netlist_simulation_with_solver(
+                active,
+                &flattened,
+                &schematic_name,
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                false,
+                SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                Some((_, voltage)) => Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                )),
+                None => Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                )),
+            }
+        });
+        let successful: Vec<f64> = results
+            .iter()
+            .filter_map(|(_, result)| result.as_ref().ok().copied())
+            .collect();
+        let failed = results.iter().filter(|(_, result)| result.is_err()).count();
+        // Summary over the successful corners only; null when none succeed.
+        // The tool still succeeds (see the method docs): the per-corner
+        // errors in the JSON carry what failed.
+        let summary = if successful.is_empty() {
+            None
+        } else {
+            match icstudio_experiment::Summary::from_measurements(&successful) {
+                Ok(summary) => Some(summary),
+                Err(error) => return error_response(id, -32001, &error),
+            }
+        };
+        tool_result(
+            id,
+            &experiment_corners_json(
+                &schematic_name,
+                &parameter,
+                &measure,
+                &results,
+                summary.as_ref(),
+                failed,
+            ),
+        )
     }
 
     /// `rf.sparams`: bounded two-port S-parameter summary of a stored
@@ -2240,6 +2522,69 @@ fn sparams_json(schematic: &str, sparams: &Sparams, z0: f64, start: f64, stop: f
 /// A finite JSON number with six significant digits.
 fn json_number(value: f64) -> String {
     significant(value, 6).unwrap_or_else(|_| "null".to_string())
+}
+
+/// The bounded JSON body of `experiment.corners`, with the CLI-identical
+/// keys `{schematic,parameter,measure,corners,summary,failed}` (see the
+/// CLI `experiment corners` output).
+fn experiment_corners_json(
+    schematic_name: &str,
+    parameter: &str,
+    measure: &str,
+    results: &[(String, Result<f64, String>)],
+    summary: Option<&icstudio_experiment::Summary>,
+    failed: usize,
+) -> String {
+    let corners = results
+        .iter()
+        .map(|(name, result)| match result {
+            Ok(value) => format!(
+                "{{\"name\":{},\"value\":{},\"error\":null}}",
+                json_string(name),
+                experiment_corner_number(*value)
+            ),
+            Err(error) => format!(
+                "{{\"name\":{},\"value\":null,\"error\":{}}}",
+                json_string(name),
+                json_string(error)
+            ),
+        })
+        .collect::<Vec<_>>();
+    let summary = match summary {
+        Some(summary) => format!(
+            "{{\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+            summary.count,
+            experiment_corner_number(summary.mean),
+            experiment_corner_number(summary.stddev),
+            experiment_corner_number(summary.min),
+            experiment_corner_number(summary.max),
+            experiment_corner_number(summary.p05),
+            experiment_corner_number(summary.p50),
+            experiment_corner_number(summary.p95)
+        ),
+        None => "null".to_string(),
+    };
+    format!(
+        "{{\"schematic\":{},\"parameter\":{},\"measure\":{},\"corners\":[{}],\"summary\":{summary},\"failed\":{failed}}}",
+        json_string(schematic_name),
+        json_string(parameter),
+        json_string(measure),
+        corners.join(",")
+    )
+}
+
+/// A corner number rendered exactly as the CLI renders it (`0` for zero,
+/// otherwise the full `Display` text), so parsed corner values and the
+/// summary equal the direct computation; a non-finite value (unreachable
+/// for successful corners) becomes `null`, as JSON cannot represent it.
+fn experiment_corner_number(value: f64) -> String {
+    if !value.is_finite() {
+        "null".to_string()
+    } else if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
 }
 
 /// Parses the optional `inputs` object: each member is either one logic value
