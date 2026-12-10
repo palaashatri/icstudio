@@ -2098,6 +2098,12 @@ struct PendingMerge {
     to: (String, usize),
     /// Human-readable reason the merge needs confirmation.
     warning: String,
+    /// Via points of a click-to-place creation gesture that armed
+    /// this merge (empty for the plain click-click / press-drag
+    /// merge). Carried so confirming the merge stores the graphical
+    /// wire carrying them in the same single revision as the rename;
+    /// cancelling the merge drops them with it.
+    wire_via: Vec<(i64, i64)>,
 }
 
 /// One computed net merge: the atomic patch and what it touches.
@@ -2234,18 +2240,21 @@ pub struct Workbench {
     /// While this is armed in Wire mode the click-to-place creation
     /// gesture is active: empty-canvas clicks append to
     /// `pending_wire_via` instead of inserting a via into a selected
-    /// wire, a target-pin click commits (or, with placed vias and a
-    /// named target, rejects — see
-    /// [`Workbench::connect_pending_wire`]), and one Esc clears the pin
-    /// and every placed via point without committing anything.
+    /// wire, a target-pin click commits (with placed vias and a named
+    /// end: today's net merge plus the via-carrying wire in one
+    /// revision — see [`Workbench::connect_pending_wire`]), and one
+    /// Esc clears the pin and every placed via point without
+    /// committing anything.
     pending_pin: Option<(String, usize)>,
     /// Via points placed so far by the click-to-place creation gesture,
     /// in click order (IR database units, snapped to the schematic
     /// grid). Only meaningful while `pending_pin` is armed; cleared
-    /// together with it by [`Workbench::cancel_pending_wire`]. They are
-    /// carried only by a wire between two empty (wire-only) terminals:
-    /// with no placed via points the gesture behaves exactly as the
-    /// historical click-click (empty-via wire, or the net merge).
+    /// together with it by [`Workbench::cancel_pending_wire`]. They ride
+    /// on the graphical wire stored between the two clicked pins —
+    /// beside the plain wire for two empty (wire-only) terminals, and
+    /// beside today's net merge when either end is named: with no
+    /// placed via points the gesture behaves exactly as the historical
+    /// click-click (empty-via wire, or the net merge with no wire).
     pending_wire_via: Vec<(i64, i64)>,
     /// Latest snapped cursor point (IR database units) of the creation
     /// gesture, for its live preview; `None` until the pointer moves
@@ -7185,16 +7194,22 @@ impl Workbench {
     ///
     /// With no placed via points this is exactly the historical
     /// click-click behaviour ([`Workbench::connect_pins`]: an empty-via
-    /// graphical wire between two empty terminals, the net merge
-    /// otherwise). With placed via points the vias can only ride on
-    /// that empty-empty graphical wire, committed here in exactly one
-    /// revision through [`Workbench::add_wire_between_via`]. If either pin
-    /// is a named terminal there is no wire to carry the vias (the
-    /// gesture would be a net merge, which creates no wire), so the
-    /// commit is **rejected**: nothing is connected or renamed, the
-    /// start pin and placed vias stay armed so the user can click an
-    /// empty target instead, and the reason is recorded. Esc cancels
-    /// the kept gesture whole.
+    /// graphical wire between two empty terminals, the net merge with
+    /// no wire record otherwise). With placed via points and two empty
+    /// terminals the vias ride on that graphical wire, committed here
+    /// in exactly one revision through
+    /// [`Workbench::add_wire_between_via`], unchanged. With placed via
+    /// points and a named terminal at either end the gesture now also
+    /// completes: [`Workbench::connect_pins_with_via`] performs
+    /// exactly today's merge semantics for the named end(s) (the
+    /// target pin's whole net renamed to the source pin's net, held
+    /// for confirmation when the merge warns) **and** stores a
+    /// graphical [`Wire`] carrying the placed via points between the
+    /// two clicked pins, in one patch and therefore one revision.
+    /// Esc cancels a still-armed gesture whole; a merge that cannot
+    /// even be planned (an ephemeral schematic has no store session
+    /// for the merge) commits nothing and re-arms the gesture — see
+    /// [`Workbench::connect_pins_with_via`].
     fn connect_pending_wire(&mut self, from: (String, usize), to: (String, usize)) {
         // A release finishes a pending-via drag (writing its point
         // back) before the synthesised pin click reaches here, so a
@@ -7210,15 +7225,107 @@ impl Workbench {
             self.add_wire_between_via(&from, &to, via);
             return;
         }
-        self.pending_pin = Some(from);
+        self.connect_pins_with_via(from, to, via);
+    }
+
+    /// Re-arms a click-to-place creation gesture that committed
+    /// nothing (no merge was planned, or the batched patch failed):
+    /// the start pin and every placed via point are restored exactly
+    /// as they were, so the user can click another target or press
+    /// Esc. Only the direct (unwarned) commit path re-arms; a warned
+    /// merge held in [`Workbench::confirm_merge`] instead drops its
+    /// carried vias with the confirmation, as today's warned merge
+    /// drops the gesture.
+    fn restore_pending_wire(&mut self, from: (String, usize), via: Vec<(i64, i64)>) {
+        self.pending_wire_cursor = via.last().copied();
         self.pending_wire_via = via;
-        self.pending_wire_cursor = self.pending_wire_via.last().copied();
-        self.last_error = Some(
-            "placed via points only apply to a wire between two empty (wire-only) pins; \
-             the clicked pin is a named terminal, so nothing was connected \
-             (click an empty pin or press Esc)"
-                .to_string(),
-        );
+        self.pending_pin = Some(from);
+    }
+
+    /// The `add_wire_with_via` patch operation joining `from` to `to`
+    /// carrying `via` — the graphical-wire half of a via-carrying
+    /// named-end commit (see [`Workbench::connect_pins_with_via`]).
+    fn via_wire_operation(
+        from: &(String, usize),
+        to: &(String, usize),
+        via: Vec<(i64, i64)>,
+    ) -> Result<PatchOp, SchematicError> {
+        PatchOp::add_wire_with_via(
+            PinRef::new(from.0.clone(), from.1)?,
+            PinRef::new(to.0.clone(), to.1)?,
+            via,
+        )
+    }
+
+    /// Connects two pins with placed creation vias when a named
+    /// terminal is involved: today's net merge **and** the
+    /// via-carrying graphical wire, batched in one patch (one
+    /// revision through the store).
+    ///
+    /// The merge half is [`Workbench::merge_plan`] verbatim — the
+    /// same remove/add-instance operations, the same whole-net
+    /// rename, the same safety warning — with the wire operation
+    /// appended **after** the merge operations. That order is
+    /// load-bearing: `RemoveInstance` cascades to the wires touching
+    /// the removed instance (see `Schematic::remove_instance` in
+    /// `icstudio-schematic`), so a wire added first would be deleted
+    /// again when the merge removes and re-adds the instance carrying
+    /// the renamed net; appended last it survives, and a pre-existing
+    /// wire between the same pins is (exactly as today's merge
+    /// already does to wires touching a renamed instance) removed by
+    /// that cascade before the new wire is added, so it is replaced
+    /// rather than duplicated. The whole patch re-validates
+    /// all-or-nothing, so a failure (a duplicate wire on the same-net
+    /// path, a label left unused by the rename, a stale revision)
+    /// commits neither half and records the error.
+    ///
+    /// A warned merge follows today's confirmation flow: the vias are
+    /// held in [`PendingMerge::wire_via`] and
+    /// [`Workbench::confirm_merge`] recomputes the plan and batches
+    /// merge plus wire into the one confirming revision; cancelling
+    /// drops both. When no merge can be planned at all (today: an
+    /// ephemeral schematic, whose merge path needs a store session)
+    /// nothing is committed and the gesture is re-armed with the
+    /// error recorded, so an empty target remains reachable.
+    fn connect_pins_with_via(
+        &mut self,
+        from: (String, usize),
+        to: (String, usize),
+        via: Vec<(i64, i64)>,
+    ) {
+        match self.merge_plan(&from, &to) {
+            Ok(mut plan) => {
+                if let Some(warning) = plan.warning.clone() {
+                    self.pending_merge = Some(PendingMerge {
+                        from,
+                        to,
+                        warning,
+                        wire_via: via,
+                    });
+                    return;
+                }
+                let operation = match Self::via_wire_operation(&from, &to, via.clone()) {
+                    Ok(operation) => operation,
+                    Err(error) => {
+                        self.last_error = Some(error.to_string());
+                        self.restore_pending_wire(from, via);
+                        return;
+                    }
+                };
+                plan.operations.push(operation);
+                match self.apply_patch(plan.operations) {
+                    Ok(()) => self.pending_merge = None,
+                    Err(error) => {
+                        self.last_error = Some(error.to_string());
+                        self.restore_pending_wire(from, via);
+                    }
+                }
+            }
+            Err(message) => {
+                self.last_error = Some(message);
+                self.restore_pending_wire(from, via);
+            }
+        }
     }
 
     /// Click on a pin: the first sets the pending wire end and arms
@@ -7329,7 +7436,9 @@ impl Workbench {
     ///
     /// This is the no-placed-vias path: the click-to-place gesture
     /// routes through [`Workbench::connect_pending_wire`] first (which
-    /// rejects placed vias on a named pin), and press-drag release
+    /// sends placed vias at a named pin to
+    /// [`Workbench::connect_pins_with_via`]: this same merge, plus the
+    /// via-carrying wire, in one revision), and press-drag release
     /// calls this directly after cancelling any pending pin. When both
     /// terminals are empty they carry no net name to merge, so
     /// the gesture creates a graphical IR `Wire` through one revision-
@@ -7348,7 +7457,14 @@ impl Workbench {
         match self.merge_plan(&from, &to) {
             Ok(plan) => {
                 if let Some(warning) = plan.warning.clone() {
-                    self.pending_merge = Some(PendingMerge { from, to, warning });
+                    // No placed vias on this path, so the held merge
+                    // carries no wire (see `PendingMerge::wire_via`).
+                    self.pending_merge = Some(PendingMerge {
+                        from,
+                        to,
+                        warning,
+                        wire_via: Vec::new(),
+                    });
                     return;
                 }
                 self.commit_merge(plan);
@@ -7424,6 +7540,15 @@ impl Workbench {
     }
 
     /// Confirms the warned merge the user accepted.
+    ///
+    /// When the held merge carries placed creation vias
+    /// ([`PendingMerge::wire_via`], set only by the click-to-place
+    /// gesture), the graphical wire carrying them is appended after
+    /// the recomputed merge operations — the same order as
+    /// [`Workbench::connect_pins_with_via`] — so the confirming save
+    /// is still one revision holding both halves, and a failure
+    /// commits neither. Cancelling ([`Workbench::cancel_merge`])
+    /// drops the carried vias with the merge.
     fn confirm_merge(&mut self) {
         let Some(pending) = self.pending_merge.take() else {
             return;
@@ -7431,6 +7556,15 @@ impl Workbench {
         match self.merge_plan(&pending.from, &pending.to) {
             Ok(mut plan) => {
                 plan.warning = None;
+                if !pending.wire_via.is_empty() {
+                    match Self::via_wire_operation(&pending.from, &pending.to, pending.wire_via) {
+                        Ok(operation) => plan.operations.push(operation),
+                        Err(error) => {
+                            self.last_error = Some(error.to_string());
+                            return;
+                        }
+                    }
+                }
                 self.commit_merge(plan);
             }
             Err(message) => self.last_error = Some(message),
@@ -7830,8 +7964,9 @@ impl Workbench {
     ///
     /// Creation takes precedence once via points are placed: a press
     /// then does not start a press-drag at all, so releasing over a pin
-    /// completes the click-to-place gesture (commit, or the named-pin
-    /// rejection) instead. Before any via is placed — including a
+    /// completes the click-to-place gesture (the empty-empty wire, or
+    /// merge plus via-carrying wire at a named end) instead. Before
+    /// any via is placed — including a
     /// plain armed pin with none — press-drag works exactly as before.
     fn begin_wire_drag(
         &mut self,
@@ -18850,9 +18985,9 @@ fn pin_dot(
                 match this.mode() {
                     CanvasMode::Wire => {
                         // With placed creation vias this click finishes
-                        // (or rejects) the gesture: keep it from bubbling
-                        // to the instance box, whose select would clear
-                        // the rejection message and the wire selection.
+                        // the gesture: keep it from bubbling to the
+                        // instance box, whose select would clear the
+                        // commit result and the wire selection.
                         let placed_vias = !this.pending_wire_via.is_empty();
                         this.pin_clicked(&instance_name, index);
                         if placed_vias {
@@ -28919,7 +29054,8 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     /// The creation fixture plus a named-pin resistor R2 (rebuilt) and
     /// a third empty-first-terminal resistor R3 at IR (800, 0), for the
-    /// named-target rejection: R1.0 and R3.0 are empty, R2.0 is `mid`.
+    /// named-end creation commits: R1.0 and R3.0 are empty, R2.0 is
+    /// `mid`.
     fn wire_creation_named_fixture() -> Schematic {
         Schematic::new("wired")
             .expect("schematic")
@@ -29066,12 +29202,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     }
 
     #[gpui_kit::test]
-    fn placed_vias_reject_a_named_target_pin_and_keep_the_gesture(cx: &mut TestAppContext) {
-        // Documented choice (see `connect_pending_wire`): via points
-        // only apply to the empty-empty graphical wire. Clicking a
-        // named pin with vias placed rejects the commit with a message,
-        // renames nothing, and keeps the gesture armed for an empty
-        // target (or Esc).
+    fn placed_vias_at_a_named_target_pin_merge_and_store_the_wire(cx: &mut TestAppContext) {
+        // Documented choice (see `connect_pending_wire`): with placed
+        // vias, clicking a named pin completes the gesture — today's
+        // merge for the named end (here the empty source's `""` is
+        // the surviving net, so the whole `mid` net is renamed to
+        // wire-only) **and** a graphical wire carrying the placed
+        // vias, in exactly one revision.
         let (root, window) = schematic_window(cx, wire_creation_named_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -29086,38 +29223,317 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 mouse_up_at(window, cx, at);
             }
             assert!(window.find("wire-creation-via-1").visible());
+            let before = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(before.revision(), 1, "placing vias commits nothing");
 
-            // Named target: rejected, no merge, no wire, gesture kept.
+            // Named target: merged and wired in one revision, gesture
+            // disarmed, committed via dots rendered verbatim.
             window.click("schematic-pin-R2-0", cx);
             window.render_frame(cx);
-            let error = window
-                .find("inspector-error")
-                .value()
-                .expect("rejection message")
-                .to_string();
-            assert!(
-                error.contains("only apply to a wire between two empty"),
-                "{error}"
-            );
-            assert!(error.contains("nothing was connected"), "{error}");
-            assert!(window.find("inspector-pending-pin").visible());
-            assert!(window.find("wire-creation-via-1").visible());
-            let before = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
-            assert_eq!(before.revision(), 1, "rejection committed nothing");
-            assert!(before.wires().is_empty());
-            assert_eq!(before.instances()["R2"].terminals()[0], "mid");
-
-            // The kept gesture commits onto an empty target, vias intact.
-            window.click("schematic-pin-R3-0", cx);
             assert!(window.try_find("inspector-pending-pin").is_none());
             assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("wire-creation-preview").is_none());
+            assert!(window.find("schematic-wire-via-0-0").visible());
+            assert!(window.find("schematic-wire-via-0-1").visible());
         })
         .unwrap();
 
         let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
-        assert_eq!(stored.revision(), 2, "one revision-checked save");
+        assert_eq!(stored.revision(), 2, "merge plus wire: one revision");
         assert_eq!(
             stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+                via: vec![(0, 150), (400, 150)],
+            }]
+        );
+        // Today's no-via merge outcome for empty -> `mid`: every
+        // `mid` terminal renamed to the source pin's `""`.
+        assert_eq!(stored.instances()["R2"].terminals(), ["", "out"]);
+        assert_eq!(stored.instances()["R1"].terminals(), ["", "in"]);
+        assert_eq!(stored.instances()["R3"].terminals(), ["", "aux"]);
+
+        // Control run without vias (same fixture, direct clicks):
+        // identical terminals, no wire record.
+        let control_root = TempRoot::new();
+        SchematicStore::save(control_root.path(), 0, &wire_creation_named_fixture())
+            .expect("save control schematic");
+        let mut control =
+            Workbench::open_schematic(control_root.path(), "wired").expect("open control");
+        control.pin_clicked("R1", 0);
+        control.pin_clicked("R2", 0);
+        let control_stored =
+            SchematicStore::open(control_root.path(), "wired").expect("reopen control");
+        assert_eq!(control_stored.revision(), 2, "control merge: one revision");
+        assert!(control_stored.wires().is_empty());
+        for (name, instance) in stored.instances() {
+            assert_eq!(
+                instance.terminals(),
+                control_stored.instances()[name].terminals(),
+                "merged terminals differ from the no-via control for {name}"
+            );
+        }
+        // Connectivity: the via points are presentational, so the
+        // netlist equals the control's plus the same wire with no
+        // vias. It cannot equal the wire-less control netlist here:
+        // both clicked pins are wire-only after the rename, so the
+        // stored wire is what joins them (exactly as on the
+        // empty-empty path). `assert_ne` pins that difference.
+        let plain_wire = SchematicPatch::new(vec![
+            PatchOp::add_wire_with_via(
+                PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+                Vec::new(),
+            )
+            .expect("plain wire op"),
+        ])
+        .apply(&control_stored)
+        .expect("apply plain wire over control");
+        let library = BTreeMap::new();
+        assert_eq!(
+            icstudio_schematic::netlist(&stored, &library).expect("netlist stored"),
+            icstudio_schematic::netlist(&plain_wire, &library).expect("netlist plain wire"),
+        );
+        assert_ne!(
+            icstudio_schematic::netlist(&stored, &library).expect("netlist stored"),
+            icstudio_schematic::netlist(&control_stored, &library).expect("netlist control"),
+            "the stored wire joins the two wire-only clicked pins",
+        );
+    }
+
+    #[gpui_kit::test]
+    fn placed_vias_from_a_named_start_pin_merge_and_store_the_wire(cx: &mut TestAppContext) {
+        // Named-start variant (the shared `connect_pending_wire`
+        // path): start on named `mid`, place vias, click the empty
+        // R1.0. Today's merge keeps `mid`, so every wire-only
+        // terminal adopts it; the via wire is stored in the same
+        // revision. Because the surviving net is named, the merged
+        // pins already share a net by name, so the netlist is
+        // byte-identical to the no-via control (asserted below).
+        let (root, window) = schematic_window(cx, wire_creation_named_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+            window.click("schematic-pin-R2-0", cx);
+            for (scene_x, scene_y) in [(24.0, 174.0), (424.0, 174.0)] {
+                let at = schematic_scene_window_point(r1_bounds, scene_x, scene_y);
+                mouse_move_at(window, cx, at, false);
+                mouse_down_at(window, cx, at, 1);
+                mouse_up_at(window, cx, at);
+            }
+            assert!(window.find("wire-creation-via-1").visible());
+
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.find("schematic-wire-via-0-0").visible());
+            assert!(window.find("schematic-wire-via-0-1").visible());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2, "merge plus wire: one revision");
+        assert_eq!(
+            stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                via: vec![(0, 150), (400, 150)],
+            }]
+        );
+        assert_eq!(stored.instances()["R1"].terminals(), ["mid", "in"]);
+        assert_eq!(stored.instances()["R2"].terminals(), ["mid", "out"]);
+        assert_eq!(stored.instances()["R3"].terminals(), ["mid", "aux"]);
+
+        // No-via control: same terminals and an identical netlist.
+        let control_root = TempRoot::new();
+        SchematicStore::save(control_root.path(), 0, &wire_creation_named_fixture())
+            .expect("save control schematic");
+        let mut control =
+            Workbench::open_schematic(control_root.path(), "wired").expect("open control");
+        control.pin_clicked("R2", 0);
+        control.pin_clicked("R1", 0);
+        let control_stored =
+            SchematicStore::open(control_root.path(), "wired").expect("reopen control");
+        assert_eq!(control_stored.revision(), 2, "control merge: one revision");
+        assert!(control_stored.wires().is_empty());
+        for (name, instance) in stored.instances() {
+            assert_eq!(
+                instance.terminals(),
+                control_stored.instances()[name].terminals(),
+                "merged terminals differ from the no-via control for {name}"
+            );
+        }
+        let library = BTreeMap::new();
+        assert_eq!(
+            icstudio_schematic::netlist(&stored, &library).expect("netlist stored"),
+            icstudio_schematic::netlist(&control_stored, &library).expect("netlist control"),
+            "netlist identical to the no-via merge result",
+        );
+    }
+
+    #[test]
+    fn placed_vias_held_by_a_warned_merge_commit_with_the_confirmation() {
+        // Warned merge + placed vias (store-backed, direct calls):
+        // the target click holds the merge with its vias, nothing is
+        // saved yet; confirming commits merge plus via-carrying wire
+        // in exactly one revision, cancelling commits nothing.
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &merge_fixture()).expect("save schematic");
+        let mut workbench = Workbench::open_schematic(root.path(), "merge").expect("open");
+        workbench.pin_clicked("R1", 0);
+        workbench.append_pending_wire_via(ScenePoint::new(24.0, 174.0));
+        workbench.append_pending_wire_via(ScenePoint::new(424.0, 174.0));
+        // R1.0 `out` -> R1.1 `gnd`: today's merge warns (ground).
+        workbench.pin_clicked("R1", 1);
+        let pending = workbench.pending_merge.as_ref().expect("pending merge");
+        assert!(pending.warning.contains("ground"), "{}", pending.warning);
+        assert_eq!(pending.wire_via, [(0, 150), (400, 150)]);
+        assert!(
+            workbench.pending_pin.is_none(),
+            "gesture consumed by the hold"
+        );
+        let held = SchematicStore::open(root.path(), "merge").expect("reopen held");
+        assert_eq!(
+            held.revision(),
+            1,
+            "a warned merge must wait for confirmation"
+        );
+        assert!(held.wires().is_empty());
+        assert_eq!(held.instances()["R1"].terminals(), ["out", "gnd"]);
+
+        workbench.confirm_merge();
+        assert!(workbench.pending_merge.is_none());
+        let stored = SchematicStore::open(root.path(), "merge").expect("reopen schematic");
+        assert_eq!(
+            stored.revision(),
+            2,
+            "confirmation: one revision for merge plus wire"
+        );
+        assert_eq!(stored.instances()["R1"].terminals(), ["out", "out"]);
+        assert_eq!(stored.instances()["R2"].terminals()[1], "out");
+        assert_eq!(
+            stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 1,
+                },
+                via: vec![(0, 150), (400, 150)],
+            }]
+        );
+
+        // Cancelling the same warned gesture drops merge and vias.
+        let cancel_root = TempRoot::new();
+        SchematicStore::save(cancel_root.path(), 0, &merge_fixture()).expect("save schematic");
+        let mut cancelling =
+            Workbench::open_schematic(cancel_root.path(), "merge").expect("open cancelling");
+        cancelling.pin_clicked("R1", 0);
+        cancelling.append_pending_wire_via(ScenePoint::new(24.0, 174.0));
+        cancelling.pin_clicked("R1", 1);
+        assert!(cancelling.pending_merge.is_some());
+        cancelling.cancel_merge();
+        assert!(cancelling.pending_merge.is_none());
+        let cancelled =
+            SchematicStore::open(cancel_root.path(), "merge").expect("reopen cancelled");
+        assert_eq!(cancelled.revision(), 1, "cancel commits nothing");
+        assert!(cancelled.wires().is_empty());
+        assert_eq!(cancelled.instances()["R1"].terminals(), ["out", "gnd"]);
+    }
+
+    #[test]
+    fn placed_vias_between_same_net_named_pins_store_only_the_wire() {
+        // Same named net at both ends: today's merge is a no-op, so
+        // the batched patch is the via-carrying wire alone — still
+        // exactly one revision, terminals untouched.
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &merge_fixture()).expect("save schematic");
+        let mut workbench = Workbench::open_schematic(root.path(), "merge").expect("open");
+        workbench.pin_clicked("R1", 0);
+        workbench.append_pending_wire_via(ScenePoint::new(24.0, 174.0));
+        // R2.0 shares R1.0's `out` net.
+        workbench.pin_clicked("R2", 0);
+        assert!(workbench.pending_pin.is_none());
+        assert!(workbench.pending_merge.is_none());
+        assert_eq!(workbench.last_error, None);
+        let stored = SchematicStore::open(root.path(), "merge").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2, "one revision-checked save");
+        assert_eq!(stored.instances()["R1"].terminals(), ["out", "gnd"]);
+        assert_eq!(stored.instances()["R2"].terminals(), ["out", "gnd"]);
+        assert_eq!(
+            stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+                via: vec![(0, 150)],
+            }]
+        );
+    }
+
+    #[test]
+    fn placed_vias_at_a_named_pin_on_an_ephemeral_schematic_rearm_the_gesture() {
+        // No store session means no merge can be planned (today's
+        // merge path needs one): nothing commits and the gesture is
+        // restored armed — pin and vias intact, error recorded — so
+        // an empty target still completes on the in-memory copy.
+        let mut workbench =
+            Workbench::new(None, None).with_schematic(wire_creation_named_fixture());
+        workbench.pin_clicked("R1", 0);
+        workbench.append_pending_wire_via(ScenePoint::new(24.0, 174.0));
+        workbench.append_pending_wire_via(ScenePoint::new(424.0, 174.0));
+        workbench.pin_clicked("R2", 0);
+        assert_eq!(workbench.pending_pin, Some(("R1".to_string(), 0)));
+        assert_eq!(workbench.pending_wire_via, [(0, 150), (400, 150)]);
+        assert_eq!(
+            workbench.last_error.as_deref(),
+            Some("no editable schematic is open")
+        );
+        {
+            let canvas = workbench.schematic.as_ref().expect("canvas");
+            let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+            assert!(ephemeral.wires().is_empty());
+            assert_eq!(ephemeral.instances()["R2"].terminals()[0], "mid");
+        }
+
+        workbench.pin_clicked("R3", 0);
+        assert!(workbench.pending_pin.is_none());
+        assert_eq!(workbench.last_error, None);
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(
+            ephemeral.wires(),
             [Wire {
                 from: PinRef {
                     instance: "R1".to_string(),
@@ -29130,7 +29546,6 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 via: vec![(0, 150), (400, 150)],
             }]
         );
-        assert_eq!(stored.instances()["R2"].terminals()[0], "mid");
     }
 
     #[test]
