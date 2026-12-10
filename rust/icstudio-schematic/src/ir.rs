@@ -71,9 +71,8 @@ impl Master {
                 // the schema cannot change in this slice, so the
                 // extension is documented here. A current source carries
                 // the same `waveform` parameter convention as a voltage
-                // source (see the spice binder). The GUI palette in
-                // `icstudio-ui` offers no current source (out of scope);
-                // instances are created through this IR/API directly.
+                // source (see the spice binder), and the GUI palette in
+                // `icstudio-ui` offers one (DevicePalette::CurrentSource).
                 "current_source" => DeviceKind::CurrentSource,
                 "mosfet" => DeviceKind::Mosfet,
                 other => {

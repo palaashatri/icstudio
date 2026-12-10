@@ -381,6 +381,8 @@ pub enum SymbolKind {
     Capacitor,
     /// Two-terminal voltage source.
     VoltageSource,
+    /// Two-terminal current source.
+    CurrentSource,
     /// Four-terminal MOSFET.
     Mosfet,
     /// Subcircuit block.
@@ -395,6 +397,7 @@ impl SymbolKind {
             "primitive:resistor" => SymbolKind::Resistor,
             "primitive:capacitor" => SymbolKind::Capacitor,
             "primitive:voltage_source" => SymbolKind::VoltageSource,
+            "primitive:current_source" => SymbolKind::CurrentSource,
             "primitive:mosfet" => SymbolKind::Mosfet,
             _ => SymbolKind::Subcircuit,
         }
@@ -406,6 +409,7 @@ impl SymbolKind {
             SymbolKind::Resistor => "resistor",
             SymbolKind::Capacitor => "capacitor",
             SymbolKind::VoltageSource => "voltage source",
+            SymbolKind::CurrentSource => "current source",
             SymbolKind::Mosfet => "MOSFET",
             SymbolKind::Subcircuit => "subcircuit",
         }
@@ -504,6 +508,44 @@ pub fn symbol_shapes(kind: SymbolKind, rect: Rect) -> Vec<SymbolShape> {
             line(
                 point(center_x + 2.0, center_y + 4.0),
                 point(center_x + 6.0, center_y + 4.0),
+            ),
+        ],
+        // Same circle and leads as the voltage source, with a direction
+        // arrow instead of the +/− marks: a shaft from the left (pin 0,
+        // `p`) toward the right (pin 1, `n`) ending in a squared,
+        // axis-aligned arrowhead. The head is axis-aligned (a short
+        // vertical tick joined by two horizontal stubs) because every
+        // stroke here must paint identically in the gpui canvas, which
+        // renders only horizontal/vertical lines, and in the draw list.
+        SymbolKind::CurrentSource => vec![
+            line(
+                point(center_x - lead, center_y),
+                point(center_x - 14.0, center_y),
+            ),
+            SymbolShape::Circle {
+                center: point(center_x, center_y),
+                radius: 14.0,
+            },
+            line(
+                point(center_x + 14.0, center_y),
+                point(center_x + lead, center_y),
+            ),
+            // Arrow shaft and squared arrowhead inside the circle.
+            line(
+                point(center_x - 8.0, center_y),
+                point(center_x + 7.0, center_y),
+            ),
+            line(
+                point(center_x + 3.0, center_y - 4.0),
+                point(center_x + 7.0, center_y - 4.0),
+            ),
+            line(
+                point(center_x + 7.0, center_y - 4.0),
+                point(center_x + 7.0, center_y + 4.0),
+            ),
+            line(
+                point(center_x + 3.0, center_y + 4.0),
+                point(center_x + 7.0, center_y + 4.0),
             ),
         ],
         SymbolKind::Mosfet => vec![
@@ -3576,6 +3618,11 @@ mod tests {
             SymbolKind::of("primitive:voltage_source"),
             SymbolKind::VoltageSource
         );
+        assert_eq!(
+            SymbolKind::of("primitive:current_source"),
+            SymbolKind::CurrentSource
+        );
+        assert_eq!(SymbolKind::CurrentSource.label(), "current source");
         assert_eq!(SymbolKind::of("subckt:inv"), SymbolKind::Subcircuit);
 
         let rect = Rect::new(0.0, 0.0, INSTANCE_WIDTH, INSTANCE_HEIGHT);
@@ -3583,6 +3630,7 @@ mod tests {
             SymbolKind::Resistor,
             SymbolKind::Capacitor,
             SymbolKind::VoltageSource,
+            SymbolKind::CurrentSource,
             SymbolKind::Mosfet,
             SymbolKind::Subcircuit,
         ];
@@ -3618,5 +3666,83 @@ mod tests {
             }
             seen.push(shapes);
         }
+    }
+
+    #[test]
+    fn current_source_symbol_mirrors_voltage_source_with_an_arrow() {
+        let rect = Rect::new(0.0, 0.0, INSTANCE_WIDTH, INSTANCE_HEIGHT);
+        let voltage = symbol_shapes(SymbolKind::VoltageSource, rect);
+        let current = symbol_shapes(SymbolKind::CurrentSource, rect);
+
+        // Same leads and circle geometry as the voltage source...
+        assert_eq!(current[..3], voltage[..3]);
+        assert!(matches!(
+            current[1],
+            SymbolShape::Circle { radius, .. } if radius == 14.0
+        ));
+        // ...but a direction arrow instead of the +/− marks.
+        let center_x = rect.x + rect.width / 2.0;
+        let center_y = rect.y + rect.height * 0.66;
+        assert!(current.contains(&SymbolShape::Line {
+            from: Point::new(center_x - 8.0, center_y),
+            to: Point::new(center_x + 7.0, center_y),
+        }));
+        assert!(current.contains(&SymbolShape::Line {
+            from: Point::new(center_x + 7.0, center_y - 4.0),
+            to: Point::new(center_x + 7.0, center_y + 4.0),
+        }));
+        for mark in &voltage[3..] {
+            assert!(!current.contains(mark), "voltage mark {mark:?} redrawn");
+        }
+        assert_ne!(current, voltage);
+
+        // Pins sit on the same sides as the two-terminal voltage source's.
+        let voltage_source = Instance::primitive(
+            "V1",
+            DeviceKind::VoltageSource,
+            vec!["vdd".to_string(), "0".to_string()],
+            "1.8",
+        )
+        .expect("V1");
+        let current_source = Instance::primitive(
+            "I1",
+            DeviceKind::CurrentSource,
+            vec!["out".to_string(), "0".to_string()],
+            "1m",
+        )
+        .expect("I1");
+        let schematic = Schematic::new("sources")
+            .expect("schematic")
+            .with_instance(voltage_source)
+            .expect("add V1")
+            .with_instance(current_source)
+            .expect("add I1");
+        let scene = SchematicScene::layout(&schematic);
+        for (name, kind) in [
+            ("V1", SymbolKind::VoltageSource),
+            ("I1", SymbolKind::CurrentSource),
+        ] {
+            let instance = scene.instance(name).expect(name);
+            assert_eq!(instance.symbol(), kind, "{name}");
+            assert_eq!(instance.pins().len(), 2, "{name}");
+            assert_eq!(instance.pins()[0].side(), PinSide::Left, "{name} pin 0");
+            assert_eq!(instance.pins()[1].side(), PinSide::Right, "{name} pin 1");
+            assert_eq!(instance.pins()[0].position().x, instance.rect().x, "{name}");
+            assert_eq!(
+                instance.pins()[1].position().x,
+                instance.rect().right(),
+                "{name}"
+            );
+            assert_eq!(
+                instance.pins()[0].position().y,
+                instance.pins()[1].position().y,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            scene.instance("I1").expect("I1").pins()[0].terminal(),
+            "out"
+        );
+        assert_eq!(scene.instance("I1").expect("I1").pins()[1].terminal(), "0");
     }
 }

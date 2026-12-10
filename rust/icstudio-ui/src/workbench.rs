@@ -988,6 +988,8 @@ enum DevicePalette {
     Capacitor,
     /// Two-terminal voltage source (second terminal grounded).
     VoltageSource,
+    /// Two-terminal current source (second terminal grounded).
+    CurrentSource,
     /// Four-terminal MOSFET.
     Mosfet,
     /// Subcircuit instance.
@@ -996,10 +998,11 @@ enum DevicePalette {
 
 impl DevicePalette {
     /// Palette entries in display order.
-    const ALL: [DevicePalette; 5] = [
+    const ALL: [DevicePalette; 6] = [
         DevicePalette::Resistor,
         DevicePalette::Capacitor,
         DevicePalette::VoltageSource,
+        DevicePalette::CurrentSource,
         DevicePalette::Mosfet,
         DevicePalette::Subcircuit,
     ];
@@ -1010,6 +1013,7 @@ impl DevicePalette {
             DevicePalette::Resistor => "R",
             DevicePalette::Capacitor => "C",
             DevicePalette::VoltageSource => "V",
+            DevicePalette::CurrentSource => "I",
             DevicePalette::Mosfet => "M",
             DevicePalette::Subcircuit => "X",
         }
@@ -1021,6 +1025,7 @@ impl DevicePalette {
             DevicePalette::Resistor => "Place resistor",
             DevicePalette::Capacitor => "Place capacitor",
             DevicePalette::VoltageSource => "Place voltage source",
+            DevicePalette::CurrentSource => "Place current source",
             DevicePalette::Mosfet => "Place MOSFET",
             DevicePalette::Subcircuit => "Place subcircuit",
         }
@@ -1032,6 +1037,7 @@ impl DevicePalette {
             DevicePalette::Resistor => "palette-r",
             DevicePalette::Capacitor => "palette-c",
             DevicePalette::VoltageSource => "palette-v",
+            DevicePalette::CurrentSource => "palette-i",
             DevicePalette::Mosfet => "palette-mos",
             DevicePalette::Subcircuit => "palette-subckt",
         }
@@ -1043,6 +1049,7 @@ impl DevicePalette {
             DevicePalette::Resistor => "R",
             DevicePalette::Capacitor => "C",
             DevicePalette::VoltageSource => "V",
+            DevicePalette::CurrentSource => "I",
             DevicePalette::Mosfet => "M",
             DevicePalette::Subcircuit => "X",
         }
@@ -1054,6 +1061,7 @@ impl DevicePalette {
             DevicePalette::Resistor => Master::Primitive(DeviceKind::Resistor),
             DevicePalette::Capacitor => Master::Primitive(DeviceKind::Capacitor),
             DevicePalette::VoltageSource => Master::Primitive(DeviceKind::VoltageSource),
+            DevicePalette::CurrentSource => Master::Primitive(DeviceKind::CurrentSource),
             DevicePalette::Mosfet => Master::Primitive(DeviceKind::Mosfet),
             DevicePalette::Subcircuit => Master::Subcircuit("inv".to_string()),
         }
@@ -1063,13 +1071,16 @@ impl DevicePalette {
     ///
     /// Nets are named after the instance so a fresh device never connects to
     /// anything by accident; the pin-to-pin wire tool then merges nets on
-    /// purpose. The voltage source's negative terminal is the shared ground.
+    /// purpose. The voltage and current sources' negative terminal is the
+    /// shared ground.
     fn terminals(self, name: &str) -> Vec<String> {
         match self {
             DevicePalette::Resistor | DevicePalette::Capacitor => {
                 vec![format!("{name}_1"), format!("{name}_2")]
             }
-            DevicePalette::VoltageSource => vec![format!("{name}_p"), "0".to_string()],
+            DevicePalette::VoltageSource | DevicePalette::CurrentSource => {
+                vec![format!("{name}_p"), "0".to_string()]
+            }
             DevicePalette::Mosfet => vec![
                 format!("{name}_d"),
                 format!("{name}_g"),
@@ -1081,11 +1092,18 @@ impl DevicePalette {
     }
 
     /// Model or value of a newly placed instance.
+    ///
+    /// The current source defaults to `1m` (1 mA): a bias-scale current
+    /// rather than the voltage source's bare `1`, so a freshly placed
+    /// device is a plausible small-signal bias instead of a unit-amp
+    /// short-circuit-scale drive. The value is editable in the inspector
+    /// like every other placed primitive.
     fn model(self) -> &'static str {
         match self {
             DevicePalette::Resistor => "1k",
             DevicePalette::Capacitor => "1p",
             DevicePalette::VoltageSource => "1",
+            DevicePalette::CurrentSource => "1m",
             DevicePalette::Mosfet => "nmos",
             DevicePalette::Subcircuit => "inv",
         }
@@ -3223,8 +3241,9 @@ impl Workbench {
     ///
     /// Returns the number of violations; the marker browser is activated so
     /// the result is visible. Pin directions come from the primitive device
-    /// model (voltage sources drive, MOSFET gates receive, passives are
-    /// passive) and ports are bidirectional until the IR carries directions.
+    /// model (voltage and current sources drive, MOSFET gates receive,
+    /// passives are passive) and ports are bidirectional until the IR
+    /// carries directions.
     pub fn check_open_schematic(&mut self) -> usize {
         let Some(schematic) = self.schematic_in_session().cloned() else {
             self.last_error = Some("no editable schematic is open".to_string());
@@ -10138,7 +10157,8 @@ fn terminal_pin_name(master: &Master, index: usize) -> String {
         Master::Primitive(DeviceKind::Mosfet) => &["d", "g", "s", "b"],
         Master::Primitive(DeviceKind::Resistor)
         | Master::Primitive(DeviceKind::Capacitor)
-        | Master::Primitive(DeviceKind::VoltageSource) => &["p", "n"],
+        | Master::Primitive(DeviceKind::VoltageSource)
+        | Master::Primitive(DeviceKind::CurrentSource) => &["p", "n"],
         _ => &[],
     };
     names
@@ -10150,11 +10170,17 @@ fn terminal_pin_name(master: &Master, index: usize) -> String {
 /// Electrical direction ERC assumes for one terminal.
 ///
 /// The schematic IR has no per-pin directions for primitives, so this is the
-/// device-class convention: a voltage source drives, a MOSFET gate receives,
-/// drain/source are bidirectional, and everything else is passive.
+/// device-class convention: a voltage or current source drives, a MOSFET
+/// gate receives, drain/source are bidirectional, and everything else is
+/// passive. A current source's pin 0 (`p`) is `Output`, mirroring the
+/// voltage source: ERC treats the source as driving its terminal net, and
+/// (again mirroring the voltage source, whose every pin is `Output`) the
+/// non-zero pin is `Output` too rather than inventing a per-pin split the
+/// IR does not carry.
 fn erc_pin_direction(master: &Master, index: usize) -> ErcPinDirection {
     match master {
-        Master::Primitive(DeviceKind::VoltageSource) => ErcPinDirection::Output,
+        Master::Primitive(DeviceKind::VoltageSource)
+        | Master::Primitive(DeviceKind::CurrentSource) => ErcPinDirection::Output,
         Master::Primitive(DeviceKind::Mosfet) => match index {
             1 => ErcPinDirection::Input,
             0 | 2 => ErcPinDirection::Bidirectional,
@@ -11344,24 +11370,10 @@ fn toolbar(model: ToolbarModel, cx: &mut Context<Workbench>) -> impl IntoElement
         )
         .child(toolbar_separator());
 
-    // Device palette.
-    bar = bar.child(
-        div()
-            .id("device-palette")
-            .role(Role::Toolbar)
-            .aria_label("Device palette")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(gpui_kit::px(space.hairline))
-            .child(
-                Label::new("Place")
-                    .id("palette-label")
-                    .text_size(gpui_kit::px(type_.caption))
-                    .text_color(ink(palette.muted))
-                    .pr(gpui_kit::px(space.xs)),
-            ),
-    );
+    // Device palette. No visible "Place" label: the six compact buttons
+    // (each with a "Place …" tooltip) already fill the toolbar width
+    // available at the editor window size, and a label would push the
+    // zoom controls off the right edge.
     for device in DevicePalette::ALL {
         bar = bar.child(
             Button::new(device.id())
@@ -31951,6 +31963,61 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(stored.instances()["R2"].terminals(), ["R2_1", "R2_2"]);
     }
 
+    #[test]
+    fn current_source_palette_entry_mirrors_voltage_source() {
+        let device = DevicePalette::CurrentSource;
+        assert!(DevicePalette::ALL.contains(&device));
+        assert_eq!(device.glyph(), "I");
+        assert_eq!(device.label(), "Place current source");
+        assert_eq!(device.id(), "palette-i");
+        assert_eq!(device.prefix(), "I");
+        assert_eq!(
+            device.master(),
+            Master::Primitive(DeviceKind::CurrentSource)
+        );
+        assert_eq!(device.terminals("I1").as_slice(), ["I1_p", "0"]);
+        assert_eq!(device.model(), "1m");
+    }
+
+    #[gpui_kit::test]
+    fn palette_places_a_current_source(cx: &mut TestAppContext) {
+        let (root, window) = editable_window(cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("canvas-grid", cx);
+            assert!(window.try_find("schematic-instance-I1").is_none());
+            window.click("palette-i", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.find("schematic-instance-I1").visible());
+            assert_eq!(window.find("schematic-instance-I1").selected(), Some(true));
+            assert_eq!(
+                window.find("inspector-instance-name").value(),
+                Some("name: I1")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 2")
+            );
+        })
+        .unwrap();
+
+        // One placement revision (the fixture is stored at revision 1):
+        // the durable instance is a current source on `<name>_p`/`0` at
+        // the palette's default value.
+        let stored = stored(root.path(), 2);
+        let placed = &stored.instances()["I1"];
+        assert_eq!(
+            placed.master(),
+            &Master::Primitive(DeviceKind::CurrentSource)
+        );
+        assert_eq!(placed.terminals(), ["I1_p", "0"]);
+        assert_eq!(placed.model_or_value(), "1m");
+    }
+
     #[gpui_kit::test]
     fn pin_to_pin_wiring_merges_nets_through_the_patch_path(cx: &mut TestAppContext) {
         let (root, window) = editable_window(cx);
@@ -32206,6 +32273,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         );
         let source = Master::Primitive(DeviceKind::VoltageSource);
         assert_eq!(erc_pin_direction(&source, 0), ErcPinDirection::Output);
+        let current = Master::Primitive(DeviceKind::CurrentSource);
+        assert_eq!(terminal_pin_name(&current, 0), "p");
+        assert_eq!(terminal_pin_name(&current, 1), "n");
+        assert_eq!(erc_pin_direction(&current, 0), ErcPinDirection::Output);
+        assert_eq!(erc_pin_direction(&current, 1), ErcPinDirection::Output);
         let subcircuit = Master::Subcircuit("inv".to_string());
         assert_eq!(terminal_pin_name(&subcircuit, 3), "t3");
         assert_eq!(erc_pin_direction(&subcircuit, 0), ErcPinDirection::Passive);
