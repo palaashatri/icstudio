@@ -168,6 +168,29 @@ pub fn via_wire_points(from: Point, via: &[(i64, i64)], to: Point) -> Vec<Point>
     points
 }
 
+/// Polyline of the live click-to-place wire-creation preview: the start
+/// pin anchor, each placed via point mapped IR-to-canvas, then the
+/// snapped cursor point when there is one (otherwise the polyline ends
+/// at the last placed via point, or at the start anchor when no via
+/// point has been placed yet).
+///
+/// Placed legs mirror [`via_wire_points`] verbatim, so the preview of a
+/// placed leg is exactly the geometry the committed wire will render;
+/// bends placed on a shared axis therefore preview (and commit) as
+/// orthogonal segments.
+pub fn wire_creation_points(
+    from: Point,
+    via: &[(i64, i64)],
+    cursor: Option<(i64, i64)>,
+) -> Vec<Point> {
+    let mut points = via_wire_points(from, via, from);
+    points.pop();
+    if let Some(cursor) = cursor {
+        points.push(ir_position_to_canvas(cursor));
+    }
+    points
+}
+
 /// Distance from `point` to the closed segment `a`-`b` (canvas units).
 fn point_segment_distance(point: Point, a: Point, b: Point) -> f32 {
     let dx = b.x - a.x;
@@ -2751,6 +2774,34 @@ mod tests {
         assert!(!plain_wire.has_via_points());
         assert!(plain_wire.via_points().is_empty());
         assert_ne!(plain_wire.points(), expected.as_slice());
+    }
+
+    #[test]
+    fn wire_creation_points_are_start_then_vias_then_cursor() {
+        let from = Point::new(MARGIN, MARGIN + 36.0);
+        let via = [(0, 150), (400, 150)];
+        assert_eq!(
+            wire_creation_points(from, &via, Some((400, 50))),
+            [
+                from,
+                ir_position_to_canvas((0, 150)),
+                ir_position_to_canvas((400, 150)),
+                ir_position_to_canvas((400, 50)),
+            ]
+            .as_slice()
+        );
+        // Without a cursor the preview ends at the last placed via point.
+        assert_eq!(
+            wire_creation_points(from, &via, None),
+            [
+                from,
+                ir_position_to_canvas((0, 150)),
+                ir_position_to_canvas((400, 150)),
+            ]
+            .as_slice()
+        );
+        // With neither vias nor a cursor it is just the start anchor.
+        assert_eq!(wire_creation_points(from, &[], None), [from].as_slice());
     }
 
     #[test]

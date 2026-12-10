@@ -38,9 +38,9 @@ use icstudio_results::{
     write_png, write_vcd,
 };
 use icstudio_schematic::{
-    DeviceKind, Instance, Master, NetLabel, PatchOp, PinBinding, PinDirection, PinRef, PinShape,
-    SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch, SchematicStore, Symbol, SymbolError,
-    SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire,
+    DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, PatchOp, PinBinding, PinDirection,
+    PinRef, PinShape, SCHEMATIC_GRID, Schematic, SchematicError, SchematicPatch, SchematicStore,
+    Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin, SymbolShape, SymbolStore, Wire,
 };
 use icstudio_spice::{SimulationRequest, SimulationSummary, SolverKind};
 
@@ -68,6 +68,7 @@ use crate::schematic_scene::{
     PIN_RADIUS, PinSide, Point as ScenePoint, SceneBusGlyph, SceneInstance, SceneLabel, ScenePin,
     SchematicScene, SymbolShape as DeviceShape, VIA_POINT_RADIUS, WireSegment,
     canvas_position_to_ir, ir_position_to_canvas, orthogonal_wire_points, voltage_text,
+    wire_creation_points,
 };
 use crate::staged::{CommonField, FieldKind, StagedEdit, common_field, infer_kind};
 use crate::symbol_scene::{
@@ -716,6 +717,23 @@ struct WireDrag {
     start: (f32, f32),
     /// Latest pointer scene position.
     current: (f32, f32),
+}
+
+/// Live preview of a click-to-place wire creation in progress: the armed
+/// start pin, the via points placed so far (IR database units, snapped
+/// to [`SCHEMATIC_GRID`]), and the latest snapped cursor point the
+/// preview rubber-bands to. Rendered through
+/// [`wire_creation_points`](crate::schematic_scene::wire_creation_points):
+/// start anchor, placed vias, then cursor.
+#[derive(Debug, Clone, PartialEq)]
+struct WireCreationPreview {
+    /// Armed start pin: (instance name, pin index).
+    from: (String, usize),
+    /// Via points placed by empty-canvas clicks, in click order.
+    via: Vec<(i64, i64)>,
+    /// Latest snapped cursor point (IR database units), if the pointer
+    /// has moved over the schematic canvas since the gesture armed.
+    cursor: Option<(i64, i64)>,
 }
 
 /// An in-progress Wire-mode via-point drag, in scene coordinates.
@@ -1978,7 +1996,26 @@ pub struct Workbench {
     /// Last canvas position in canvas-local pixels; the palette places there.
     last_canvas_position: Option<(f32, f32)>,
     /// First pin of a pending wire connection: (instance, pin index).
+    /// While this is armed in Wire mode the click-to-place creation
+    /// gesture is active: empty-canvas clicks append to
+    /// `pending_wire_via` instead of inserting a via into a selected
+    /// wire, a target-pin click commits (or, with placed vias and a
+    /// named target, rejects — see
+    /// [`Workbench::connect_pending_wire`]), and one Esc clears the pin
+    /// and every placed via point without committing anything.
     pending_pin: Option<(String, usize)>,
+    /// Via points placed so far by the click-to-place creation gesture,
+    /// in click order (IR database units, snapped to the schematic
+    /// grid). Only meaningful while `pending_pin` is armed; cleared
+    /// together with it by [`Workbench::cancel_pending_wire`]. They are
+    /// carried only by a wire between two empty (wire-only) terminals:
+    /// with no placed via points the gesture behaves exactly as the
+    /// historical click-click (empty-via wire, or the net merge).
+    pending_wire_via: Vec<(i64, i64)>,
+    /// Latest snapped cursor point (IR database units) of the creation
+    /// gesture, for its live preview; `None` until the pointer moves
+    /// over the schematic canvas after the start pin arms.
+    pending_wire_cursor: Option<(i64, i64)>,
     /// Net merge waiting for confirmation of a safety warning.
     pending_merge: Option<PendingMerge>,
     /// Move-mode instance drag in progress, if any.
@@ -2403,6 +2440,8 @@ impl Workbench {
             viewport: CanvasViewport::default(),
             last_canvas_position: None,
             pending_pin: None,
+            pending_wire_via: Vec::new(),
+            pending_wire_cursor: None,
             pending_merge: None,
             drag_move: None,
             wire_drag: None,
@@ -2699,6 +2738,7 @@ impl Workbench {
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
+        self.cancel_pending_wire();
         self.label_edit = None;
         let scene = SchematicScene::layout(&schematic);
         self.last_error = scene.warnings().first().cloned();
@@ -2736,6 +2776,7 @@ impl Workbench {
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
+        self.cancel_pending_wire();
         self.label_edit = None;
         let (canvas, warning) = Self::schematic_canvas_for(root, name, schematic);
         self.schematic = Some(canvas);
@@ -4770,7 +4811,7 @@ impl Workbench {
         self.wire_drag = None;
         self.via_drag = None;
         self.label_edit = None;
-        self.pending_pin = None;
+        self.cancel_pending_wire();
         self.pending_merge = None;
         let Some(mut current) = self.schematic.take() else {
             self.last_error = Some("no schematic is open".to_string());
@@ -4807,7 +4848,7 @@ impl Workbench {
         self.wire_drag = None;
         self.via_drag = None;
         self.label_edit = None;
-        self.pending_pin = None;
+        self.cancel_pending_wire();
         self.pending_merge = None;
         let frame = child
             .descend_stack
@@ -6510,8 +6551,133 @@ impl Workbench {
         self.set_cross_probe(ProbeSource::Schematic, labels);
     }
 
-    /// Click on a pin: the first sets the pending wire end, the second
-    /// connects the two terminals.
+    /// Clears the click-to-place creation gesture whole: the armed
+    /// start pin, every placed via point, and the preview cursor. This
+    /// is the one cancellation path (Esc, mode switch, opening or
+    /// descending into another schematic); it never commits anything.
+    fn cancel_pending_wire(&mut self) {
+        self.pending_pin = None;
+        self.pending_wire_via.clear();
+        self.pending_wire_cursor = None;
+    }
+
+    /// The live creation preview (armed start pin, placed via points,
+    /// snapped cursor), or `None` when no pin is armed.
+    fn pending_wire_preview(&self) -> Option<WireCreationPreview> {
+        self.pending_pin.as_ref().map(|from| WireCreationPreview {
+            from: from.clone(),
+            via: self.pending_wire_via.clone(),
+            cursor: self.pending_wire_cursor,
+        })
+    }
+
+    /// Places one via point of the creation gesture at a scene point:
+    /// snapped to the schematic grid, appended in click order, and made
+    /// the preview cursor. A click repeating the last placed point is
+    /// ignored (one physical click must not place the same bend twice);
+    /// past [`MAX_WIRE_VIA_POINTS`] the press is recorded as an error
+    /// and places nothing. The caller (the canvas mouse-down handler)
+    /// only calls this for empty-canvas presses while a pin is armed,
+    /// which is what gives creation precedence over inserting a via
+    /// into a selected wire.
+    fn append_pending_wire_via(&mut self, scene: ScenePoint) {
+        if self.pending_pin.is_none() {
+            return;
+        }
+        let snapped = canvas_position_to_ir(scene);
+        self.pending_wire_cursor = Some(snapped);
+        if self.pending_wire_via.last() == Some(&snapped) {
+            return;
+        }
+        if self.pending_wire_via.len() >= MAX_WIRE_VIA_POINTS {
+            self.last_error = Some(format!(
+                "wire already has {MAX_WIRE_VIA_POINTS} placed via points; \
+                 click a target pin or press Esc"
+            ));
+            return;
+        }
+        self.pending_wire_via.push(snapped);
+    }
+
+    /// Tracks the creation preview cursor to a window position, snapped
+    /// to the schematic grid. Returns whether the snapped point changed.
+    fn update_pending_wire_cursor(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) -> bool {
+        if self.pending_pin.is_none() {
+            return false;
+        }
+        let scene = self.canvas_to_scene(position);
+        let snapped = canvas_position_to_ir(ScenePoint::new(scene.0, scene.1));
+        if self.pending_wire_cursor == Some(snapped) {
+            return false;
+        }
+        self.pending_wire_cursor = Some(snapped);
+        true
+    }
+
+    /// Whether a schematic scene point is empty canvas for the Wire-mode
+    /// press handlers: no instance box, bus glyph, wire segment, via
+    /// point, net label, or pin under it. Creation via placement and
+    /// selected-wire via insertion share this test; creation is checked
+    /// first while a pin is armed, so it takes precedence.
+    fn schematic_canvas_is_empty(&self, scene: (f32, f32)) -> bool {
+        let Some(canvas) = self.schematic.as_ref() else {
+            return false;
+        };
+        canvas.scene.hit_test(scene.0, scene.1).is_none()
+            && canvas.scene.bus_glyph_at(scene.0, scene.1).is_none()
+            && canvas.scene.wire_segment_at(scene.0, scene.1).is_none()
+            && canvas.scene.via_point_at(scene.0, scene.1).is_none()
+            && !canvas.scene.labels().iter().any(|label| {
+                let anchor = label.position();
+                scene.0 >= anchor.x
+                    && scene.0 <= anchor.x + label.net().len() as f32 * 8.0
+                    && scene.1 >= anchor.y - 2.0
+                    && scene.1 <= anchor.y + 16.0
+            })
+            && self.pin_at_scene(scene).is_none()
+    }
+
+    /// Finishes a click-to-place creation gesture on a target pin.
+    ///
+    /// With no placed via points this is exactly the historical
+    /// click-click behaviour ([`Workbench::connect_pins`]: an empty-via
+    /// graphical wire between two empty terminals, the net merge
+    /// otherwise). With placed via points the vias can only ride on
+    /// that empty-empty graphical wire, committed here in exactly one
+    /// revision through [`Workbench::add_wire_between_via`]. If either pin
+    /// is a named terminal there is no wire to carry the vias (the
+    /// gesture would be a net merge, which creates no wire), so the
+    /// commit is **rejected**: nothing is connected or renamed, the
+    /// start pin and placed vias stay armed so the user can click an
+    /// empty target instead, and the reason is recorded. Esc cancels
+    /// the kept gesture whole.
+    fn connect_pending_wire(&mut self, from: (String, usize), to: (String, usize)) {
+        let via = std::mem::take(&mut self.pending_wire_via);
+        self.pending_wire_cursor = None;
+        if via.is_empty() {
+            self.connect_pins(from, to);
+            return;
+        }
+        if self.both_terminals_empty(&from, &to) {
+            self.add_wire_between_via(&from, &to, via);
+            return;
+        }
+        self.pending_pin = Some(from);
+        self.pending_wire_via = via;
+        self.pending_wire_cursor = self.pending_wire_via.last().copied();
+        self.last_error = Some(
+            "placed via points only apply to a wire between two empty (wire-only) pins; \
+             the clicked pin is a named terminal, so nothing was connected \
+             (click an empty pin or press Esc)"
+                .to_string(),
+        );
+    }
+
+    /// Click on a pin: the first sets the pending wire end and arms
+    /// click-to-place creation, empty-canvas clicks then place via
+    /// points, and a second pin commits through
+    /// [`Workbench::connect_pending_wire`]. Clicking the armed pin
+    /// itself cancels the gesture whole (pin and placed vias).
     fn pin_clicked(&mut self, instance: &str, index: usize) {
         // A press-drag-release wire gesture already connected this pin on
         // mouse-up; the click gpui synthesises for that release must not
@@ -6521,9 +6687,15 @@ impl Workbench {
             return;
         }
         match self.pending_pin.take() {
-            None => self.pending_pin = Some((instance.to_string(), index)),
-            Some(first) if first == (instance.to_string(), index) => {}
-            Some(first) => self.connect_pins(first, (instance.to_string(), index)),
+            None => {
+                self.pending_pin = Some((instance.to_string(), index));
+                self.pending_wire_via.clear();
+                self.pending_wire_cursor = None;
+            }
+            Some(first) if first == (instance.to_string(), index) => {
+                self.cancel_pending_wire();
+            }
+            Some(first) => self.connect_pending_wire(first, (instance.to_string(), index)),
         }
     }
 
@@ -6550,10 +6722,22 @@ impl Workbench {
     /// through the revision-checked save; ephemeral schematics apply the
     /// patch to their in-memory copy (there is no revision to check).
     fn add_wire_between(&mut self, from: &(String, usize), to: &(String, usize)) {
+        self.add_wire_between_via(from, to, Vec::new());
+    }
+
+    /// Creates a graphical IR wire between two pins carrying the given
+    /// via points, through one patch — the click-to-place commit path.
+    /// An empty `via` is the historical plain wire.
+    fn add_wire_between_via(
+        &mut self,
+        from: &(String, usize),
+        to: &(String, usize),
+        via: Vec<(i64, i64)>,
+    ) {
         let operation = (|| -> Result<PatchOp, SchematicError> {
             let from_ref = PinRef::new(from.0.clone(), from.1)?;
             let to_ref = PinRef::new(to.0.clone(), to.1)?;
-            PatchOp::add_wire(Wire::new(from_ref, to_ref)?)
+            PatchOp::add_wire(Wire::with_via_points(from_ref, to_ref, via)?)
         })();
         let operation = match operation {
             Ok(operation) => operation,
@@ -6594,7 +6778,11 @@ impl Workbench {
 
     /// Connects two pins, in one of two ways.
     ///
-    /// When both terminals are empty they carry no net name to merge, so
+    /// This is the no-placed-vias path: the click-to-place gesture
+    /// routes through [`Workbench::connect_pending_wire`] first (which
+    /// rejects placed vias on a named pin), and press-drag release
+    /// calls this directly after cancelling any pending pin. When both
+    /// terminals are empty they carry no net name to merge, so
     /// the gesture creates a graphical IR `Wire` through one revision-
     /// checked patch, leaving both terminals untouched (a duplicate wire
     /// is rejected by the patch and recorded as an error). In every other
@@ -6705,12 +6893,22 @@ impl Workbench {
         self.pending_merge = None;
     }
 
-    /// Delete key: in Wire mode on the schematic, one via point of the
+    /// Delete key: while a click-to-place creation gesture has placed
+    /// via points, removes the last placed point (creation takes
+    /// precedence over selected-wire via editing, which is untouched);
+    /// else in Wire mode on the schematic, one via point of the
     /// selected wire (see `remove_selected_via`); else the selected net
     /// label, else the selected layout shape, else every selected
     /// instance.
     fn delete_selection(&mut self) {
         if self.mode() == CanvasMode::Wire
+            && self.active_canvas() == ActiveCanvas::Schematic
+            && self.pending_pin.is_some()
+            && !self.pending_wire_via.is_empty()
+        {
+            self.pending_wire_via.pop();
+            self.last_error = None;
+        } else if self.mode() == CanvasMode::Wire
             && self.active_canvas() == ActiveCanvas::Schematic
             && self.selected_wire_index().is_some()
         {
@@ -7068,11 +7266,20 @@ impl Workbench {
     }
 
     /// Starts a Wire-mode press-drag-release gesture from a pin.
+    ///
+    /// Creation takes precedence once via points are placed: a press
+    /// then does not start a press-drag at all, so releasing over a pin
+    /// completes the click-to-place gesture (commit, or the named-pin
+    /// rejection) instead. Before any via is placed — including a
+    /// plain armed pin with none — press-drag works exactly as before.
     fn begin_wire_drag(
         &mut self,
         pin: (String, usize),
         position: gpui_kit::Point<gpui_kit::Pixels>,
     ) {
+        if !self.pending_wire_via.is_empty() {
+            return;
+        }
         let scene = self.canvas_to_scene(position);
         self.wire_drag = Some(WireDrag {
             from: pin,
@@ -7113,7 +7320,10 @@ impl Workbench {
         match self.pin_at_scene(drag.current) {
             Some(target) if target != drag.from => {
                 self.suppress_next_pin_click = Some(target.clone());
-                self.pending_pin = None;
+                // A moved press-drag supersedes any armed click-click
+                // pin (with no placed vias: creation precedence in
+                // `begin_wire_drag` keeps placed vias out of this path).
+                self.cancel_pending_wire();
                 self.connect_pins(drag.from, target);
             }
             _ => {}
@@ -7293,13 +7503,20 @@ impl Workbench {
     }
 
     /// Starts a via-point drag at a window position (Wire mode press on
-    /// a via point), selecting that via point.
+    /// a via point), selecting that via point. While a click-to-place
+    /// creation gesture is armed creation takes precedence: no via
+    /// drag starts (and the via point is not selected), so placed
+    /// creation points can never be disturbed by editing an existing
+    /// wire mid-gesture.
     fn begin_via_drag(
         &mut self,
         wire_index: usize,
         via_index: usize,
         position: gpui_kit::Point<gpui_kit::Pixels>,
     ) {
+        if self.pending_pin.is_some() {
+            return;
+        }
         let Some(source) = self.schematic_source() else {
             return;
         };
@@ -7969,7 +8186,10 @@ impl Workbench {
                 } else if self.pending_merge.is_some() {
                     self.pending_merge = None;
                 } else if self.pending_pin.is_some() {
-                    self.pending_pin = None;
+                    // One Esc cancels the whole click-to-place gesture:
+                    // the armed start pin and every placed via point,
+                    // with no revision change.
+                    self.cancel_pending_wire();
                 } else if self.marquee.is_some() {
                     self.marquee = None;
                 } else if self.draw_in_progress() {
@@ -8111,7 +8331,7 @@ impl Workbench {
                 }
             }
         }
-        self.pending_pin = None;
+        self.cancel_pending_wire();
         self.pending_merge = None;
         self.cancel_drag_move();
         self.cancel_wire_drag();
@@ -8961,7 +9181,7 @@ impl Workbench {
                 self.marker_layout = None;
                 self.marker_selected = None;
                 self.cross_probe = None;
-                self.pending_pin = None;
+                self.cancel_pending_wire();
                 self.pending_merge = None;
                 self.schematic_undo.clear();
                 self.schematic_redo.clear();
@@ -9567,6 +9787,7 @@ impl Render for Workbench {
                     waveform_expr_error: self.waveform_expr_error.as_deref(),
                     project_open: self.project_root.is_some(),
                     wire_drag: self.wire_drag.clone(),
+                    wire_creation_preview: self.pending_wire_preview(),
                     label_edit: self.label_edit.clone(),
                     label_input: self.label_input.as_ref(),
                     display_resources: self.display_resources.as_ref(),
@@ -13062,6 +13283,7 @@ fn dock_content(
                     cross_probe: workbench.cross_probe.as_ref(),
                     last_error: workbench.last_error.as_deref(),
                     pending_pin: workbench.pending_pin.as_ref(),
+                    pending_wire_via: &workbench.pending_wire_via,
                     pending_merge: workbench.pending_merge.as_ref(),
                     highlights: &workbench.highlights,
                     selected_label: workbench
@@ -13905,6 +14127,8 @@ struct CanvasPanels<'a> {
     project_open: bool,
     /// Press-drag-release wire gesture in progress, for its preview.
     wire_drag: Option<WireDrag>,
+    /// Click-to-place wire creation in progress, for its preview.
+    wire_creation_preview: Option<WireCreationPreview>,
     /// Inline label editor open on the schematic canvas, if any.
     label_edit: Option<LabelEdit>,
     /// Text field backing the inline label editor.
@@ -13952,6 +14176,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         waveform_expr_error,
         project_open,
         wire_drag,
+        wire_creation_preview,
         label_edit,
         label_input,
         display_resources,
@@ -14060,32 +14285,34 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     if active == ActiveCanvas::Layout && this.layout_place_active() {
                         this.begin_layout_pcell(event.position, event.click_count, cx);
                     }
-                    // Wire mode with a wire selected: a press on empty
-                    // canvas inserts a via point at the snapped
-                    // position on the nearest segment (one revision).
+                    // Wire mode with a pin armed for click-to-place
+                    // creation: a press on empty canvas places the next
+                    // via point of the new wire (snapped; nothing is
+                    // committed yet). Creation takes precedence over
+                    // selected-wire via insertion below, so a selected
+                    // wire is untouched while the gesture is armed.
                     // Presses on a pin, an instance, a bus glyph, a via
                     // point, any wire segment (within the scene hit
                     // tolerance), or a net label are not empty-canvas
-                    // presses and keep their own meanings.
+                    // presses and keep their own meanings (a pin press
+                    // is the gesture's target click).
                     if active == ActiveCanvas::Schematic
+                        && this.mode() == CanvasMode::Wire
+                        && this.pending_pin.is_some()
+                    {
+                        let scene = this.canvas_to_scene(event.position);
+                        if this.schematic_canvas_is_empty(scene) {
+                            this.append_pending_wire_via(ScenePoint::new(scene.0, scene.1));
+                        }
+                    } else if active == ActiveCanvas::Schematic
                         && this.mode() == CanvasMode::Wire
                         && this.selected_wire_index().is_some()
                     {
+                        // Wire mode with a wire selected: a press on empty
+                        // canvas inserts a via point at the snapped
+                        // position on the nearest segment (one revision).
                         let scene = this.canvas_to_scene(event.position);
-                        let empty = this.schematic.as_ref().is_some_and(|canvas| {
-                            canvas.scene.hit_test(scene.0, scene.1).is_none()
-                                && canvas.scene.bus_glyph_at(scene.0, scene.1).is_none()
-                                && canvas.scene.wire_segment_at(scene.0, scene.1).is_none()
-                                && canvas.scene.via_point_at(scene.0, scene.1).is_none()
-                                && !canvas.scene.labels().iter().any(|label| {
-                                    let anchor = label.position();
-                                    scene.0 >= anchor.x
-                                        && scene.0 <= anchor.x + label.net().len() as f32 * 8.0
-                                        && scene.1 >= anchor.y - 2.0
-                                        && scene.1 <= anchor.y + 16.0
-                                })
-                        }) && this.pin_at_scene(scene).is_none();
-                        if empty {
+                        if this.schematic_canvas_is_empty(scene) {
                             this.insert_via_point(ScenePoint::new(scene.0, scene.1));
                         }
                     }
@@ -14110,6 +14337,12 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                 } else if this.via_drag.is_some() {
                     this.update_via_drag(event.position);
                     cx.notify();
+                } else if this.pending_pin.is_some() {
+                    // Click-to-place creation preview follows the
+                    // snapped cursor (start pin -> placed vias -> cursor).
+                    if this.update_pending_wire_cursor(event.position) {
+                        cx.notify();
+                    }
                 } else if (this.layout_draw_active() && this.update_layout_draw(event.position))
                     || (this.layout_place_active() && this.update_layout_pcell(event.position))
                 {
@@ -14317,6 +14550,12 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             viewport,
         ));
     }
+    if let Some(preview) = &wire_creation_preview
+        && let Some(schematic) = schematic
+        && let Some(anchor) = schematic.scene.pin_anchor(&preview.from.0, preview.from.1)
+    {
+        area = area.child(wire_creation_overlay(anchor, preview, viewport));
+    }
     if let (Some(edit), Some(input)) = (&label_edit, label_input) {
         area = area.child(label_editor(edit, input, cx));
     }
@@ -14352,6 +14591,60 @@ fn wire_drag_overlay(
         );
     }
     preview
+}
+
+/// Live preview of a click-to-place wire creation: the polyline from
+/// the armed start pin through every placed via point to the snapped
+/// cursor ([`wire_creation_points`]), with a dot at each placed via.
+/// Placed legs preview exactly the geometry the committed wire will
+/// render, so bends placed on a shared axis read as orthogonal
+/// segments.
+fn wire_creation_overlay(
+    from: ScenePoint,
+    preview: &WireCreationPreview,
+    viewport: CanvasViewport,
+) -> impl IntoElement {
+    let mut overlay = div()
+        .id("wire-creation-preview")
+        .test_support()
+        .absolute()
+        .top(gpui_kit::px(space.zero))
+        .left(gpui_kit::px(space.zero))
+        .size_full();
+    let points = wire_creation_points(from, &preview.via, preview.cursor);
+    for pair in points.windows(2) {
+        let (x1, y1) = viewport.map(pair[0].x, pair[0].y);
+        let (x2, y2) = viewport.map(pair[1].x, pair[1].y);
+        overlay = overlay.child(
+            div()
+                .absolute()
+                .left(gpui_kit::px(x1.min(x2)))
+                .top(gpui_kit::px(y1.min(y2)))
+                .w(gpui_kit::px((x2 - x1).abs().max(space.hairline * 2.0)))
+                .h(gpui_kit::px((y2 - y1).abs().max(space.hairline * 2.0)))
+                .bg(ink(palette.warning)),
+        );
+    }
+    for (index, via) in preview.via.iter().enumerate() {
+        let canvas_point = ir_position_to_canvas(*via);
+        let (center_x, center_y) = viewport.map(canvas_point.x, canvas_point.y);
+        let radius = viewport.map_len(VIA_POINT_RADIUS);
+        overlay = overlay.child(
+            div()
+                .id(format!("wire-creation-via-{index}"))
+                .test_support()
+                .absolute()
+                .left(gpui_kit::px(center_x - radius))
+                .top(gpui_kit::px(center_y - radius))
+                .w(gpui_kit::px(radius * 2.0))
+                .h(gpui_kit::px(radius * 2.0))
+                .rounded(gpui_kit::px(radii.full))
+                .border(gpui_kit::px(space.hairline))
+                .border_color(ink(palette.panel_raised))
+                .bg(ink(palette.warning)),
+        );
+    }
+    overlay
 }
 
 /// Inline net-label editor: a text field at the double-clicked point with
@@ -17046,7 +17339,10 @@ fn wire_via_point(
                   window: &mut Window,
                   cx: &mut Context<Workbench>| {
                 this.focus_shell(window, cx);
-                if this.mode() == CanvasMode::Wire {
+                // Creation takes precedence while a pin is armed: the
+                // click neither selects this via point nor starts via
+                // editing (the press above likewise starts no drag).
+                if this.mode() == CanvasMode::Wire && this.pending_pin.is_none() {
                     this.select_wire_via(wire_index, via_index);
                     cx.stop_propagation();
                 }
@@ -17117,7 +17413,12 @@ fn wire_segment(
                 if this.mode() == CanvasMode::Wire
                     && let Some(source_index) = source_index
                 {
-                    this.select_wire(source_index);
+                    // Creation takes precedence while a pin is armed:
+                    // a segment click does not change the wire selection
+                    // mid-gesture.
+                    if this.pending_pin.is_none() {
+                        this.select_wire(source_index);
+                    }
                 } else if this.mode() == CanvasMode::Probe {
                     this.probe_net(&net);
                 } else {
@@ -17374,7 +17675,17 @@ fn pin_dot(
                   cx: &mut Context<Workbench>| {
                 this.focus_shell(window, cx);
                 match this.mode() {
-                    CanvasMode::Wire => this.pin_clicked(&instance_name, index),
+                    CanvasMode::Wire => {
+                        // With placed creation vias this click finishes
+                        // (or rejects) the gesture: keep it from bubbling
+                        // to the instance box, whose select would clear
+                        // the rejection message and the wire selection.
+                        let placed_vias = !this.pending_wire_via.is_empty();
+                        this.pin_clicked(&instance_name, index);
+                        if placed_vias {
+                            cx.stop_propagation();
+                        }
+                    }
                     CanvasMode::Probe => this.probe_net(&terminal),
                     CanvasMode::Select => {
                         this.select_pin(&instance_name, index);
@@ -17457,6 +17768,8 @@ struct InspectorPanels<'a> {
     cross_probe: Option<&'a CrossProbe>,
     last_error: Option<&'a str>,
     pending_pin: Option<&'a (String, usize)>,
+    /// Via points placed by the armed click-to-place creation gesture.
+    pending_wire_via: &'a [(i64, i64)],
     pending_merge: Option<&'a PendingMerge>,
     highlights: &'a HighlightGroups,
     /// Net name of the selected schematic label, if any.
@@ -17503,6 +17816,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         cross_probe,
         last_error,
         pending_pin,
+        pending_wire_via,
         pending_merge,
         highlights,
         selected_label,
@@ -18030,10 +18344,20 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             ));
         }
         if let Some((instance, index)) = pending_pin {
-            probe = probe.child(info_row(
-                "inspector-pending-pin",
-                format!("wire: {instance}.{index} \u{2192} click a target pin (Esc cancels)"),
-            ));
+            let text = if pending_wire_via.is_empty() {
+                format!("wire: {instance}.{index} \u{2192} click a target pin (Esc cancels)")
+            } else {
+                let placed = pending_wire_via
+                    .iter()
+                    .map(|(x, y)| format!("({x}, {y})"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(
+                    "wire: {instance}.{index} \u{2192} {placed} \u{2192} \
+                     click a target pin (Esc cancels)"
+                )
+            };
+            probe = probe.child(info_row("inspector-pending-pin", text));
         }
         if let Some(layout_canvas) = layout
             && layout_canvas.selected.is_some()
@@ -26052,6 +26376,358 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             cx,
         );
         window.render_frame(cx);
+    }
+
+    /// Window position of a schematic scene point, derived from one
+    /// laid-out instance's bounds: an instance at IR (0, 0) puts its
+    /// top-left at scene (MARGIN, MARGIN), and its rendered width is
+    /// INSTANCE_WIDTH scene units at the fitted zoom. This lets a test
+    /// click exact scene points (hence exact snapped IR via points)
+    /// whatever the fitted viewport is.
+    fn schematic_scene_window_point(
+        instance_bounds: Bounds<gpui_kit::Pixels>,
+        scene_x: f32,
+        scene_y: f32,
+    ) -> Point<gpui_kit::Pixels> {
+        let scale = f32::from(instance_bounds.size.width) / crate::schematic_scene::INSTANCE_WIDTH;
+        point(
+            instance_bounds.origin.x + px((scene_x - crate::schematic_scene::MARGIN) * scale),
+            instance_bounds.origin.y + px((scene_y - crate::schematic_scene::MARGIN) * scale),
+        )
+    }
+
+    /// Two resistors with empty first terminals at IR (0, 0) and
+    /// (400, 0), no wire yet: the click-to-place creation fixture.
+    /// Pin R1.0 anchors at scene (24, 60), R2.0 at scene (424, 60), so
+    /// scene points (24, 174) and (424, 174) snap to the orthogonal
+    /// bend points IR (0, 150) and (400, 150).
+    fn wire_creation_fixture() -> Schematic {
+        Schematic::new("wired")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["".into(), "in".into()],
+                    "1k",
+                )
+                .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive(
+                    "R2",
+                    DeviceKind::Resistor,
+                    vec!["".into(), "out".into()],
+                    "2k",
+                )
+                .expect("R2"),
+            )
+            .expect("add R2")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 0))
+            .expect("position R2")
+            .with_label(icstudio_schematic::NetLabel {
+                net: "out".to_string(),
+                position: (500, 50),
+            })
+            .expect("label out")
+    }
+
+    /// The creation fixture plus a named-pin resistor R2 (rebuilt) and
+    /// a third empty-first-terminal resistor R3 at IR (800, 0), for the
+    /// named-target rejection: R1.0 and R3.0 are empty, R2.0 is `mid`.
+    fn wire_creation_named_fixture() -> Schematic {
+        Schematic::new("wired")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_port("aux")
+            .expect("port aux")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["".into(), "in".into()],
+                    "1k",
+                )
+                .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive(
+                    "R2",
+                    DeviceKind::Resistor,
+                    vec!["mid".into(), "out".into()],
+                    "2k",
+                )
+                .expect("R2"),
+            )
+            .expect("add R2")
+            .with_instance(
+                Instance::primitive(
+                    "R3",
+                    DeviceKind::Resistor,
+                    vec!["".into(), "aux".into()],
+                    "3k",
+                )
+                .expect("R3"),
+            )
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 0))
+            .expect("position R2")
+            .with_position("R3", (800, 0))
+            .expect("position R3")
+    }
+
+    #[gpui_kit::test]
+    fn click_to_place_wire_with_vias_commits_one_revision(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, wire_creation_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+
+            // Click-click arming exactly as before (no vias placed yet).
+            window.click("schematic-pin-R1-0", cx);
+            assert_eq!(
+                window.find("inspector-pending-pin").value(),
+                Some("wire: R1.0 \u{2192} click a target pin (Esc cancels)")
+            );
+            assert!(window.find("wire-creation-preview").visible());
+
+            // Two empty-canvas clicks place the bend points, snapped to
+            // IR (0, 150) and (400, 150); nothing commits yet.
+            for (scene_x, scene_y) in [(24.0, 174.0), (424.0, 174.0)] {
+                let at = schematic_scene_window_point(r1_bounds, scene_x, scene_y);
+                mouse_move_at(window, cx, at, false);
+                mouse_down_at(window, cx, at, 1);
+                mouse_up_at(window, cx, at);
+            }
+            assert!(window.find("wire-creation-via-0").visible());
+            assert!(window.find("wire-creation-via-1").visible());
+            let pending = window
+                .find("inspector-pending-pin")
+                .value()
+                .expect("pending wire hint")
+                .to_string();
+            assert!(pending.contains("(0, 150)"), "{pending}");
+            assert!(pending.contains("(400, 150)"), "{pending}");
+            assert!(window.try_find("inspector-error").is_none());
+            let before = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(before.revision(), 1, "placing vias commits nothing");
+            assert!(before.wires().is_empty());
+
+            // Clicking the target pin commits the wire with its vias in
+            // exactly one revision.
+            window.click("schematic-pin-R2-0", cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("wire-creation-preview").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2, "one revision-checked save");
+        assert_eq!(
+            stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+                via: vec![(0, 150), (400, 150)],
+            }]
+        );
+        assert_eq!(stored.instances()["R1"].terminals()[0], "");
+        assert_eq!(stored.instances()["R2"].terminals()[0], "");
+    }
+
+    #[gpui_kit::test]
+    fn escape_cancels_click_to_place_wire_without_a_revision(cx: &mut TestAppContext) {
+        let (root, window) = schematic_window(cx, wire_creation_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+            window.click("schematic-pin-R1-0", cx);
+            let at = schematic_scene_window_point(r1_bounds, 24.0, 174.0);
+            mouse_move_at(window, cx, at, false);
+            mouse_down_at(window, cx, at, 1);
+            mouse_up_at(window, cx, at);
+            assert!(window.find("wire-creation-via-0").visible());
+
+            // One Esc cancels the whole gesture: start pin and placed
+            // vias gone, preview gone, nothing committed.
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("wire-creation-preview").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 1, "Esc committed nothing");
+        assert!(stored.wires().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn placed_vias_reject_a_named_target_pin_and_keep_the_gesture(cx: &mut TestAppContext) {
+        // Documented choice (see `connect_pending_wire`): via points
+        // only apply to the empty-empty graphical wire. Clicking a
+        // named pin with vias placed rejects the commit with a message,
+        // renames nothing, and keeps the gesture armed for an empty
+        // target (or Esc).
+        let (root, window) = schematic_window(cx, wire_creation_named_fixture());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+            window.click("schematic-pin-R1-0", cx);
+            for (scene_x, scene_y) in [(24.0, 174.0), (424.0, 174.0)] {
+                let at = schematic_scene_window_point(r1_bounds, scene_x, scene_y);
+                mouse_move_at(window, cx, at, false);
+                mouse_down_at(window, cx, at, 1);
+                mouse_up_at(window, cx, at);
+            }
+            assert!(window.find("wire-creation-via-1").visible());
+
+            // Named target: rejected, no merge, no wire, gesture kept.
+            window.click("schematic-pin-R2-0", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("rejection message")
+                .to_string();
+            assert!(
+                error.contains("only apply to a wire between two empty"),
+                "{error}"
+            );
+            assert!(error.contains("nothing was connected"), "{error}");
+            assert!(window.find("inspector-pending-pin").visible());
+            assert!(window.find("wire-creation-via-1").visible());
+            let before = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+            assert_eq!(before.revision(), 1, "rejection committed nothing");
+            assert!(before.wires().is_empty());
+            assert_eq!(before.instances()["R2"].terminals()[0], "mid");
+
+            // The kept gesture commits onto an empty target, vias intact.
+            window.click("schematic-pin-R3-0", cx);
+            assert!(window.try_find("inspector-pending-pin").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
+        assert_eq!(stored.revision(), 2, "one revision-checked save");
+        assert_eq!(
+            stored.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R3".to_string(),
+                    pin: 0,
+                },
+                via: vec![(0, 150), (400, 150)],
+            }]
+        );
+        assert_eq!(stored.instances()["R2"].terminals()[0], "mid");
+    }
+
+    #[test]
+    fn click_to_place_wire_uses_in_memory_patch_on_ephemeral_schematics() {
+        // No store session: click, place, Delete-pops-last, place
+        // again, target click — the wire lands on the in-memory
+        // schematic with its vias, terminals untouched.
+        let mut workbench = Workbench::new(None, None).with_schematic(wire_creation_fixture());
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            canvas.mode = CanvasMode::Wire;
+        }
+        workbench.pin_clicked("R1", 0);
+        workbench.append_pending_wire_via(ScenePoint::new(24.0, 174.0));
+        workbench.append_pending_wire_via(ScenePoint::new(424.0, 174.0));
+        assert_eq!(workbench.pending_wire_via, [(0, 150), (400, 150)]);
+        // Delete while creation is armed removes the last placed point,
+        // not a via of any (here: no) selected wire.
+        workbench.delete_selection();
+        assert_eq!(workbench.pending_wire_via, [(0, 150)]);
+        workbench.append_pending_wire_via(ScenePoint::new(424.0, 174.0));
+
+        workbench.pin_clicked("R2", 0);
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        let ephemeral = canvas.ephemeral.as_ref().expect("ephemeral");
+        assert_eq!(
+            ephemeral.wires(),
+            [Wire {
+                from: PinRef {
+                    instance: "R1".to_string(),
+                    pin: 0,
+                },
+                to: PinRef {
+                    instance: "R2".to_string(),
+                    pin: 0,
+                },
+                via: vec![(0, 150), (400, 150)],
+            }]
+        );
+        assert!(workbench.pending_pin.is_none());
+        assert!(workbench.pending_wire_via.is_empty());
+        assert_eq!(workbench.last_error, None);
+    }
+
+    #[test]
+    fn pending_wire_creation_takes_precedence_over_selected_wire_via_insertion() {
+        // With a wire selected for via editing, arming a creation pin
+        // makes the next empty-canvas point a creation via: the
+        // selected wire's stored vias are untouched, and Delete pops
+        // the creation point rather than editing the selected wire.
+        let mut workbench = Workbench::new(None, None).with_schematic(wire_via_fixture());
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            canvas.mode = CanvasMode::Wire;
+        }
+        workbench.select_wire(0);
+        workbench.pin_clicked("R1", 0);
+        workbench.append_pending_wire_via(ScenePoint::new(200.0, 174.0));
+        assert_eq!(workbench.pending_wire_via, [(200, 150)]);
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert_eq!(
+            canvas.ephemeral.as_ref().expect("ephemeral").wires()[0].via,
+            [(0, 200), (400, 200)],
+            "selected wire untouched while creation is armed"
+        );
+        workbench.delete_selection();
+        assert!(workbench.pending_wire_via.is_empty());
+        let canvas = workbench.schematic.as_ref().expect("canvas");
+        assert_eq!(
+            canvas.ephemeral.as_ref().expect("ephemeral").wires()[0].via,
+            [(0, 200), (400, 200)],
+            "Delete popped the creation point, not the wire's via"
+        );
+        workbench.cancel_pending_wire();
+        assert!(workbench.pending_pin.is_none());
     }
 
     #[gpui_kit::test]
