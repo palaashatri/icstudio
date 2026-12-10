@@ -29,9 +29,9 @@ use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
-    Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, LinkKind, PreferredDirection,
-    Rect as LayoutRect, RouterOptions, RoutingLayer, Transform as LayoutTransform, ViaSpec,
-    ViewLink, ViewLinks, route_net as route_layout_net,
+    Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, LinkKind,
+    PreferredDirection, Rect as LayoutRect, RouterOptions, RoutingLayer,
+    Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks, route_net as route_layout_net,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
@@ -103,6 +103,10 @@ const RESULTS_DIRECTORY: &str = ".icstudio/results";
 const DRC_REPORT_FILE: &str = "report.json";
 /// Length of a pin created from the symbol editor form, in database units.
 const DEFAULT_SYMBOL_PIN_LENGTH: i64 = 100;
+/// Database unit in meters of a layout created from the workbench's
+/// "New layout" form: the CLI/MCP `layout.create` default, so a GUI-created
+/// layout is identical to one created headlessly with no `--dbu`/`dbu`.
+const NEW_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
 /// Routing grid for the layout editor's "Route net" action, in database
 /// units: the draw tools' snap step ([`ds::draw::SNAP_DBU`]), so terminal
@@ -2333,6 +2337,13 @@ pub struct Workbench {
     last_drc_run: Option<String>,
     /// Project-root entry of the Hierarchy panel, created on first render.
     project_path: Option<Entity<InputState>>,
+    /// New-layout name entry of the Hierarchy panel's Stored designs
+    /// section, created on first render.
+    layout_create_name: Option<Entity<InputState>>,
+    /// Last layout-create failure, rendered as `error: <message>` under
+    /// the "New layout" form; cleared by the next successful create.
+    /// Failed creates write nothing.
+    layout_create_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -2723,6 +2734,8 @@ impl Workbench {
             view_link_error: None,
             last_drc_run: None,
             project_path: None,
+            layout_create_name: None,
+            layout_create_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -10075,6 +10088,8 @@ impl Workbench {
                 if let Some(state) = self.project_path.clone() {
                     state.update(cx, |state, cx| state.set_value("", window, cx));
                 }
+                // A create failure belongs to the previous project root.
+                self.layout_create_error = None;
             }
             Err(error) => {
                 self.last_error = Some(format!(
@@ -10194,6 +10209,109 @@ impl Workbench {
             return;
         }
         self.open_project(&PathBuf::from(text), window, cx);
+    }
+
+    /// Creates the new-layout name input on first render.
+    fn ensure_layout_create_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout_create_name.is_none() {
+            self.layout_create_name = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Creates the empty layout named by the Hierarchy "New layout" form,
+    /// mirroring CLI/MCP `layout.create` exactly.
+    ///
+    /// Semantics (validated before anything is written): the typed name
+    /// is trimmed; an empty name is a named error. Otherwise the layout
+    /// is an empty [`Layout`] whose top is the name and whose database
+    /// unit is [`NEW_LAYOUT_DBU_IN_METERS`]; it is checked with
+    /// [`Layout::validate`] first, then refused when a stored layout
+    /// already has the name (`layout '<name>' already exists`, the MCP
+    /// message), and persisted with [`LayoutStore::save_at`] at expected
+    /// revision 0 so the store assigns revision 1. Every failure is
+    /// recorded in `layout_create_error` — rendered as
+    /// `error: <message>` under the form — returned as `Err`, and writes
+    /// nothing.
+    ///
+    /// On success the stored listing is refreshed so the new layout
+    /// appears as a `hierarchy-layout-<name>` row, the error is cleared,
+    /// and the layout is opened in the layout editor through the same
+    /// [`Workbench::open_stored_layout`] flow the stored rows use. An
+    /// open-editor failure after a successful save still returns the
+    /// created revision (the layout exists and is listed) but records
+    /// the open failure in `layout_create_error`.
+    pub fn create_layout(&mut self, name: &str) -> Result<u64, String> {
+        match self.create_layout_inner(name) {
+            Ok((created, revision)) => {
+                self.layout_create_error = None;
+                self.refresh_stored();
+                if let Err(error) = self.open_stored_layout(&created) {
+                    self.layout_create_error = Some(format!(
+                        "created layout '{created}' but could not open it: {error}"
+                    ));
+                }
+                Ok(revision)
+            }
+            Err(message) => {
+                self.layout_create_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Validation, duplicate check, and the revision-0 save of
+    /// [`Workbench::create_layout`], in CLI/MCP order.
+    fn create_layout_inner(&mut self, name: &str) -> Result<(String, u64), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("layout name must not be empty".to_string());
+        }
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            name.clone(),
+            LayoutCell {
+                name: name.clone(),
+                shapes: Vec::new(),
+                instances: Vec::new(),
+            },
+        );
+        let layout = Layout {
+            name: name.clone(),
+            dbu_in_meters: NEW_LAYOUT_DBU_IN_METERS,
+            top: name.clone(),
+            cells,
+        };
+        // Validate here so a bad name, top cell, or database unit is a
+        // named error before anything is written, as in CLI/MCP.
+        layout
+            .validate()
+            .map_err(|error| format!("invalid layout '{name}': {}", error.0))?;
+        let available = LayoutStore::list(&root).map_err(|error| error.to_string())?;
+        if available.contains(&name) {
+            return Err(format!("layout '{name}' already exists"));
+        }
+        let revision =
+            LayoutStore::save_at(&root, 0, &layout).map_err(|error| error.to_string())?;
+        Ok((name, revision))
+    }
+
+    /// Applies the name typed into the Hierarchy "New layout" form.
+    ///
+    /// The input is cleared only on success (so a second click cannot
+    /// retry the same name by accident); failures keep the typed text
+    /// beside the `error: <message>` label for correction.
+    fn apply_layout_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.layout_create_name.clone() else {
+            return;
+        };
+        let text = state.read(cx).value().to_string();
+        if self.create_layout(&text).is_ok() {
+            state.update(cx, |state, cx| state.set_value("", window, cx));
+        }
     }
 
     /// Name currently typed into the workspace field.
@@ -10536,6 +10654,7 @@ impl Render for Workbench {
         self.ensure_symbol_form(window, cx);
         self.ensure_workspace_name(window, cx);
         self.ensure_project_path(window, cx);
+        self.ensure_layout_create_name(window, cx);
         self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
@@ -11927,6 +12046,10 @@ struct HierarchyPanels<'a> {
     view_link_error: Option<&'a str>,
     current_design: Option<&'a (LinkKind, String)>,
     project_path: Option<&'a Entity<InputState>>,
+    /// New-layout name entry of the Stored designs section.
+    layout_create_name: Option<&'a Entity<InputState>>,
+    /// Last layout-create failure, shown under the "New layout" form.
+    layout_create_error: Option<&'a str>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -11948,6 +12071,8 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         view_link_error,
         current_design,
         project_path,
+        layout_create_name,
+        layout_create_error,
         display_resources,
         display_error,
         probed_net,
@@ -11979,7 +12104,12 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.muted)),
             );
-            content = content.child(stored_designs_section(stored, cx));
+            content = content.child(stored_designs_section(
+                stored,
+                layout_create_name,
+                layout_create_error,
+                cx,
+            ));
 
             let is_selected = |kind: SelectionKind, id: ObjectId| {
                 selection.is_some_and(|s| s.kind == kind && s.id == id)
@@ -12043,7 +12173,12 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
             }
         }
         None => {
-            content = content.child(stored_designs_section(stored, cx));
+            content = content.child(stored_designs_section(
+                stored,
+                layout_create_name,
+                layout_create_error,
+                cx,
+            ));
             content = content.child(empty_state(
                 "sidebar-hierarchy-empty",
                 "No project open",
@@ -12110,7 +12245,17 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
 }
 
 /// Stored design files beside the project DB: listed by name, opened on click.
-fn stored_designs_section(stored: &StoredDesigns, cx: &mut Context<Workbench>) -> gpui_kit::Div {
+///
+/// This Hierarchy section is the workbench's single surface that lists and
+/// opens stored layouts (`hierarchy-layout-<name>` rows), so the
+/// "New layout" create form lives here, under the list it refreshes: it
+/// renders even when no design is stored yet.
+fn stored_designs_section(
+    stored: &StoredDesigns,
+    layout_create_name: Option<&Entity<InputState>>,
+    layout_create_error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
     let mut section = div()
         .flex()
         .flex_col()
@@ -12123,17 +12268,17 @@ fn stored_designs_section(stored: &StoredDesigns, cx: &mut Context<Workbench>) -
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.faint)),
         );
-        return section;
-    }
-    section = section.child(
-        Label::new(format!("{} stored design file(s)", stored.total()))
-            .id("hierarchy-stored-counts")
-            .text_size(gpui_kit::px(type_.caption))
-            .text_color(ink(palette.muted)),
-    );
-    for kind in StoredKind::ALL {
-        for name in kind.names(stored) {
-            section = section.child(stored_row(cx, kind, name));
+    } else {
+        section = section.child(
+            Label::new(format!("{} stored design file(s)", stored.total()))
+                .id("hierarchy-stored-counts")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+        );
+        for kind in StoredKind::ALL {
+            for name in kind.names(stored) {
+                section = section.child(stored_row(cx, kind, name));
+            }
         }
     }
     if let Some(error) = stored.error.as_deref() {
@@ -12144,7 +12289,73 @@ fn stored_designs_section(stored: &StoredDesigns, cx: &mut Context<Workbench>) -
                 .text_color(ink(palette.error)),
         );
     }
-    section
+    section.child(layout_create_controls(
+        layout_create_name,
+        layout_create_error,
+        cx,
+    ))
+}
+
+/// Typed name plus Create button for a new empty layout, under the stored
+/// layout list. Creation mirrors CLI/MCP `layout.create` (see
+/// [`Workbench::create_layout`]): a failure renders `error: <message>`
+/// here and writes nothing; success refreshes the list above and opens
+/// the new layout.
+fn layout_create_controls(
+    input: Option<&Entity<InputState>>,
+    error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    // One compact row (name field + Create) under the list, so the form
+    // adds a single field height to the panel rather than a stacked block.
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("New layout"));
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = input {
+        row = row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("layout-create-name-input")
+                        .aria_label("New layout name"),
+                ),
+        );
+    }
+    row = row.child(
+        Button::new("layout-create-button")
+            .label("Create")
+            .compact()
+            .tooltip("Create a new empty layout with the typed name")
+            .accessibility_label("Create layout")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_layout_create(window, cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(row);
+    if let Some(error) = error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("layout-create-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
 }
 
 /// The linked stored design shown under its view row, plus its Unlink
@@ -14294,6 +14505,8 @@ fn dock_content(
                     view_link_error: workbench.view_link_error.as_deref(),
                     current_design: current_design.as_ref(),
                     project_path: workbench.project_path.as_ref(),
+                    layout_create_name: workbench.layout_create_name.as_ref(),
+                    layout_create_error: workbench.layout_create_error.as_deref(),
                     display_resources: workbench.display_resources.as_ref(),
                     display_error: workbench.display_error.as_deref(),
                     probed_net: workbench.probed_net.as_deref(),
@@ -23861,7 +24074,9 @@ mod tests {
     /// selected, the inspector column (properties plus the layout editor
     /// at its bottom) is taller than the default test window, which
     /// would leave the editor's bottom buttons outside the visible area
-    /// the test harness clicks in.
+    /// the test harness clicks in. The Hierarchy panel's layout tree
+    /// (stored designs and the new-layout form above the PCell fields)
+    /// needs the same headroom in the PCell tests.
     fn open_tall_workbench(
         cx: &mut TestAppContext,
         workbench: Workbench,
@@ -25136,6 +25351,132 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn hierarchy_new_layout_form_creates_and_opens_an_empty_layout(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The first frame created the input state; the second paints it.
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-stored-empty").visible());
+            assert!(window.try_find("layout-create-name-input").is_some());
+            assert!(window.try_find("layout-create-error").is_none());
+
+            type_into(window, cx, "layout-create-name-input", "freshchip");
+            window.click("layout-create-button", cx);
+            window.render_frame(cx);
+
+            // No error, the new layout is listed, and it opened in the
+            // layout editor (store/inspector identity follows it).
+            assert!(window.try_find("layout-create-error").is_none());
+            let row = window.find("hierarchy-layout-freshchip-label");
+            assert!(row.visible());
+            assert_eq!(row.value(), Some("layout freshchip"));
+            assert_eq!(
+                window.find("inspector-layout-store").value(),
+                Some("store: freshchip")
+            );
+            assert_eq!(
+                window.find("inspector-layout-name").value(),
+                Some("layout: freshchip")
+            );
+        })
+        .unwrap();
+
+        // On disk: an empty layout, top = name, dbu = 1e-9, revision 1.
+        let (layout, revision) =
+            LayoutStore::open(root.path(), "freshchip").expect("reopen created layout");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.name, "freshchip");
+        assert_eq!(layout.top, "freshchip");
+        assert!(
+            (layout.dbu_in_meters - 1e-9).abs() <= 1e-9 * 1e-12,
+            "created dbu {} should be 1e-9",
+            layout.dbu_in_meters
+        );
+        assert_eq!(layout.cells.len(), 1);
+        let top = layout.cells.get("freshchip").expect("top cell");
+        assert!(top.shapes.is_empty());
+        assert!(top.instances.is_empty());
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["freshchip".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_new_layout_duplicate_name_is_refused_and_preserves_the_stored_layout(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-layout-chip-label").visible());
+
+            type_into(window, cx, "layout-create-name-input", "chip");
+            window.click("layout-create-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("layout-create-error")
+                .value()
+                .expect("layout-create error label")
+                .to_string();
+            assert_eq!(error, "error: layout 'chip' already exists");
+        })
+        .unwrap();
+
+        // The stored layout is unchanged at revision 1.
+        let stored = stored_layout(root.path(), 1);
+        assert_eq!(stored.top, "TOP");
+        assert_eq!(stored.cells["TOP"].shapes.len(), 3);
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_new_layout_empty_name_errors_and_writes_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Click Create with the name field untouched (empty).
+            window.click("layout-create-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("layout-create-error")
+                .value()
+                .expect("layout-create error label")
+                .to_string();
+            assert_eq!(error, "error: layout name must not be empty");
+        })
+        .unwrap();
+
+        assert!(
+            LayoutStore::list(root.path())
+                .expect("list layouts")
+                .is_empty(),
+            "an empty-name create must write nothing"
+        );
+    }
+
+    #[gpui_kit::test]
     fn adds_a_rectangle_through_the_form(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let root = root_with_layout_fixture();
@@ -26147,7 +26488,9 @@ mod tests {
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Tall: the PCell parameter fields sit low in the Hierarchy
+        // panel's layout tree, below the stored-designs new-layout form.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -26279,7 +26622,8 @@ mod tests {
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Tall, as in the NMOS placement test above.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
