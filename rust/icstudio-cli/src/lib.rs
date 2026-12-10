@@ -44,6 +44,7 @@ Commands:\n\
 \x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n\
@@ -730,6 +731,10 @@ fn simulate_command(
 /// Maximum values swept by one `experiment corners` invocation.
 const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 
+/// Maximum samples drawn by one `experiment montecarlo` invocation. The
+/// output shows every requested sample, so this also bounds the JSON line.
+const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
+
 /// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
@@ -786,6 +791,7 @@ fn experiment_command(
     let subcommand = args.remove(0);
     match subcommand.as_str() {
         "corners" => experiment_corners_command(root, args, out),
+        "montecarlo" => experiment_montecarlo_command(root, args, out),
         other => Err(usage(format!("unknown experiment command '{other}'"))),
     }
 }
@@ -1021,7 +1027,21 @@ fn experiment_corners_json(
             ),
         })
         .collect::<Vec<_>>();
-    let summary = match summary {
+    let summary = experiment_summary_json(summary);
+    format!(
+        "{{\"schematic\":{},\"parameter\":{},\"measure\":{},\"corners\":[{}],\"summary\":{summary},\"failed\":{failed}}}",
+        json_string(schematic_name),
+        json_string(parameter),
+        json_string(measure),
+        corners.join(",")
+    )
+}
+
+/// The `summary` member shared by `experiment corners` and
+/// `experiment montecarlo`: the [`icstudio_experiment::Summary`] fields, or
+/// `null` when there are no successful measurements.
+fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> String {
+    match summary {
         Some(summary) => format!(
             "{{\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
             summary.count,
@@ -1034,13 +1054,405 @@ fn experiment_corners_json(
             json_number(summary.p95)
         ),
         None => "null".to_string(),
+    }
+}
+
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...`.
+///
+/// Draws `--samples` deterministic samples with
+/// [`icstudio_experiment::MonteCarlo`] (algorithm
+/// [`icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION`]): for each sample,
+/// in draw order, an in-memory copy of the stored schematic with every
+/// varied parameter overridden by its drawn value is flattened over the
+/// project schematics, run at an operating point with the same netlist entry
+/// point as `experiment corners`
+/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
+/// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense solver
+/// and no persistence, and the voltage of `--measure NODE` is read from the
+/// run summary. The stored schematic is never modified and no result is
+/// stored.
+///
+/// `--variation` is repeatable and required at least once. Each spec is
+/// exactly `PARAM=normal(MU,SIGMA)` or `PARAM=uniform(LO,HI)` with finite
+/// `f64` arguments (see [`parse_experiment_montecarlo_variations`]); a
+/// parameter may be varied only once, so a duplicate parameter in two
+/// `--variation` specs is a usage error naming the duplicate. Distributions
+/// are in the ABSOLUTE base units of the parameter: a drawn `f64` is
+/// formatted with `{}` Display and passed verbatim as the override string,
+/// with no suffix scaling, so `uniform(1000,3000)` for a resistor draws
+/// values between 1000 and 3000 ohms. Degenerate distributions keep the
+/// `MonteCarlo` semantics (reversed uniform bounds swap, a negative
+/// standard deviation uses its magnitude). `--samples` is required and must
+/// be an integer in `1..=256`
+/// ([`MAX_EXPERIMENT_MONTECARLO_SAMPLES`]); `--seed` is required and must be
+/// a `u64`. Every varied parameter must be declared on the stored
+/// schematic: varying an undeclared parameter is a usage-style error naming
+/// the parameter and the declared ones, reported before any simulation,
+/// mirroring `experiment corners`.
+///
+/// Samples are measured with the same non-aborting checked semantics as
+/// `experiment corners` (`run_corners_checked`), but iterated manually over
+/// the draws rather than through synthesized `sample-<index>` corners: a
+/// Monte Carlo sample carries no temperature/supply corner state, and
+/// iterating the draws directly keeps each draw beside its `Result` for the
+/// output. Every sample is attempted, in order; a failing sample (for
+/// example an unknown or non-finite `--measure` node) is reported in its
+/// own slot and does not abort the run.
+///
+/// Prints one bounded JSON line:
+/// `{"schematic":NAME,"measure":NODE,"seed":U64,"algorithm":"splitmix64-boxmuller-v1","samples":[{"index":I,"parameters":{PARAM:number,...},"value":number|null,"error":string|null}...],"summary":{...}|null,"failed":N}`
+/// where `algorithm` is [`icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION`],
+/// each sample's `parameters` are its drawn values as numbers, `summary` is
+/// the [`icstudio_experiment::Summary`] fields computed by
+/// `Summary::from_measurements` over the successful measures only, and
+/// `null` when none succeed. Displayed samples are capped at `--samples`
+/// itself (at most 256, so every sample is shown). The command exits 0 in
+/// the all-failed case too (with `summary: null` and `failed` counting every
+/// sample): structured partial results are the contract, matching the
+/// per-sample non-aborting semantics above, and automation reads the outcome
+/// from the JSON rather than from the exit status. Usage and execution
+/// failures before the run (missing options, an unknown schematic, an
+/// undeclared varied parameter) still exit 1 with a named error.
+fn experiment_montecarlo_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment montecarlo requires --path"))?;
+    let schematic_name = take_option(args, "--schematic")?
+        .ok_or_else(|| usage("experiment montecarlo requires --schematic"))?;
+    let measure = take_option(args, "--measure")?
+        .ok_or_else(|| usage("experiment montecarlo requires --measure"))?;
+    let seed_text = take_option(args, "--seed")?
+        .ok_or_else(|| usage("experiment montecarlo requires --seed"))?;
+    let samples_text = take_option(args, "--samples")?
+        .ok_or_else(|| usage("experiment montecarlo requires --samples"))?;
+    let variation_specs = take_all_options(args, "--variation")?;
+    require_empty(args)?;
+    if schematic_name.is_empty() {
+        return Err(usage(
+            "experiment montecarlo requires a non-empty --schematic value",
+        ));
+    }
+    if measure.is_empty() {
+        return Err(usage(
+            "experiment montecarlo requires a non-empty --measure value",
+        ));
+    }
+    let seed: u64 = seed_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment montecarlo --seed requires an unsigned 64-bit integer, found '{seed_text}'"
+        ))
+    })?;
+    let samples_count: usize = samples_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment montecarlo --samples requires an integer between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        ))
+    })?;
+    if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+        return Err(usage(format!(
+            "experiment montecarlo --samples must be between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        )));
+    }
+    if variation_specs.is_empty() {
+        return Err(usage(
+            "experiment montecarlo requires at least one --variation \
+             PARAM=normal(MU,SIGMA)|PARAM=uniform(LO,HI)",
+        ));
+    }
+    let variations = parse_experiment_montecarlo_variations(&variation_specs)?;
+    // The existing named error for a missing schematic, before the
+    // declared-parameter check and any simulation.
+    let stored = open_stored_schematic(&path, &schematic_name)?;
+    let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+    for variation in &variations {
+        if !stored.parameters().contains_key(&variation.parameter) {
+            return Err(usage(format!(
+                "experiment montecarlo --variation '{}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                variation.parameter,
+                bounded_names(&declared)
+            )));
+        }
+    }
+    let experiment = icstudio_experiment::MonteCarlo {
+        seed,
+        samples: samples_count,
+        variations,
     };
+    let draws = experiment.samples();
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            ))
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            ))
+        })?;
+    let base_library = icstudio_spice::schematic_library(&path)?;
+    // Measure one sample, mirroring the per-corner closure of
+    // `experiment_corners_command`: the overridden copy, flattened over the
+    // project library with the named schematic replaced by its overridden
+    // copy, at an operating point (Moderate accuracy, dense solver, no
+    // persistence), with the measure node's voltage read from the summary.
+    let measure_sample =
+        |overrides: &std::collections::BTreeMap<String, String>| -> Result<f64, String> {
+            let top = stored
+                .with_overridden_parameters(overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened =
+                icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+                    continue;
+                }
+                if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+                &path,
+                &flattened,
+                &schematic_name,
+                &models,
+                &icstudio_spice::Analysis::Op,
+                icstudio_spice::AccuracyMode::Moderate,
+                false,
+                icstudio_spice::SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                Some((_, voltage)) => Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                )),
+                None => Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                )),
+            }
+        };
+    // Manual checked iteration (see the command docs): every sample is
+    // attempted in draw order; a per-sample failure is kept in its slot and
+    // does not abort the run.
+    let mut results: Vec<MonteCarloSampleOutcome> = Vec::with_capacity(draws.len());
+    for draw in &draws {
+        // Drawn values are absolute base units: the `{}` Display text is the
+        // override string (no suffix scaling).
+        let overrides: std::collections::BTreeMap<String, String> = draw
+            .iter()
+            .map(|(name, value)| (name.clone(), format!("{value}")))
+            .collect();
+        results.push(MonteCarloSampleOutcome {
+            parameters: draw.clone(),
+            result: measure_sample(&overrides),
+        });
+    }
+    let successful: Vec<f64> = results
+        .iter()
+        .filter_map(|sample| sample.result.as_ref().ok().copied())
+        .collect();
+    let failed = results
+        .iter()
+        .filter(|sample| sample.result.is_err())
+        .count();
+    // Summary over the successful samples only; null when none succeed. The
+    // run still exits 0 (see the command docs): the per-sample errors in the
+    // JSON carry what failed.
+    let summary = if successful.is_empty() {
+        None
+    } else {
+        Some(
+            icstudio_experiment::Summary::from_measurements(&successful)
+                .map_err(CliError::Failure)?,
+        )
+    };
+    writeln!(
+        out,
+        "{}",
+        experiment_montecarlo_json(
+            &schematic_name,
+            &measure,
+            seed,
+            &results,
+            summary.as_ref(),
+            failed
+        )
+    )?;
+    Ok(())
+}
+
+/// Parses the `--variation` specs of `experiment montecarlo`.
+///
+/// Each spec is exactly `PARAM=normal(MU,SIGMA)` or `PARAM=uniform(LO,HI)`:
+/// the parameter name before the first `=` must be non-empty, the
+/// distribution is `normal(...)` or `uniform(...)` with its closing
+/// parenthesis, and the two arguments are finite `f64`s. Every parse
+/// failure is a usage error echoing the offending spec. A parameter may
+/// appear in only one variation: a duplicate parameter is a usage error
+/// naming the parameter and the spec, because two distributions for one
+/// parameter would make the draw order ambiguous to the caller.
+/// Degenerate-but-finite arguments (reversed uniform bounds, a negative
+/// standard deviation) are accepted; [`icstudio_experiment::MonteCarlo`]
+/// defines their semantics.
+fn parse_experiment_montecarlo_variations(
+    specs: &[String],
+) -> Result<Vec<icstudio_experiment::Variation>, CliError> {
+    let mut variations: Vec<icstudio_experiment::Variation> = Vec::new();
+    for spec in specs {
+        let invalid = |reason: &str| {
+            usage(format!(
+                "invalid --variation '{spec}': {reason}; expected \
+                 PARAM=normal(MU,SIGMA) or PARAM=uniform(LO,HI)"
+            ))
+        };
+        let finite_arg = |text: &str| -> Result<f64, CliError> {
+            let text = text.trim();
+            text.parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| invalid("arguments must be finite numbers"))
+        };
+        let Some((parameter, distribution_text)) = spec.split_once('=') else {
+            return Err(invalid("missing '='"));
+        };
+        if parameter.is_empty() {
+            return Err(invalid("parameter name is empty"));
+        }
+        let (is_normal, args_text) = if let Some(inner) = distribution_text.strip_prefix("normal(")
+        {
+            (true, inner)
+        } else if let Some(inner) = distribution_text.strip_prefix("uniform(") {
+            (false, inner)
+        } else {
+            return Err(invalid("distribution must be normal(...) or uniform(...)"));
+        };
+        let Some(args_text) = args_text.strip_suffix(')') else {
+            return Err(invalid("missing closing ')'"));
+        };
+        let mut args = args_text.split(',');
+        let first_text = args.next().unwrap_or_default();
+        let Some(second_text) = args.next() else {
+            return Err(invalid("expected exactly two arguments"));
+        };
+        if args.next().is_some() {
+            return Err(invalid("expected exactly two arguments"));
+        }
+        let first = finite_arg(first_text)?;
+        let second = finite_arg(second_text)?;
+        let distribution = if is_normal {
+            icstudio_experiment::Distribution::Normal {
+                mean: first,
+                stddev: second,
+            }
+        } else {
+            icstudio_experiment::Distribution::Uniform {
+                low: first,
+                high: second,
+            }
+        };
+        if variations
+            .iter()
+            .any(|variation| variation.parameter == parameter)
+        {
+            return Err(usage(format!(
+                "duplicate --variation parameter '{parameter}' in '{spec}'; \
+                 each parameter may be varied only once"
+            )));
+        }
+        variations.push(icstudio_experiment::Variation {
+            parameter: parameter.to_string(),
+            distribution,
+        });
+    }
+    Ok(variations)
+}
+
+/// One measured Monte Carlo sample: its drawn parameters beside its
+/// measurement `Result` (the unit of the manual checked iteration in
+/// `experiment_montecarlo_command`).
+struct MonteCarloSampleOutcome {
+    parameters: std::collections::BTreeMap<String, f64>,
+    result: Result<f64, String>,
+}
+
+/// The one bounded JSON line printed by `experiment montecarlo` (see
+/// [`experiment_montecarlo_command`] for the documented shape).
+fn experiment_montecarlo_json(
+    schematic_name: &str,
+    measure: &str,
+    seed: u64,
+    results: &[MonteCarloSampleOutcome],
+    summary: Option<&icstudio_experiment::Summary>,
+    failed: usize,
+) -> String {
+    let samples = results
+        .iter()
+        .enumerate()
+        .map(|(index, sample)| {
+            let parameters = sample
+                .parameters
+                .iter()
+                .map(|(name, value)| format!("{}:{}", json_string(name), json_number(*value)))
+                .collect::<Vec<_>>()
+                .join(",");
+            match &sample.result {
+                Ok(value) => format!(
+                    "{{\"index\":{index},\"parameters\":{{{parameters}}},\"value\":{},\"error\":null}}",
+                    json_number(*value)
+                ),
+                Err(error) => format!(
+                    "{{\"index\":{index},\"parameters\":{{{parameters}}},\"value\":null,\"error\":{}}}",
+                    json_string(error)
+                ),
+            }
+        })
+        .collect::<Vec<_>>();
     format!(
-        "{{\"schematic\":{},\"parameter\":{},\"measure\":{},\"corners\":[{}],\"summary\":{summary},\"failed\":{failed}}}",
+        "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"algorithm\":{},\"samples\":[{}],\"summary\":{},\"failed\":{failed}}}",
         json_string(schematic_name),
-        json_string(parameter),
         json_string(measure),
-        corners.join(",")
+        json_string(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION),
+        samples.join(","),
+        experiment_summary_json(summary)
     )
 }
 
@@ -4516,6 +4928,7 @@ mod tests {
             "--adaptive",
             "[--param NAME=VALUE]...",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -5774,6 +6187,36 @@ mod tests {
         ]
     }
 
+    /// `experiment montecarlo` arguments for `path` and the given run.
+    fn experiment_montecarlo_args<'a>(
+        path: &'a str,
+        schematic: &'a str,
+        measure: &'a str,
+        seed: &'a str,
+        samples: &'a str,
+        variations: &[&'a str],
+    ) -> Vec<&'a str> {
+        let mut args = vec![
+            "experiment",
+            "montecarlo",
+            "--path",
+            path,
+            "--schematic",
+            schematic,
+            "--measure",
+            measure,
+            "--seed",
+            seed,
+            "--samples",
+            samples,
+        ];
+        for variation in variations {
+            args.push("--variation");
+            args.push(variation);
+        }
+        args
+    }
+
     #[test]
     fn experiment_corners_sweeps_a_declared_parameter_and_summarizes() {
         let root = simulate_param_project();
@@ -6082,6 +6525,468 @@ mod tests {
             err.contains("unknown schematic 'missing'; available: divider"),
             "{err}"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_uniform_draws_match_direct_samples_and_analytic_divider() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("schematic").and_then(|value| value.as_str()),
+            Some("divider")
+        );
+        assert_eq!(
+            parsed.get("measure").and_then(|value| value.as_str()),
+            Some("out")
+        );
+        assert_eq!(
+            parsed.get("seed").and_then(|value| value.as_i64()),
+            Some(42)
+        );
+        assert_eq!(
+            parsed.get("algorithm").and_then(|value| value.as_str()),
+            Some(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION)
+        );
+        // The direct draws the CLI must reproduce, in order.
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        let samples = parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("samples array");
+        assert_eq!(samples.len(), 4);
+        let mut values: Vec<f64> = Vec::new();
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(
+                sample.get("index").and_then(|value| value.as_i64()),
+                Some(index as i64)
+            );
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let parameters = sample.get("parameters").expect("parameters object");
+            let drawn = parameters
+                .get("rval")
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let expected_draw = direct[index]["rval"];
+            assert!(
+                (drawn - expected_draw).abs() <= 1e-9,
+                "sample {index}: drawn {drawn}, expected {expected_draw}"
+            );
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("sample value");
+            // Analytic divider: 1 V in, fixed r2val=1000, so
+            // out = r2 / (rval + r2) with r2 = 1000.
+            let expected_value = 1000.0 / (expected_draw + 1000.0);
+            assert!(
+                (value - expected_value).abs() <= 1e-9,
+                "sample {index}: value {value}, expected {expected_value}"
+            );
+            values.push(value);
+        }
+        // The summary is exactly the direct summary of the sample values.
+        let expected_summary =
+            icstudio_experiment::Summary::from_measurements(&values).expect("direct summary");
+        let actual_summary = parsed.get("summary").expect("summary object");
+        assert_eq!(
+            actual_summary.get("count").and_then(|value| value.as_i64()),
+            Some(expected_summary.count as i64)
+        );
+        for (field, expected) in [
+            ("mean", expected_summary.mean),
+            ("stddev", expected_summary.stddev),
+            ("min", expected_summary.min),
+            ("max", expected_summary.max),
+            ("p05", expected_summary.p05),
+            ("p50", expected_summary.p50),
+            ("p95", expected_summary.p95),
+        ] {
+            let actual = actual_summary
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .expect("summary field");
+            assert!(
+                (actual - expected).abs() <= 1e-12,
+                "{field}: {actual} vs {expected}"
+            );
+        }
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        // No persistence was requested, and the stored schematic is untouched.
+        assert!(!root.join(".icstudio/results").exists());
+        let stored =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_normal_draws_match_direct_samples_and_analytic_divider() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "7",
+            "3",
+            &["rval=normal(2000,250)"],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 7,
+            samples: 3,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Normal {
+                    mean: 2000.0,
+                    stddev: 250.0,
+                },
+            }],
+        }
+        .samples();
+        let samples = parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("samples array");
+        assert_eq!(samples.len(), 3);
+        for (index, sample) in samples.iter().enumerate() {
+            let drawn = sample
+                .get("parameters")
+                .expect("parameters object")
+                .get("rval")
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let expected_draw = direct[index]["rval"];
+            assert!(
+                (drawn - expected_draw).abs() <= 1e-9,
+                "sample {index}: drawn {drawn}, expected {expected_draw}"
+            );
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("sample value");
+            let expected_value = 1000.0 / (expected_draw + 1000.0);
+            assert!(
+                (value - expected_value).abs() <= 1e-9,
+                "sample {index}: value {value}, expected {expected_value}"
+            );
+        }
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_is_deterministic_for_the_same_seed() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let (status_again, out_again, err_again) = run_capture(&args);
+        assert_eq!(status_again, 0, "{err_again}");
+        assert_eq!(out, out_again);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_unknown_measure_node_fails_every_sample_without_summary() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "missing-node",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+        );
+        // Documented structured-partial choice (see
+        // `experiment_montecarlo_command`): exit 0 with per-sample errors,
+        // a null summary, and failed=4.
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        let samples = parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("samples array");
+        assert_eq!(samples.len(), 4);
+        for (index, sample) in samples.iter().enumerate() {
+            assert_eq!(
+                sample.get("index").and_then(|value| value.as_i64()),
+                Some(index as i64)
+            );
+            // The drawn parameters are still reported for failed samples.
+            assert!(
+                sample
+                    .get("parameters")
+                    .expect("parameters object")
+                    .get("rval")
+                    .and_then(|value| value.as_f64())
+                    .is_some(),
+                "sample {index} parameters"
+            );
+            assert_eq!(
+                sample.get("value"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let error = sample
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("sample error");
+            assert!(error.contains("missing-node"), "{error}");
+        }
+        assert_eq!(
+            parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_rejects_an_undeclared_varied_parameter_before_simulating() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // One declared and one undeclared variation: every varied parameter
+        // is checked, so the error names the undeclared one.
+        let args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,2000)", "nope=normal(1,1)"],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "experiment montecarlo --variation 'nope' is not declared on schematic 'divider'"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("rval"), "{err}");
+        assert!(err.contains("r2val"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_bad_variation_specs_are_usage_errors() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        for spec in [
+            "rval=normal(1000,100",
+            "rval=normal1000,100)",
+            "rval=normal(1000)",
+            "rval=normal(1000,100,5)",
+            "rval=normal(1000,inf)",
+            "rval=uniform(0,NaN)",
+            "rval=uniform(a,b)",
+            "rval=foo(1,2)",
+            "rval=normal(1000,100)extra",
+            "rval",
+            "=normal(1,2)",
+            "",
+        ] {
+            let args = experiment_montecarlo_args(&path, "divider", "out", "42", "1", &[spec]);
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{spec}");
+            assert!(out.is_empty(), "{spec}");
+            assert!(err.contains("--variation"), "{spec}: {err}");
+            if !spec.is_empty() {
+                assert!(err.contains(spec), "{spec}: {err}");
+            }
+            assert!(err.contains("Usage: icstudio"), "{spec}: {err}");
+        }
+        // A parameter varied twice is a named usage error (documented in
+        // `parse_experiment_montecarlo_variations`).
+        let args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "1",
+            &["rval=uniform(1,2)", "rval=normal(1,1)"],
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("duplicate --variation parameter 'rval'"),
+            "{err}"
+        );
+        assert!(err.contains("rval=normal(1,1)"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        // No --variation at all is a usage error.
+        let args = experiment_montecarlo_args(&path, "divider", "out", "42", "1", &[]);
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("at least one --variation"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_samples_and_seed_usage_errors() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // --samples must be an integer in 1..=256.
+        for samples in ["0", "257", "1.5", "abc", "-1"] {
+            let args = experiment_montecarlo_args(
+                &path,
+                "divider",
+                "out",
+                "42",
+                samples,
+                &["rval=uniform(1000,3000)"],
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{samples}");
+            assert!(out.is_empty(), "{samples}");
+            assert!(err.contains("--samples"), "{samples}: {err}");
+            assert!(err.contains(samples), "{samples}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{samples}: {err}");
+        }
+        // --seed must be a u64.
+        for seed in ["abc", "-1", "1.5", "18446744073709551616"] {
+            let args = experiment_montecarlo_args(
+                &path,
+                "divider",
+                "out",
+                seed,
+                "1",
+                &["rval=uniform(1000,3000)"],
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{seed}");
+            assert!(out.is_empty(), "{seed}");
+            assert!(err.contains("--seed"), "{seed}: {err}");
+            assert!(err.contains(seed), "{seed}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{seed}: {err}");
+        }
+        // Missing required options are usage errors naming the option.
+        for (args, option) in [
+            (
+                vec![
+                    "experiment",
+                    "montecarlo",
+                    "--path",
+                    path.as_str(),
+                    "--schematic",
+                    "divider",
+                    "--measure",
+                    "out",
+                    "--samples",
+                    "1",
+                    "--variation",
+                    "rval=uniform(1,2)",
+                ],
+                "--seed",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "montecarlo",
+                    "--path",
+                    path.as_str(),
+                    "--schematic",
+                    "divider",
+                    "--measure",
+                    "out",
+                    "--seed",
+                    "42",
+                    "--variation",
+                    "rval=uniform(1,2)",
+                ],
+                "--samples",
+            ),
+            (
+                vec![
+                    "experiment",
+                    "montecarlo",
+                    "--path",
+                    path.as_str(),
+                    "--schematic",
+                    "divider",
+                    "--seed",
+                    "42",
+                    "--samples",
+                    "1",
+                    "--variation",
+                    "rval=uniform(1,2)",
+                ],
+                "--measure",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{option}");
+            assert!(out.is_empty(), "{option}");
+            assert!(
+                err.contains(&format!("experiment montecarlo requires {option}")),
+                "{option}: {err}"
+            );
+            assert!(err.contains("Usage: icstudio"), "{option}: {err}");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
