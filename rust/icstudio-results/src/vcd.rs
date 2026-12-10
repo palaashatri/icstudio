@@ -40,8 +40,11 @@
 //! VCD timescale units of the written file (declared `1ns`), not converted
 //! to seconds.
 //!
-//! FST is a separate compressed binary format: [`read_fst`] always returns an
-//! explicit error asking for a VCD conversion.
+//! FST (Fast Signal Trace) import is a bounded subset, documented on
+//! [`read_fst`]: big-endian TLV blocks, zlib hierarchy/geometry/bits/waves/
+//! time tables, and `FST_BL_VCDATA` / `FST_BL_VCDATA_DYN_ALIAS2` value-change
+//! blocks. Unsupported block, pack, or variable types fail the whole read
+//! with a named error rather than dropping a signal.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -653,14 +656,19 @@ fn parse_vector(digits: &str) -> Result<f64, String> {
     Ok(value)
 }
 
-/// FNV-1a over the source text, used as the import's deterministic input hash.
-fn fnv1a(text: &str) -> u64 {
+/// FNV-1a over bytes, used as the imports' deterministic input hash.
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in text.as_bytes() {
+    for byte in bytes {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// FNV-1a over the source text, used as the import's deterministic input hash.
+fn fnv1a(text: &str) -> u64 {
+    fnv1a_bytes(text.as_bytes())
 }
 
 fn manifest(source: &str) -> RunManifest {
@@ -690,16 +698,1538 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
     reader.into_results(text)
 }
 
-/// FST import placeholder.
+/// Reads FST (Fast Signal Trace) bytes into one [`Signal`] per hierarchy
+/// variable.
 ///
-/// FST (Fast Signal Trace) is a compressed binary waveform format, not a text
-/// VCD, and is not supported yet. Convert the file to VCD (for example with
-/// `fst2vcd`) and call [`read_vcd`].
+/// # Bounded subset and spec sources
+///
+/// Only facts about the wire format are implemented here, written from
+/// public format documentation — the GTKWave `block_format.txt` layout note
+/// and the public `fstapi.h` enum definitions, Tim Hutt's independent "FST
+/// Format Specification" draft, and the public Cisco Talos GTKWave FST
+/// advisories describing reader parsing. No implementation code was copied.
+///
+/// Supported framing, after a mandatory header block: each block is a `u8`
+/// type plus a big-endian `u64` section length (counting the length field
+/// itself, not the type byte). The header carries a native-endian `f64`
+/// value *e* as its real-endianness test (the file's only magic), a
+/// timescale exponent (`i8`, 0 = 1s, -9 = 1ns, …), and variable counts. A
+/// zlib geometry block gives per-variable bit lengths (`0xFFFFFFFF` means
+/// zero length). A zlib hierarchy block holds scope/upscope/var/attribute
+/// entries: scope name and component are null-terminated, a variable entry
+/// is direction, null-terminated name, bit-length varint, and an alias
+/// varint (0 = next distinct handle, otherwise alias to handle `alias - 1`).
+/// Blackout blocks are framed and skipped.
+///
+/// Value-change blocks come in two supported layouts, `FST_BL_VCDATA` (1)
+/// and `FST_BL_VCDATA_DYN_ALIAS2` (8): a begin/end time header, a bits array
+/// (the value of every variable at the block begin time, one ASCII byte per
+/// bit), a waves table of per-variable change streams, a position table of
+/// chain offsets/lengths into the waves table (cumulative odd deltas,
+/// even zero-runs, and for the dynamic-alias2 layout signed aliases), and a
+/// trailing time table of unsigned time deltas whose cumulative sums are
+/// the absolute change times. Each change stream is prefixed by a varint
+/// uncompressed length (0 = stored raw); otherwise it is a zlib stream
+/// (`'Z'`/`'!'` pack type). One-bit changes pack the time-table index delta
+/// and the value into one varint; wider changes carry
+/// `(index delta << 1) | ascii_flag`, followed by either the ASCII bit
+/// string or packed big-endian bits. The header timescale exponent defines
+/// the unit of every time but is not applied: times are kept exactly as
+/// written, in the file's timescale units, mirroring [`read_vcd`].
+///
+/// Unsupported inputs fail the whole read with a named error (never a
+/// silently dropped signal): `FST_BL_VCDATA_DYN_ALIAS` (5), the LZ4
+/// hierarchy blocks (6, 7), the whole-file wrapper (254), unknown block
+/// types, fastlz/lz4 wave pack types, and real-, string-, or sparse-array
+/// variable types. The same bounds as VCD apply ([`VCD_MAX_SIGNALS`]
+/// flattened names, [`VCD_MAX_SAMPLES`] changes and samples). Values map
+/// like VCD: `0`→0, `1`→1, `x`/`z` (and the other IEEE-1164 letters)→NaN;
+/// a vector is its unsigned value, or NaN when any bit is not `0`/`1`.
+/// Every variable is sampled over the union of the bits-array begin times
+/// and all change times, holding its last value; at a given time a wave
+/// change overrides the bits-array snapshot. Structural aliases become
+/// separate signals sharing one handle's changes. The manifest mirrors the
+/// VCD import (`run_id`/`project_id` `fst-import`, `analysis` `digital`,
+/// `solver` `fst`, FNV-1a input hash over the file bytes).
 pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
-    let _ = bytes;
-    Err(invalid(
-        "FST is a compressed binary waveform format and is not supported yet; convert the file to VCD (for example with fst2vcd) and use read_vcd",
+    if bytes.is_empty() {
+        return Err(invalid("empty FST input at byte offset 0"));
+    }
+    // The first block must be the header; its type byte is the only magic.
+    if bytes[0] != FST_BL_HDR {
+        return Err(fst_err(
+            0,
+            format!(
+                "bad FST header: first block type {} is not FST_BL_HDR (0); this is not an FST file",
+                bytes[0]
+            ),
+        ));
+    }
+    let blocks = fst_blocks(bytes)?;
+    // The timescale exponent defines the time unit (0 = 1s, -9 = 1ns) but,
+    // like VCD $timescale, is documented rather than applied: axis values
+    // stay in the file's own timescale units.
+    let _timescale_exponent = fst_header(bytes, &blocks[0])?;
+    let hier = fst_hierarchy(bytes, &blocks)?;
+    let geom = fst_geometry(bytes, &blocks)?;
+    let distinct = hier.handle_count;
+    // Effective bit length per distinct handle: geometry wins when present.
+    let mut lengths: Vec<u64> = Vec::with_capacity(distinct);
+    for handle in 0..distinct {
+        let length = match &geom {
+            Some(geom) => {
+                if handle >= geom.len() {
+                    return Err(fst_err(
+                        blocks[0].offset,
+                        format!(
+                            "FST geometry block has {} lengths for {distinct} hierarchy variables",
+                            geom.len()
+                        ),
+                    ));
+                }
+                geom[handle]
+            }
+            None => hier.handle_lengths[handle].unwrap_or(0),
+        };
+        if length == 0 {
+            let name = &hier.handle_names[handle];
+            return Err(fst_err(
+                hier.offset,
+                format!(
+                    "unsupported zero-length FST variable '{name}' (handle {handle}): length-0 variables are not in the supported subset"
+                ),
+            ));
+        }
+        lengths.push(length);
+    }
+    let mut changes: Vec<Vec<(u64, f64)>> = vec![Vec::new(); distinct];
+    let mut times: BTreeSet<u64> = BTreeSet::new();
+    let mut change_count = 0usize;
+    for block in &blocks {
+        if block.typ == FST_BL_VCDATA || block.typ == FST_BL_VCDATA_DYN_ALIAS2 {
+            fst_vc_block(
+                bytes,
+                block,
+                &lengths,
+                &hier.handle_names,
+                &mut changes,
+                &mut times,
+                &mut change_count,
+            )?;
+        }
+    }
+    let signal_count = hier.decls.len();
+    let sample_total = signal_count.saturating_mul(times.len());
+    if sample_total > VCD_MAX_SAMPLES {
+        return Err(invalid(format!(
+            "FST has {signal_count} signals over {} time points ({sample_total} samples), exceeding the {VCD_MAX_SAMPLES}-sample limit",
+            times.len()
+        )));
+    }
+    let axis: Vec<f64> = times.iter().map(|time| *time as f64).collect();
+    let mut signals = Vec::with_capacity(signal_count);
+    for decl in &hier.decls {
+        let handle_changes = &changes[decl.handle];
+        let mut values = Vec::with_capacity(axis.len());
+        let mut cursor = 0usize;
+        let mut last = f64::NAN;
+        for time in times.iter() {
+            while cursor < handle_changes.len() && handle_changes[cursor].0 <= *time {
+                last = handle_changes[cursor].1;
+                cursor += 1;
+            }
+            values.push(last);
+        }
+        signals.push(Signal {
+            name: decl.name.clone(),
+            unit: "logic".to_string(),
+            axis: axis.clone(),
+            values,
+        });
+    }
+    ResultSet::new(fst_manifest(bytes), signals)
+}
+
+// --- FST block framing -------------------------------------------------------
+
+const FST_BL_HDR: u8 = 0;
+const FST_BL_VCDATA: u8 = 1;
+const FST_BL_BLACKOUT: u8 = 2;
+const FST_BL_GEOM: u8 = 3;
+const FST_BL_HIER: u8 = 4;
+const FST_BL_VCDATA_DYN_ALIAS: u8 = 5;
+const FST_BL_HIER_LZ4: u8 = 6;
+const FST_BL_HIER_LZ4DUO: u8 = 7;
+const FST_BL_VCDATA_DYN_ALIAS2: u8 = 8;
+const FST_BL_ZWRAPPER: u8 = 254;
+const FST_BL_SKIP: u8 = 255;
+
+const FST_HT_SCOPE: u8 = 254;
+const FST_HT_UPSCOPE: u8 = 255;
+const FST_HT_ATTRBEGIN: u8 = 252;
+const FST_HT_ATTREND: u8 = 253;
+
+/// Longest null-terminated hierarchy name in the supported subset.
+const FST_MAX_NAME: usize = 512;
+
+fn fst_err(offset: usize, message: impl Into<String>) -> ResultError {
+    invalid(format!("FST at byte offset {offset}: {}", message.into()))
+}
+
+fn be_u64(bytes: &[u8], pos: usize, what: &str) -> Result<u64, ResultError> {
+    let end = pos.checked_add(8).ok_or_else(|| {
+        fst_err(
+            pos,
+            format!("truncated FST {what}: length overflows the input"),
+        )
+    })?;
+    let slice = bytes.get(pos..end).ok_or_else(|| {
+        fst_err(
+            pos,
+            format!(
+                "truncated FST {what}: need 8 bytes at offset {pos}, only {} remain",
+                bytes.len().saturating_sub(pos)
+            ),
+        )
+    })?;
+    Ok(u64::from_be_bytes(
+        slice.try_into().expect("8 bytes checked"),
     ))
+}
+
+fn fst_slice<'a>(
+    bytes: &'a [u8],
+    start: usize,
+    end: usize,
+    what: &str,
+) -> Result<&'a [u8], ResultError> {
+    bytes.get(start..end).ok_or_else(|| {
+        fst_err(
+            start,
+            format!(
+                "truncated FST {what}: bytes {start}..{end} exceed the {}-byte input",
+                bytes.len()
+            ),
+        )
+    })
+}
+
+/// One framed block: type byte at `offset`, section length `u64` after it.
+struct FstBlock {
+    typ: u8,
+    offset: usize,
+    data_start: usize,
+    end: usize,
+}
+
+fn fst_blocks(bytes: &[u8]) -> Result<Vec<FstBlock>, ResultError> {
+    let mut blocks = Vec::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 9 {
+            return Err(fst_err(
+                pos,
+                format!(
+                    "truncated FST block header at offset {pos}: {} byte(s) remain, need 9",
+                    bytes.len() - pos
+                ),
+            ));
+        }
+        let typ = bytes[pos];
+        let seclen = be_u64(bytes, pos + 1, "block length")?;
+        if seclen < 8 {
+            return Err(fst_err(
+                pos,
+                format!(
+                    "malformed FST block type {typ} at offset {pos}: section length {seclen} is less than the 8-byte length field"
+                ),
+            ));
+        }
+        let end = pos
+            .checked_add(1)
+            .and_then(|start| start.checked_add(usize::try_from(seclen).ok()?))
+            .ok_or_else(|| {
+                fst_err(
+                    pos,
+                    format!("truncated FST block type {typ} at offset {pos}: section length {seclen} overflows the input"),
+                )
+            })?;
+        if end > bytes.len() {
+            return Err(fst_err(
+                pos,
+                format!(
+                    "truncated FST block type {typ} at offset {pos}: section ends at {end}, beyond the {}-byte input",
+                    bytes.len()
+                ),
+            ));
+        }
+        blocks.push(FstBlock {
+            typ,
+            offset: pos,
+            data_start: pos + 9,
+            end,
+        });
+        pos = end;
+    }
+    let mut headers = 0usize;
+    for block in &blocks {
+        match block.typ {
+            FST_BL_HDR => {
+                headers += 1;
+                if headers > 1 {
+                    return Err(fst_err(block.offset, "duplicate FST header block"));
+                }
+            }
+            FST_BL_VCDATA
+            | FST_BL_BLACKOUT
+            | FST_BL_GEOM
+            | FST_BL_HIER
+            | FST_BL_VCDATA_DYN_ALIAS2 => {}
+            FST_BL_VCDATA_DYN_ALIAS | FST_BL_HIER_LZ4 | FST_BL_HIER_LZ4DUO | FST_BL_ZWRAPPER => {
+                return Err(fst_err(
+                    block.offset,
+                    format!(
+                        "unsupported FST block type {} at offset {}: this block type is not in the supported subset",
+                        block.typ, block.offset
+                    ),
+                ));
+            }
+            FST_BL_SKIP => {
+                return Err(fst_err(
+                    block.offset,
+                    format!(
+                        "unsupported FST block type {FST_BL_SKIP} (FST_BL_SKIP) at offset {}: an unfinished block is not a readable FST file",
+                        block.offset
+                    ),
+                ));
+            }
+            other => {
+                return Err(fst_err(
+                    block.offset,
+                    format!(
+                        "unsupported FST block type {other} at offset {}: unknown block type",
+                        block.offset
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+/// Finds the unique block of `typ`, erroring on duplicates.
+fn fst_unique_block<'a>(
+    blocks: &'a [FstBlock],
+    typ: u8,
+    what: &str,
+) -> Result<Option<&'a FstBlock>, ResultError> {
+    let mut found = None;
+    for block in blocks.iter().filter(|block| block.typ == typ) {
+        if found.is_some() {
+            return Err(fst_err(block.offset, format!("duplicate FST {what} block")));
+        }
+        found = Some(block);
+    }
+    Ok(found)
+}
+
+/// Validates the header block and returns its timescale exponent.
+fn fst_header(bytes: &[u8], block: &FstBlock) -> Result<i8, ResultError> {
+    let data = fst_slice(bytes, block.data_start, block.end, "header block")?;
+    // Fields through timezero occupy 321 data bytes (section length 329).
+    if data.len() < 321 {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "bad FST header at offset {}: header block is {} bytes, need at least 321",
+                block.offset,
+                data.len()
+            ),
+        ));
+    }
+    let endian_bytes: [u8; 8] = data[16..24].try_into().expect("length checked");
+    let e = std::f64::consts::E;
+    if f64::from_be_bytes(endian_bytes) != e && f64::from_le_bytes(endian_bytes) != e {
+        return Err(fst_err(
+            block.data_start + 16,
+            "bad FST header: real-endianness test value mismatch at offset; this is not an FST file",
+        ));
+    }
+    Ok(data[64] as i8)
+}
+
+fn fst_zlib(data: &[u8], expected: u64, what: &str, offset: usize) -> Result<Vec<u8>, ResultError> {
+    use std::io::Read as _;
+    if expected > u64::from(u32::MAX) {
+        return Err(fst_err(
+            offset,
+            format!(
+                "FST {what} declares an unreasonable uncompressed length of {expected} bytes at offset {offset}"
+            ),
+        ));
+    }
+    let limit = expected + 1;
+    let mut out = Vec::new();
+    let mut decoder = flate2::read::ZlibDecoder::new(data).take(limit);
+    decoder.read_to_end(&mut out).map_err(|error| {
+        fst_err(
+            offset,
+            format!("corrupt FST {what} zlib stream at offset {offset}: {error}"),
+        )
+    })?;
+    if out.len() as u64 != expected {
+        return Err(fst_err(
+            offset,
+            format!(
+                "corrupt FST {what} zlib stream at offset {offset}: decompressed to {} bytes, header declares {expected}",
+                out.len()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// A byte cursor with LEB128 varint readers and offset-named errors.
+/// `base` is the file offset of `data[0]` used in error messages.
+struct FstCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    base: usize,
+}
+
+impl<'a> FstCursor<'a> {
+    fn new(data: &'a [u8], base: usize) -> FstCursor<'a> {
+        FstCursor { data, pos: 0, base }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    fn offset(&self) -> usize {
+        self.base + self.pos
+    }
+
+    fn byte(&mut self, what: &str) -> Result<u8, ResultError> {
+        let byte = *self.data.get(self.pos).ok_or_else(|| {
+            fst_err(
+                self.offset(),
+                format!("truncated FST {what} at offset {}", self.offset()),
+            )
+        })?;
+        self.pos += 1;
+        Ok(byte)
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.data.get(self.pos).copied()
+    }
+
+    fn take(&mut self, count: usize, what: &str) -> Result<&'a [u8], ResultError> {
+        let end = self.pos.checked_add(count).ok_or_else(|| {
+            fst_err(
+                self.offset(),
+                format!("truncated FST {what} at offset {}", self.offset()),
+            )
+        })?;
+        let slice = self.data.get(self.pos..end).ok_or_else(|| {
+            fst_err(
+                self.offset(),
+                format!(
+                    "truncated FST {what} at offset {}: need {count} bytes, only {} remain",
+                    self.offset(),
+                    self.remaining()
+                ),
+            )
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    /// Unsigned LEB128 varint, at most 10 bytes / 64 bits.
+    fn varint(&mut self, what: &str) -> Result<u64, ResultError> {
+        let start = self.offset();
+        let mut value: u64 = 0;
+        for index in 0..10 {
+            let byte = self.byte(what)?;
+            if index == 9 && byte > 1 {
+                return Err(fst_err(
+                    start,
+                    format!("malformed FST {what} varint at offset {start}: overflows 64 bits"),
+                ));
+            }
+            value |= u64::from(byte & 0x7f) << (7 * index);
+            if byte & 0x80 == 0 {
+                return Ok(value);
+            }
+        }
+        Err(fst_err(
+            start,
+            format!("malformed FST {what} varint at offset {start}: unterminated after 10 bytes"),
+        ))
+    }
+
+    fn varint32(&mut self, what: &str) -> Result<u32, ResultError> {
+        let start = self.offset();
+        let value = self.varint(what)?;
+        u32::try_from(value).map_err(|_| {
+            fst_err(
+                start,
+                format!(
+                    "malformed FST {what} varint at offset {start}: value {value} exceeds 32 bits"
+                ),
+            )
+        })
+    }
+
+    /// Signed LEB128 varint: sign-extend from the final group's top bit.
+    fn svarint(&mut self, what: &str) -> Result<i64, ResultError> {
+        let start = self.offset();
+        let mut raw: u128 = 0;
+        let mut count = 0usize;
+        loop {
+            let byte = self.byte(what)?;
+            count += 1;
+            if count > 10 {
+                return Err(fst_err(
+                    start,
+                    format!(
+                        "malformed FST {what} signed varint at offset {start}: unterminated after 10 bytes"
+                    ),
+                ));
+            }
+            raw |= u128::from(byte & 0x7f) << (7 * (count - 1));
+            if byte & 0x80 == 0 {
+                break;
+            }
+        }
+        let shift = 7 * count;
+        let mut value = raw as i128;
+        if raw >> (shift - 1) & 1 == 1 {
+            value -= 1i128 << shift;
+        }
+        i64::try_from(value).map_err(|_| {
+            fst_err(
+                start,
+                format!("malformed FST {what} signed varint at offset {start}: value {value} exceeds 64 bits"),
+            )
+        })
+    }
+
+    /// Null-terminated name of at most [`FST_MAX_NAME`] bytes.
+    fn cstring(&mut self, what: &str) -> Result<String, ResultError> {
+        let start = self.offset();
+        let limit = (self.pos + FST_MAX_NAME).min(self.data.len());
+        let Some(nul) = self.data[self.pos..limit]
+            .iter()
+            .position(|byte| *byte == 0)
+        else {
+            return Err(fst_err(
+                start,
+                format!(
+                    "malformed FST {what} name at offset {start}: no null terminator within {FST_MAX_NAME} bytes"
+                ),
+            ));
+        };
+        let raw = &self.data[self.pos..self.pos + nul];
+        self.pos += nul + 1;
+        String::from_utf8(raw.to_vec()).map_err(|_| {
+            fst_err(
+                start,
+                format!("malformed FST {what} name at offset {start}: not valid UTF-8"),
+            )
+        })
+    }
+}
+
+// --- Geometry ----------------------------------------------------------------
+
+fn fst_geometry(bytes: &[u8], blocks: &[FstBlock]) -> Result<Option<Vec<u64>>, ResultError> {
+    let Some(block) = fst_unique_block(blocks, FST_BL_GEOM, "geometry")? else {
+        return Ok(None);
+    };
+    let data = fst_slice(bytes, block.data_start, block.end, "geometry block")?;
+    if data.len() < 16 {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "truncated FST geometry block at offset {}: {} bytes, need at least 16",
+                block.offset,
+                data.len()
+            ),
+        ));
+    }
+    let uncompressed = be_u64(data, 0, "geometry block")?;
+    let count = be_u64(data, 8, "geometry block")?;
+    let compressed = &data[16..];
+    let raw = if uncompressed == compressed.len() as u64 {
+        compressed.to_vec()
+    } else {
+        fst_zlib(
+            compressed,
+            uncompressed,
+            "geometry block",
+            block.data_start + 16,
+        )?
+    };
+    let mut cursor = FstCursor::new(&raw, block.data_start + 16);
+    let mut lengths = Vec::new();
+    for _ in 0..count {
+        let value = cursor.varint32("geometry")?;
+        lengths.push(if value == u32::MAX {
+            0
+        } else {
+            u64::from(value)
+        });
+    }
+    Ok(Some(lengths))
+}
+
+// --- Hierarchy ---------------------------------------------------------------
+
+/// One flattened hierarchy variable.
+struct FstDecl {
+    name: String,
+    handle: usize,
+}
+
+struct FstHierarchy {
+    decls: Vec<FstDecl>,
+    handle_count: usize,
+    handle_lengths: Vec<Option<u64>>,
+    handle_names: Vec<String>,
+    offset: usize,
+}
+
+fn fst_var_type_name(typ: u8) -> &'static str {
+    match typ {
+        0 => "VCD_EVENT",
+        1 => "VCD_INTEGER",
+        2 => "VCD_PARAMETER",
+        3 => "VCD_REAL",
+        4 => "VCD_REAL_PARAMETER",
+        5 => "VCD_REG",
+        6 => "VCD_SUPPLY0",
+        7 => "VCD_SUPPLY1",
+        8 => "VCD_TIME",
+        9 => "VCD_TRI",
+        10 => "VCD_TRIAND",
+        11 => "VCD_TRIOR",
+        12 => "VCD_TRIREG",
+        13 => "VCD_TRI0",
+        14 => "VCD_TRI1",
+        15 => "VCD_WAND",
+        16 => "VCD_WIRE",
+        17 => "VCD_WOR",
+        18 => "VCD_PORT",
+        19 => "VCD_SPARRAY",
+        20 => "VCD_REALTIME",
+        21 => "GEN_STRING",
+        22 => "SV_BIT",
+        23 => "SV_LOGIC",
+        24 => "SV_INT",
+        25 => "SV_SHORTINT",
+        26 => "SV_LONGINT",
+        27 => "SV_BYTE",
+        28 => "SV_ENUM",
+        29 => "SV_SHORTREAL",
+        _ => "unknown",
+    }
+}
+
+fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, ResultError> {
+    let Some(block) = fst_unique_block(blocks, FST_BL_HIER, "hierarchy")? else {
+        return Err(invalid(
+            "FST at byte offset 0: missing FST hierarchy block, cannot name any signal",
+        ));
+    };
+    let data = fst_slice(bytes, block.data_start, block.end, "hierarchy block")?;
+    if data.len() < 8 {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "truncated FST hierarchy block at offset {}: {} bytes, need at least 8",
+                block.offset,
+                data.len()
+            ),
+        ));
+    }
+    let uncompressed = be_u64(data, 0, "hierarchy block")?;
+    let raw = fst_zlib(
+        &data[8..],
+        uncompressed,
+        "hierarchy block",
+        block.data_start + 8,
+    )?;
+    let mut cursor = FstCursor::new(&raw, block.data_start + 8);
+    let mut scopes: Vec<String> = Vec::new();
+    let mut decls: Vec<FstDecl> = Vec::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut handle_lengths: Vec<Option<u64>> = Vec::new();
+    let mut handle_names: Vec<String> = Vec::new();
+    while cursor.remaining() > 0 {
+        let tag_offset = cursor.offset();
+        let tag = cursor.byte("hierarchy")?;
+        match tag {
+            FST_HT_SCOPE => {
+                let scope_type = cursor.byte("hierarchy scope")?;
+                if scope_type > 21 {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!(
+                            "malformed FST hierarchy scope type {scope_type} at offset {tag_offset}"
+                        ),
+                    ));
+                }
+                let name = cursor.cstring("hierarchy scope")?;
+                let _component = cursor.cstring("hierarchy scope component")?;
+                if name.is_empty() {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!(
+                            "malformed FST hierarchy scope at offset {tag_offset}: empty scope name"
+                        ),
+                    ));
+                }
+                scopes.push(name);
+            }
+            FST_HT_UPSCOPE => {
+                if scopes.pop().is_none() {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!(
+                            "malformed FST hierarchy at offset {tag_offset}: upscope without a matching scope"
+                        ),
+                    ));
+                }
+            }
+            FST_HT_ATTRBEGIN => {
+                let attr_type = cursor.byte("hierarchy attribute")?;
+                if attr_type > 3 {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!(
+                            "malformed FST hierarchy attribute type {attr_type} at offset {tag_offset}"
+                        ),
+                    ));
+                }
+                let _subtype = cursor.byte("hierarchy attribute")?;
+                let _name = cursor.cstring("hierarchy attribute")?;
+                let _arg = cursor.varint("hierarchy attribute")?;
+            }
+            FST_HT_ATTREND => {}
+            0..=29 => {
+                let direction = cursor.byte("hierarchy variable")?;
+                if direction > 5 {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!(
+                            "malformed FST hierarchy variable direction {direction} at offset {tag_offset}"
+                        ),
+                    ));
+                }
+                let name = cursor.cstring("hierarchy variable")?;
+                let bit_length = cursor.varint("hierarchy variable")?;
+                let alias = cursor.varint("hierarchy variable")?;
+                let mut flat = String::new();
+                for scope in &scopes {
+                    flat.push_str(scope);
+                    flat.push('.');
+                }
+                flat.push_str(&name);
+                if matches!(tag, 3 | 4 | 19 | 20 | 21 | 29) {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!(
+                            "unsupported FST variable type {tag} ({}) for signal '{flat}' at offset {tag_offset}: real, string, and sparse-array variables are not in the supported subset",
+                            fst_var_type_name(tag)
+                        ),
+                    ));
+                }
+                if decls.len() >= VCD_MAX_SIGNALS {
+                    return Err(invalid(format!(
+                        "FST declares more than {VCD_MAX_SIGNALS} signals"
+                    )));
+                }
+                if name.is_empty() {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!(
+                            "malformed FST hierarchy variable at offset {tag_offset}: empty variable name"
+                        ),
+                    ));
+                }
+                let handle = if alias == 0 {
+                    let handle = handle_lengths.len();
+                    handle_lengths.push(Some(bit_length));
+                    handle_names.push(flat.clone());
+                    handle
+                } else {
+                    let target = usize::try_from(alias - 1).map_err(|_| {
+                        fst_err(
+                            tag_offset,
+                            format!("malformed FST hierarchy variable '{flat}' at offset {tag_offset}: alias {alias} is out of range"),
+                        )
+                    })?;
+                    if target >= handle_lengths.len() {
+                        return Err(fst_err(
+                            tag_offset,
+                            format!(
+                                "malformed FST hierarchy variable '{flat}' at offset {tag_offset}: alias to unknown handle {target}"
+                            ),
+                        ));
+                    }
+                    target
+                };
+                if !names.insert(flat.clone()) {
+                    return Err(fst_err(
+                        tag_offset,
+                        format!("duplicate FST signal name '{flat}' at offset {tag_offset}"),
+                    ));
+                }
+                decls.push(FstDecl { name: flat, handle });
+            }
+            other => {
+                return Err(fst_err(
+                    tag_offset,
+                    format!("unsupported FST hierarchy tag {other} at offset {tag_offset}"),
+                ));
+            }
+        }
+    }
+    if let Some(scope) = scopes.last() {
+        return Err(fst_err(
+            block.offset,
+            format!("FST hierarchy scope '{scope}' is not closed by an upscope"),
+        ));
+    }
+    Ok(FstHierarchy {
+        handle_count: handle_lengths.len(),
+        decls,
+        handle_lengths,
+        handle_names,
+        offset: block.offset,
+    })
+}
+
+// --- Value-change blocks -----------------------------------------------------
+
+/// ASCII bit string to an unsigned value; any non-binary bit is NaN.
+fn fst_ascii_value(digits: &[u8], offset: usize, signal: &str) -> Result<f64, ResultError> {
+    let mut value = 0.0f64;
+    for digit in digits {
+        match digit.to_ascii_lowercase() {
+            b'0' => value *= 2.0,
+            b'1' => value = value * 2.0 + 1.0,
+            b'x' | b'z' | b'h' | b'u' | b'w' | b'l' | b'-' | b'?' => return Ok(f64::NAN),
+            other => {
+                return Err(fst_err(
+                    offset,
+                    format!(
+                        "malformed FST value for signal '{signal}' at offset {offset}: invalid bit character '{}'",
+                        other as char
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// The scalar letters for the extended one-bit codes, in code order.
+const FST_RECEIVE_STR: &[u8; 8] = b"XZHUWL-?";
+
+fn fst_scalar_value(code: u32, offset: usize, signal: &str) -> Result<f64, ResultError> {
+    // Every extended one-bit letter (X, Z, H, U, W, L, -, ?) maps to NaN.
+    if code as usize >= FST_RECEIVE_STR.len() {
+        return Err(fst_err(
+            offset,
+            format!(
+                "malformed FST scalar value for signal '{signal}' at offset {offset}: code {code} out of range"
+            ),
+        ));
+    }
+    Ok(f64::NAN)
+}
+
+fn fst_push_change(
+    handle_changes: &mut Vec<(u64, f64)>,
+    times: &mut BTreeSet<u64>,
+    change_count: &mut usize,
+    time: u64,
+    value: f64,
+    offset: usize,
+    signal: &str,
+) -> Result<(), ResultError> {
+    if let Some(&(last_time, _)) = handle_changes.last()
+        && time < last_time
+    {
+        return Err(fst_err(
+            offset,
+            format!(
+                "malformed FST change for signal '{signal}' at offset {offset}: time {time} goes backwards from {last_time}"
+            ),
+        ));
+    }
+    handle_changes.push((time, value));
+    times.insert(time);
+    *change_count += 1;
+    if *change_count > VCD_MAX_SAMPLES {
+        return Err(fst_err(
+            offset,
+            format!("FST exceeds the change limit of {VCD_MAX_SAMPLES} at offset {offset}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Position-table entry for one handle in a value-change block.
+#[derive(Debug, Clone, Copy)]
+enum FstChainRef {
+    None,
+    /// Byte offset from the pack-type byte to this handle's chain.
+    Pos(u64),
+    /// Dynamic alias: reuse the target handle's chain in this block.
+    Alias(usize),
+}
+
+fn fst_decode_position_table(
+    block_typ: u8,
+    data: &[u8],
+    base: usize,
+    handle_count: usize,
+) -> Result<(Vec<FstChainRef>, Vec<u64>), ResultError> {
+    let mut entries: Vec<FstChainRef> = Vec::new();
+    let mut lengths: Vec<u64> = Vec::new();
+    let mut cursor = FstCursor::new(data, base);
+    let mut pval: u64 = 0;
+    let mut prev_pos: Option<usize> = None;
+    let mut prev_alias: Option<i64> = None;
+    let push_none_run = |entries: &mut Vec<FstChainRef>,
+                         lengths: &mut Vec<u64>,
+                         run: u64,
+                         offset: usize|
+     -> Result<(), ResultError> {
+        let run = usize::try_from(run).map_err(|_| {
+            fst_err(
+                offset,
+                format!("malformed FST position table at offset {offset}: zero run {run} is out of range"),
+            )
+        })?;
+        if entries.len() + run > handle_count {
+            return Err(fst_err(
+                offset,
+                format!(
+                    "malformed FST position table at offset {offset}: {} entries exceed the {handle_count} hierarchy variables",
+                    entries.len() + run
+                ),
+            ));
+        }
+        for _ in 0..run {
+            entries.push(FstChainRef::None);
+            lengths.push(0);
+        }
+        Ok(())
+    };
+    while cursor.remaining() > 0 {
+        let entry_offset = cursor.offset();
+        if block_typ == FST_BL_VCDATA_DYN_ALIAS2 {
+            let first = cursor.peek().expect("remaining checked");
+            if first & 1 == 1 {
+                let encoded = cursor.svarint("position table")?;
+                let shval = encoded >> 1;
+                if shval > 0 {
+                    let delta = u64::try_from(shval).expect("positive checked");
+                    pval = pval.checked_add(delta).ok_or_else(|| {
+                        fst_err(
+                            entry_offset,
+                            format!("malformed FST position table at offset {entry_offset}: chain offset overflows"),
+                        )
+                    })?;
+                    if let Some(prev) = prev_pos {
+                        let prev_off = match entries[prev] {
+                            FstChainRef::Pos(off) => off,
+                            _ => unreachable!("prev_pos always points at a Pos entry"),
+                        };
+                        lengths[prev] = pval - prev_off;
+                    }
+                    if entries.len() >= handle_count {
+                        return Err(fst_err(
+                            entry_offset,
+                            format!(
+                                "malformed FST position table at offset {entry_offset}: more entries than the {handle_count} hierarchy variables"
+                            ),
+                        ));
+                    }
+                    entries.push(FstChainRef::Pos(pval));
+                    lengths.push(0);
+                    prev_pos = Some(entries.len() - 1);
+                } else if shval < 0 {
+                    prev_alias = Some(shval);
+                    let target = usize::try_from(-shval - 1).map_err(|_| {
+                        fst_err(
+                            entry_offset,
+                            format!("malformed FST position table at offset {entry_offset}: alias value {shval} is out of range"),
+                        )
+                    })?;
+                    if entries.len() >= handle_count {
+                        return Err(fst_err(
+                            entry_offset,
+                            format!(
+                                "malformed FST position table at offset {entry_offset}: more entries than the {handle_count} hierarchy variables"
+                            ),
+                        ));
+                    }
+                    entries.push(FstChainRef::Alias(target));
+                    lengths.push(0);
+                } else {
+                    let Some(alias_value) = prev_alias else {
+                        return Err(fst_err(
+                            entry_offset,
+                            format!(
+                                "malformed FST position table at offset {entry_offset}: repeated dynamic alias with no previous alias"
+                            ),
+                        ));
+                    };
+                    let target = usize::try_from(-alias_value - 1).map_err(|_| {
+                        fst_err(
+                            entry_offset,
+                            format!("malformed FST position table at offset {entry_offset}: alias value {alias_value} is out of range"),
+                        )
+                    })?;
+                    if entries.len() >= handle_count {
+                        return Err(fst_err(
+                            entry_offset,
+                            format!(
+                                "malformed FST position table at offset {entry_offset}: more entries than the {handle_count} hierarchy variables"
+                            ),
+                        ));
+                    }
+                    entries.push(FstChainRef::Alias(target));
+                    lengths.push(0);
+                }
+            } else {
+                let value = cursor.varint("position table")?;
+                push_none_run(&mut entries, &mut lengths, value >> 1, entry_offset)?;
+            }
+        } else {
+            // FST_BL_VCDATA: odd cumulative deltas, even zero runs.
+            let value = cursor.varint32("position table")?;
+            if value == 0 {
+                return Err(fst_err(
+                    entry_offset,
+                    format!(
+                        "unsupported FST dynamic-alias position entry in a plain FST_BL_VCDATA block at offset {entry_offset}"
+                    ),
+                ));
+            } else if value & 1 == 1 {
+                let delta = u64::from(value >> 1);
+                if delta == 0 {
+                    return Err(fst_err(
+                        entry_offset,
+                        format!(
+                            "malformed FST position table at offset {entry_offset}: zero chain delta"
+                        ),
+                    ));
+                }
+                pval = pval.checked_add(delta).ok_or_else(|| {
+                    fst_err(
+                        entry_offset,
+                        format!("malformed FST position table at offset {entry_offset}: chain offset overflows"),
+                    )
+                })?;
+                if let Some(prev) = prev_pos {
+                    let prev_off = match entries[prev] {
+                        FstChainRef::Pos(off) => off,
+                        _ => unreachable!("prev_pos always points at a Pos entry"),
+                    };
+                    lengths[prev] = pval - prev_off;
+                }
+                if entries.len() >= handle_count {
+                    return Err(fst_err(
+                        entry_offset,
+                        format!(
+                            "malformed FST position table at offset {entry_offset}: more entries than the {handle_count} hierarchy variables"
+                        ),
+                    ));
+                }
+                entries.push(FstChainRef::Pos(pval));
+                lengths.push(0);
+                prev_pos = Some(entries.len() - 1);
+            } else {
+                push_none_run(
+                    &mut entries,
+                    &mut lengths,
+                    u64::from(value >> 1),
+                    entry_offset,
+                )?;
+            }
+        }
+    }
+    // The caller fills in the last chain's length from the sentinel offset.
+    let _ = (pval, prev_pos);
+    Ok((entries, lengths))
+}
+
+fn fst_resolve_chain(
+    entries: &[FstChainRef],
+    lengths: &[u64],
+    mut index: usize,
+    signal: &str,
+    offset: usize,
+) -> Result<(u64, u64), ResultError> {
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    loop {
+        if !seen.insert(index) {
+            return Err(fst_err(
+                offset,
+                format!(
+                    "malformed FST dynamic alias for signal '{signal}' at offset {offset}: alias cycle at handle {index}"
+                ),
+            ));
+        }
+        match entries[index] {
+            FstChainRef::Pos(chain_offset) => return Ok((chain_offset, lengths[index])),
+            FstChainRef::Alias(target) => {
+                if target >= entries.len() {
+                    return Err(fst_err(
+                        offset,
+                        format!(
+                            "malformed FST dynamic alias for signal '{signal}' at offset {offset}: target handle {target} has no position entry"
+                        ),
+                    ));
+                }
+                index = target;
+            }
+            FstChainRef::None => {
+                return Err(fst_err(
+                    offset,
+                    format!(
+                        "malformed FST dynamic alias for signal '{signal}' at offset {offset}: target handle {index} has no changes in this block"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn fst_vc_block(
+    bytes: &[u8],
+    block: &FstBlock,
+    lengths: &[u64],
+    handle_names: &[String],
+    changes: &mut [Vec<(u64, f64)>],
+    times: &mut BTreeSet<u64>,
+    change_count: &mut usize,
+) -> Result<(), ResultError> {
+    let handle_count = lengths.len();
+    let data = fst_slice(bytes, block.data_start, block.end, "value-change block")?;
+    if data.len() < 24 {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "truncated FST value-change block at offset {}: {} bytes, need at least 24",
+                block.offset,
+                data.len()
+            ),
+        ));
+    }
+    let beg = be_u64(data, 0, "value-change block")?;
+    let _end = be_u64(data, 8, "value-change block")?;
+    let _memory = be_u64(data, 16, "value-change block")?;
+    let mut head = FstCursor::new(data, block.data_start);
+    head.pos = 24;
+    let frame_uclen = head.varint("value-change frame")?;
+    let frame_clen = head.varint("value-change frame")?;
+    let frame_maxhandle = head.varint("value-change frame")?;
+    if frame_maxhandle > handle_count as u64 {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "malformed FST value-change block at offset {}: bits frame covers {frame_maxhandle} handles but the hierarchy has {handle_count}",
+                block.offset
+            ),
+        ));
+    }
+    let frame_clen = usize::try_from(frame_clen).map_err(|_| {
+        fst_err(
+            block.offset,
+            format!(
+                "malformed FST value-change block at offset {}: bits length overflows",
+                block.offset
+            ),
+        )
+    })?;
+    let bits_offset = head.offset();
+    let bits_slice = head.take(frame_clen, "value-change bits")?;
+    let bits_raw = if frame_uclen == frame_clen as u64 {
+        bits_slice.to_vec()
+    } else {
+        fst_zlib(bits_slice, frame_uclen, "value-change bits", bits_offset)?
+    };
+    let vc_maxhandle = head.varint("value-change frame")?;
+    if vc_maxhandle > handle_count as u64 {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "malformed FST value-change block at offset {}: waves table covers {vc_maxhandle} handles but the hierarchy has {handle_count}",
+                block.offset
+            ),
+        ));
+    }
+    let vc_start = head.offset(); // file offset of the pack-type byte
+    let packtype = head.byte("value-change pack type")?;
+    // Trailing time-table footer: uncompressed length, compressed length,
+    // item count, each a big-endian u64 in the block's last 24 bytes.
+    if block.end - block.data_start < 32 {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "truncated FST value-change block at offset {}: too short for its time-table footer",
+                block.offset
+            ),
+        ));
+    }
+    let tsec_uclen = be_u64(bytes, block.end - 24, "time table")?;
+    let tsec_clen = be_u64(bytes, block.end - 16, "time table")?;
+    let tsec_nitems = be_u64(bytes, block.end - 8, "time table")?;
+    let tsec_clen = usize::try_from(tsec_clen).map_err(|_| {
+        fst_err(
+            block.end - 24,
+            format!(
+                "malformed FST time table at offset {}: compressed length overflows",
+                block.end - 24
+            ),
+        )
+    })?;
+    let time_data_start = (block.end - 24).checked_sub(tsec_clen).ok_or_else(|| {
+        fst_err(
+            block.offset,
+            format!("malformed FST value-change block at offset {}: time table extends before the block", block.offset),
+        )
+    })?;
+    let indx_pntr = time_data_start.checked_sub(8).ok_or_else(|| {
+        fst_err(
+            block.offset,
+            format!("malformed FST value-change block at offset {}: position table length field is missing", block.offset),
+        )
+    })?;
+    if indx_pntr < head.offset() {
+        return Err(fst_err(
+            block.offset,
+            format!(
+                "malformed FST value-change block at offset {}: position table starts before the waves table",
+                block.offset
+            ),
+        ));
+    }
+    let chain_clen = be_u64(bytes, indx_pntr, "position table")?;
+    let chain_clen = usize::try_from(chain_clen).map_err(|_| {
+        fst_err(
+            indx_pntr,
+            format!("malformed FST position table at offset {indx_pntr}: length overflows"),
+        )
+    })?;
+    let indx_pos = indx_pntr.checked_sub(chain_clen).ok_or_else(|| {
+        fst_err(
+            indx_pntr,
+            format!("malformed FST position table at offset {indx_pntr}: length {chain_clen} extends before the block"),
+        )
+    })?;
+    if indx_pos < head.offset() {
+        return Err(fst_err(
+            indx_pntr,
+            format!(
+                "malformed FST position table at offset {indx_pntr}: starts before the waves table"
+            ),
+        ));
+    }
+    let position_data = fst_slice(bytes, indx_pos, indx_pntr, "position table")?;
+    let time_slice = fst_slice(bytes, time_data_start, block.end - 24, "time table")?;
+    let time_raw = if tsec_uclen == tsec_clen as u64 {
+        time_slice.to_vec()
+    } else {
+        fst_zlib(time_slice, tsec_uclen, "time table", time_data_start)?
+    };
+    let nitems = usize::try_from(tsec_nitems).map_err(|_| {
+        fst_err(
+            block.end - 8,
+            format!(
+                "malformed FST time table at offset {}: item count overflows",
+                block.end - 8
+            ),
+        )
+    })?;
+    if nitems > time_raw.len() {
+        return Err(fst_err(
+            time_data_start,
+            format!(
+                "truncated FST time table at offset {time_data_start}: {nitems} items cannot fit in {} bytes",
+                time_raw.len()
+            ),
+        ));
+    }
+    let mut time_cursor = FstCursor::new(&time_raw, time_data_start);
+    let mut time_table: Vec<u64> = Vec::new();
+    let mut cumulative: u64 = 0;
+    for _ in 0..nitems {
+        let delta = time_cursor.varint("time table")?;
+        cumulative = cumulative.checked_add(delta).ok_or_else(|| {
+            fst_err(
+                time_cursor.offset(),
+                format!(
+                    "malformed FST time table at offset {}: cumulative time overflows",
+                    time_cursor.offset()
+                ),
+            )
+        })?;
+        time_table.push(cumulative);
+    }
+    // Position table, with the last chain's length from the waves-table end.
+    let (entries, mut chain_lengths) =
+        fst_decode_position_table(block.typ, position_data, indx_pos, handle_count)?;
+    let sentinel = (indx_pos - vc_start) as u64;
+    if let Some(last_pos) = entries
+        .iter()
+        .rposition(|entry| matches!(entry, FstChainRef::Pos(_)))
+    {
+        let last_off = match entries[last_pos] {
+            FstChainRef::Pos(off) => off,
+            _ => unreachable!("rposition found a Pos entry"),
+        };
+        if sentinel < last_off {
+            return Err(fst_err(
+                indx_pos,
+                format!(
+                    "malformed FST position table at offset {indx_pos}: last chain offset {last_off} exceeds the waves table"
+                ),
+            ));
+        }
+        chain_lengths[last_pos] = sentinel - last_off;
+    }
+    // Bits-array snapshot at the block begin time.
+    let mut bits_cursor = FstCursor::new(&bits_raw, bits_offset);
+    let frame_count = usize::try_from(frame_maxhandle).expect("checked against handle_count");
+    for handle in 0..frame_count {
+        let bit_len = usize::try_from(lengths[handle]).map_err(|_| {
+            fst_err(
+                block.offset,
+                format!(
+                    "malformed FST bits array for signal '{}' at offset {}: bit length overflows",
+                    handle_names[handle], block.offset
+                ),
+            )
+        })?;
+        let digits = bits_cursor.take(bit_len, "value-change bits")?;
+        let value = fst_ascii_value(digits, bits_offset, &handle_names[handle])?;
+        fst_push_change(
+            &mut changes[handle],
+            times,
+            change_count,
+            beg,
+            value,
+            bits_offset,
+            &handle_names[handle],
+        )?;
+    }
+    // Wave chains, in handle order.
+    for handle in 0..entries.len() {
+        let signal = &handle_names[handle];
+        let (chain_offset, chain_len) = match entries[handle] {
+            FstChainRef::None => continue,
+            FstChainRef::Alias(_) => {
+                fst_resolve_chain(&entries, &chain_lengths, handle, signal, indx_pos)?
+            }
+            FstChainRef::Pos(off) => (off, chain_lengths[handle]),
+        };
+        let chain_offset = usize::try_from(chain_offset).map_err(|_| {
+            fst_err(
+                indx_pos,
+                format!("malformed FST chain for signal '{signal}' at offset {indx_pos}: offset overflows"),
+            )
+        })?;
+        let chain_len = usize::try_from(chain_len).map_err(|_| {
+            fst_err(
+                indx_pos,
+                format!("malformed FST chain for signal '{signal}' at offset {indx_pos}: length overflows"),
+            )
+        })?;
+        let chain_start = vc_start.checked_add(chain_offset).ok_or_else(|| {
+            fst_err(
+                indx_pos,
+                format!("malformed FST chain for signal '{signal}' at offset {indx_pos}: offset overflows"),
+            )
+        })?;
+        if chain_len == 0 {
+            return Err(fst_err(
+                chain_start,
+                format!(
+                    "malformed FST chain for signal '{signal}' at offset {chain_start}: zero-length chain"
+                ),
+            ));
+        }
+        let chain_slice = fst_slice(
+            bytes,
+            chain_start,
+            chain_start + chain_len,
+            "value-change chain",
+        )?;
+        if chain_start + chain_len > indx_pos {
+            return Err(fst_err(
+                chain_start,
+                format!(
+                    "malformed FST chain for signal '{signal}' at offset {chain_start}: extends past the waves table"
+                ),
+            ));
+        }
+        let mut chain_cursor = FstCursor::new(chain_slice, chain_start);
+        let prefix = chain_cursor.varint32("value-change chain")?;
+        let stream: Vec<u8>;
+        let stream_data: &[u8] = if prefix == 0 {
+            chain_cursor.take(chain_cursor.remaining(), "value-change chain")?
+        } else {
+            let compressed = chain_cursor.take(chain_cursor.remaining(), "value-change chain")?;
+            stream = match packtype {
+                b'Z' | b'!' => fst_zlib(
+                    compressed,
+                    u64::from(prefix),
+                    "value-change chain",
+                    chain_start,
+                )?,
+                b'F' => {
+                    return Err(fst_err(
+                        vc_start,
+                        format!(
+                            "unsupported FST wave pack type 'F' (fastlz) for signal '{signal}' at offset {vc_start}: only zlib chains are in the supported subset"
+                        ),
+                    ));
+                }
+                b'4' => {
+                    return Err(fst_err(
+                        vc_start,
+                        format!(
+                            "unsupported FST wave pack type '4' (lz4) for signal '{signal}' at offset {vc_start}: only zlib chains are in the supported subset"
+                        ),
+                    ));
+                }
+                other => {
+                    return Err(fst_err(
+                        vc_start,
+                        format!(
+                            "unsupported FST wave pack type {other} for signal '{signal}' at offset {vc_start}: only zlib chains are in the supported subset"
+                        ),
+                    ));
+                }
+            };
+            &stream
+        };
+        // Decode (time-index delta, value) pairs until the stream ends.
+        let bit_len = usize::try_from(lengths[handle]).map_err(|_| {
+            fst_err(
+                chain_start,
+                format!("malformed FST chain for signal '{signal}' at offset {chain_start}: bit length overflows"),
+            )
+        })?;
+        let mut pairs = FstCursor::new(stream_data, chain_start);
+        let mut time_index: usize = 0;
+        let read_time = |index: usize| -> Result<u64, ResultError> {
+            time_table.get(index).copied().ok_or_else(|| {
+                fst_err(
+                    chain_start,
+                    format!(
+                        "malformed FST chain for signal '{signal}' at offset {chain_start}: time index {index} is outside the {}-entry time table",
+                        time_table.len()
+                    ),
+                )
+            })
+        };
+        while pairs.remaining() > 0 {
+            let pair_offset = pairs.offset();
+            let vli = pairs.varint32("value-change chain")?;
+            if bit_len == 1 {
+                let (delta, value) = if vli & 1 == 0 {
+                    (
+                        (vli >> 2) as usize,
+                        if (vli >> 1) & 1 == 1 { 1.0 } else { 0.0 },
+                    )
+                } else {
+                    let code = (vli >> 1) & 7;
+                    (
+                        (vli >> 4) as usize,
+                        fst_scalar_value(code, pair_offset, signal)?,
+                    )
+                };
+                time_index = time_index.checked_add(delta).ok_or_else(|| {
+                    fst_err(
+                        pair_offset,
+                        format!("malformed FST chain for signal '{signal}' at offset {pair_offset}: time index overflows"),
+                    )
+                })?;
+                let time = read_time(time_index)?;
+                fst_push_change(
+                    &mut changes[handle],
+                    times,
+                    change_count,
+                    time,
+                    value,
+                    pair_offset,
+                    signal,
+                )?;
+            } else {
+                let delta = (vli >> 1) as usize;
+                time_index = time_index.checked_add(delta).ok_or_else(|| {
+                    fst_err(
+                        pair_offset,
+                        format!("malformed FST chain for signal '{signal}' at offset {pair_offset}: time index overflows"),
+                    )
+                })?;
+                let time = read_time(time_index)?;
+                let value = if vli & 1 == 1 {
+                    let digits = pairs.take(bit_len, "value-change chain")?;
+                    fst_ascii_value(digits, pair_offset, signal)?
+                } else {
+                    let nbytes = bit_len.div_ceil(8);
+                    let packed = pairs.take(nbytes, "value-change chain")?;
+                    let pad = nbytes * 8 - bit_len;
+                    let significant = nbytes * 8 - pad;
+                    let mut acc = 0.0f64;
+                    let mut bit_pos = 0usize;
+                    for byte in packed {
+                        for shift in (0..8).rev() {
+                            if bit_pos >= significant {
+                                break;
+                            }
+                            acc = acc * 2.0 + f64::from((byte >> shift) & 1);
+                            bit_pos += 1;
+                        }
+                    }
+                    acc
+                };
+                fst_push_change(
+                    &mut changes[handle],
+                    times,
+                    change_count,
+                    time,
+                    value,
+                    pair_offset,
+                    signal,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fst_manifest(bytes: &[u8]) -> RunManifest {
+    RunManifest {
+        run_id: "fst-import".to_string(),
+        project_id: "fst-import".to_string(),
+        project_revision: 0,
+        analysis: "digital".to_string(),
+        input_hash: format!("{:016x}", fnv1a_bytes(bytes)),
+        solver: "fst".to_string(),
+        solver_version: env!("CARGO_PKG_VERSION").to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -908,12 +2438,1009 @@ b1x10 !
         assert_eq!(empty.manifest().run_id, "vcd-import");
     }
 
+    // --- FST test builder -----------------------------------------------------
+    //
+    // These helpers emit FST bytes from the documented wire format (see
+    // `read_fst`): big-endian block framing, LEB128 varints, zlib streams
+    // via flate2, bits arrays, wave chains, position and time tables.
+
+    fn fst_put_u64(out: &mut Vec<u8>, value: u64) {
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+
+    fn fst_put_varint(out: &mut Vec<u8>, mut value: u64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                return;
+            }
+        }
+    }
+
+    fn fst_put_svarint(out: &mut Vec<u8>, mut value: i64) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            let done = (value == 0 && byte & 0x40 == 0) || (value == -1 && byte & 0x40 != 0);
+            if !done {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if done {
+                return;
+            }
+        }
+    }
+
+    fn fst_zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn fst_block(typ: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![typ];
+        fst_put_u64(&mut out, payload.len() as u64 + 8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn fst_header_block(
+        start: u64,
+        end: u64,
+        scope_count: u64,
+        hier_var_count: u64,
+        distinct: u64,
+        vc_count: u64,
+        timescale: i8,
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; 321];
+        data[0..8].copy_from_slice(&start.to_be_bytes());
+        data[8..16].copy_from_slice(&end.to_be_bytes());
+        data[16..24].copy_from_slice(&std::f64::consts::E.to_be_bytes());
+        data[32..40].copy_from_slice(&scope_count.to_be_bytes());
+        data[40..48].copy_from_slice(&hier_var_count.to_be_bytes());
+        data[48..56].copy_from_slice(&distinct.to_be_bytes());
+        data[56..64].copy_from_slice(&vc_count.to_be_bytes());
+        data[64] = timescale as u8;
+        data[65..69].copy_from_slice(b"test");
+        data[312] = 0;
+        fst_block(0, &data)
+    }
+
+    fn fst_geom_block(lens: &[u64], compress: bool) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for len in lens {
+            fst_put_varint(&mut raw, *len);
+        }
+        let mut payload = Vec::new();
+        fst_put_u64(&mut payload, raw.len() as u64);
+        fst_put_u64(&mut payload, lens.len() as u64);
+        if compress {
+            payload.extend_from_slice(&fst_zlib(&raw));
+        } else {
+            payload.extend_from_slice(&raw);
+        }
+        fst_block(3, &payload)
+    }
+
+    enum FstTestHier {
+        Scope(u8, String, String),
+        Upscope,
+        Var {
+            typ: u8,
+            dir: u8,
+            name: String,
+            len: u64,
+            alias: u64,
+        },
+        Attr {
+            typ: u8,
+            subtype: u8,
+            name: String,
+            arg: u64,
+        },
+        AttrEnd,
+    }
+
+    fn fst_hier_raw(entries: &[FstTestHier]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for entry in entries {
+            match entry {
+                FstTestHier::Scope(typ, name, component) => {
+                    out.push(254);
+                    out.push(*typ);
+                    out.extend_from_slice(name.as_bytes());
+                    out.push(0);
+                    out.extend_from_slice(component.as_bytes());
+                    out.push(0);
+                }
+                FstTestHier::Upscope => out.push(255),
+                FstTestHier::Var {
+                    typ,
+                    dir,
+                    name,
+                    len,
+                    alias,
+                } => {
+                    out.push(*typ);
+                    out.push(*dir);
+                    out.extend_from_slice(name.as_bytes());
+                    out.push(0);
+                    fst_put_varint(&mut out, *len);
+                    fst_put_varint(&mut out, *alias);
+                }
+                FstTestHier::Attr {
+                    typ,
+                    subtype,
+                    name,
+                    arg,
+                } => {
+                    out.push(252);
+                    out.push(*typ);
+                    out.push(*subtype);
+                    out.extend_from_slice(name.as_bytes());
+                    out.push(0);
+                    fst_put_varint(&mut out, *arg);
+                }
+                FstTestHier::AttrEnd => out.push(253),
+            }
+        }
+        out
+    }
+
+    fn fst_hier_block(entries: &[FstTestHier]) -> Vec<u8> {
+        let raw = fst_hier_raw(entries);
+        let mut payload = Vec::new();
+        fst_put_u64(&mut payload, raw.len() as u64);
+        payload.extend_from_slice(&fst_zlib(&raw));
+        fst_block(4, &payload)
+    }
+
+    #[derive(Clone)]
+    enum FstTestWave {
+        Scalar(u8),
+        Ascii(String),
+        Packed(u64),
+    }
+
+    #[derive(Clone)]
+    struct FstTestHandle {
+        bits: String,
+        waves: Vec<(usize, FstTestWave)>,
+    }
+
+    fn fst_encode_wave(bit_len: usize, waves: &[(usize, FstTestWave)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut prev = 0usize;
+        for (index, wave) in waves {
+            let delta = (*index - prev) as u64;
+            prev = *index;
+            match wave {
+                FstTestWave::Scalar(ch) => {
+                    let value = match ch.to_ascii_uppercase() {
+                        b'0' => delta << 2,
+                        b'1' => (delta << 2) | 2,
+                        other => {
+                            let code = b"XZHUWL-?"
+                                .iter()
+                                .position(|c| *c == other)
+                                .expect("test scalar letter")
+                                as u64;
+                            (delta << 4) | (code << 1) | 1
+                        }
+                    };
+                    fst_put_varint(&mut out, value);
+                }
+                FstTestWave::Ascii(text) => {
+                    assert_eq!(text.len(), bit_len);
+                    fst_put_varint(&mut out, (delta << 1) | 1);
+                    out.extend_from_slice(text.as_bytes());
+                }
+                FstTestWave::Packed(value) => {
+                    let nbytes = bit_len.div_ceil(8);
+                    let pad = nbytes * 8 - bit_len;
+                    let shifted = (*value as u128) << pad;
+                    fst_put_varint(&mut out, delta << 1);
+                    for shift in (0..nbytes).rev() {
+                        out.push(((shifted >> (8 * shift)) & 0xff) as u8);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    struct FstTestVc {
+        beg: u64,
+        end: u64,
+        bit_lens: Vec<usize>,
+        handles: Vec<FstTestHandle>,
+        times: Vec<u64>,
+        compress_bits: bool,
+        compress_waves: bool,
+        compress_time: bool,
+        dyn_alias2: bool,
+        packtype: u8,
+    }
+
+    #[derive(Clone, Copy)]
+    enum FstTestChain {
+        None,
+        Pos(u64),
+        Alias(usize),
+    }
+
+    fn fst_vc_block_bytes(spec: &FstTestVc) -> Vec<u8> {
+        // Bits array: one ASCII byte per bit for every listed handle.
+        let mut bits_raw = Vec::new();
+        for handle in &spec.handles {
+            bits_raw.extend_from_slice(handle.bits.as_bytes());
+        }
+        let bits_stored = if spec.compress_bits {
+            fst_zlib(&bits_raw)
+        } else {
+            bits_raw.clone()
+        };
+        // Wave chains, deduplicated only in the dynamic-alias2 layout.
+        let mut chains: Vec<u8> = Vec::new();
+        let mut seen: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mut refs: Vec<FstTestChain> = Vec::new();
+        for (index, handle) in spec.handles.iter().enumerate() {
+            if handle.waves.is_empty() {
+                refs.push(FstTestChain::None);
+                continue;
+            }
+            let raw = fst_encode_wave(spec.bit_lens[index], &handle.waves);
+            if spec.dyn_alias2
+                && let Some((_, first)) = seen.iter().find(|(prev, _)| *prev == raw)
+            {
+                refs.push(FstTestChain::Alias(*first));
+                continue;
+            }
+            let offset = chains.len() as u64 + 1;
+            if spec.compress_waves {
+                fst_put_varint(&mut chains, raw.len() as u64);
+                chains.extend_from_slice(&fst_zlib(&raw));
+            } else {
+                fst_put_varint(&mut chains, 0);
+                chains.extend_from_slice(&raw);
+            }
+            if spec.dyn_alias2 {
+                seen.push((raw, index));
+            }
+            refs.push(FstTestChain::Pos(offset));
+        }
+        // Position table.
+        let mut position = Vec::new();
+        let mut run = 0u64;
+        let mut prev_pos = 0u64;
+        let mut prev_alias: Option<i64> = None;
+        for chain in &refs {
+            match *chain {
+                FstTestChain::None => run += 1,
+                FstTestChain::Pos(offset) => {
+                    if run > 0 {
+                        fst_put_varint(&mut position, run << 1);
+                        run = 0;
+                    }
+                    if spec.dyn_alias2 {
+                        let delta = (offset - prev_pos) as i64;
+                        fst_put_svarint(&mut position, (delta << 1) | 1);
+                    } else {
+                        fst_put_varint(&mut position, ((offset - prev_pos) << 1) | 1);
+                    }
+                    prev_pos = offset;
+                }
+                FstTestChain::Alias(target) => {
+                    if run > 0 {
+                        fst_put_varint(&mut position, run << 1);
+                        run = 0;
+                    }
+                    let shval = -(target as i64) - 1;
+                    if prev_alias == Some(shval) {
+                        fst_put_svarint(&mut position, 1);
+                    } else {
+                        fst_put_svarint(&mut position, (shval << 1) | 1);
+                        prev_alias = Some(shval);
+                    }
+                }
+            }
+        }
+        if run > 0 {
+            fst_put_varint(&mut position, run << 1);
+        }
+        // Time table: deltas of the absolute times starting from zero.
+        let mut time_raw = Vec::new();
+        let mut prev_time = 0u64;
+        for time in &spec.times {
+            fst_put_varint(&mut time_raw, time - prev_time);
+            prev_time = *time;
+        }
+        let time_stored = if spec.compress_time {
+            fst_zlib(&time_raw)
+        } else {
+            time_raw.clone()
+        };
+        let memory = (bits_raw.len()
+            + spec
+                .handles
+                .iter()
+                .map(|handle| handle.waves.len())
+                .sum::<usize>()) as u64;
+        let mut payload = Vec::new();
+        fst_put_u64(&mut payload, spec.beg);
+        fst_put_u64(&mut payload, spec.end);
+        fst_put_u64(&mut payload, memory);
+        fst_put_varint(&mut payload, bits_raw.len() as u64);
+        fst_put_varint(&mut payload, bits_stored.len() as u64);
+        fst_put_varint(&mut payload, spec.handles.len() as u64);
+        payload.extend_from_slice(&bits_stored);
+        fst_put_varint(&mut payload, spec.handles.len() as u64);
+        payload.push(spec.packtype);
+        payload.extend_from_slice(&chains);
+        payload.extend_from_slice(&position);
+        fst_put_u64(&mut payload, position.len() as u64);
+        payload.extend_from_slice(&time_stored);
+        fst_put_u64(&mut payload, time_raw.len() as u64);
+        fst_put_u64(&mut payload, time_stored.len() as u64);
+        fst_put_u64(&mut payload, spec.times.len() as u64);
+        fst_block(if spec.dyn_alias2 { 8 } else { 1 }, &payload)
+    }
+
+    fn fst_assemble(
+        header: Vec<u8>,
+        vcs: &[Vec<u8>],
+        geom: Option<Vec<u8>>,
+        hier: Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let mut out = header;
+        for vc in vcs {
+            out.extend_from_slice(vc);
+        }
+        if let Some(geom) = geom {
+            out.extend_from_slice(&geom);
+        }
+        if let Some(hier) = hier {
+            out.extend_from_slice(&hier);
+        }
+        out
+    }
+
+    fn fst_handle(bits: &str, waves: Vec<(usize, FstTestWave)>) -> FstTestHandle {
+        FstTestHandle {
+            bits: bits.to_string(),
+            waves,
+        }
+    }
+
+    fn fst_minimal() -> Vec<u8> {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 5,
+            bit_lens: vec![1],
+            handles: vec![fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))])],
+            times: vec![0, 5],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        fst_assemble(
+            fst_header_block(0, 5, 1, 1, 1, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1], false)),
+            Some(fst_hier_block(&hier)),
+        )
+    }
+
+    fn assert_fst_signal(set: &ResultSet, name: &str, axis: &[f64], values: &[f64]) {
+        let signal = &set.signals()[name];
+        assert_eq!(signal.axis.as_slice(), axis, "axis of {name}");
+        assert_eq!(signal.values.len(), values.len(), "length of {name}");
+        for (actual, expected) in signal.values.iter().zip(values.iter()) {
+            assert!(
+                *actual == *expected || (actual.is_nan() && expected.is_nan()),
+                "{name}: expected {expected}, got {actual}"
+            );
+        }
+    }
+
     #[test]
-    fn fst_is_rejected_explicitly() {
-        let error = read_fst(b"fst binary").unwrap_err();
-        assert!(error.0.contains("FST"), "{error}");
-        assert!(error.0.contains("compressed"), "{error}");
-        assert!(error.0.contains("VCD"), "{error}");
+    fn fst_scalar_hierarchy_changes_and_structural_alias() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Attr {
+                typ: 1,
+                subtype: 2,
+                name: "comment".to_string(),
+                arg: 42,
+            },
+            FstTestHier::AttrEnd,
+            FstTestHier::Scope(0, "u1".to_string(), "u1comp".to_string()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 1,
+                name: "data".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk_alias".to_string(),
+                len: 1,
+                alias: 1,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 15,
+            bit_lens: vec![1, 1],
+            handles: vec![
+                fst_handle(
+                    "0",
+                    vec![
+                        (1, FstTestWave::Scalar(b'1')),
+                        (3, FstTestWave::Scalar(b'0')),
+                    ],
+                ),
+                fst_handle("1", vec![(2, FstTestWave::Scalar(b'X'))]),
+            ],
+            times: vec![0, 5, 10, 15],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 15, 2, 3, 2, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1, 1], true)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        // Times are kept as written in timescale units (exponent -9), not
+        // converted to seconds.
+        assert_fst_signal(
+            &set,
+            "top.u1.clk",
+            &[0.0, 5.0, 10.0, 15.0],
+            &[0.0, 1.0, 1.0, 0.0],
+        );
+        assert_fst_signal(
+            &set,
+            "top.u1.data",
+            &[0.0, 5.0, 10.0, 15.0],
+            &[1.0, 1.0, f64::NAN, f64::NAN],
+        );
+        assert_fst_signal(
+            &set,
+            "top.clk_alias",
+            &[0.0, 5.0, 10.0, 15.0],
+            &[0.0, 1.0, 1.0, 0.0],
+        );
+        assert_eq!(set.manifest().run_id, "fst-import");
+        assert_eq!(set.manifest().solver, "fst");
+        assert_eq!(set.manifest().input_hash.len(), 16);
+        let again = read_fst(&bytes).unwrap();
+        assert_eq!(set.manifest().input_hash, again.manifest().input_hash);
+    }
+
+    #[test]
+    fn fst_vector_var_ascii_packed_and_xz_mapping() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "bus".to_string(),
+                len: 4,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 30,
+            bit_lens: vec![4],
+            handles: vec![fst_handle(
+                "0000",
+                vec![
+                    (1, FstTestWave::Ascii("1010".to_string())),
+                    (2, FstTestWave::Ascii("1x10".to_string())),
+                    (3, FstTestWave::Packed(3)),
+                ],
+            )],
+            times: vec![0, 10, 20, 30],
+            compress_bits: false,
+            compress_waves: true,
+            compress_time: false,
+            dyn_alias2: false,
+            packtype: b'!',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 30, 1, 1, 1, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[4], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(
+            &set,
+            "top.bus",
+            &[0.0, 10.0, 20.0, 30.0],
+            &[0.0, 10.0, f64::NAN, 3.0],
+        );
+    }
+
+    #[test]
+    fn fst_scalar_x_and_z_map_to_nan() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 23,
+                dir: 0,
+                name: "q".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![1],
+            handles: vec![fst_handle(
+                "x",
+                vec![
+                    (1, FstTestWave::Scalar(b'Z')),
+                    (2, FstTestWave::Scalar(b'1')),
+                ],
+            )],
+            times: vec![0, 5, 10],
+            compress_bits: true,
+            compress_waves: false,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 10, 1, 1, 1, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1], true)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(&set, "top.q", &[0.0, 5.0, 10.0], &[f64::NAN, f64::NAN, 1.0]);
+    }
+
+    #[test]
+    fn fst_multi_frame_absolute_time_deltas() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "data".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let first = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![1, 1],
+            handles: vec![
+                fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))]),
+                fst_handle("0", vec![]),
+            ],
+            times: vec![0, 10],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        // Second frame: its time deltas are absolute (10, 20, 15), and its
+        // bits snapshot at t=10 is overridden by a wave change at t=10.
+        let second = FstTestVc {
+            beg: 10,
+            end: 45,
+            bit_lens: vec![1, 1],
+            handles: vec![
+                fst_handle("1", vec![(2, FstTestWave::Scalar(b'0'))]),
+                fst_handle(
+                    "0",
+                    vec![
+                        (0, FstTestWave::Scalar(b'1')),
+                        (1, FstTestWave::Scalar(b'1')),
+                    ],
+                ),
+            ],
+            times: vec![10, 30, 45],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 45, 1, 2, 2, 2, -9),
+            &[fst_vc_block_bytes(&first), fst_vc_block_bytes(&second)],
+            Some(fst_geom_block(&[1, 1], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(
+            &set,
+            "top.clk",
+            &[0.0, 10.0, 30.0, 45.0],
+            &[0.0, 1.0, 1.0, 0.0],
+        );
+        assert_fst_signal(
+            &set,
+            "top.data",
+            &[0.0, 10.0, 30.0, 45.0],
+            &[0.0, 1.0, 1.0, 1.0],
+        );
+    }
+
+    #[test]
+    fn fst_dyn_alias2_dynamic_alias_reuses_chain() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "a".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "b".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "c".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let shared = vec![
+            (1, FstTestWave::Scalar(b'1')),
+            (2, FstTestWave::Scalar(b'0')),
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![1, 1, 1],
+            handles: vec![
+                fst_handle("0", shared.clone()),
+                fst_handle("0", shared),
+                fst_handle(
+                    "1",
+                    vec![
+                        (1, FstTestWave::Scalar(b'0')),
+                        (2, FstTestWave::Scalar(b'1')),
+                    ],
+                ),
+            ],
+            times: vec![0, 5, 10],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 10, 1, 3, 3, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1, 1, 1], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(&set, "top.a", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
+        assert_fst_signal(&set, "top.b", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
+        assert_fst_signal(&set, "top.c", &[0.0, 5.0, 10.0], &[1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn fst_truncated_streams_error_with_offsets() {
+        let bytes = fst_minimal();
+        let cut = &bytes[..bytes.len() - 3];
+        let error = read_fst(cut).unwrap_err();
+        assert!(error.0.contains("truncated"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+        let error = read_fst(&bytes[..5]).unwrap_err();
+        assert!(error.0.contains("truncated"), "{error}");
+        assert!(
+            read_fst(b"").unwrap_err().0.contains("empty"),
+            "empty input"
+        );
+    }
+
+    #[test]
+    fn fst_bad_magic_and_header_error() {
+        let error = read_fst(b"this is not an fst file at all").unwrap_err();
+        assert!(error.0.contains("bad FST header"), "{error}");
+        assert!(error.0.contains("offset 0"), "{error}");
+        // Corrupt the real-endianness test value in an otherwise valid file.
+        let mut bytes = fst_minimal();
+        bytes[25] ^= 0xff;
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("bad FST header"), "{error}");
+        assert!(error.0.contains("endianness"), "{error}");
+    }
+
+    #[test]
+    fn fst_unsupported_block_and_var_types_error_by_name() {
+        // Unknown block type after a valid header.
+        let mut bytes = fst_header_block(0, 0, 0, 0, 0, 0, -9);
+        bytes.extend_from_slice(&fst_block(99, &[1, 2, 3]));
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("unsupported FST block type 99"), "{error}");
+        // LZ4 hierarchy block type.
+        let mut bytes = fst_header_block(0, 0, 0, 0, 0, 0, -9);
+        bytes.extend_from_slice(&fst_block(6, &[1, 2, 3]));
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("unsupported FST block type 6"), "{error}");
+        // Real-valued variable type fails the whole read, naming the signal.
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 3,
+                dir: 0,
+                name: "volts".to_string(),
+                len: 0,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 1, 1, 1, 0, -9),
+            &[],
+            None,
+            Some(fst_hier_block(&hier)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(
+            error.0.contains("unsupported FST variable type 3"),
+            "{error}"
+        );
+        assert!(error.0.contains("top.volts"), "{error}");
+    }
+
+    #[test]
+    fn fst_unsupported_pack_type_errors_by_name() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 5,
+            bit_lens: vec![1],
+            handles: vec![fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))])],
+            times: vec![0, 5],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'F',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 5, 1, 1, 1, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("pack type 'F'"), "{error}");
+        assert!(error.0.contains("top.clk"), "{error}");
+    }
+
+    #[test]
+    fn fst_corrupt_zlib_hierarchy_errors_by_name() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let raw = fst_hier_raw(&hier);
+        let mut compressed = fst_zlib(&raw);
+        // Flip a byte in the deflate body so decompression must fail or
+        // produce the wrong length.
+        compressed[2] ^= 0xff;
+        let mut payload = Vec::new();
+        fst_put_u64(&mut payload, raw.len() as u64);
+        payload.extend_from_slice(&compressed);
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 1, 1, 1, 0, -9),
+            &[],
+            None,
+            Some(fst_block(4, &payload)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("hierarchy"), "{error}");
+        assert!(error.0.contains("zlib"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+    }
+
+    #[test]
+    fn fst_signal_and_sample_bounds_error() {
+        // 257 declared signals.
+        let mut hier = vec![FstTestHier::Scope(0, "top".to_string(), String::new())];
+        for index in 0..=VCD_MAX_SIGNALS {
+            hier.push(FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: format!("n{index}"),
+                len: 1,
+                alias: 0,
+            });
+        }
+        hier.push(FstTestHier::Upscope);
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 1, 257, 257, 0, -9),
+            &[],
+            None,
+            Some(fst_hier_block(&hier)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("more than 256 signals"), "{error}");
+
+        // 256 signals over 3907 time points is more than one million samples.
+        let mut hier = vec![FstTestHier::Scope(0, "top".to_string(), String::new())];
+        for index in 0..VCD_MAX_SIGNALS {
+            hier.push(FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: format!("n{index}"),
+                len: 1,
+                alias: 0,
+            });
+        }
+        hier.push(FstTestHier::Upscope);
+        let mut handles: Vec<FstTestHandle> = (0..VCD_MAX_SIGNALS)
+            .map(|_| fst_handle("0", vec![]))
+            .collect();
+        handles[0].waves = (0..3907)
+            .map(|index| (index, FstTestWave::Scalar(b'1')))
+            .collect();
+        let vc = FstTestVc {
+            beg: 0,
+            end: 3906,
+            bit_lens: vec![1; VCD_MAX_SIGNALS],
+            handles,
+            times: (0..3907).collect(),
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 3906, 1, 256, 256, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1; VCD_MAX_SIGNALS], true)),
+            Some(fst_hier_block(&hier)),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("sample limit"), "{error}");
+    }
+
+    #[test]
+    fn fst_hierarchy_lengths_used_when_geometry_absent() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 5,
+            bit_lens: vec![1],
+            handles: vec![fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))])],
+            times: vec![0, 5],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 5, 1, 1, 1, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            None,
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(&set, "top.clk", &[0.0, 5.0], &[0.0, 1.0]);
+    }
+
+    #[test]
+    fn fst_missing_hierarchy_and_empty_signal_set() {
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 0, 0, 0, 0, -9),
+            &[],
+            Some(fst_geom_block(&[], false)),
+            None,
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("hierarchy"), "{error}");
+
+        let bytes = fst_assemble(
+            fst_header_block(0, 0, 0, 0, 0, 0, -9),
+            &[],
+            Some(fst_geom_block(&[], false)),
+            Some(fst_hier_block(&[])),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert!(set.signals().is_empty());
+        assert_eq!(set.manifest().run_id, "fst-import");
     }
 
     fn float_results() -> ResultSet {
