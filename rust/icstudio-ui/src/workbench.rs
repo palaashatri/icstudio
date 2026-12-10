@@ -2344,6 +2344,13 @@ pub struct Workbench {
     /// the "New layout" form; cleared by the next successful create.
     /// Failed creates write nothing.
     layout_create_error: Option<String>,
+    /// New-schematic name entry of the Hierarchy panel's Stored designs
+    /// section, created on first render.
+    schematic_create_name: Option<Entity<InputState>>,
+    /// Last schematic-create failure, rendered as `error: <message>`
+    /// under the "New schematic" form; cleared by the next successful
+    /// create. Failed creates write nothing.
+    schematic_create_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -2736,6 +2743,8 @@ impl Workbench {
             project_path: None,
             layout_create_name: None,
             layout_create_error: None,
+            schematic_create_name: None,
+            schematic_create_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -10090,6 +10099,7 @@ impl Workbench {
                 }
                 // A create failure belongs to the previous project root.
                 self.layout_create_error = None;
+                self.schematic_create_error = None;
             }
             Err(error) => {
                 self.last_error = Some(format!(
@@ -10218,6 +10228,13 @@ impl Workbench {
         }
     }
 
+    /// Creates the new-schematic name input on first render.
+    fn ensure_schematic_create_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.schematic_create_name.is_none() {
+            self.schematic_create_name = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
     /// Creates the empty layout named by the Hierarchy "New layout" form,
     /// mirroring CLI/MCP `layout.create` exactly.
     ///
@@ -10310,6 +10327,89 @@ impl Workbench {
         };
         let text = state.read(cx).value().to_string();
         if self.create_layout(&text).is_ok() {
+            state.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+    }
+
+    /// Creates the empty schematic named by the Hierarchy "New schematic"
+    /// form, mirroring CLI `schematic create` with no `--port` exactly.
+    ///
+    /// Semantics (validated before anything is written): the typed name
+    /// is trimmed; an empty name is a named error. Otherwise the
+    /// schematic is an empty [`Schematic`] (no ports, no instances) at
+    /// revision 0; it is refused when a stored schematic already has the
+    /// name (`schematic '<name>' already exists`, as in the CLI), and
+    /// persisted with [`SchematicStore::save`] at expected revision 0 so
+    /// the store assigns revision 1. Every failure is recorded in
+    /// `schematic_create_error` — rendered as `error: <message>` under
+    /// the form — returned as `Err`, and writes nothing.
+    ///
+    /// On success the stored listing is refreshed so the new schematic
+    /// appears as a `hierarchy-schematic-<name>` row, the error is
+    /// cleared, and the schematic is opened in the schematic editor
+    /// through the same [`Workbench::open_stored_schematic`] flow the
+    /// stored rows use. An open-editor failure after a successful save
+    /// still returns the created revision (the schematic exists and is
+    /// listed) but records the open failure in `schematic_create_error`.
+    pub fn create_schematic(&mut self, name: &str) -> Result<u64, String> {
+        match self.create_schematic_inner(name) {
+            Ok((created, revision)) => {
+                self.schematic_create_error = None;
+                self.refresh_stored();
+                if let Err(error) = self.open_stored_schematic(&created) {
+                    self.schematic_create_error = Some(format!(
+                        "created schematic '{created}' but could not open it: {error}"
+                    ));
+                }
+                Ok(revision)
+            }
+            Err(message) => {
+                self.schematic_create_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Validation, duplicate check, and the revision-0 save of
+    /// [`Workbench::create_schematic`], in CLI order.
+    fn create_schematic_inner(&mut self, name: &str) -> Result<(String, u64), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("schematic name must not be empty".to_string());
+        }
+        // CLI `schematic create` with no `--port` options: an empty
+        // schematic (no ports, no instances) at revision 0, which the
+        // store's revision-checked save assigns revision 1.
+        let schematic = Schematic::new(name.clone()).map_err(|error| error.0)?;
+        // Validate here so a bad name is a named error before anything
+        // is written, as in CLI/MCP layout create.
+        schematic
+            .validate()
+            .map_err(|error| format!("invalid schematic '{name}': {}", error.0))?;
+        let available = SchematicStore::list(&root).map_err(|error| error.to_string())?;
+        if available.contains(&name) {
+            return Err(format!("schematic '{name}' already exists"));
+        }
+        let saved =
+            SchematicStore::save(&root, 0, &schematic).map_err(|error| error.to_string())?;
+        Ok((name, saved.revision()))
+    }
+
+    /// Applies the name typed into the Hierarchy "New schematic" form.
+    ///
+    /// The input is cleared only on success (so a second click cannot
+    /// retry the same name by accident); failures keep the typed text
+    /// beside the `error: <message>` label for correction.
+    fn apply_schematic_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.schematic_create_name.clone() else {
+            return;
+        };
+        let text = state.read(cx).value().to_string();
+        if self.create_schematic(&text).is_ok() {
             state.update(cx, |state, cx| state.set_value("", window, cx));
         }
     }
@@ -10655,6 +10755,7 @@ impl Render for Workbench {
         self.ensure_workspace_name(window, cx);
         self.ensure_project_path(window, cx);
         self.ensure_layout_create_name(window, cx);
+        self.ensure_schematic_create_name(window, cx);
         self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
@@ -12050,6 +12151,11 @@ struct HierarchyPanels<'a> {
     layout_create_name: Option<&'a Entity<InputState>>,
     /// Last layout-create failure, shown under the "New layout" form.
     layout_create_error: Option<&'a str>,
+    /// New-schematic name entry of the Stored designs section.
+    schematic_create_name: Option<&'a Entity<InputState>>,
+    /// Last schematic-create failure, shown under the "New schematic"
+    /// form.
+    schematic_create_error: Option<&'a str>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -12073,6 +12179,8 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         project_path,
         layout_create_name,
         layout_create_error,
+        schematic_create_name,
+        schematic_create_error,
         display_resources,
         display_error,
         probed_net,
@@ -12108,6 +12216,8 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 stored,
                 layout_create_name,
                 layout_create_error,
+                schematic_create_name,
+                schematic_create_error,
                 cx,
             ));
 
@@ -12177,6 +12287,8 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 stored,
                 layout_create_name,
                 layout_create_error,
+                schematic_create_name,
+                schematic_create_error,
                 cx,
             ));
             content = content.child(empty_state(
@@ -12249,11 +12361,14 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
 /// This Hierarchy section is the workbench's single surface that lists and
 /// opens stored layouts (`hierarchy-layout-<name>` rows), so the
 /// "New layout" create form lives here, under the list it refreshes: it
-/// renders even when no design is stored yet.
+/// renders even when no design is stored yet. The "New schematic" form
+/// sits beside it, under the same list, for the stored schematic rows.
 fn stored_designs_section(
     stored: &StoredDesigns,
     layout_create_name: Option<&Entity<InputState>>,
     layout_create_error: Option<&str>,
+    schematic_create_name: Option<&Entity<InputState>>,
+    schematic_create_error: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut section = div()
@@ -12289,11 +12404,17 @@ fn stored_designs_section(
                 .text_color(ink(palette.error)),
         );
     }
-    section.child(layout_create_controls(
-        layout_create_name,
-        layout_create_error,
-        cx,
-    ))
+    section
+        .child(layout_create_controls(
+            layout_create_name,
+            layout_create_error,
+            cx,
+        ))
+        .child(schematic_create_controls(
+            schematic_create_name,
+            schematic_create_error,
+            cx,
+        ))
 }
 
 /// Typed name plus Create button for a new empty layout, under the stored
@@ -12351,6 +12472,70 @@ fn layout_create_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("layout-create-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// Typed name plus Create button for a new empty schematic, under the
+/// stored schematic list beside the "New layout" form. Creation mirrors
+/// CLI `schematic create` with no `--port` options (see
+/// [`Workbench::create_schematic`]): a failure renders
+/// `error: <message>` here and writes nothing; success refreshes the
+/// list above and opens the new schematic.
+fn schematic_create_controls(
+    input: Option<&Entity<InputState>>,
+    error: Option<&str>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    // One compact row (name field + Create) under the list, like the
+    // "New layout" form above it, so the panel stays compact rather
+    // than gaining a stacked block per create form.
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("New schematic"));
+    let mut row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    if let Some(state) = input {
+        row = row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("schematic-create-name-input")
+                        .aria_label("New schematic name"),
+                ),
+        );
+    }
+    row = row.child(
+        Button::new("schematic-create-button")
+            .label("Create")
+            .compact()
+            .tooltip("Create a new empty schematic with the typed name")
+            .accessibility_label("Create schematic")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_schematic_create(window, cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(row);
+    if let Some(error) = error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("schematic-create-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -14507,6 +14692,8 @@ fn dock_content(
                     project_path: workbench.project_path.as_ref(),
                     layout_create_name: workbench.layout_create_name.as_ref(),
                     layout_create_error: workbench.layout_create_error.as_deref(),
+                    schematic_create_name: workbench.schematic_create_name.as_ref(),
+                    schematic_create_error: workbench.schematic_create_error.as_deref(),
                     display_resources: workbench.display_resources.as_ref(),
                     display_error: workbench.display_error.as_deref(),
                     probed_net: workbench.probed_net.as_deref(),
@@ -21944,20 +22131,10 @@ mod tests {
         let view_id = snapshot.libraries["analog"].cells["inverter"].views["schematic"].id;
         let expected_view_id = format!("id: {}", view_id.to_hex());
 
-        let (window, _content) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(ds::window::COMPACT.0), px(ds::window::COMPACT.1)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| Workbench::new(Some(snapshot), None)),
-            )
-            .expect("open test window")
-        });
+        // The taller window: the Stored designs section (stored rows plus
+        // the new-layout and new-schematic create forms above the project
+        // tree) pushes the view row below the compact window's fold.
+        let (window, _content) = open_tall_workbench(cx, Workbench::new(Some(snapshot), None));
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -25477,6 +25654,139 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn hierarchy_new_schematic_form_creates_and_opens_an_empty_schematic(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The first frame created the input state; the second paints it.
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-stored-empty").visible());
+            assert!(window.try_find("schematic-create-name-input").is_some());
+            assert!(window.try_find("schematic-create-error").is_none());
+
+            type_into(window, cx, "schematic-create-name-input", "freshamp");
+            window.click("schematic-create-button", cx);
+            window.render_frame(cx);
+
+            // No error, the new schematic is listed, and it opened in the
+            // schematic editor (store/inspector identity follows it).
+            assert!(window.try_find("schematic-create-error").is_none());
+            let row = window.find("hierarchy-schematic-freshamp-label");
+            assert!(row.visible());
+            assert_eq!(row.value(), Some("schematic freshamp"));
+            assert_eq!(
+                window.find("inspector-schematic-store").value(),
+                Some("store: freshamp")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-name").value(),
+                Some("schematic: freshamp")
+            );
+            assert_eq!(
+                window.find("inspector-schematic-revision").value(),
+                Some("revision: 1")
+            );
+
+            // The input is cleared on success: a second Create click is
+            // an empty-name error, not a duplicate-name retry.
+            window.click("schematic-create-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("schematic-create-error")
+                .value()
+                .expect("schematic-create error label")
+                .to_string();
+            assert_eq!(error, "error: schematic name must not be empty");
+        })
+        .unwrap();
+
+        // On disk: an empty schematic (no ports, no instances), revision 1.
+        let schematic =
+            SchematicStore::open(root.path(), "freshamp").expect("reopen created schematic");
+        assert_eq!(schematic.name(), "freshamp");
+        assert_eq!(schematic.revision(), 1);
+        assert!(schematic.ports().is_empty());
+        assert!(schematic.instances().is_empty());
+        assert_eq!(
+            SchematicStore::list(root.path()).expect("list schematics"),
+            vec!["freshamp".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_new_schematic_duplicate_name_is_refused_and_preserves_the_stored_schematic(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_fixture();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("hierarchy-schematic-amp-label").visible());
+
+            type_into(window, cx, "schematic-create-name-input", "amp");
+            window.click("schematic-create-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("schematic-create-error")
+                .value()
+                .expect("schematic-create error label")
+                .to_string();
+            assert_eq!(error, "error: schematic 'amp' already exists");
+        })
+        .unwrap();
+
+        // The stored schematic is unchanged at revision 1.
+        let stored = stored(root.path(), 1);
+        assert_eq!(stored.name(), "amp");
+        assert!(!stored.instances().is_empty());
+        assert_eq!(
+            SchematicStore::list(root.path()).expect("list schematics"),
+            vec!["amp".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_new_schematic_empty_name_errors_and_writes_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Click Create with the name field untouched (empty).
+            window.click("schematic-create-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("schematic-create-error")
+                .value()
+                .expect("schematic-create error label")
+                .to_string();
+            assert_eq!(error, "error: schematic name must not be empty");
+        })
+        .unwrap();
+
+        assert!(
+            SchematicStore::list(root.path())
+                .expect("list schematics")
+                .is_empty(),
+            "an empty-name create must write nothing"
+        );
+    }
+
+    #[gpui_kit::test]
     fn adds_a_rectangle_through_the_form(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let root = root_with_layout_fixture();
@@ -26587,7 +26897,10 @@ mod tests {
         let root = root_with_draw_fixture();
         let layout = draw_fixture_layout();
         let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
-        let (window, _content) = open_workbench(cx, workbench);
+        // The taller window: the Stored designs section (stored rows plus
+        // the new-layout and new-schematic create forms above the PCell
+        // fields) pushes the PCell inputs below the default window's fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -31049,20 +31362,10 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         cx.update(gpui_kit::init);
         let snapshot = fixture_snapshot();
 
-        let (window, _content) = cx.update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: Point::default(),
-                        size: size(px(ds::window::COMPACT.0), px(ds::window::COMPACT.1)),
-                    })),
-                    ..Default::default()
-                },
-                cx,
-                |_, cx| cx.new(|_| Workbench::new(Some(snapshot), None)),
-            )
-            .expect("open test window")
-        });
+        // The taller window: the Stored designs section (stored rows plus
+        // the new-layout and new-schematic create forms above the project
+        // tree) pushes the view row below the compact window's fold.
+        let (window, _content) = open_tall_workbench(cx, Workbench::new(Some(snapshot), None));
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
