@@ -20,8 +20,9 @@ use icstudio_spice::{
     AccuracyMode, Analysis, Circuit, DEFAULT_DEVICE_PACKAGE, DEFAULT_MAX_EVENTS,
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SolverKind, Sparams, device_model_package,
-    device_package, load_circuit, mosfet_model, run_netlist_simulation_with_solver,
-    run_simulation_with_accuracy, schematic_library, significant,
+    device_package, load_circuit, mosfet_model, parse_spice_value,
+    run_netlist_simulation_with_solver, run_simulation_with_accuracy, schematic_library,
+    significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -59,6 +60,8 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// Maximum objective-history entries shown by one `experiment.optimize`
 /// call (the CLI bound); the exact length is reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
+/// Maximum parameters measured by one `experiment.sensitivity` call.
+const MAX_EXPERIMENT_SENSITIVITY_PARAMETERS: usize = 64;
 
 impl McpServer {
     /// `schematic.create`: persist a new empty schematic at revision 1,
@@ -1751,6 +1754,386 @@ impl McpServer {
         )
     }
 
+    /// `experiment.sensitivity`: relative sensitivities of the
+    /// operating-point voltage of a measure node with respect to declared
+    /// schematic parameters, at their declared nominal values, mirroring
+    /// the CLI `experiment sensitivity` command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners`): `schematic` and `measure` are
+    /// required non-empty strings, `parameters` is a required array of 1 to
+    /// [`MAX_EXPERIMENT_SENSITIVITY_PARAMETERS`] non-empty strings with no
+    /// duplicates, and `stepScale` is an optional positive finite number
+    /// (default 1.0). With no active project the tool reports `-32003`. An
+    /// unknown schematic is a named `-32001` (`unknown schematic '<name>';
+    /// available: ...`, the CLI `open_stored_schematic` wording) before any
+    /// simulation, and an undeclared parameter is a `-32602` naming the
+    /// parameter, the schematic, and the declared parameters, as the CLI
+    /// does. A declared value that does not parse as a SPICE literal is a
+    /// named `-32001` naming the parameter and its string, before any
+    /// simulation.
+    ///
+    /// Execution mirrors the CLI exactly: the nominal output is measured
+    /// with no overrides, then each parameter's gradient is the central
+    /// finite difference `(f(x+h) - f(x-h)) / (2h)` with
+    /// `h = stepScale * 1e-6 * (1 + |x|)`, perturbed values formatted with
+    /// `Display` in absolute base units and passed verbatim as override
+    /// strings. Every evaluation takes an in-memory copy via
+    /// [`Schematic::with_overridden_parameters`], flattened over the
+    /// project library with the named schematic replaced by its overridden
+    /// copy, MOSFET model checks against the default device and model
+    /// packages, operating point via `run_netlist_simulation_with_solver`
+    /// at [`AccuracyMode::Moderate`] with the dense solver and no
+    /// persistence (the CLI consistency choice; this slice has no
+    /// `accuracy`/`solver`/`persist` arguments, so nothing is stored and
+    /// the stored schematic is never modified), and node-voltage
+    /// extraction. Any evaluation failure (nominal or perturbed), a
+    /// non-finite perturbed value or step, or a non-finite gradient fails
+    /// the WHOLE call with a named `-32001`: there are deliberately no
+    /// partial sensitivities.
+    ///
+    /// On success the structured result has the CLI-identical keys
+    /// `{schematic,measure,nominal,stepScale,sensitivities}`: the
+    /// top-level `nominal` is the nominal output, each entry is
+    /// `{parameter,value,gradient,nominal,nonFinite}` in the library's
+    /// sorted parameter order, `gradient` is the central-difference
+    /// `d(output)/d(parameter)`, each entry's `nominal` is that
+    /// parameter's nominal value, and `value` is the relative sensitivity
+    /// from [`icstudio_experiment::optimize::sensitivity`]. A non-finite
+    /// `value` (a zero nominal output divides by zero in the library) is
+    /// emitted as `null` with `"nonFinite":true`; a finite one as a number
+    /// with `"nonFinite":false`, so no invalid JSON number is ever
+    /// produced. Numbers are rendered exactly as `experiment.corners`
+    /// renders them ([`experiment_corner_number`]).
+    pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let parameters = match string_array(arguments, "parameters") {
+            Ok(parameters) => parameters,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let step_scale = match optional_number(arguments, "stepScale", 1.0) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.sensitivity requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.sensitivity requires a non-empty 'measure' value",
+            );
+        }
+        if parameters.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.sensitivity 'parameters' requires at least one parameter",
+            );
+        }
+        if parameters.iter().any(|parameter| parameter.is_empty()) {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'parameters'; every parameter must be a non-empty string",
+            );
+        }
+        if parameters.len() > MAX_EXPERIMENT_SENSITIVITY_PARAMETERS {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.sensitivity 'parameters' accepts at most \
+                     {MAX_EXPERIMENT_SENSITIVITY_PARAMETERS} parameters; got {}",
+                    parameters.len()
+                ),
+            );
+        }
+        let mut seen: Vec<&str> = Vec::with_capacity(parameters.len());
+        for parameter in &parameters {
+            if seen.contains(&parameter.as_str()) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "duplicate 'parameters' entry '{parameter}'; \
+                         each parameter may be measured only once"
+                    ),
+                );
+            }
+            seen.push(parameter.as_str());
+        }
+        if !step_scale.is_finite() || step_scale <= 0.0 {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.sensitivity 'stepScale' must be a positive finite \
+                     number; got {step_scale}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for parameter in &parameters {
+            if !stored.parameters().contains_key(parameter) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.sensitivity parameter '{parameter}' is not declared on \
+                         schematic '{schematic_name}'; declared parameters: {}",
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        // Nominal values: the declared strings, parsed as SPICE literals
+        // so suffixes such as `1k` scale correctly. An unparseable declared
+        // value is a named error before any simulation, because there is
+        // no nominal point to perturb around without silently inventing.
+        let mut nominal_parameters: BTreeMap<String, f64> = BTreeMap::new();
+        for parameter in &parameters {
+            let declared_text = &stored.parameters()[parameter];
+            let value = match parse_spice_value(declared_text) {
+                Ok(value) => value,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "experiment.sensitivity: declared parameter '{parameter}' on \
+                             schematic '{schematic_name}' has unparseable nominal value \
+                             '{declared_text}': {error}"
+                        ),
+                    );
+                }
+            };
+            nominal_parameters.insert(parameter.clone(), value);
+        }
+        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // Measure one evaluation, mirroring the per-corner closure of
+        // `experiment_corners_tool` exactly (see the CLI
+        // `experiment_sensitivity_command`): the overridden copy,
+        // flattened over the project library with the named schematic
+        // replaced by its overridden copy, at an operating point
+        // (Moderate accuracy, dense solver, no persistence), with the
+        // measure node's voltage read from the run summary.
+        let measure_evaluation = |overrides: &BTreeMap<String, String>| -> Result<f64, String> {
+            let top = stored
+                .with_overridden_parameters(overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = run_netlist_simulation_with_solver(
+                active,
+                &flattened,
+                &schematic_name,
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                false,
+                SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                Some((_, voltage)) => Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                         '{schematic_name}'"
+                )),
+                None => Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                         available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                )),
+            }
+        };
+        // The nominal output first: if the measure node is missing or
+        // non-finite there, the whole call fails named before any
+        // perturbed evaluation is attempted.
+        let nominal_output = match measure_evaluation(&BTreeMap::new()) {
+            Ok(output) => output,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "experiment.sensitivity: nominal evaluation failed for schematic \
+                         '{schematic_name}' measuring '{measure}': {error}"
+                    ),
+                );
+            }
+        };
+        // Central-difference gradient per parameter, in the BTreeMap's
+        // sorted order. Any perturbed failure aborts the whole call (see
+        // the method docs): no partial sensitivities are ever returned.
+        let mut gradient: BTreeMap<String, f64> = BTreeMap::new();
+        for (parameter, &nominal) in &nominal_parameters {
+            let h = step_scale * 1e-6 * (1.0 + nominal.abs());
+            if !h.is_finite() || h <= 0.0 {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "experiment.sensitivity: perturbation step for parameter \
+                         '{parameter}' at nominal {nominal} with stepScale {step_scale} \
+                         is not a positive finite number (h = {h})"
+                    ),
+                );
+            }
+            let mut perturbed_values = Vec::with_capacity(2);
+            for perturbed in [nominal + h, nominal - h] {
+                if !perturbed.is_finite() {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "experiment.sensitivity: perturbed value {perturbed} for \
+                             parameter '{parameter}' at nominal {nominal} (h = {h}) is \
+                             not finite"
+                        ),
+                    );
+                }
+                let overrides = BTreeMap::from([(parameter.clone(), format!("{perturbed}"))]);
+                match measure_evaluation(&overrides) {
+                    Ok(value) => perturbed_values.push(value),
+                    Err(error) => {
+                        return error_response(
+                            id,
+                            -32001,
+                            &format!(
+                                "experiment.sensitivity: perturbed evaluation failed for \
+                                 parameter '{parameter}' at {perturbed} (nominal \
+                                 {nominal}, h = {h}) measuring '{measure}' in schematic \
+                                 '{schematic_name}': {error}"
+                            ),
+                        );
+                    }
+                }
+            }
+            let component = (perturbed_values[0] - perturbed_values[1]) / (2.0 * h);
+            if !component.is_finite() {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "experiment.sensitivity: gradient for parameter '{parameter}' at \
+                         nominal {nominal} measuring '{measure}' in schematic \
+                         '{schematic_name}' is non-finite ({component})"
+                    ),
+                );
+            }
+            gradient.insert(parameter.clone(), component);
+        }
+        let sensitivities = icstudio_experiment::optimize::sensitivity(
+            &gradient,
+            &nominal_parameters,
+            nominal_output,
+        );
+        tool_result(
+            id,
+            &experiment_sensitivity_json(
+                &schematic_name,
+                &measure,
+                nominal_output,
+                step_scale,
+                &nominal_parameters,
+                &gradient,
+                &sensitivities,
+            ),
+        )
+    }
+
     /// `rf.sparams`: bounded two-port S-parameter summary of a stored
     /// schematic.
     pub(crate) fn rf_sparams_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -3297,6 +3680,51 @@ fn experiment_optimize_json(
         result.iterations,
         result.converged,
         result.history.len()
+    )
+}
+
+/// The bounded JSON body of `experiment.sensitivity`, with the
+/// CLI-identical keys `{schematic,measure,nominal,stepScale,sensitivities}`
+/// (see the CLI `experiment sensitivity` output). `sensitivities` iterates
+/// in the library's sorted parameter order; every name it reports also
+/// appears in `nominal_parameters` and `gradient` by construction.
+/// Numbers are rendered exactly as `experiment.corners` renders them
+/// ([`experiment_corner_number`]); a non-finite sensitivity has no JSON
+/// number spelling, so it is `null` with `"nonFinite":true` instead of
+/// ever printing `inf`/`NaN`, and a finite one carries
+/// `"nonFinite":false`.
+fn experiment_sensitivity_json(
+    schematic_name: &str,
+    measure: &str,
+    nominal_output: f64,
+    step_scale: f64,
+    nominal_parameters: &BTreeMap<String, f64>,
+    gradient: &BTreeMap<String, f64>,
+    sensitivities: &BTreeMap<String, f64>,
+) -> String {
+    let entries = sensitivities
+        .iter()
+        .map(|(parameter, value)| {
+            let (value_json, non_finite) = if value.is_finite() {
+                (experiment_corner_number(*value), false)
+            } else {
+                ("null".to_string(), true)
+            };
+            format!(
+                "{{\"parameter\":{},\"value\":{value_json},\"gradient\":{},\"nominal\":{},\"nonFinite\":{non_finite}}}",
+                json_string(parameter),
+                experiment_corner_number(gradient[parameter]),
+                experiment_corner_number(nominal_parameters[parameter])
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"nominal\":{},\"stepScale\":{},\"sensitivities\":[{}]}}",
+        json_string(schematic_name),
+        json_string(measure),
+        experiment_corner_number(nominal_output),
+        experiment_corner_number(step_scale),
+        entries.join(",")
     )
 }
 
