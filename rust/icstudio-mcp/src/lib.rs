@@ -75,6 +75,10 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Extract resistance, ground capacitance, and coupling from a stored layout with a text PEX deck, optionally back-annotating a stored schematic netlist, and return a bounded summary; persist stores the full report and annotated SPICE text under the active project.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"rules\":{\"type\":\"string\",\"description\":\"ICSTUDIO_PEX tab-separated deck text\"},\"schematic\":{\"type\":\"string\",\"description\":\"Optional stored schematic to back-annotate\"},\"persist\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Store the full report and annotated netlist under <activeProject>/.icstudio/pex and return persistedRun\"}},\"required\":[\"layout\",\"rules\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"layout.create\",\"title\":\"Create stored layout\",\
+\"description\":\"Create a new empty stored layout with one top cell and persist it at revision 1; top defaults to the layout name and dbu defaults to 1e-9.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New layout name\"},\"top\":{\"type\":\"string\",\"description\":\"Top cell name (default: the layout name)\"},\"dbu\":{\"type\":\"number\",\"default\":1e-9,\"description\":\"Database unit in meters\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"layout.inspect\",\"title\":\"Inspect stored layout\",\
 \"description\":\"Return the bounded revision, top cell, per-cell shape and instance counts, and layers of a stored layout.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored layout name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
@@ -532,6 +536,7 @@ impl McpServer {
             | "drc.run"
             | "lvs.run"
             | "pex.run"
+            | "layout.create"
             | "layout.inspect"
             | "layout.patch"
             | "rf.sparams"
@@ -559,6 +564,7 @@ impl McpServer {
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
                     "pex.run" => self.pex_run_tool(id, &arguments),
+                    "layout.create" => self.layout_create_tool(id, &arguments),
                     "layout.inspect" => self.layout_inspect_tool(id, &arguments),
                     "layout.patch" => self.layout_patch_tool(id, &arguments),
                     "rf.sparams" => self.rf_sparams_tool(id, &arguments),

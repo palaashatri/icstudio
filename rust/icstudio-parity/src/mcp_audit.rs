@@ -796,6 +796,7 @@ pub fn authorization() -> Report {
         "agent.recipe",
         "branch.create",
         "job.cancel",
+        "layout.create",
         "layout.patch",
         "review.package",
         "schematic.patch",

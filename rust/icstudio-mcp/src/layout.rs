@@ -1,14 +1,17 @@
-//! Layout tools: bounded inspection and revision-checked semantic patches.
+//! Layout tools: creation, bounded inspection, and revision-checked
+//! semantic patches.
 //!
-//! `layout.inspect` summarizes a stored GDSII layout without modifying it.
-//! `layout.patch` applies an ordered, all-or-nothing operation list to a clone
-//! of the stored layout and commits it through [`LayoutStore::save_at`], so a
-//! stale `expectedRevision` is rejected before anything is written.
+//! `layout.create` persists a new empty layout (one top cell) at revision 1
+//! without clobbering an existing layout of the same name. `layout.inspect`
+//! summarizes a stored GDSII layout without modifying it. `layout.patch`
+//! applies an ordered, all-or-nothing operation list to a clone of the stored
+//! layout and commits it through [`LayoutStore::save_at`], so a stale
+//! `expectedRevision` is rejected before anything is written.
 //!
 //! Every response is bounded: at most [`MAX_CELLS`] cell rows and
 //! [`MAX_LAYERS`] layer entries are listed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
@@ -16,8 +19,8 @@ use icstudio_project::{
 };
 
 use crate::tools::{
-    json_array, json_string, optional_bool, reject_unknown_fields, required_string, required_u64,
-    tool_result,
+    json_array, json_string, optional_bool, optional_number, optional_string,
+    reject_unknown_fields, required_string, required_u64, tool_result,
 };
 use crate::{McpServer, error_response};
 
@@ -25,6 +28,8 @@ use crate::{McpServer, error_response};
 pub(crate) const MAX_CELLS: usize = 64;
 /// Maximum layer entries in one layout summary.
 pub(crate) const MAX_LAYERS: usize = 64;
+/// Default database unit for a newly created layout, in meters.
+const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
 /// One semantic layout edit, addressed by cell name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,6 +336,69 @@ fn required_index(object: &JsonValue, key: &str) -> Result<usize, String> {
 }
 
 impl McpServer {
+    /// `layout.create`: persist a new empty layout with one top cell at
+    /// revision 1, mirroring the CLI `layout create` semantics.
+    ///
+    /// `top` defaults to the layout name and `dbu` (database unit in meters)
+    /// to 1e-9. Missing or mistyped parameters and a non-finite or
+    /// non-positive `dbu` are invalid parameters (`-32602`); an invalid
+    /// layout, an already-existing layout name, and store failures are
+    /// execution failures (`-32001`). Nothing is written when the name is
+    /// taken. On success the response is the same bounded summary
+    /// `layout.inspect` returns for the created layout.
+    pub(crate) fn layout_create_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let top = match optional_string(arguments, "top") {
+            Ok(Some(top)) => top,
+            Ok(None) => name.clone(),
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let dbu_in_meters = match optional_number(arguments, "dbu", DEFAULT_LAYOUT_DBU_IN_METERS) {
+            Ok(dbu) => dbu,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if !dbu_in_meters.is_finite() || dbu_in_meters <= 0.0 {
+            return error_response(id, -32602, "dbu must be a finite positive number");
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            top.clone(),
+            LayoutCell {
+                name: top.clone(),
+                shapes: Vec::new(),
+                instances: Vec::new(),
+            },
+        );
+        let layout = Layout {
+            name: name.clone(),
+            dbu_in_meters,
+            top,
+            cells,
+        };
+        // Validate here so a bad name, top cell, or database unit is a named
+        // execution error before anything is written.
+        if let Err(error) = layout.validate() {
+            return error_response(id, -32001, &format!("invalid layout '{name}': {}", error.0));
+        }
+        let available = match LayoutStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        if available.contains(&name) {
+            return error_response(id, -32001, &format!("layout '{name}' already exists"));
+        }
+        match LayoutStore::save_at(active, 0, &layout) {
+            Ok(revision) => tool_result(id, &layout_summary(&layout, revision)),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
     /// `layout.inspect`: bounded summary of a stored layout.
     pub(crate) fn layout_inspect_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {

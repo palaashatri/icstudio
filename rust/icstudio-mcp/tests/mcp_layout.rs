@@ -1,6 +1,6 @@
-//! Layout MCP surface: `layout.inspect`, dry-run and committed patches through
-//! the revision-checked store, stale revisions, bad operations, and the
-//! documented error codes.
+//! Layout MCP surface: `layout.create`, `layout.inspect`, dry-run and
+//! committed patches through the revision-checked store, stale revisions,
+//! bad operations, and the documented error codes.
 
 use std::collections::BTreeMap;
 use std::io::Cursor;
@@ -400,8 +400,154 @@ fn layout_tools_require_an_active_project() {
                 "layout.patch",
                 "{\"name\":\"chip\",\"expectedRevision\":0,\"operations\":[]}",
             ),
+            tool_call(17, "layout.create", "{\"name\":\"fresh\"}"),
         ],
     );
     assert_eq!(error_code(&responses[0]), -32003);
     assert_eq!(error_code(&responses[1]), -32003);
+    assert_eq!(error_code(&responses[2]), -32003);
+}
+
+#[test]
+fn layout_create_persists_an_empty_layout_at_revision_1_and_inspect_agrees() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(20, "layout.create", "{\"name\":\"fresh\"}"),
+            tool_call(21, "layout.inspect", "{\"name\":\"fresh\"}"),
+        ],
+    );
+    let created = structured(&responses[0]);
+    assert_eq!(created.get("name").unwrap().as_str(), Some("fresh"));
+    assert_eq!(created.get("revision").unwrap().as_i64(), Some(1));
+    assert_eq!(created.get("top").unwrap().as_str(), Some("fresh"));
+    assert_eq!(cell_counts(created, "fresh"), (0, 0));
+    assert_eq!(created.get("layers").unwrap().as_array().unwrap().len(), 0);
+    // The create summary is exactly the inspect summary of the stored layout.
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+
+    let (stored, revision) = LayoutStore::open(&root, "fresh").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(stored.name, "fresh");
+    assert_eq!(stored.top, "fresh");
+    assert!(
+        (stored.dbu_in_meters - 1e-9).abs() <= 1e-9 * 1e-12,
+        "default dbu {} should be 1e-9",
+        stored.dbu_in_meters
+    );
+    assert_eq!(stored.cells.len(), 1);
+    assert!(stored.cells["fresh"].shapes.is_empty());
+    assert!(stored.cells["fresh"].instances.is_empty());
+    stored.validate().expect("created layout is valid");
+}
+
+#[test]
+fn layout_create_with_custom_top_and_dbu_is_honoured() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                22,
+                "layout.create",
+                "{\"name\":\"custom\",\"top\":\"MYTOP\",\"dbu\":1e-6}",
+            ),
+            tool_call(23, "layout.inspect", "{\"name\":\"custom\"}"),
+        ],
+    );
+    let created = structured(&responses[0]);
+    assert_eq!(created.get("name").unwrap().as_str(), Some("custom"));
+    assert_eq!(created.get("revision").unwrap().as_i64(), Some(1));
+    assert_eq!(created.get("top").unwrap().as_str(), Some("MYTOP"));
+    assert_eq!(cell_counts(created, "MYTOP"), (0, 0));
+    // Inspect agrees on the custom top cell.
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+
+    let (stored, revision) = LayoutStore::open(&root, "custom").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(stored.top, "MYTOP");
+    assert!(
+        (stored.dbu_in_meters - 1e-6).abs() <= 1e-6 * 1e-12,
+        "custom dbu {} should be 1e-6",
+        stored.dbu_in_meters
+    );
+    assert_eq!(stored.cells.len(), 1);
+    assert!(stored.cells.contains_key("MYTOP"));
+}
+
+#[test]
+fn duplicate_layout_create_is_a_named_error_and_leaves_the_stored_layout_unchanged() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let before = std::fs::read(LayoutStore::path(&root, "chip").unwrap()).unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            24,
+            "layout.create",
+            "{\"name\":\"chip\",\"top\":\"OTHER\",\"dbu\":1e-6}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("layout 'chip' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(
+        std::fs::read(LayoutStore::path(&root, "chip").unwrap()).unwrap(),
+        before
+    );
+    let (stored, revision) = LayoutStore::open(&root, "chip").unwrap();
+    assert_eq!(revision, 1);
+    assert_eq!(stored, chip_layout());
+}
+
+#[test]
+fn bad_layout_create_parameters_are_invalid_params_and_never_write() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            // Missing name.
+            tool_call(25, "layout.create", "{}"),
+            // Name must be a string.
+            tool_call(26, "layout.create", "{\"name\":42}"),
+            // Top must be a string.
+            tool_call(27, "layout.create", "{\"name\":\"fresh\",\"top\":42}"),
+            // Dbu must be a number.
+            tool_call(28, "layout.create", "{\"name\":\"fresh\",\"dbu\":\"1e-9\"}"),
+            // Dbu must be positive.
+            tool_call(29, "layout.create", "{\"name\":\"fresh\",\"dbu\":0}"),
+            tool_call(30, "layout.create", "{\"name\":\"fresh\",\"dbu\":-1e-9}"),
+            // Dbu must be finite.
+            tool_call(31, "layout.create", "{\"name\":\"fresh\",\"dbu\":1e999}"),
+        ],
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(error_code(response), -32602, "response {index}");
+    }
+    // None of the rejected creates reached the store.
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+}
+
+#[test]
+fn invalid_layout_create_is_a_named_execution_error_and_never_writes() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(32, "layout.create", "{\"name\":\"\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid layout ''"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
 }

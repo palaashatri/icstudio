@@ -131,6 +131,7 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "drc.run",
             "lvs.run",
             "pex.run",
+            "layout.create",
             "layout.inspect",
             "layout.patch",
             "agent.recipe",

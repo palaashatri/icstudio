@@ -68,7 +68,7 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 ///
 /// The deliberate M2/M4/M5/M6 extension is the appended tool definitions
 /// (`schematic.inspect`, `schematic.patch`, `simulate`, `drc.run`, `lvs.run`,
-/// `pex.run`, `layout.inspect`, `layout.patch`, `agent.recipe`, `rf.sparams`,
+/// `pex.run`, `layout.create`, `layout.inspect`, `layout.patch`, `agent.recipe`, `rf.sparams`,
 /// `fastspice.report`, `digital.simulate`, `em.extract`, `branch.create`,
 /// `branch.list`, `branch.compare`, `review.package`, `job.status`,
 /// `job.cancel`, `thermal.solve`, `emir.solve`, `reliability.solve`,
@@ -106,6 +106,7 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "drc.run",
             "lvs.run",
             "pex.run",
+            "layout.create",
             "layout.inspect",
             "layout.patch",
             "agent.recipe",

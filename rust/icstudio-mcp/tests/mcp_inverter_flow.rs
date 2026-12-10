@@ -209,6 +209,7 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "drc.run",
             "lvs.run",
             "pex.run",
+            "layout.create",
             "layout.inspect",
             "layout.patch",
             "agent.recipe",
