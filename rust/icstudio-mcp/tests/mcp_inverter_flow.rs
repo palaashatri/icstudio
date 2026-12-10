@@ -239,7 +239,9 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "layout.export",
             "layout.import",
             "schematic.import",
-            "schematic.export"
+            "schematic.export",
+            "lef.inspect",
+            "lef.emit"
         ]
     );
 

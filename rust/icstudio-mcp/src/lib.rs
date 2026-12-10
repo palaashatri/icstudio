@@ -15,6 +15,7 @@ mod emir;
 mod fieldpex;
 pub mod jobs;
 mod layout;
+mod lef;
 mod lvs;
 mod pex;
 mod photonics;
@@ -196,6 +197,14 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"schematic.export\",\"title\":\"Export stored schematic as CDL or Spectre netlist\",\
 \"description\":\"Export a stored schematic, flattened (subcircuit boundaries lost, schematic parameters substituted into the generated devices, no graphical data carried), to a project-relative CDL or Spectre file, creating parent directories and truncating/replacing any existing file. Returns {name, format, path, bytes, top, devices} with bytes the written text length, top the flattened top circuit name, and devices the total flattened instance count.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"format\":{\"type\":\"string\",\"enum\":[\"cdl\",\"spectre\"],\"description\":\"Export format\"},\"path\":{\"type\":\"string\",\"description\":\"Output path relative to the active project, e.g. netlists/top.cdl ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"lef.inspect\",\"title\":\"Inspect LEF library\",\
+\"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected) and return the same bounded summary as the CLI lef inspect: version, busbitchars, dividerchar, dbuPerMicron, layerCount and at most 64 layers, viaCount and at most 64 vias, and macroCount and at most 64 macros, with exact counts.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"}},\"required\":[\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"lef.emit\",\"title\":\"Emit LEF library\",\
+\"description\":\"Read and parse a project-relative LEF library file (absolute paths and '..' are rejected), serialize it with the LEF writer before writing anything, and write it to a project-relative output path (absolute paths and '..' are rejected), creating parent directories and truncating/replacing any existing file. Returns {output, bytes, layers, vias, macros} with bytes the written text length and the exact layer, via, and macro counts.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Input LEF library path relative to the active project, e.g. tech/design.lef ('..' and absolute paths are rejected)\"},\"output\":{\"type\":\"string\",\"description\":\"Output LEF path relative to the active project, e.g. tech/emitted.lef ('..' and absolute paths are rejected)\"}},\"required\":[\"path\",\"output\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}\
 ]}";
 
@@ -583,7 +592,9 @@ impl McpServer {
             | "waveform.import_vcd"
             | "waveform.import_fst"
             | "waveform.export_vcd"
-            | "waveform.export" => {
+            | "waveform.export"
+            | "lef.inspect"
+            | "lef.emit" => {
                 let arguments = match tools::tool_arguments(params) {
                     Ok(arguments) => arguments,
                     Err(message) => return error_response(id, -32602, &message),
@@ -618,6 +629,8 @@ impl McpServer {
                     "waveform.import_fst" => self.waveform_import_fst_tool(id, &arguments),
                     "waveform.export_vcd" => self.waveform_export_vcd_tool(id, &arguments),
                     "waveform.export" => self.waveform_export_tool(id, &arguments),
+                    "lef.inspect" => self.lef_inspect_tool(id, &arguments),
+                    "lef.emit" => self.lef_emit_tool(id, &arguments),
                     _ => self.simulate_tool(id, &arguments),
                 }
             }

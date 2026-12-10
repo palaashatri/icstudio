@@ -800,6 +800,7 @@ pub fn authorization() -> Report {
         "layout.export",
         "layout.import",
         "layout.patch",
+        "lef.emit",
         "review.package",
         "schematic.create",
         "schematic.export",

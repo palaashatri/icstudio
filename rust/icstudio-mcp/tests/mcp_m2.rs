@@ -161,7 +161,9 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "layout.export",
             "layout.import",
             "schematic.import",
-            "schematic.export"
+            "schematic.export",
+            "lef.inspect",
+            "lef.emit"
         ]
     );
     for tool in &tools[2..] {

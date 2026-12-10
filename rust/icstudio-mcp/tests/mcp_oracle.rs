@@ -75,7 +75,7 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 /// `photonics.solve`, `pex.field`, `em3d.solve`, `waveform.import_vcd`,
 /// `waveform.import_fst`, `waveform.export_vcd`, `waveform.export`,
 /// `layout.export`, `layout.import`,
-/// `schematic.import`, `schematic.export`).
+/// `schematic.import`, `schematic.export`, `lef.inspect`, `lef.emit`).
 /// They are validated as JSON
 /// here; nothing else in the recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
@@ -138,7 +138,9 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "layout.export",
             "layout.import",
             "schematic.import",
-            "schematic.export"
+            "schematic.export",
+            "lef.inspect",
+            "lef.emit"
         ]
     );
 }
