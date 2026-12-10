@@ -31,7 +31,8 @@ use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
     Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, LinkKind,
     PreferredDirection, Rect as LayoutRect, RouterOptions, RoutingLayer,
-    Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks, route_net as route_layout_net,
+    Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks, read_gds, read_oasis,
+    route_net as route_layout_net, write_gds, write_oasis,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
@@ -107,6 +108,54 @@ const DEFAULT_SYMBOL_PIN_LENGTH: i64 = 100;
 /// "New layout" form: the CLI/MCP `layout.create` default, so a GUI-created
 /// layout is identical to one created headlessly with no `--dbu`/`dbu`.
 const NEW_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
+
+/// OASIS/GDS interchange format chosen by the Hierarchy "Layout file"
+/// controls, mirroring CLI/MCP `layout export`/`layout import` `--format`
+/// (`oasis|gds`; LEF/DEF have parsers only and no writers, so they are not
+/// offered). The GUI default is GDS for both export and import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutFileFormat {
+    Oasis,
+    #[default]
+    Gds,
+}
+
+impl LayoutFileFormat {
+    /// Formats offered by the export/import chips, GDS first (the default).
+    const ALL: [LayoutFileFormat; 2] = [LayoutFileFormat::Gds, LayoutFileFormat::Oasis];
+
+    /// Lowercase format name used in messages, as in the CLI.
+    fn as_str(self) -> &'static str {
+        match self {
+            LayoutFileFormat::Oasis => "oasis",
+            LayoutFileFormat::Gds => "gds",
+        }
+    }
+
+    /// Uppercase chip label.
+    fn label(self) -> &'static str {
+        match self {
+            LayoutFileFormat::Oasis => "OASIS",
+            LayoutFileFormat::Gds => "GDS",
+        }
+    }
+
+    /// Encodes a layout through the project kernel writer for the format.
+    fn write(self, layout: &Layout) -> Result<Vec<u8>, icstudio_project::LayoutError> {
+        match self {
+            LayoutFileFormat::Oasis => write_oasis(layout),
+            LayoutFileFormat::Gds => write_gds(layout),
+        }
+    }
+
+    /// Parses layout bytes through the project kernel reader for the format.
+    fn read(self, bytes: &[u8]) -> Result<Layout, icstudio_project::LayoutError> {
+        match self {
+            LayoutFileFormat::Oasis => read_oasis(bytes),
+            LayoutFileFormat::Gds => read_gds(bytes),
+        }
+    }
+}
 
 /// Routing grid for the layout editor's "Route net" action, in database
 /// units: the draw tools' snap step ([`ds::draw::SNAP_DBU`]), so terminal
@@ -2410,6 +2459,29 @@ pub struct Workbench {
     /// under the "New schematic" form; cleared by the next successful
     /// create. Failed creates write nothing.
     schematic_create_error: Option<String>,
+    /// Layout-export path entry of the Hierarchy panel's "Layout file"
+    /// controls, created on first render.
+    layout_export_path: Option<Entity<InputState>>,
+    /// Format chosen by the Hierarchy export chips (default GDS).
+    layout_export_format: LayoutFileFormat,
+    /// Last successful layout-export confirmation, rendered in the
+    /// `layout-export-confirmation` label; cleared by the next failure.
+    layout_export_confirmation: Option<String>,
+    /// Last layout-export failure, rendered as `error: <message>` in the
+    /// `layout-export-error` label; cleared by the next success.
+    layout_export_error: Option<String>,
+    /// Layout-import path entry of the Hierarchy panel's "Layout file"
+    /// controls, created on first render.
+    layout_import_path: Option<Entity<InputState>>,
+    /// Imported-layout name entry of the "Layout file" controls, created
+    /// on first render. The typed name wins over the file's library name.
+    layout_import_name: Option<Entity<InputState>>,
+    /// Format chosen by the Hierarchy import chips (default GDS).
+    layout_import_format: LayoutFileFormat,
+    /// Last layout-import failure, rendered as `error: <message>` in the
+    /// `layout-import-error` label; cleared by the next successful import.
+    /// Failed imports write nothing.
+    layout_import_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -2805,6 +2877,14 @@ impl Workbench {
             layout_create_error: None,
             schematic_create_name: None,
             schematic_create_error: None,
+            layout_export_path: None,
+            layout_export_format: LayoutFileFormat::default(),
+            layout_export_confirmation: None,
+            layout_export_error: None,
+            layout_import_path: None,
+            layout_import_name: None,
+            layout_import_format: LayoutFileFormat::default(),
+            layout_import_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -10728,6 +10808,290 @@ impl Workbench {
         }
     }
 
+    /// Creates the layout export/import inputs on first render.
+    fn ensure_layout_file_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.layout_export_path.is_none() {
+            self.layout_export_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.layout_import_path.is_none() {
+            self.layout_import_path = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+        if self.layout_import_name.is_none() {
+            self.layout_import_name = Some(cx.new(|cx| InputState::new(window, cx)));
+        }
+    }
+
+    /// Resolves a typed layout import/export path against the project
+    /// root: a relative path is joined to the open project root (as typed
+    /// paths otherwise resolve), an absolute path is used as given, and
+    /// with no project open the path is used as given. This gpui-kit
+    /// version has no native file dialog, so paths are typed only.
+    fn resolve_typed_layout_path(&self, text: &str) -> PathBuf {
+        let path = Path::new(text.trim());
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else if let Some(root) = self.project_root.as_ref() {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        }
+    }
+
+    /// Text currently in the layout export path field.
+    fn layout_export_path_value(&self, cx: &Context<Self>) -> String {
+        self.layout_export_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the layout import path field.
+    fn layout_import_path_value(&self, cx: &Context<Self>) -> String {
+        self.layout_import_path
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Text currently in the imported-layout name field.
+    fn layout_import_name_value(&self, cx: &Context<Self>) -> String {
+        self.layout_import_name
+            .as_ref()
+            .map(|state| state.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Exports the currently open layout to `path` in `format`, mirroring
+    /// CLI `layout export` exactly.
+    ///
+    /// The open layout is the layout session's layout; with no layout open
+    /// this is the named error `no layout is open to export` (the Hierarchy
+    /// Export button is also disabled in that state, so the error is the
+    /// programmatic surface). The destination is written with
+    /// [`std::fs::write`], which truncates and replaces any existing file
+    /// (parent directories are created first); there is deliberately no
+    /// existence check, so re-exporting replaces the old file.
+    ///
+    /// On success the confirmation text
+    /// (`exported <format> layout '<path>' (<n> bytes)`) is recorded in
+    /// `layout_export_confirmation` — rendered in the
+    /// `layout-export-confirmation` label — and returned. On any failure
+    /// (empty path, no open layout, unwritable format, or unwritable path)
+    /// the message is recorded in `layout_export_error` — rendered as
+    /// `error: <message>` in the `layout-export-error` label — returned as
+    /// `Err`, and nothing is written.
+    pub fn export_layout(
+        &mut self,
+        path: &Path,
+        format: LayoutFileFormat,
+    ) -> Result<String, String> {
+        match self.write_layout_export(path, format) {
+            Ok(confirmation) => {
+                self.layout_export_error = None;
+                self.layout_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.layout_export_confirmation = None;
+                self.layout_export_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Encodes the open layout and writes it to `path` (truncate/replace).
+    fn write_layout_export(&self, path: &Path, format: LayoutFileFormat) -> Result<String, String> {
+        if path.as_os_str().is_empty() {
+            return Err("layout export path is empty".to_string());
+        }
+        let Some(session) = self
+            .layout
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+        else {
+            return Err("no layout is open to export".to_string());
+        };
+        let layout = &session.layout;
+        let bytes = format.write(layout).map_err(|error| {
+            format!(
+                "cannot export {} layout '{}': {}",
+                format.as_str(),
+                layout.name,
+                error.0
+            )
+        })?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|error| {
+                format!(
+                    "cannot export {} layout '{}': {error}",
+                    format.as_str(),
+                    path.display()
+                )
+            })?;
+        }
+        std::fs::write(path, &bytes).map_err(|error| {
+            format!(
+                "cannot export {} layout '{}': {error}",
+                format.as_str(),
+                path.display()
+            )
+        })?;
+        Ok(format!(
+            "exported {} layout '{}' ({} bytes)",
+            format.as_str(),
+            path.display(),
+            bytes.len()
+        ))
+    }
+
+    /// Applies the path typed into the Hierarchy layout export controls.
+    ///
+    /// The typed path is resolved against the project root when relative
+    /// (see [`Workbench::resolve_typed_layout_path`]); the result lands in
+    /// `layout_export_confirmation`/`layout_export_error`.
+    fn apply_layout_export(&mut self, cx: &mut Context<Self>) {
+        let text = self.layout_export_path_value(cx);
+        if text.trim().is_empty() {
+            self.layout_export_confirmation = None;
+            self.layout_export_error = Some("enter a layout export path".to_string());
+            cx.notify();
+            return;
+        }
+        let destination = self.resolve_typed_layout_path(&text);
+        let _ = self.export_layout(&destination, self.layout_export_format);
+        cx.notify();
+    }
+
+    /// Imports the layout file at `path` in `format` under `name`,
+    /// mirroring CLI `layout import` exactly.
+    ///
+    /// Semantics (validated before anything is written): the typed name is
+    /// trimmed; an empty name is a named error. The file bytes are parsed
+    /// per `format`, the parsed layout is renamed to the typed name (the
+    /// source library name in the file is discarded; the top cell is
+    /// unchanged), validated, and refused when a stored layout already has
+    /// the name (`layout '<name>' already exists`, the GUI create message),
+    /// leaving the stored layout untouched. It is persisted with
+    /// [`LayoutStore::save_at`] at expected revision 0 so the store assigns
+    /// revision 1. Every failure is recorded in `layout_import_error` —
+    /// rendered as `error: <message>` in the `layout-import-error` label —
+    /// returned as `Err`, and writes nothing.
+    ///
+    /// On success the error is cleared, the stored listing is refreshed so
+    /// the imported layout appears as a `hierarchy-layout-<name>` row, and
+    /// the layout is opened through the same
+    /// [`Workbench::open_stored_layout`] flow the stored rows use. An
+    /// open-editor failure after a successful save still returns the
+    /// imported revision (the layout exists and is listed) but records the
+    /// open failure in `layout_import_error`.
+    pub fn import_layout(
+        &mut self,
+        path: &Path,
+        name: &str,
+        format: LayoutFileFormat,
+    ) -> Result<u64, String> {
+        match self.import_layout_inner(path, name, format) {
+            Ok((imported, revision)) => {
+                self.layout_import_error = None;
+                self.refresh_stored();
+                if let Err(error) = self.open_stored_layout(&imported) {
+                    self.layout_import_error = Some(format!(
+                        "imported layout '{imported}' but could not open it: {error}"
+                    ));
+                }
+                Ok(revision)
+            }
+            Err(message) => {
+                self.layout_import_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Read, parse, rename, validate, duplicate check, and the
+    /// revision-0 save of [`Workbench::import_layout`], in CLI order.
+    fn import_layout_inner(
+        &mut self,
+        path: &Path,
+        name: &str,
+        format: LayoutFileFormat,
+    ) -> Result<(String, u64), String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("layout name must not be empty".to_string());
+        }
+        if path.as_os_str().is_empty() {
+            return Err("layout import path is empty".to_string());
+        }
+        let bytes = std::fs::read(path).map_err(|error| {
+            format!(
+                "cannot read {} layout '{}': {error}",
+                format.as_str(),
+                path.display()
+            )
+        })?;
+        let mut layout = format.read(&bytes).map_err(|error| {
+            format!(
+                "invalid {} layout '{}': {}",
+                format.as_str(),
+                path.display(),
+                error.0
+            )
+        })?;
+        // The destination name wins: rename before storing (top unchanged).
+        layout.name = name.clone();
+        // Validate here so a bad name is a named error before anything is
+        // written, as in CLI `layout import`/`layout create`.
+        layout
+            .validate()
+            .map_err(|error| format!("invalid layout '{name}': {}", error.0))?;
+        // Refuse to clobber a stored layout of the same name.
+        let available = LayoutStore::list(&root).map_err(|error| error.to_string())?;
+        if available.contains(&name) {
+            return Err(format!("layout '{name}' already exists"));
+        }
+        let revision =
+            LayoutStore::save_at(&root, 0, &layout).map_err(|error| error.to_string())?;
+        Ok((name, revision))
+    }
+
+    /// Applies the path/name typed into the Hierarchy layout import
+    /// controls.
+    ///
+    /// The typed path is resolved against the project root when relative
+    /// (see [`Workbench::resolve_typed_layout_path`]). Both inputs are
+    /// cleared only on success (so a second click cannot retry the same
+    /// import by accident); failures keep the typed text beside the
+    /// `error: <message>` label for correction.
+    fn apply_layout_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path_text = self.layout_import_path_value(cx);
+        let name_text = self.layout_import_name_value(cx);
+        if path_text.trim().is_empty() {
+            self.layout_import_error = Some("enter a layout file path".to_string());
+            cx.notify();
+            return;
+        }
+        let source = self.resolve_typed_layout_path(&path_text);
+        if self
+            .import_layout(&source, &name_text, self.layout_import_format)
+            .is_ok()
+        {
+            if let Some(state) = self.layout_import_path.clone() {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+            if let Some(state) = self.layout_import_name.clone() {
+                state.update(cx, |state, cx| state.set_value("", window, cx));
+            }
+        }
+        cx.notify();
+    }
+
     /// Name currently typed into the workspace field.
     fn workspace_name_value(&self, cx: &Context<Self>) -> String {
         self.workspace_name
@@ -11070,6 +11434,7 @@ impl Render for Workbench {
         self.ensure_project_path(window, cx);
         self.ensure_layout_create_name(window, cx);
         self.ensure_schematic_create_name(window, cx);
+        self.ensure_layout_file_inputs(window, cx);
         self.ensure_label_input(window, cx);
         self.ensure_marker_waiver_reason(window, cx);
         self.ensure_review_path(window, cx);
@@ -12470,6 +12835,8 @@ struct HierarchyPanels<'a> {
     /// Last schematic-create failure, shown under the "New schematic"
     /// form.
     schematic_create_error: Option<&'a str>,
+    /// Layout export/import controls of the Stored designs section.
+    layout_file: LayoutFileControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -12495,6 +12862,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         layout_create_error,
         schematic_create_name,
         schematic_create_error,
+        layout_file,
         display_resources,
         display_error,
         probed_net,
@@ -12532,6 +12900,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 layout_create_error,
                 schematic_create_name,
                 schematic_create_error,
+                layout_file,
                 cx,
             ));
 
@@ -12603,6 +12972,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 layout_create_error,
                 schematic_create_name,
                 schematic_create_error,
+                layout_file,
                 cx,
             ));
             content = content.child(empty_state(
@@ -12670,19 +13040,46 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
     content
 }
 
+/// Borrowed state the "Layout file" export/import controls render.
+struct LayoutFileControls<'a> {
+    /// Layout export path entry.
+    export_path: Option<&'a Entity<InputState>>,
+    /// Format chosen by the export chips (default GDS).
+    export_format: LayoutFileFormat,
+    /// Last export confirmation, shown in `layout-export-confirmation`.
+    export_confirmation: Option<&'a str>,
+    /// Last export failure, shown as `error: <message>` in
+    /// `layout-export-error`.
+    export_error: Option<&'a str>,
+    /// Whether a layout is open; the Export button is disabled when not.
+    export_enabled: bool,
+    /// Layout import path entry.
+    import_path: Option<&'a Entity<InputState>>,
+    /// Imported-layout name entry.
+    import_name: Option<&'a Entity<InputState>>,
+    /// Format chosen by the import chips (default GDS).
+    import_format: LayoutFileFormat,
+    /// Last import failure, shown as `error: <message>` in
+    /// `layout-import-error`.
+    import_error: Option<&'a str>,
+}
+
 /// Stored design files beside the project DB: listed by name, opened on click.
 ///
 /// This Hierarchy section is the workbench's single surface that lists and
 /// opens stored layouts (`hierarchy-layout-<name>` rows), so the
 /// "New layout" create form lives here, under the list it refreshes: it
 /// renders even when no design is stored yet. The "New schematic" form
-/// sits beside it, under the same list, for the stored schematic rows.
+/// sits beside it, under the same list, for the stored schematic rows, and
+/// the "Layout file" OASIS/GDS export/import controls sit beside those
+/// create forms under the same list.
 fn stored_designs_section(
     stored: &StoredDesigns,
     layout_create_name: Option<&Entity<InputState>>,
     layout_create_error: Option<&str>,
     schematic_create_name: Option<&Entity<InputState>>,
     schematic_create_error: Option<&str>,
+    layout_file: LayoutFileControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut section = div()
@@ -12729,6 +13126,7 @@ fn stored_designs_section(
             schematic_create_error,
             cx,
         ))
+        .child(layout_file_controls(layout_file, cx))
 }
 
 /// Typed name plus Create button for a new empty layout, under the stored
@@ -12850,6 +13248,236 @@ fn schematic_create_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("schematic-create-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// One OASIS/GDS format chip of the "Layout file" controls.
+///
+/// Responsible for one format of one direction: `layout-export-format-gds`
+/// / `layout-export-format-oasis` choose the export format and
+/// `layout-import-format-gds` / `layout-import-format-oasis` choose the
+/// import format (both default to GDS). Clicking sets the corresponding
+/// [`Workbench`] format field; the active chip carries the accent styling
+/// of the toolbar mode chips.
+fn layout_format_chip(
+    format: LayoutFileFormat,
+    active: bool,
+    id: &'static str,
+    export: bool,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let direction = if export { "export" } else { "import" };
+    let item = div()
+        .id(id)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{} layout {} format", format.label(), direction))
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.field_height))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                if export {
+                    this.layout_export_format = format;
+                } else {
+                    this.layout_import_format = format;
+                }
+                cx.notify();
+            },
+        ))
+        .child(format.label());
+    if active {
+        item.bg(ink(palette.accent_soft))
+            .border_color(ink(palette.accent))
+            .text_color(ink(palette.accent))
+            .font_weight(type_.weight_semibold.into())
+    } else {
+        item.border_color(ink(palette.border))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
+/// Typed OASIS/GDS export/import controls under the stored-designs create
+/// forms (see [`Workbench::export_layout`] and
+/// [`Workbench::import_layout`] for the CLI-mirroring semantics).
+///
+/// Element ids: export path `layout-export-path-input`, export format
+/// chips `layout-export-format-gds`/`layout-export-format-oasis`, Export
+/// button `layout-export-button` (disabled when no layout is open),
+/// export confirmation `layout-export-confirmation`, export error
+/// `layout-export-error`; import path `layout-import-path-input`, import
+/// name `layout-import-name-input`, import format chips
+/// `layout-import-format-gds`/`layout-import-format-oasis`, Import button
+/// `layout-import-button`, import error `layout-import-error`. Paths are
+/// typed only (no native dialog) and resolve against the project root
+/// when relative. Compact rows (one header, one export row, two import
+/// rows) keep the panel growth to three field rows so the rows below in
+/// the Hierarchy panel stay in the default test window.
+fn layout_file_controls(
+    controls_state: LayoutFileControls<'_>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let LayoutFileControls {
+        export_path,
+        export_format,
+        export_confirmation,
+        export_error,
+        export_enabled,
+        import_path,
+        import_name,
+        import_format,
+        import_error,
+    } = controls_state;
+    let mut controls = div()
+        .flex()
+        .flex_col()
+        .gap(gpui_kit::px(space.xs))
+        .child(section_header("Layout file"));
+
+    // Export row: format chips, typed path, Export button.
+    let mut export_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    for candidate in LayoutFileFormat::ALL {
+        let id = match candidate {
+            LayoutFileFormat::Gds => "layout-export-format-gds",
+            LayoutFileFormat::Oasis => "layout-export-format-oasis",
+        };
+        export_row = export_row.child(layout_format_chip(
+            candidate,
+            candidate == export_format,
+            id,
+            true,
+            cx,
+        ));
+    }
+    if let Some(state) = export_path {
+        export_row = export_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("layout-export-path-input")
+                        .aria_label("Layout export path"),
+                ),
+        );
+    }
+    export_row = export_row.child(
+        Button::new("layout-export-button")
+            .label("Export")
+            .compact()
+            .tooltip("Export the open layout to the typed path (replaces any existing file)")
+            .accessibility_label("Export layout")
+            .disabled(!export_enabled)
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 _: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_layout_export(cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(export_row);
+    if let Some(confirmation) = export_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("layout-export-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(error) = export_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("layout-export-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+
+    // Import row: format chips, typed path, Import button.
+    let mut import_row = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    for candidate in LayoutFileFormat::ALL {
+        let id = match candidate {
+            LayoutFileFormat::Gds => "layout-import-format-gds",
+            LayoutFileFormat::Oasis => "layout-import-format-oasis",
+        };
+        import_row = import_row.child(layout_format_chip(
+            candidate,
+            candidate == import_format,
+            id,
+            false,
+            cx,
+        ));
+    }
+    if let Some(state) = import_path {
+        import_row = import_row.child(
+            div()
+                .flex_grow(1.0)
+                .h(gpui_kit::px(metrics.field_height))
+                .child(
+                    Input::new(state)
+                        .id("layout-import-path-input")
+                        .aria_label("Layout import path"),
+                ),
+        );
+    }
+    import_row = import_row.child(
+        Button::new("layout-import-button")
+            .label("Import")
+            .compact()
+            .tooltip("Import the typed layout file under the typed name")
+            .accessibility_label("Import layout")
+            .on_click(cx.listener(
+                |this: &mut Workbench,
+                 _: &ClickEvent,
+                 window: &mut Window,
+                 cx: &mut Context<Workbench>| {
+                    this.apply_layout_import(window, cx);
+                    cx.notify();
+                },
+            )),
+    );
+    controls = controls.child(import_row);
+
+    // Import name row: the destination stored-layout name.
+    if let Some(state) = import_name {
+        controls = controls.child(
+            div().h(gpui_kit::px(metrics.field_height)).child(
+                Input::new(state)
+                    .id("layout-import-name-input")
+                    .aria_label("Imported layout name"),
+            ),
+        );
+    }
+    if let Some(error) = import_error {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("layout-import-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -14994,26 +15622,43 @@ fn dock_content(
     match active {
         Some(PanelKind::Hierarchy) => {
             let current_design = workbench.current_design();
-            content = content.child(div().p(gpui_kit::px(space.md)).child(hierarchy_panel(
-                HierarchyPanels {
-                    snapshot: workbench.snapshot.as_ref(),
-                    selection: workbench.selection.as_ref(),
-                    layout: workbench.layout.as_ref(),
-                    stored: &workbench.stored,
-                    view_links: &workbench.view_links,
-                    view_link_error: workbench.view_link_error.as_deref(),
-                    current_design: current_design.as_ref(),
-                    project_path: workbench.project_path.as_ref(),
-                    layout_create_name: workbench.layout_create_name.as_ref(),
-                    layout_create_error: workbench.layout_create_error.as_deref(),
-                    schematic_create_name: workbench.schematic_create_name.as_ref(),
-                    schematic_create_error: workbench.schematic_create_error.as_deref(),
-                    display_resources: workbench.display_resources.as_ref(),
-                    display_error: workbench.display_error.as_deref(),
-                    probed_net: workbench.probed_net.as_deref(),
-                },
-                cx,
-            )));
+            content = content.child(
+                div().p(gpui_kit::px(space.md)).child(hierarchy_panel(
+                    HierarchyPanels {
+                        snapshot: workbench.snapshot.as_ref(),
+                        selection: workbench.selection.as_ref(),
+                        layout: workbench.layout.as_ref(),
+                        stored: &workbench.stored,
+                        view_links: &workbench.view_links,
+                        view_link_error: workbench.view_link_error.as_deref(),
+                        current_design: current_design.as_ref(),
+                        project_path: workbench.project_path.as_ref(),
+                        layout_create_name: workbench.layout_create_name.as_ref(),
+                        layout_create_error: workbench.layout_create_error.as_deref(),
+                        schematic_create_name: workbench.schematic_create_name.as_ref(),
+                        schematic_create_error: workbench.schematic_create_error.as_deref(),
+                        layout_file: LayoutFileControls {
+                            export_path: workbench.layout_export_path.as_ref(),
+                            export_format: workbench.layout_export_format,
+                            export_confirmation: workbench.layout_export_confirmation.as_deref(),
+                            export_error: workbench.layout_export_error.as_deref(),
+                            export_enabled: workbench
+                                .layout
+                                .as_ref()
+                                .and_then(|canvas| canvas.session.as_ref())
+                                .is_some(),
+                            import_path: workbench.layout_import_path.as_ref(),
+                            import_name: workbench.layout_import_name.as_ref(),
+                            import_format: workbench.layout_import_format,
+                            import_error: workbench.layout_import_error.as_deref(),
+                        },
+                        display_resources: workbench.display_resources.as_ref(),
+                        display_error: workbench.display_error.as_deref(),
+                        probed_net: workbench.probed_net.as_deref(),
+                    },
+                    cx,
+                )),
+            );
         }
         Some(PanelKind::Signals) => {
             content = content.child(div().p(gpui_kit::px(space.md)).child(signals_panel(
@@ -25987,6 +26632,306 @@ mod tests {
                 .is_empty(),
             "an empty-name create must write nothing"
         );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_layout_export_oasis_writes_a_parseable_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("layout-export-format-oasis").is_some());
+            assert!(window.try_find("layout-export-error").is_none());
+            assert_ne!(window.find("layout-export-button").disabled(), Some(true));
+
+            window.click("layout-export-format-oasis", cx);
+            type_into(window, cx, "layout-export-path-input", "exports/chip.oasis");
+            window.click("layout-export-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("layout-export-error").is_none());
+            let confirmation = window
+                .find("layout-export-confirmation")
+                .value()
+                .expect("export confirmation label")
+                .to_string();
+            assert!(
+                confirmation.starts_with("exported oasis layout '"),
+                "{confirmation}"
+            );
+            assert!(
+                confirmation.contains("exports/chip.oasis"),
+                "{confirmation}"
+            );
+            assert!(confirmation.ends_with("bytes)"), "{confirmation}");
+        })
+        .unwrap();
+
+        // The file exists project-relative and parses back with matching
+        // geometry (the OASIS reader names the layout after its top cell).
+        let bytes = std::fs::read(root.path().join("exports/chip.oasis")).expect("read export");
+        let parsed = icstudio_project::read_oasis(&bytes).expect("parse exported OASIS");
+        assert_eq!(parsed.top, "TOP");
+        // Matching geometry: every cell's shapes are identical, and each
+        // instance keeps cell/origin/transform (the OASIS reader
+        // synthesizes placement instance names, so names are not compared).
+        let fixture = fixture_layout();
+        assert_eq!(parsed.cells.len(), fixture.cells.len());
+        for (cell_name, cell) in &fixture.cells {
+            let parsed_cell = &parsed.cells[cell_name];
+            assert_eq!(parsed_cell.shapes, cell.shapes, "{cell_name} shapes");
+            assert_eq!(
+                parsed_cell.instances.len(),
+                cell.instances.len(),
+                "{cell_name} instance count"
+            );
+            for (parsed_instance, instance) in parsed_cell.instances.iter().zip(&cell.instances) {
+                assert_eq!(parsed_instance.cell, instance.cell);
+                assert_eq!(parsed_instance.origin, instance.origin);
+                assert_eq!(parsed_instance.transform, instance.transform);
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_layout_export_defaults_to_gds_and_writes_a_parseable_file(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // GDS is the documented default export format.
+            assert_eq!(
+                window.find("layout-export-format-gds").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("layout-export-format-oasis").selected(),
+                Some(false)
+            );
+
+            type_into(window, cx, "layout-export-path-input", "exports/chip.gds");
+            window.click("layout-export-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("layout-export-error").is_none());
+            let confirmation = window
+                .find("layout-export-confirmation")
+                .value()
+                .expect("export confirmation label")
+                .to_string();
+            assert!(
+                confirmation.starts_with("exported gds layout '"),
+                "{confirmation}"
+            );
+            assert!(confirmation.contains("exports/chip.gds"), "{confirmation}");
+        })
+        .unwrap();
+
+        let bytes = std::fs::read(root.path().join("exports/chip.gds")).expect("read export");
+        let parsed = icstudio_project::read_gds(&bytes).expect("parse exported GDS");
+        assert_eq!(parsed.name, "chip");
+        assert_eq!(parsed.top, "TOP");
+        assert_eq!(parsed.cells, fixture_layout().cells);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_of_an_exported_file_opens_it_at_revision_1(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        let workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Export the open layout, then import that file under a new name.
+            window.click("layout-export-format-oasis", cx);
+            type_into(window, cx, "layout-export-path-input", "exports/chip.oasis");
+            window.click("layout-export-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("layout-export-error").is_none());
+
+            window.click("layout-import-format-oasis", cx);
+            type_into(window, cx, "layout-import-path-input", "exports/chip.oasis");
+            type_into(window, cx, "layout-import-name-input", "importedchip");
+            window.click("layout-import-button", cx);
+            window.render_frame(cx);
+
+            // No error, the imported layout is listed, and it opened.
+            assert!(window.try_find("layout-import-error").is_none());
+            let row = window.find("hierarchy-layout-importedchip-label");
+            assert!(row.visible());
+            assert_eq!(row.value(), Some("layout importedchip"));
+            assert_eq!(
+                window.find("inspector-layout-store").value(),
+                Some("store: importedchip")
+            );
+        })
+        .unwrap();
+
+        // Stored at revision 1 under the typed name, top unchanged, same cells.
+        let (imported, revision) =
+            LayoutStore::open(root.path(), "importedchip").expect("reopen imported layout");
+        assert_eq!(revision, 1);
+        assert_eq!(imported.name, "importedchip");
+        assert_eq!(imported.top, "TOP");
+        // Matching geometry as in the OASIS export test: shapes identical,
+        // instance cell/origin/transform preserved (names synthesized).
+        let fixture = fixture_layout();
+        assert_eq!(imported.cells.len(), fixture.cells.len());
+        for (cell_name, cell) in &fixture.cells {
+            let imported_cell = &imported.cells[cell_name];
+            assert_eq!(imported_cell.shapes, cell.shapes, "{cell_name} shapes");
+            assert_eq!(
+                imported_cell.instances.len(),
+                cell.instances.len(),
+                "{cell_name} instance count"
+            );
+            for (imported_instance, instance) in imported_cell.instances.iter().zip(&cell.instances)
+            {
+                assert_eq!(imported_instance.cell, instance.cell);
+                assert_eq!(imported_instance.origin, instance.origin);
+                assert_eq!(imported_instance.transform, instance.transform);
+            }
+        }
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string(), "importedchip".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_duplicate_name_is_refused_and_preserves_the_stored_layout(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(
+            root.path().join("incoming.gds"),
+            icstudio_project::write_gds(&fixture_layout()).expect("write incoming GDS"),
+        )
+        .expect("write incoming file");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Default import format is GDS; the name collides with `chip`.
+            assert_eq!(
+                window.find("layout-import-format-gds").selected(),
+                Some(true)
+            );
+            type_into(window, cx, "layout-import-path-input", "incoming.gds");
+            type_into(window, cx, "layout-import-name-input", "chip");
+            window.click("layout-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("layout-import-error")
+                .value()
+                .expect("layout-import error label")
+                .to_string();
+            assert_eq!(error, "error: layout 'chip' already exists");
+        })
+        .unwrap();
+
+        // The stored layout is unchanged at revision 1.
+        let stored = stored_layout(root.path(), 1);
+        assert_eq!(stored.top, "TOP");
+        assert_eq!(stored.cells["TOP"].shapes.len(), 3);
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string()]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_of_malformed_bytes_errors_and_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(root.path().join("bad.gds"), b"not a gds file").expect("write bad file");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            type_into(window, cx, "layout-import-path-input", "bad.gds");
+            type_into(window, cx, "layout-import-name-input", "broken");
+            window.click("layout-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("layout-import-error")
+                .value()
+                .expect("layout-import error label")
+                .to_string();
+            assert!(error.starts_with("error: invalid gds layout '"), "{error}");
+            assert!(error.contains("bad.gds"), "{error}");
+            assert!(window.try_find("hierarchy-layout-broken-label").is_none());
+        })
+        .unwrap();
+
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string()],
+            "a malformed import must store nothing"
+        );
+        stored_layout(root.path(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_layout_export_is_disabled_when_no_layout_is_open(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Documented behaviour with no layout open: the Export button
+            // is disabled (the programmatic `export_layout` surface returns
+            // the named error "no layout is open to export" instead).
+            assert_eq!(window.find("layout-export-button").disabled(), Some(true));
+            assert!(window.try_find("layout-export-error").is_none());
+            assert!(window.try_find("layout-export-confirmation").is_none());
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
