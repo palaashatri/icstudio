@@ -51,6 +51,7 @@ Commands:\n\
 \x20 schematic create --path PATH --name NAME [--port P ...]\n\
 \x20 layout list --path PATH\n\
 \x20 layout show --path PATH --name NAME\n\
+\x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
@@ -1171,7 +1172,15 @@ fn parameters_json(parameters: &std::collections::BTreeMap<String, String>) -> S
     format!("{{{}}}", members.join(","))
 }
 
-/// `layout list|show --path PATH ...`.
+/// Default database unit for a newly created layout, in meters.
+///
+/// 1e-9 (1000 DBU per micrometre) matches every layout fixture in the
+/// workspace and [`icstudio_project::DEFAULT_DBU_PER_MICRON`]; a project has
+/// no stored layout default to inherit, so `layout create` uses this unless
+/// `--dbu` is given.
+const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
+
+/// `layout list|show|create|patch --path PATH ...`.
 fn layout_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1210,6 +1219,61 @@ fn layout_command(
                 )));
             }
             let (layout, revision) = icstudio_project::LayoutStore::open(&path, &name)?;
+            writeln!(out, "{}", layout_summary_json(&layout, revision))?;
+            Ok(())
+        }
+        "create" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("layout create requires --name"))?;
+            let top = take_option(args, "--top")?.unwrap_or_else(|| name.clone());
+            let dbu_in_meters = match take_option(args, "--dbu")? {
+                Some(text) => {
+                    let value = text
+                        .parse::<f64>()
+                        .map_err(|_| usage(format!("--dbu requires a number, found '{text}'")))?;
+                    if !value.is_finite() {
+                        return Err(usage(format!(
+                            "--dbu requires a finite number, found '{text}'"
+                        )));
+                    }
+                    value
+                }
+                None => DEFAULT_LAYOUT_DBU_IN_METERS,
+            };
+            require_empty(args)?;
+            let mut cells = std::collections::BTreeMap::new();
+            cells.insert(
+                top.clone(),
+                icstudio_project::LayoutCell {
+                    name: top.clone(),
+                    shapes: Vec::new(),
+                    instances: Vec::new(),
+                },
+            );
+            let layout = icstudio_project::Layout {
+                name: name.clone(),
+                dbu_in_meters,
+                top,
+                cells,
+            };
+            // Validate here so a bad name, top cell, or database unit is a
+            // named CLI error before anything is written. The store checks
+            // again: `save_at` encodes through `write_gds`, which validates
+            // (and enforces the GDSII name limits) before touching files.
+            layout.validate().map_err(|error| {
+                CliError::Failure(format!("invalid layout '{name}': {}", error.0))
+            })?;
+            let available = icstudio_project::LayoutStore::list(&path)?;
+            if available.contains(&name) {
+                return Err(CliError::Failure(format!(
+                    "layout '{name}' already exists; available: {}",
+                    bounded_names(&available)
+                )));
+            }
+            // A new layout is based on expected revision 0; the store
+            // assigns revision 1 to the first save, as `schematic create`
+            // and the GUI/MCP layout saves do through `save_at`.
+            let revision = icstudio_project::LayoutStore::save_at(&path, 0, &layout)?;
             writeln!(out, "{}", layout_summary_json(&layout, revision))?;
             Ok(())
         }
@@ -2660,6 +2724,7 @@ mod tests {
             "schematic create --path PATH --name NAME [--port P ...]",
             "layout list --path PATH",
             "layout show --path PATH --name NAME",
+            "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N]",
@@ -4152,6 +4217,202 @@ mod tests {
         assert!(out.is_empty());
         assert!(err.contains("unknown layout 'missing'"), "{err}");
         assert!(err.contains("alpha"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_create_list_show_reopen_duplicate_and_errors() {
+        let root = new_commands_project("layoutcreate");
+        let path = root.to_string_lossy().to_string();
+
+        // Missing --name is a usage error in the existing style.
+        let (status, out, err) = run_capture(&["layout", "create", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: layout create requires --name\n"),
+            "{err}"
+        );
+        assert!(
+            err.contains("layout create --path PATH --name NAME"),
+            "{err}"
+        );
+
+        // Unknown options are rejected like the sibling subcommands.
+        let (status, out, err) = run_capture(&[
+            "layout", "create", "--path", &path, "--name", "alpha", "--bogus", "x",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unexpected arguments: --bogus x"), "{err}");
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            Vec::<String>::new()
+        );
+
+        // An unknown layout subcommand still errors.
+        let (status, out, err) = run_capture(&["layout", "frobnicate", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout command 'frobnicate'"), "{err}");
+
+        // A non-positive database unit fails validation and stores nothing.
+        let (status, out, err) = run_capture(&[
+            "layout", "create", "--path", &path, "--name", "bad", "--dbu", "0",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid layout 'bad'"), "{err}");
+        assert!(err.contains("database unit"), "{err}");
+        assert!(
+            !icstudio_project::LayoutStore::list(&root)
+                .unwrap()
+                .contains(&"bad".to_string())
+        );
+
+        // Default create: top defaults to the layout name, dbu to 1e-9, and
+        // the first save through the store is revision 1.
+        let (status, created_out, err) =
+            run_capture(&["layout", "create", "--path", &path, "--name", "created"]);
+        assert_eq!(status, 0, "{err}");
+        let created = summary(&created_out);
+        assert_eq!(
+            created.get("name").and_then(|value| value.as_str()),
+            Some("created")
+        );
+        assert_eq!(
+            created.get("top").and_then(|value| value.as_str()),
+            Some("created")
+        );
+        assert_eq!(
+            created.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let cells = created
+            .get("cells")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(
+            cells[0].get("name").and_then(|value| value.as_str()),
+            Some("created")
+        );
+        assert_eq!(
+            cells[0].get("shapes").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            cells[0].get("instances").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+
+        // `layout list` shows the created layout at revision 1.
+        let (status, out, err) = run_capture(&["layout", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let entries = listed
+            .get("layouts")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].get("name").and_then(|value| value.as_str()),
+            Some("created")
+        );
+        assert_eq!(
+            entries[0].get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+
+        // `layout show` output equals the `layout create` output exactly.
+        let (status, shown_out, err) =
+            run_capture(&["layout", "show", "--path", &path, "--name", "created"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(shown_out, created_out);
+
+        // The store reopens an empty, valid layout at revision 1 with the
+        // requested top and the default database unit (GDSII reals round
+        // trip to well within 1e-12 relative).
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&root, "created").expect("reopen layout");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.name, "created");
+        assert_eq!(layout.top, "created");
+        assert!(
+            (layout.dbu_in_meters - 1e-9).abs() <= 1e-9 * 1e-12,
+            "default dbu {} should be 1e-9",
+            layout.dbu_in_meters
+        );
+        assert_eq!(layout.cells.len(), 1);
+        let cell = layout.cells.get("created").expect("top cell");
+        assert!(cell.shapes.is_empty());
+        assert!(cell.instances.is_empty());
+        layout.validate().expect("created layout is valid");
+
+        // A duplicate create fails named and leaves the stored layout,
+        // its bytes, and its revision untouched (even with other options).
+        let layout_file =
+            icstudio_project::LayoutStore::path(&root, "created").expect("layout path");
+        let before_bytes = std::fs::read(&layout_file).unwrap();
+        let (status, out, err) = run_capture(&[
+            "layout", "create", "--path", &path, "--name", "created", "--top", "OTHER", "--dbu",
+            "1e-6",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("layout 'created' already exists"), "{err}");
+        assert!(err.contains("created"), "{err}");
+        assert_eq!(std::fs::read(&layout_file).unwrap(), before_bytes);
+        let (stored, revision) =
+            icstudio_project::LayoutStore::open(&root, "created").expect("reopen layout");
+        assert_eq!(revision, 1);
+        assert_eq!(stored, layout);
+
+        // Custom --top and --dbu are honoured.
+        let (status, out, err) = run_capture(&[
+            "layout", "create", "--path", &path, "--name", "custom", "--top", "MYTOP", "--dbu",
+            "1e-6",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let created = summary(&out);
+        assert_eq!(
+            created.get("name").and_then(|value| value.as_str()),
+            Some("custom")
+        );
+        assert_eq!(
+            created.get("top").and_then(|value| value.as_str()),
+            Some("MYTOP")
+        );
+        assert_eq!(
+            created.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&root, "custom").expect("reopen layout");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.top, "MYTOP");
+        assert!(
+            (layout.dbu_in_meters - 1e-6).abs() <= 1e-6 * 1e-12,
+            "custom dbu {} should be 1e-6",
+            layout.dbu_in_meters
+        );
+        assert_eq!(layout.cells.len(), 1);
+        assert!(layout.cells.contains_key("MYTOP"));
+        layout.validate().expect("created layout is valid");
+
+        // List now shows both layouts, sorted by name.
+        let (status, out, err) = run_capture(&["layout", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let entries = listed
+            .get("layouts")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        let names: Vec<Option<&str>> = entries
+            .iter()
+            .map(|entry| entry.get("name").and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(names, [Some("created"), Some("custom")]);
         let _ = std::fs::remove_dir_all(root);
     }
 
