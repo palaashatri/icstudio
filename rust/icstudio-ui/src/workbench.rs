@@ -35,8 +35,8 @@ use icstudio_project::{
     read_gds, read_oasis, route_net as route_layout_net, write_def, write_gds, write_oasis,
 };
 use icstudio_results::{
-    ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
-    write_png, write_vcd,
+    ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst, read_vcd,
+    write_csv, write_png, write_vcd,
 };
 use icstudio_schematic::{
     DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, Orientation, PatchOp, PinBinding,
@@ -288,6 +288,75 @@ impl SchematicExportFormat {
             SchematicExportFormat::Spectre => {
                 icstudio_netlist::spectre::SpectreWriter::canonical_text(netlist)
             }
+        }
+    }
+}
+
+/// Waveform interchange format chosen by the waveform import chips,
+/// mirroring CLI `results import --format vcd|fst` (default `vcd`) and MCP
+/// `waveform.import_fst`. The GUI default is VCD: a fresh workbench holds
+/// [`WaveformImportFormat::Vcd`] for each import surface, and the two
+/// surfaces keep separate state (see [`Workbench`] fields
+/// `vcd_import_format` for the Signals panel and `waveform_import_format`
+/// for the centre waveform panel), so choosing FST on one surface never
+/// changes the other surface's format.
+///
+/// FST is the bounded subset of [`read_fst`] in `icstudio-results`, and
+/// these are its bounds:
+///
+/// - Framing: a mandatory header block first (its type byte is the only
+///   magic), then big-endian TLV blocks (a `u8` type plus a big-endian
+///   `u64` section length that counts the length field itself, not the
+///   type byte). A zlib geometry block gives per-variable bit lengths; a
+///   zlib hierarchy block holds scope/upscope/var/attribute entries;
+///   blackout blocks are framed and skipped.
+/// - Supported value-change blocks: `FST_BL_VCDATA` (1) and
+///   `FST_BL_VCDATA_DYN_ALIAS2` (8) — a begin/end time header, a bits
+///   array snapshot at the begin time, a waves table of per-variable
+///   change streams (a varint uncompressed length of 0 means stored raw,
+///   otherwise a zlib stream with `'Z'`/`'!'` pack type), a position
+///   table of chain offsets/lengths into the waves table, and a trailing
+///   time table of unsigned time deltas whose cumulative sums are the
+///   absolute change times.
+/// - Rejected whole, with a named error and never a silently dropped
+///   signal: `FST_BL_VCDATA_DYN_ALIAS` (5), the LZ4 hierarchy blocks
+///   (6, 7), the whole-file wrapper (254), unknown block types,
+///   fastlz/lz4 wave pack types, and real-, string-, or sparse-array
+///   variable types (zero-length variables are likewise outside the
+///   subset).
+/// - Caps: the same bounds as VCD import — at most 256 flattened signals
+///   (`VCD_MAX_SIGNALS`) and 1,000,000 changes and signal-by-timestamp
+///   samples (`VCD_MAX_SAMPLES`).
+/// - Times are kept exactly as written, in the file's timescale units
+///   (the header timescale exponent defines the unit but is not applied,
+///   mirroring VCD `$timescale`); values map like VCD (`0` to 0, `1` to
+///   1, `x`/`z` and the other IEEE-1164 letters to NaN, a vector to its
+///   unsigned value or NaN when any bit is not `0`/`1`), and every
+///   variable is sampled over the union of the bits-array begin times
+///   and all change times, holding its last value. The manifest mirrors
+///   the VCD import with run id `fst-import` and solver `fst`.
+/// - Not validated against real GTKWave files: the subset is implemented
+///   from public format documentation (the GTKWave `block_format.txt`
+///   layout note and the public `fstapi.h` enum definitions, and Tim
+///   Hutt's independent FST specification draft) with no implementation
+///   code copied; the fixtures exercised here are synthetic
+///   test-builder output, not captures from GTKWave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaveformImportFormat {
+    #[default]
+    Vcd,
+    Fst,
+}
+
+impl WaveformImportFormat {
+    /// Formats offered by the import chips, VCD first (the default).
+    const ALL: [WaveformImportFormat; 2] = [WaveformImportFormat::Vcd, WaveformImportFormat::Fst];
+
+    /// Uppercase chip/button label.
+    fn label(self) -> &'static str {
+        match self {
+            WaveformImportFormat::Vcd => "VCD",
+            WaveformImportFormat::Fst => "FST",
         }
     }
 }
@@ -2399,8 +2468,14 @@ pub struct Workbench {
     waveform_family_error: Option<String>,
     /// Typed VCD path in the Signals panel, created on first render.
     vcd_path_input: Option<Entity<InputState>>,
+    /// Format chosen by the Signals panel import chips (default VCD;
+    /// separate from the centre waveform panel's format below).
+    vcd_import_format: WaveformImportFormat,
     /// Typed VCD path in the centre waveform panel, created on first render.
     waveform_vcd_path_input: Option<Entity<InputState>>,
+    /// Format chosen by the centre waveform panel import chips (default
+    /// VCD; separate from the Signals panel's format above).
+    waveform_import_format: WaveformImportFormat,
     /// Typed VCD export path in the Signals panel, created on first render.
     vcd_export_path_input: Option<Entity<InputState>>,
     /// Typed VCD export path in the centre waveform panel, created on first render.
@@ -2966,7 +3041,9 @@ impl Workbench {
             waveform_expr_error: None,
             waveform_family_error: None,
             vcd_path_input: None,
+            vcd_import_format: WaveformImportFormat::default(),
             waveform_vcd_path_input: None,
+            waveform_import_format: WaveformImportFormat::default(),
             vcd_export_path_input: None,
             waveform_vcd_export_path_input: None,
             vcd_export_threshold_input: None,
@@ -3709,6 +3786,78 @@ impl Workbench {
             ResultStore::save(&directory, &results).map_err(|error| {
                 format!(
                     "cannot persist VCD '{}' under '{}': {error}",
+                    path.display(),
+                    directory.display()
+                )
+            })?;
+            self.refresh_stored();
+        }
+        self.open_results(results);
+        Ok(())
+    }
+
+    /// Imports an FST file into the waveform view.
+    ///
+    /// The bytes at `path` are parsed with the bounded reader in
+    /// `icstudio-results` ([`read_fst`]; see [`WaveformImportFormat`] for
+    /// the supported subset, its caps, and why it has not been validated
+    /// against real GTKWave files). On success the resulting result set
+    /// replaces the waveform view through the same
+    /// [`Self::open_results`] apply path the VCD import uses, so the
+    /// signals browser, cursors, and measurements all work over the
+    /// imported nets.
+    ///
+    /// Persistence mirrors [`Self::open_vcd`]: automatic when a project
+    /// root is open, storing the exact result set through [`ResultStore`]
+    /// under `.icstudio/results/<runId>/` (the reader's manifest run id,
+    /// `fst-import`) before the view changes and refreshing the
+    /// stored-design listing; with no project root nothing is written.
+    ///
+    /// `path` is used exactly as given: typed imports trim the field text
+    /// and pass `Path::new(trimmed)` straight through, exactly like the
+    /// VCD import today (relative paths are therefore relative to the
+    /// process working directory, with none of the CLI
+    /// `results import` project-relative fallback). On any error
+    /// (unreadable file, malformed or over-bounds FST, or a failed
+    /// persist) the message is recorded in `waveform_error` — rendered as
+    /// `error: <message>` in the waveform panels, with the CLI wording
+    /// `cannot read FST '<path>': ...` / `invalid FST '<path>': ...` —
+    /// returned as `Err`, and the previous waveform view is left
+    /// unchanged.
+    pub fn open_fst(&mut self, path: &Path) -> Result<(), String> {
+        match self.import_fst(path) {
+            Ok(()) => {
+                self.waveform_error = None;
+                Ok(())
+            }
+            Err(message) => {
+                self.waveform_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Reads, parses, optionally persists, then opens one FST file.
+    fn import_fst(&mut self, path: &Path) -> Result<(), String> {
+        if path.as_os_str().is_empty() {
+            return Err("FST path is empty".to_string());
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|error| format!("cannot read FST '{}': {error}", path.display()))?;
+        let results = read_fst(&bytes)
+            .map_err(|error| format!("invalid FST '{}': {error}", path.display()))?;
+        if let Some(root) = self.project_root.clone() {
+            let run_id = results.manifest().run_id.clone();
+            if !valid_run_id(&run_id) {
+                return Err(format!(
+                    "cannot persist FST '{}': invalid run id '{run_id}'",
+                    path.display()
+                ));
+            }
+            let directory = results_directory(&root).join(&run_id);
+            ResultStore::save(&directory, &results).map_err(|error| {
+                format!(
+                    "cannot persist FST '{}' under '{}': {error}",
                     path.display(),
                     directory.display()
                 )
@@ -10176,28 +10325,59 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Imports the VCD path typed into the Signals panel.
+    /// Imports the path typed into the Signals panel in that panel's
+    /// selected format (default VCD; see [`WaveformImportFormat`]).
     fn apply_vcd_import(&mut self, cx: &mut Context<Self>) {
         let text = self.vcd_path_value(cx);
-        self.import_typed_vcd(&text, cx);
+        let format = self.vcd_import_format;
+        self.import_typed_waveform(&text, format, cx);
     }
 
-    /// Imports the VCD path typed into the centre waveform panel.
+    /// Imports the path typed into the centre waveform panel in that
+    /// panel's selected format (default VCD; see
+    /// [`WaveformImportFormat`]).
     fn apply_waveform_vcd_import(&mut self, cx: &mut Context<Self>) {
         let text = self.waveform_vcd_path_value(cx);
-        self.import_typed_vcd(&text, cx);
+        let format = self.waveform_import_format;
+        self.import_typed_waveform(&text, format, cx);
     }
 
-    /// Imports one typed VCD path; failures land in `waveform_error` (shown
-    /// as `error: <message>`) and leave the previous waveform view unchanged.
-    fn import_typed_vcd(&mut self, text: &str, cx: &mut Context<Self>) {
+    /// Imports one typed waveform path in `format`; failures land in
+    /// `waveform_error` (shown as `error: <message>`) and leave the
+    /// previous waveform view unchanged.
+    ///
+    /// The typed text is trimmed and used exactly as written
+    /// (`Path::new(trimmed)`, relative to the process working directory),
+    /// exactly like the VCD import has always resolved it here — there is
+    /// no project-relative fallback in the GUI, unlike the CLI
+    /// `results import` reader. VCD keeps its original behaviour and
+    /// wording byte-for-byte; FST goes through [`Self::open_fst`] with
+    /// the parallel `cannot read FST '<path-as-typed>': ...` /
+    /// `invalid FST '<path-as-typed>': ...` wording.
+    fn import_typed_waveform(
+        &mut self,
+        text: &str,
+        format: WaveformImportFormat,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            self.waveform_error = Some("enter a VCD file path".to_string());
+            self.waveform_error = Some(match format {
+                WaveformImportFormat::Vcd => "enter a VCD file path".to_string(),
+                WaveformImportFormat::Fst => "enter an FST file path".to_string(),
+            });
         } else {
-            // `open_vcd` records the error itself; the result is ignored here
-            // because the panels render `waveform_error`.
-            let _ = self.open_vcd(Path::new(trimmed));
+            // `open_vcd`/`open_fst` record the error themselves; the
+            // result is ignored here because the panels render
+            // `waveform_error`.
+            match format {
+                WaveformImportFormat::Vcd => {
+                    let _ = self.open_vcd(Path::new(trimmed));
+                }
+                WaveformImportFormat::Fst => {
+                    let _ = self.open_fst(Path::new(trimmed));
+                }
+            }
         }
         cx.notify();
     }
@@ -12281,6 +12461,7 @@ impl Render for Workbench {
                         .filter(|net| self.highlights.group_of(net).is_some()),
                     symbols: &self.stored.symbols,
                     waveform_vcd_path_input: self.waveform_vcd_path_input.as_ref(),
+                    waveform_import_format: self.waveform_import_format,
                     waveform_vcd_export_path_input: self.waveform_vcd_export_path_input.as_ref(),
                     waveform_vcd_export_threshold_input: self
                         .waveform_vcd_export_threshold_input
@@ -14768,9 +14949,93 @@ impl VcdImportSource {
             VcdImportSource::WaveformPanel => "waveform-vcd-persist-hint",
         }
     }
+
+    /// Stable id of one format chip (`waveform-import-format-vcd` /
+    /// `waveform-import-format-fst` on the centre waveform panel,
+    /// `vcd-import-format-vcd` / `vcd-import-format-fst` in the Signals
+    /// panel).
+    fn format_chip_id(self, format: WaveformImportFormat) -> &'static str {
+        match (self, format) {
+            (VcdImportSource::Signals, WaveformImportFormat::Vcd) => "vcd-import-format-vcd",
+            (VcdImportSource::Signals, WaveformImportFormat::Fst) => "vcd-import-format-fst",
+            (VcdImportSource::WaveformPanel, WaveformImportFormat::Vcd) => {
+                "waveform-import-format-vcd"
+            }
+            (VcdImportSource::WaveformPanel, WaveformImportFormat::Fst) => {
+                "waveform-import-format-fst"
+            }
+        }
+    }
 }
 
-/// Typed VCD path plus Import button for one waveform surface.
+/// One VCD/FST format chip of a waveform import control.
+///
+/// Responsible for one format of one surface: clicking sets that
+/// surface's own [`Workbench`] format field ([`Workbench::vcd_import_format`]
+/// for the Signals panel, [`Workbench::waveform_import_format`] for the
+/// centre waveform panel — the two are separate state, both defaulting to
+/// VCD); the active chip carries the accent styling of the layout format
+/// chips. See [`WaveformImportFormat`] for the FST subset bounds.
+fn waveform_import_format_chip(
+    format: WaveformImportFormat,
+    active: bool,
+    source: VcdImportSource,
+    cx: &mut Context<Workbench>,
+) -> impl IntoElement {
+    let item = div()
+        .id(source.format_chip_id(format))
+        .test_support()
+        .role(Role::Button)
+        .aria_label(format!("{} waveform import format", format.label()))
+        .aria_selected(active)
+        .tab_index(0)
+        .flex()
+        .items_center()
+        .h(gpui_kit::px(metrics.field_height))
+        .px(gpui_kit::px(space.xs))
+        .rounded(gpui_kit::px(radii.md))
+        .border(gpui_kit::px(space.hairline))
+        .cursor_pointer()
+        .text_size(gpui_kit::px(type_.label))
+        .on_click(cx.listener(
+            move |this: &mut Workbench,
+                  _: &ClickEvent,
+                  _: &mut Window,
+                  cx: &mut Context<Workbench>| {
+                match source {
+                    VcdImportSource::Signals => this.vcd_import_format = format,
+                    VcdImportSource::WaveformPanel => this.waveform_import_format = format,
+                }
+                cx.notify();
+            },
+        ))
+        .child(format.label());
+    if active {
+        item.bg(ink(palette.accent_soft))
+            .border_color(ink(palette.accent))
+            .text_color(ink(palette.accent))
+            .font_weight(type_.weight_semibold.into())
+    } else {
+        item.border_color(ink(palette.border))
+            .text_color(ink(palette.muted))
+            .hover(|style| style.bg(ink(palette.hover)))
+    }
+}
+
+/// Typed waveform path (VCD or FST, per the format chips) plus Import
+/// button for one waveform surface.
+///
+/// The format chips (`waveform-import-format-vcd` /
+/// `waveform-import-format-fst` on the centre panel,
+/// `vcd-import-format-vcd` / `vcd-import-format-fst` in the Signals
+/// panel; VCD is the default) sit in the existing button row beside the
+/// Import button, so selecting FST adds no panel row — the row wraps in
+/// a narrow sidebar instead of growing the panel below the fold. The
+/// Import button then applies the typed path in the selected format
+/// through that surface's own format state (see
+/// [`waveform_import_format_chip`]); the path/button/error element ids
+/// are unchanged in either format, so the existing waveform error slot
+/// (`waveform-vcd-error` / `vcd-error`) renders both formats' failures.
 ///
 /// This gpui-kit version has no native file-dialog API, so the user types a
 /// path and the button applies it (like the Hierarchy project picker). The
@@ -14782,35 +15047,50 @@ fn vcd_import_controls(
     input: Option<&Entity<InputState>>,
     error: Option<&str>,
     project_open: bool,
+    import_format: WaveformImportFormat,
     source: VcdImportSource,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let import_label = match import_format {
+        WaveformImportFormat::Vcd => "Import VCD",
+        WaveformImportFormat::Fst => "Import FST",
+    };
     let mut controls = div()
         .flex()
         .flex_col()
         .gap(gpui_kit::px(space.xs))
-        .child(section_header("Import VCD"));
+        .child(section_header(import_label));
     if let Some(state) = input {
         controls = controls.child(
             div().h(gpui_kit::px(metrics.field_height)).child(
                 Input::new(state)
                     .id(source.input_id())
-                    .aria_label("VCD file path"),
+                    .aria_label(format!("{} file path", import_format.label())),
             ),
         );
     }
+    let mut import_row = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(gpui_kit::px(space.xs));
+    for candidate in WaveformImportFormat::ALL {
+        import_row = import_row.child(waveform_import_format_chip(
+            candidate,
+            candidate == import_format,
+            source,
+            cx,
+        ));
+    }
     controls = controls.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(gpui_kit::px(space.xs))
+        import_row
             .child(
                 Button::new(source.button_id())
-                    .label("Import VCD")
+                    .label(import_label)
                     .compact()
-                    .tooltip("Import the typed VCD path")
-                    .accessibility_label("Import VCD")
+                    .tooltip(format!("Import the typed {} path", import_format.label()))
+                    .accessibility_label(import_label)
                     .on_click(cx.listener(
                         move |this: &mut Workbench,
                               _: &ClickEvent,
@@ -15405,6 +15685,7 @@ fn waveform_csv_png_export_controls(
 struct SignalsPanels<'a> {
     waveform: Option<&'a WaveformView>,
     vcd_path: Option<&'a Entity<InputState>>,
+    import_format: WaveformImportFormat,
     vcd_error: Option<&'a str>,
     vcd_export_path: Option<&'a Entity<InputState>>,
     vcd_export_threshold: Option<&'a Entity<InputState>>,
@@ -15419,6 +15700,7 @@ fn signals_panel(panels: SignalsPanels<'_>, cx: &mut Context<Workbench>) -> gpui
     let SignalsPanels {
         waveform,
         vcd_path,
+        import_format,
         vcd_error,
         vcd_export_path,
         vcd_export_threshold,
@@ -15431,6 +15713,7 @@ fn signals_panel(panels: SignalsPanels<'_>, cx: &mut Context<Workbench>) -> gpui
         vcd_path,
         vcd_error,
         project_open,
+        import_format,
         VcdImportSource::Signals,
         cx,
     ));
@@ -16730,6 +17013,7 @@ fn dock_content(
                 SignalsPanels {
                     waveform: workbench.waveform.as_ref(),
                     vcd_path: workbench.vcd_path_input.as_ref(),
+                    import_format: workbench.vcd_import_format,
                     vcd_error: workbench.waveform_error.as_deref(),
                     vcd_export_path: workbench.vcd_export_path_input.as_ref(),
                     vcd_export_threshold: workbench.vcd_export_threshold_input.as_ref(),
@@ -17624,6 +17908,9 @@ struct CanvasPanels<'a> {
     symbols: &'a [String],
     /// Typed VCD path field of the centre waveform panel.
     waveform_vcd_path_input: Option<&'a Entity<InputState>>,
+    /// Format chosen by the centre waveform panel import chips (default
+    /// VCD; separate from the Signals panel's format).
+    waveform_import_format: WaveformImportFormat,
     /// Typed VCD export path field of the centre waveform panel.
     waveform_vcd_export_path_input: Option<&'a Entity<InputState>>,
     /// Typed export threshold field of the centre waveform panel.
@@ -17690,6 +17977,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
         flight_net,
         symbols,
         waveform_vcd_path_input,
+        waveform_import_format,
         waveform_vcd_export_path_input,
         waveform_vcd_export_threshold_input,
         waveform_error,
@@ -18101,6 +18389,7 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
             WaveformPanels {
                 view: waveform,
                 vcd_path: waveform_vcd_path_input,
+                import_format: waveform_import_format,
                 vcd_error: waveform_error,
                 vcd_export_path: waveform_vcd_export_path_input,
                 vcd_export_threshold: waveform_vcd_export_threshold_input,
@@ -19569,6 +19858,7 @@ fn symbol_shape_element(
 struct WaveformPanels<'a> {
     view: &'a WaveformView,
     vcd_path: Option<&'a Entity<InputState>>,
+    import_format: WaveformImportFormat,
     vcd_error: Option<&'a str>,
     vcd_export_path: Option<&'a Entity<InputState>>,
     vcd_export_threshold: Option<&'a Entity<InputState>>,
@@ -19590,6 +19880,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
     let WaveformPanels {
         view,
         vcd_path,
+        import_format,
         vcd_error,
         vcd_export_path,
         vcd_export_threshold,
@@ -19629,6 +19920,7 @@ fn waveform_panel(panels: WaveformPanels<'_>, cx: &mut Context<Workbench>) -> im
             vcd_path,
             vcd_error,
             project_open,
+            import_format,
             VcdImportSource::WaveformPanel,
             cx,
         ))
@@ -25688,6 +25980,59 @@ mod tests {
         path
     }
 
+    // Minimal valid FST stream (497 bytes) produced by the test-builder
+    // logic in `icstudio-results` (`vcd.rs` test helpers: big-endian block
+    // framing, a 321-byte header with timescale -9, a raw geometry block
+    // `[1]`, a zlib hierarchy block for scope `top` / wire var `clk`
+    // (length 1), and one `FST_BL_VCDATA_DYN_ALIAS2` block whose bits
+    // array is `0` at time 0 and whose single scalar wave changes `clk`
+    // to `1` at time 5). The literal is copied from the `FST_FIXTURE` in
+    // `icstudio-cli`'s `results import --format fst` test so the GUI and
+    // CLI exercise identical bytes: `icstudio-ui` has no FST writer, so
+    // the builder's output is embedded here as an escaped byte-string
+    // literal instead of being rebuilt in-test. Decoding it with
+    // `icstudio_results::read_fst` yields one signal, `top.clk`, on axis
+    // `[0, 5]` with values `[0, 1]`.
+    const FST_FIXTURE: &[u8] = b"\
+        \x00\x00\x00\x00\x00\x00\x00\x01\x49\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x05\x40\x05\xbf\x0a\x8b\x14\x57\
+        \x69\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\
+        \x01\x00\x00\x00\x00\x00\x00\x00\x01\xf7\x74\x65\x73\x74\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x08\x00\x00\x00\x00\x00\
+        \x00\x00\x63\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\
+        \x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x02\x01\x09\x01\x78\x9c\
+        \x33\x00\x00\x00\x31\x00\x31\x01\x5a\x01\x78\x9c\x63\x03\x00\x00\
+        \x07\x00\x07\x03\x00\x00\x00\x00\x00\x00\x00\x01\x78\x9c\x63\x60\
+        \x05\x00\x00\x07\x00\x06\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\
+        \x00\x00\x00\x00\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x02\x03\x00\
+        \x00\x00\x00\x00\x00\x00\x19\x00\x00\x00\x00\x00\x00\x00\x01\x00\
+        \x00\x00\x00\x00\x00\x00\x01\x01\x04\x00\x00\x00\x00\x00\x00\x00\
+        \x28\x00\x00\x00\x00\x00\x00\x00\x10\x78\x9c\xfb\xc7\x50\x92\x5f\
+        \xc0\xc0\x20\xc0\x90\x9c\x93\xcd\xc0\xc8\xf0\x1f\x00\x2a\x11\x04\
+        \x9c";
+
+    fn write_fst_file(root: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = root.join(name);
+        std::fs::write(&path, bytes).expect("write FST fixture");
+        path
+    }
+
     #[test]
     fn open_vcd_imports_signals_measurement_and_persists_when_project_open() {
         let root = TempRoot::new();
@@ -25762,6 +26107,81 @@ mod tests {
         assert_eq!(signal_names(&workbench), before);
 
         let error = workbench.open_vcd(Path::new("")).unwrap_err();
+        assert!(error.contains("empty"), "{error}");
+        assert_eq!(signal_names(&workbench), before);
+    }
+
+    #[test]
+    fn open_fst_imports_signals_and_persists_when_project_open() {
+        assert_eq!(FST_FIXTURE.len(), 497, "copied CLI FST fixture length");
+        let root = TempRoot::new();
+        let path = write_fst_file(root.path(), "top.fst", FST_FIXTURE);
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        workbench.open_fst(&path).expect("import FST");
+
+        assert_eq!(workbench.waveform_error, None);
+        let view = workbench.waveform.as_ref().expect("waveform view");
+        assert_eq!(view.signals(), ["top.clk"]);
+        let clk = view.signal("top.clk").expect("clk");
+        assert_eq!(clk.axis, [0.0, 5.0]);
+        assert_eq!(clk.values, [0.0, 1.0]);
+        assert_eq!(clk.unit, "logic");
+        assert_eq!(view.x_range(), Some((0.0, 5.0)));
+
+        // A project root is open, so the import auto-persisted under
+        // .icstudio/results/<runId>/ through the result store, exactly
+        // like the VCD import.
+        let stored =
+            icstudio_results::ResultStore::open(&root.path().join(".icstudio/results/fst-import"))
+                .expect("persisted FST import");
+        assert_eq!(stored.manifest().run_id, "fst-import");
+        assert_eq!(
+            stored,
+            icstudio_results::read_fst(FST_FIXTURE).expect("parse fixture FST")
+        );
+        assert_eq!(stored.signals()["top.clk"].values, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn open_fst_errors_keep_the_previous_view() {
+        let mut workbench = Workbench::new(None, None).with_results(fixture_results());
+        let signal_names = |workbench: &Workbench| -> Vec<String> {
+            workbench
+                .waveform
+                .as_ref()
+                .expect("waveform view")
+                .signals()
+                .iter()
+                .map(|name| name.to_string())
+                .collect()
+        };
+        let before = signal_names(&workbench);
+        assert_eq!(before.join(","), "v(in),v(out)");
+
+        let root = TempRoot::new();
+        // Malformed FST bytes are named as invalid FST and change nothing.
+        let bad = write_fst_file(root.path(), "bad.fst", b"not an fst file");
+        let error = workbench.open_fst(&bad).unwrap_err();
+        assert!(
+            error.contains(&format!("invalid FST '{}':", bad.display())),
+            "{error}"
+        );
+        assert_eq!(workbench.waveform_error.as_deref(), Some(error.as_str()));
+        assert_eq!(signal_names(&workbench), before);
+
+        // A missing file is named as cannot read FST (the CLI wording,
+        // with the path as given) and changes nothing.
+        let missing = root.path().join("missing.fst");
+        let error = workbench.open_fst(&missing).unwrap_err();
+        assert!(
+            error.contains(&format!("cannot read FST '{}':", missing.display())),
+            "{error}"
+        );
+        assert_eq!(workbench.waveform_error.as_deref(), Some(error.as_str()));
+        assert_eq!(signal_names(&workbench), before);
+
+        let error = workbench.open_fst(Path::new("")).unwrap_err();
         assert!(error.contains("empty"), "{error}");
         assert_eq!(signal_names(&workbench), before);
     }
@@ -26197,6 +26617,192 @@ mod tests {
                 window.find("waveform-measure-value").value(),
                 Some("max = 1 logic")
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn signals_panel_imports_a_typed_fst_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let path = write_fst_file(root.path(), "top.fst", FST_FIXTURE);
+        let path_text = path.to_str().expect("UTF-8 temp path");
+        let (window, content) =
+            open_workbench(cx, Workbench::new(None, Some(root.path().to_path_buf())));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            // The first frame created the input states; the second paints them.
+            window.render_frame(cx);
+
+            window.click("sidebar-tab-signals", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("vcd-path-input").is_some());
+            // VCD is the documented default format of the import chips.
+            assert_eq!(window.find("vcd-import-format-vcd").selected(), Some(true));
+            assert_eq!(window.find("vcd-import-format-fst").selected(), Some(false));
+
+            window.click("vcd-import-format-fst", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("vcd-import-format-vcd").selected(), Some(false));
+            assert_eq!(window.find("vcd-import-format-fst").selected(), Some(true));
+
+            type_into(window, cx, "vcd-path-input", path_text);
+            window.click("vcd-import-button", cx);
+
+            assert_eq!(
+                window.find("waveform-signal-top.clk").value(),
+                Some("top.clk")
+            );
+            assert_eq!(
+                window.find("waveform-measure-value").value(),
+                Some("max = 1 logic")
+            );
+            assert!(window.try_find("vcd-error").is_none());
+
+            let workbench = content.read(cx);
+            let view = workbench.waveform.as_ref().expect("waveform view");
+            assert_eq!(view.signals(), ["top.clk"]);
+            let clk = view.signal("top.clk").expect("clk");
+            assert_eq!(clk.axis, [0.0, 5.0]);
+            assert_eq!(clk.values, [0.0, 1.0]);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_panel_imports_a_typed_fst_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let path = write_fst_file(root.path(), "top.fst", FST_FIXTURE);
+        let path_text = path.to_str().expect("UTF-8 temp path");
+        let workbench =
+            Workbench::new(None, Some(root.path().to_path_buf())).with_results(fixture_results());
+        // The taller window: the import controls sit below the plot and
+        // the cursor, family, expression, and CSV/PNG sections in the
+        // centre waveform panel, outside the default window's fold.
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // VCD is the documented default format of the centre panel
+            // import chips.
+            assert_eq!(
+                window.find("waveform-import-format-vcd").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-import-format-fst").selected(),
+                Some(false)
+            );
+
+            window.click("waveform-import-format-fst", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("waveform-import-format-vcd").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("waveform-import-format-fst").selected(),
+                Some(true)
+            );
+            // The Signals panel keeps its own (default VCD) format state.
+            assert_eq!(window.find("vcd-import-format-vcd").selected(), Some(true));
+            assert_eq!(window.find("vcd-import-format-fst").selected(), Some(false));
+
+            type_into(window, cx, "waveform-vcd-path-input", path_text);
+            window.click("waveform-vcd-import-button", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("waveform-signal-top.clk").value(),
+                Some("top.clk")
+            );
+            assert!(window.try_find("waveform-vcd-error").is_none());
+
+            let workbench = content.read(cx);
+            let view = workbench.waveform.as_ref().expect("waveform view");
+            assert_eq!(view.signals(), ["top.clk"]);
+            let clk = view.signal("top.clk").expect("clk");
+            assert_eq!(clk.axis, [0.0, 5.0]);
+            assert_eq!(clk.values, [0.0, 1.0]);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_panel_fst_import_malformed_keeps_previous_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let bad = write_fst_file(root.path(), "bad.fst", b"not an fst file");
+        let bad_text = bad.to_str().expect("UTF-8 temp path");
+        let workbench = Workbench::new(None, None).with_results(fixture_results());
+        // The taller window: the import controls sit below the plot and
+        // the cursor, family, expression, and CSV/PNG sections in the
+        // centre waveform panel, outside the default window's fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("waveform-import-format-fst", cx);
+            window.render_frame(cx);
+            type_into(window, cx, "waveform-vcd-path-input", bad_text);
+            window.click("waveform-vcd-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("waveform-vcd-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.starts_with(&format!("error: invalid FST '{bad_text}':")),
+                "{error}"
+            );
+            // The previous waveform view is unchanged.
+            assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn signals_panel_fst_import_missing_file_keeps_previous_view(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let missing_text = root
+            .path()
+            .join("missing.fst")
+            .to_str()
+            .expect("UTF-8 temp path")
+            .to_string();
+        let workbench = Workbench::new(None, None).with_results(fixture_results());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("vcd-import-format-fst", cx);
+            window.render_frame(cx);
+            type_into(window, cx, "vcd-path-input", &missing_text);
+            window.click("vcd-import-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("vcd-error")
+                .value()
+                .expect("error label")
+                .to_string();
+            assert!(
+                error.starts_with(&format!("error: cannot read FST '{missing_text}':")),
+                "{error}"
+            );
+            // The previous waveform view is unchanged.
+            assert_eq!(window.find("waveform-signal-v(in)").value(), Some("v(in)"));
         })
         .unwrap();
     }
