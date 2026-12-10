@@ -62,6 +62,7 @@ Commands:\n\
 \x20 results import --path PATH --input FILE [--format vcd|fst]\n\
 \x20 lef inspect --input FILE\n\
 \x20 lef emit --input FILE --output FILE\n\
+\x20 lef technology --input FILE [--name NAME]\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -1889,14 +1890,34 @@ fn layout_summary_json(layout: &icstudio_project::Layout, revision: u64) -> Stri
     )
 }
 
-/// `lef inspect|emit --input FILE [--output FILE]`.
+/// `lef inspect|emit|technology --input FILE [--output FILE] [--name NAME]`.
 ///
 /// LEF is parsed and emitted as a standalone file surface only: there is
 /// deliberately no project technology attachment here (no `--path`, nothing
-/// is stored in a project, and no `Technology` is built from the library).
-/// Attaching a LEF library to a project technology remains the #29/#36
-/// design work; until then LEF reaches layouts only as the
-/// `layout import --format def --lef` companion.
+/// is stored in a project). Attaching a LEF library to a project technology
+/// remains the #29/#36 design work; until then LEF reaches layouts only as
+/// the `layout import --format def --lef` companion.
+///
+/// `lef technology` is a read-only conversion surface only: it builds the
+/// technology view in memory, prints it, and stores nothing -- no project
+/// technology is attached or persisted. The view is the local
+/// `icstudio_project` (`lefdef`) [`icstudio_project::Technology`] type, not
+/// `icstudio_pdk::Technology`: as the `lefdef` crate documentation states,
+/// the `icstudio-pdk` crate owns the canonical PDK `Technology` type, but
+/// it depends on `icstudio-project`, so `icstudio-project` cannot import
+/// it without a cycle; the local type mirrors its layer-purpose/GDS shape.
+/// Per [`icstudio_project::LefLibrary::to_technology`], routing layers get
+/// purpose `"drawing"` and cut layers `"cut"`, `MASTERSLICE` layers are
+/// excluded, and included layers are numbered in LEF file order with
+/// `gds_layer` starting at 1 and `gds_datatype` equal to the zero-based
+/// position among included layers. `--name` supplies the technology name
+/// and defaults to `"lef"` when omitted; an empty `--name ""` is a named
+/// usage error (`lef technology --name requires a non-empty value`),
+/// decided here rather than passing an empty name downstream, matching
+/// the sibling commands' discipline of rejecting malformed option values
+/// at parse time (like `take_option` rejecting a missing or `--`-prefixed
+/// value). `lef technology` prints one bounded JSON line (see
+/// [`lef_technology_json`]).
 ///
 /// `lef inspect` prints one bounded JSON line (see [`lef_summary_json`]).
 /// `lef emit` serializes the parsed library with
@@ -1920,6 +1941,22 @@ fn lef_command(root: &Path, args: &mut Vec<String>, out: &mut dyn Write) -> Resu
             require_empty(args)?;
             let library = load_lef_library(root, &input)?;
             writeln!(out, "{}", lef_summary_json(&library))?;
+            Ok(())
+        }
+        "technology" => {
+            let input = take_option(args, "--input")?
+                .ok_or_else(|| usage("lef technology requires --input"))?;
+            let name = match take_option(args, "--name")? {
+                Some(name) if name.is_empty() => {
+                    return Err(usage("lef technology --name requires a non-empty value"));
+                }
+                Some(name) => name,
+                None => "lef".to_string(),
+            };
+            require_empty(args)?;
+            let library = load_lef_library(root, &input)?;
+            let technology = library.to_technology(name);
+            writeln!(out, "{}", lef_technology_json(&technology))?;
             Ok(())
         }
         "emit" => {
@@ -2031,6 +2068,45 @@ fn lef_summary_json(library: &icstudio_project::LefLibrary) -> String {
         vias.join(","),
         library.macros.len(),
         macros.join(",")
+    )
+}
+
+/// Bounded LEF technology JSON (one line), the read-only print surface for
+/// the local `lefdef` [`icstudio_project::Technology`] view built by
+/// [`icstudio_project::LefLibrary::to_technology`] (not the canonical
+/// `icstudio_pdk::Technology`; see [`lef_command`]):
+/// `{"name":...,"dbuPerMicron":int,"layerCount":int,
+/// "layers":[{"name":...,"purpose":"drawing"|"cut","gdsLayer":int,
+/// "gdsDatatype":int,"type":"ROUTING"|"CUT"}...]}`
+/// where `type` is the LEF keyword from
+/// [`icstudio_project::LefLayerType::as_str`]. Routing layers carry purpose
+/// `"drawing"` and cut layers `"cut"`; `MASTERSLICE` layers never appear
+/// (excluded by `to_technology`). The `layers` list is capped at
+/// [`MAX_SUMMARY_ENTRIES`] entries; `layerCount` is always the exact
+/// included-layer count, so any truncation is visible by comparing the
+/// count with the list length.
+fn lef_technology_json(technology: &icstudio_project::Technology) -> String {
+    let layers = technology
+        .layers
+        .iter()
+        .take(MAX_SUMMARY_ENTRIES)
+        .map(|layer| {
+            format!(
+                "{{\"name\":{},\"purpose\":{},\"gdsLayer\":{},\"gdsDatatype\":{},\"type\":{}}}",
+                json_string(&layer.name),
+                json_string(&layer.purpose),
+                layer.gds_layer,
+                layer.gds_datatype,
+                json_string(layer.layer_type.as_str())
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "{{\"name\":{},\"dbuPerMicron\":{},\"layerCount\":{},\"layers\":[{}]}}",
+        json_string(&technology.name),
+        technology.dbu_per_micron,
+        technology.layers.len(),
+        layers.join(",")
     )
 }
 
@@ -3550,6 +3626,7 @@ mod tests {
             "project links --path PATH",
             "lef inspect --input FILE",
             "lef emit --input FILE --output FILE",
+            "lef technology --input FILE [--name NAME]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -8926,7 +9003,7 @@ $enddefinitions $end
     }
 
     /// A fresh temporary directory for the standalone `lef` tests. Unlike
-    /// `new_commands_project` this is not a project: `lef inspect|emit`
+    /// `new_commands_project` this is not a project: `lef inspect|emit|technology`
     /// take no `--path` and store nothing.
     fn lef_temp_dir(label: &str) -> PathBuf {
         static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -8940,7 +9017,7 @@ $enddefinitions $end
         directory
     }
 
-    /// LEF fixture for `lef inspect|emit`, adapted from the
+    /// LEF fixture for `lef inspect|emit|technology`, adapted from the
     /// `icstudio-project` LEF/DEF test sample: routing/cut/masterslice
     /// layers, one via, a fully described macro, and a bare macro with no
     /// class/size/site/OBS. DBU is 2000 (not the 1000 default) so the
@@ -9204,6 +9281,251 @@ END LIBRARY
     }
 
     #[test]
+    fn lef_technology_reports_the_converted_layers() {
+        let root = lef_temp_dir("leftechnology");
+        let input = write_text_file(&root, "design.lef", LEF_CLI_FIXTURE);
+
+        // Direct conversion is the oracle: the CLI output must equal it
+        // field by field. Routing gets purpose "drawing", cut gets "cut",
+        // and the MASTERSLICE layer (OVERLAP) is excluded.
+        let library = icstudio_project::parse_lef(LEF_CLI_FIXTURE).expect("parse fixture LEF");
+        let expected_default = library.to_technology("lef");
+        assert_eq!(expected_default.dbu_per_micron, 2000);
+        assert_eq!(expected_default.layers.len(), 2);
+        assert!(expected_default.layer("OVERLAP").is_none());
+
+        // Without --name the technology name defaults to "lef".
+        let (status, out, err) = run_capture(&["lef", "technology", "--input", &input]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(!out.contains("OVERLAP"), "{out}");
+        let converted = summary(&out);
+        assert_eq!(
+            converted.get("name").and_then(|value| value.as_str()),
+            Some("lef")
+        );
+        assert_eq!(
+            converted.get("name").and_then(|value| value.as_str()),
+            Some(expected_default.name.as_str())
+        );
+        assert_eq!(
+            converted
+                .get("dbuPerMicron")
+                .and_then(|value| value.as_i64()),
+            Some(expected_default.dbu_per_micron)
+        );
+        assert_eq!(
+            converted.get("layerCount").and_then(|value| value.as_i64()),
+            Some(expected_default.layers.len() as i64)
+        );
+        let layers = converted
+            .get("layers")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(layers.len(), expected_default.layers.len());
+        for (index, expected) in expected_default.layers.iter().enumerate() {
+            let layer = &layers[index];
+            assert_eq!(
+                layer.get("name").and_then(|value| value.as_str()),
+                Some(expected.name.as_str()),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("purpose").and_then(|value| value.as_str()),
+                Some(expected.purpose.as_str()),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("gdsLayer").and_then(|value| value.as_i64()),
+                Some(i64::from(expected.gds_layer)),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("gdsDatatype").and_then(|value| value.as_i64()),
+                Some(i64::from(expected.gds_datatype)),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("type").and_then(|value| value.as_str()),
+                Some(expected.layer_type.as_str()),
+                "layer {index}"
+            );
+        }
+        // The fixture's included layers, spelled out: metal1 is routing
+        // (gds 1/0, "drawing") and via1 is cut (gds 2/1, "cut").
+        assert_eq!(
+            layers[0].get("name").and_then(|value| value.as_str()),
+            Some("metal1")
+        );
+        assert_eq!(
+            layers[0].get("purpose").and_then(|value| value.as_str()),
+            Some("drawing")
+        );
+        assert_eq!(
+            layers[0].get("gdsLayer").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            layers[0]
+                .get("gdsDatatype")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            layers[0].get("type").and_then(|value| value.as_str()),
+            Some("ROUTING")
+        );
+        assert_eq!(
+            layers[1].get("name").and_then(|value| value.as_str()),
+            Some("via1")
+        );
+        assert_eq!(
+            layers[1].get("purpose").and_then(|value| value.as_str()),
+            Some("cut")
+        );
+        assert_eq!(
+            layers[1].get("gdsLayer").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            layers[1]
+                .get("gdsDatatype")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            layers[1].get("type").and_then(|value| value.as_str()),
+            Some("CUT")
+        );
+
+        // --name is honoured; everything else still equals the direct
+        // conversion under that name.
+        let expected_named = library.to_technology("demo-tech");
+        let (status, out, err) = run_capture(&[
+            "lef",
+            "technology",
+            "--input",
+            &input,
+            "--name",
+            "demo-tech",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let converted = summary(&out);
+        assert_eq!(
+            converted.get("name").and_then(|value| value.as_str()),
+            Some("demo-tech")
+        );
+        assert_eq!(
+            converted.get("name").and_then(|value| value.as_str()),
+            Some(expected_named.name.as_str())
+        );
+        assert_eq!(
+            converted
+                .get("dbuPerMicron")
+                .and_then(|value| value.as_i64()),
+            Some(expected_named.dbu_per_micron)
+        );
+        assert_eq!(
+            converted.get("layerCount").and_then(|value| value.as_i64()),
+            Some(expected_named.layers.len() as i64)
+        );
+        let layers = converted
+            .get("layers")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(layers.len(), expected_named.layers.len());
+        for (index, expected) in expected_named.layers.iter().enumerate() {
+            let layer = &layers[index];
+            assert_eq!(
+                layer.get("name").and_then(|value| value.as_str()),
+                Some(expected.name.as_str()),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("purpose").and_then(|value| value.as_str()),
+                Some(expected.purpose.as_str()),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("gdsLayer").and_then(|value| value.as_i64()),
+                Some(i64::from(expected.gds_layer)),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("gdsDatatype").and_then(|value| value.as_i64()),
+                Some(i64::from(expected.gds_datatype)),
+                "layer {index}"
+            );
+            assert_eq!(
+                layer.get("type").and_then(|value| value.as_str()),
+                Some(expected.layer_type.as_str()),
+                "layer {index}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn lef_technology_bounds_lists_but_keeps_exact_counts() {
+        let root = lef_temp_dir("leftechnologybounded");
+        let mut text = String::from("VERSION 5.8 ;\n");
+        for index in 0..70 {
+            text.push_str(&format!("LAYER L{index}\n  TYPE ROUTING ;\nEND L{index}\n"));
+        }
+        text.push_str("END LIBRARY\n");
+        let input = write_text_file(&root, "many.lef", &text);
+
+        let (status, out, err) = run_capture(&["lef", "technology", "--input", &input]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let converted = summary(&out);
+        assert_eq!(
+            converted.get("name").and_then(|value| value.as_str()),
+            Some("lef")
+        );
+        assert_eq!(
+            converted.get("layerCount").and_then(|value| value.as_i64()),
+            Some(70)
+        );
+        let layers = converted
+            .get("layers")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(layers.len(), MAX_SUMMARY_ENTRIES);
+        assert_eq!(
+            layers[0].get("name").and_then(|value| value.as_str()),
+            Some("L0")
+        );
+        assert_eq!(
+            layers[0].get("gdsLayer").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            layers[0]
+                .get("gdsDatatype")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let last = layers.last().unwrap();
+        assert_eq!(
+            last.get("name").and_then(|value| value.as_str()),
+            Some("L63")
+        );
+        assert_eq!(
+            last.get("gdsLayer").and_then(|value| value.as_i64()),
+            Some(64)
+        );
+        assert_eq!(
+            last.get("gdsDatatype").and_then(|value| value.as_i64()),
+            Some(63)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn lef_emit_round_trips_and_overwrites_the_output() {
         let root = lef_temp_dir("lefemit");
         let input = write_text_file(&root, "design.lef", LEF_CLI_FIXTURE);
@@ -9251,13 +9573,13 @@ END LIBRARY
     }
 
     #[test]
-    fn lef_inspect_and_emit_name_missing_and_malformed_inputs() {
+    fn lef_inspect_emit_and_technology_name_missing_and_malformed_inputs() {
         let root = lef_temp_dir("leferrors");
         let output = root.join("emitted.lef");
         let output_text = output.to_string_lossy().to_string();
 
-        // A missing input is named with the path as given, in both
-        // subcommands, and emit writes nothing.
+        // A missing input is named with the path as given, in each
+        // subcommand, and emit writes nothing.
         let missing = root.join("absent.lef");
         let missing_text = missing.to_string_lossy().to_string();
         for arguments in [
@@ -9270,6 +9592,7 @@ END LIBRARY
                 "--output",
                 &output_text,
             ],
+            vec!["lef", "technology", "--input", &missing_text],
         ] {
             let (status, out, err) = run_capture(&arguments);
             assert_eq!(status, 1);
@@ -9281,7 +9604,7 @@ END LIBRARY
             assert!(!output.exists());
         }
 
-        // Malformed LEF (unterminated LAYER) is named in both subcommands,
+        // Malformed LEF (unterminated LAYER) is named in each subcommand,
         // and emit writes nothing.
         let malformed = write_text_file(&root, "malformed.lef", "LAYER metal1\n  TYPE ROUTING ;\n");
         for arguments in [
@@ -9294,6 +9617,7 @@ END LIBRARY
                 "--output",
                 &output_text,
             ],
+            vec!["lef", "technology", "--input", &malformed],
         ] {
             let (status, out, err) = run_capture(&arguments);
             assert_eq!(status, 1);
@@ -9313,6 +9637,23 @@ END LIBRARY
             (vec!["lef"], "lef requires a subcommand"),
             (vec!["lef", "inspect"], "lef inspect requires --input"),
             (vec!["lef", "emit"], "lef emit requires --input"),
+            (vec!["lef", "technology"], "lef technology requires --input"),
+            (
+                vec!["lef", "technology", "--name", "demo"],
+                "lef technology requires --input",
+            ),
+            (
+                vec!["lef", "technology", "--input", "design.lef", "--name", ""],
+                "lef technology --name requires a non-empty value",
+            ),
+            (
+                vec!["lef", "technology", "--input", "design.lef", "--bogus", "x"],
+                "unexpected arguments: --bogus x",
+            ),
+            (
+                vec!["lef", "technology", "--input", "design.lef", "extra"],
+                "unexpected arguments: extra",
+            ),
             (
                 vec!["lef", "emit", "--input", "design.lef"],
                 "lef emit requires --output",
@@ -9334,10 +9675,14 @@ END LIBRARY
                 "{needle}: {err}"
             );
         }
-        // Usage errors print the usage text, which documents both commands.
+        // Usage errors print the usage text, which documents each command.
         let (status, _, err) = run_capture(&["lef", "frobnicate"]);
         assert_eq!(status, 1);
         assert!(err.contains("lef inspect --input FILE"), "{err}");
         assert!(err.contains("lef emit --input FILE --output FILE"), "{err}");
+        assert!(
+            err.contains("lef technology --input FILE [--name NAME]"),
+            "{err}"
+        );
     }
 }
