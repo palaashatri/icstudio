@@ -36,6 +36,24 @@
 //! units of the segment and a via point within
 //! [`VIA_POINT_HIT_TOLERANCE`] canvas units of its centre.
 //!
+//! Scene precedence: a resolved stored graphical wire suppresses the
+//! generated routed lane for the *same definite pin pair* — the stored
+//! wire renders alone for that pair. A routed segment carries its
+//! definite pair in [`WireSegment::routed_endpoints`] exactly when the
+//! router itself decides that pair: both pins of a two-pin net
+//! (its bus-lane stub route, its A* chain, or the bus-lane fallback),
+//! and each consecutive link of a multi-pin net's A* chain. A
+//! multi-pin net's bus-lane route belongs to no pair (its stubs and
+//! trunk are shared by every pin), so a stored wire between two of
+//! its pins never suppresses it — the remaining pins still need the
+//! shared lane. A dangling stored wire is not resolved and suppresses
+//! nothing. The bend vertices of a definite-pair lane are the points
+//! where two of its segments meet at a right angle (never a pin
+//! anchor); they are materializable in Wire mode (see
+//! [`SchematicScene::routed_bend_at`], tolerance
+//! [`VIA_POINT_HIT_TOLERANCE`]). Presses on a multi-pin bus lane, on a
+//! straight segment with no bend, or on a pin anchor have no bend.
+//!
 //! Graphical instance orientations rotate each pin anchor around the
 //! instance centre (see [`orient_point`]): the quarter-turn cycles
 //! counter-clockwise on the canvas and the mirror bit flips the
@@ -723,6 +741,11 @@ pub struct WireSegment {
     source_index: Option<usize>,
     /// Leg index within its graphical wire's polyline (0 for routed).
     segment_index: usize,
+    /// Canonical definite endpoint pin pair this routed segment
+    /// belongs to (see the module docs), or `None` for a graphical
+    /// segment and for a routed segment of a multi-pin bus lane,
+    /// which belongs to no single pair.
+    routed_endpoints: Option<(PinRef, PinRef)>,
 }
 
 impl WireSegment {
@@ -770,6 +793,55 @@ impl WireSegment {
     /// Leg index within the graphical wire's polyline.
     pub fn segment_index(&self) -> usize {
         self.segment_index
+    }
+
+    /// The definite endpoint pin pair this routed segment was
+    /// generated for (canonical order), or `None` when the segment
+    /// belongs to no single pair: a graphical segment, or a stub or
+    /// trunk segment of a multi-pin net's shared bus lane. Only
+    /// segments with a pair can be suppressed by a stored graphical
+    /// wire between the same pins, and only their bends are
+    /// materializable (see [`SchematicScene::routed_bend_at`]).
+    pub fn routed_endpoints(&self) -> Option<(&PinRef, &PinRef)> {
+        self.routed_endpoints.as_ref().map(|(from, to)| (from, to))
+    }
+}
+
+/// One bend vertex of an auto-routed named-net lane: a point where two
+/// segments of the same definite pin pair meet at a right angle. The
+/// pair are the lane's endpoint pins, so a bend identifies the stored
+/// via wire that materializing it would create — the eligibility
+/// rule is exactly that this pair exists (see the module docs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoutedBend {
+    from_pin: PinRef,
+    to_pin: PinRef,
+    point: Point,
+}
+
+impl RoutedBend {
+    /// First endpoint pin of the lane (canonical order).
+    pub fn from_pin(&self) -> &PinRef {
+        &self.from_pin
+    }
+
+    /// Second endpoint pin of the lane (canonical order).
+    pub fn to_pin(&self) -> &PinRef {
+        &self.to_pin
+    }
+
+    /// Bend vertex in canvas coordinates.
+    pub fn point(&self) -> Point {
+        self.point
+    }
+}
+
+/// The unordered pin pair `(a, b)` in canonical (sorted) order.
+fn canonical_pin_pair(a: &PinRef, b: &PinRef) -> (PinRef, PinRef) {
+    if a <= b {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
     }
 }
 
@@ -1079,9 +1151,19 @@ impl SchematicScene {
         preview: Option<(&str, Point)>,
     ) -> Self {
         let instances = layout_instances(schematic, positions, preview);
-        let (mut wires, mut warnings) = route_nets(&instances);
         let (graphical_wires, graphical_warnings) =
             resolve_graphical_wires(&instances, schematic.wires());
+        // Scene precedence (see the module docs): a resolved stored
+        // graphical wire suppresses the generated routed lane for the
+        // same definite pin pair, so the stored wire is the only
+        // rendering of that pair. Dangling wires never resolve, so
+        // they suppress nothing. Warnings keep their historical
+        // order: routed nets first, then graphical wires.
+        let suppressed: BTreeSet<(PinRef, PinRef)> = graphical_wires
+            .iter()
+            .map(|wire| canonical_pin_pair(&wire.from, &wire.to))
+            .collect();
+        let (mut wires, mut warnings) = route_nets(&instances, &suppressed);
         warnings.extend(graphical_warnings);
         for (graphical_index, wire) in graphical_wires.iter().enumerate() {
             for (segment_index, pair) in wire.points.windows(2).enumerate() {
@@ -1092,6 +1174,7 @@ impl SchematicScene {
                     graphical_index: Some(graphical_index),
                     source_index: Some(wire.source_index),
                     segment_index,
+                    routed_endpoints: None,
                 });
             }
         }
@@ -1139,7 +1222,10 @@ impl SchematicScene {
     }
 
     /// Routed wire segments, grouped by net in net-name order, followed
-    /// by the segments of the graphical IR wires.
+    /// by the segments of the graphical IR wires. A routed segment
+    /// whose definite pin pair (see [`WireSegment::routed_endpoints`])
+    /// is joined by a resolved stored graphical wire is suppressed:
+    /// the stored wire's segments are the only rendering of that pair.
     pub fn wires(&self) -> &[WireSegment] {
         &self.wires
     }
@@ -1244,6 +1330,103 @@ impl SchematicScene {
             }
         }
         best.map(|(hit, _)| hit)
+    }
+
+    /// Every bend vertex of every definite-pair routed lane, in scene
+    /// order (see the module docs for which lanes have a definite
+    /// pair). A bend is a point shared by two segments of the same
+    /// pair meeting at a right angle, excluding the pair's own pin
+    /// anchors: multi-pin bus-lane stubs/trunks, straight segments,
+    /// and straight-through (collinear) vertices contribute none.
+    pub fn routed_bends(&self) -> Vec<RoutedBend> {
+        // Group routed segments by their definite pair, keeping
+        // first-appearance order so the result is deterministic.
+        let mut groups: Vec<((PinRef, PinRef), Vec<&WireSegment>)> = Vec::new();
+        for segment in &self.wires {
+            let Some(pair) = segment.routed_endpoints.as_ref() else {
+                continue;
+            };
+            match groups.iter_mut().find(|(key, _)| key == pair) {
+                Some((_, segments)) => segments.push(segment),
+                None => groups.push((pair.clone(), vec![segment])),
+            }
+        }
+        let mut bends = Vec::new();
+        for ((from_pin, to_pin), segments) in &groups {
+            let (Some(from_anchor), Some(to_anchor)) = (
+                self.pin_anchor(&from_pin.instance, from_pin.pin),
+                self.pin_anchor(&to_pin.instance, to_pin.pin),
+            ) else {
+                continue;
+            };
+            // Candidate vertices in first-appearance order.
+            let mut vertices: Vec<Point> = Vec::new();
+            for segment in segments {
+                for point in [segment.from, segment.to] {
+                    if !vertices.contains(&point) {
+                        vertices.push(point);
+                    }
+                }
+            }
+            for point in vertices {
+                if point == from_anchor || point == to_anchor {
+                    continue;
+                }
+                // A bend needs at least two incident segments of this
+                // pair, one horizontal and one vertical; a
+                // straight-through vertex has only one orientation.
+                let mut horizontal = false;
+                let mut vertical = false;
+                let mut incident = 0usize;
+                for segment in segments.iter() {
+                    if segment.from == point {
+                        incident += 1;
+                        if segment.horizontal() {
+                            horizontal = true;
+                        } else {
+                            vertical = true;
+                        }
+                    }
+                    if segment.to == point {
+                        incident += 1;
+                        if segment.horizontal() {
+                            horizontal = true;
+                        } else {
+                            vertical = true;
+                        }
+                    }
+                }
+                if incident >= 2 && horizontal && vertical {
+                    bends.push(RoutedBend {
+                        from_pin: from_pin.clone(),
+                        to_pin: to_pin.clone(),
+                        point,
+                    });
+                }
+            }
+        }
+        bends
+    }
+
+    /// The routed-lane bend nearest the point, when within
+    /// [`VIA_POINT_HIT_TOLERANCE`] of its vertex (the same tolerance
+    /// family as a stored via point): the bend a Wire-mode press
+    /// materializes. Ties keep the earliest bend in scene order.
+    /// `None` everywhere else — notably on a multi-pin bus lane, on a
+    /// straight segment, and at a pin anchor.
+    pub fn routed_bend_at(&self, x: f32, y: f32) -> Option<RoutedBend> {
+        let mut best: Option<(RoutedBend, f32)> = None;
+        for bend in self.routed_bends() {
+            let distance = ((bend.point.x - x).powi(2) + (bend.point.y - y).powi(2)).sqrt();
+            if distance <= VIA_POINT_HIT_TOLERANCE
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, best_distance)| distance < *best_distance)
+            {
+                best = Some((bend, distance));
+            }
+        }
+        best.map(|(bend, _)| bend)
     }
 
     /// The topmost instance containing the point, by name.
@@ -1593,7 +1776,37 @@ fn bus_glyphs_for_instance(instance: &SceneInstance) -> Vec<SceneBusGlyph> {
 /// cannot be routed, the original bus-lane segments are kept and the
 /// failures are returned as warnings. Returns the segments in net-name
 /// order plus any routing warnings, also in net-name order.
-fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
+///
+/// Definite pairs (see the module docs): a two-pin net's segments —
+/// bus lane, A* chain, or bus-lane fallback alike — all belong to its
+/// one pair. A multi-pin net's A* chain segments belong to their
+/// consecutive link pair; its bus-lane segments (emitted only when
+/// unobstructed, or as the fallback when a chain link fails) belong
+/// to no pair. Segments whose definite pair is in `suppressed` (a
+/// resolved stored graphical wire joins the same pins) are dropped:
+/// the stored wire wins, and the lane it replaces is never rendered,
+/// materializable, or counted in the bounds.
+fn route_nets(
+    instances: &[SceneInstance],
+    suppressed: &BTreeSet<(PinRef, PinRef)>,
+) -> (Vec<WireSegment>, Vec<String>) {
+    let pin_ref = |instance_index: usize, pin: &ScenePin| PinRef {
+        instance: instances[instance_index].name.clone(),
+        pin: pin.index,
+    };
+    // Appends `segments` unless a segment's definite pair is
+    // suppressed by a stored graphical wire (scene precedence).
+    let extend_unsuppressed = |wires: &mut Vec<WireSegment>, segments: Vec<WireSegment>| {
+        for segment in segments {
+            let suppressed_segment = segment
+                .routed_endpoints
+                .as_ref()
+                .is_some_and(|pair| suppressed.contains(pair));
+            if !suppressed_segment {
+                wires.push(segment);
+            }
+        }
+    };
     let mut pins_by_net: BTreeMap<&str, Vec<(usize, &ScenePin)>> = BTreeMap::new();
     for (instance_index, instance) in instances.iter().enumerate() {
         for pin in &instance.pins {
@@ -1627,6 +1840,16 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
             .map(|(_, pin)| pin.position.y)
             .fold(f32::NEG_INFINITY, f32::max);
 
+        // Exactly two pins make every bus-lane segment below definite
+        // for that one pair; with more pins the shared stubs/trunk
+        // belong to no pair (see the module docs).
+        let net_pair = (pins.len() == 2).then(|| {
+            canonical_pin_pair(
+                &pin_ref(pins[0].0, pins[0].1),
+                &pin_ref(pins[1].0, pins[1].1),
+            )
+        });
+
         let mut net_segments = Vec::new();
         for (_, pin) in pins {
             if pin.position.x != trunk_x {
@@ -1637,6 +1860,7 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
                     graphical_index: None,
                     source_index: None,
                     segment_index: 0,
+                    routed_endpoints: net_pair.clone(),
                 });
             }
         }
@@ -1648,6 +1872,7 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
                 graphical_index: None,
                 source_index: None,
                 segment_index: 0,
+                routed_endpoints: net_pair.clone(),
             });
         }
 
@@ -1660,7 +1885,7 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
             .iter()
             .any(|segment| polyline_crosses_obstacles(&[segment.from, segment.to], &obstacles));
         if !obstructed {
-            wires.extend(net_segments);
+            extend_unsuppressed(&mut wires, net_segments);
             continue;
         }
 
@@ -1687,6 +1912,12 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
             if let Some(warning) = warning {
                 chain_warnings.push(warning);
             }
+            // Each chain link is a pin-to-pin route, so its segments
+            // are definite for that link's pair — suppressible by a
+            // stored wire between the same pins, and their bends
+            // materializable to that pair.
+            let link_pair =
+                canonical_pin_pair(&pin_ref(from_index, from_pin), &pin_ref(to_index, to_pin));
             for window in points.windows(2) {
                 chain.push(WireSegment {
                     net: (*net).to_string(),
@@ -1695,14 +1926,15 @@ fn route_nets(instances: &[SceneInstance]) -> (Vec<WireSegment>, Vec<String>) {
                     graphical_index: None,
                     source_index: None,
                     segment_index: 0,
+                    routed_endpoints: Some(link_pair.clone()),
                 });
             }
         }
         if chain_warnings.is_empty() {
-            wires.extend(chain);
+            extend_unsuppressed(&mut wires, chain);
         } else {
             warnings.extend(chain_warnings);
-            wires.extend(net_segments);
+            extend_unsuppressed(&mut wires, net_segments);
         }
     }
     (wires, warnings)
@@ -3260,6 +3492,204 @@ mod tests {
         for segment in &segments {
             assert_route_avoids(&[segment.from(), segment.to()], &[third]);
         }
+    }
+
+    #[test]
+    fn stored_wire_suppresses_routed_lane_for_same_pin_pair() {
+        // `n` joins R1.0-R2.0 and `gnd` joins R1.1-R2.1. The stored
+        // wire on the `n` pair must replace that pair's routed lane
+        // outright (scene precedence), while the untouched `gnd`
+        // lane keeps routing — and the plain scene's `n` bends are
+        // the materializable ones.
+        let plain_schematic = Schematic::new("precedence")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["n", "gnd"]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["n", "gnd"]))
+            .expect("add R2")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 100))
+            .expect("position R2");
+        let pair = (pin_ref("R1", 0), pin_ref("R2", 0));
+        let plain = SchematicScene::layout(&plain_schematic);
+        assert!(plain.warnings().is_empty(), "{:?}", plain.warnings());
+        let plain_n: Vec<&WireSegment> = plain
+            .wires()
+            .iter()
+            .filter(|segment| segment.net() == "n")
+            .collect();
+        assert!(!plain_n.is_empty());
+        assert!(
+            plain_n
+                .iter()
+                .all(|segment| segment.routed_endpoints() == Some((&pair.0, &pair.1))),
+            "every two-pin lane segment is definite for the pair: {plain_n:?}"
+        );
+        let bend = plain
+            .routed_bends()
+            .into_iter()
+            .find(|bend| bend.from_pin() == &pair.0 && bend.to_pin() == &pair.1)
+            .expect("two-pin lane bends are materializable");
+        assert_eq!(
+            plain.routed_bend_at(bend.point().x, bend.point().y),
+            Some(bend.clone())
+        );
+
+        let stored = plain_schematic
+            .clone()
+            .with_wire(Wire {
+                from: pair.0.clone(),
+                to: pair.1.clone(),
+                via: vec![(200, 50)],
+            })
+            .expect("stored wire on the n pair");
+        let scene = SchematicScene::layout(&stored);
+        assert!(scene.warnings().is_empty(), "{:?}", scene.warnings());
+        // The stored wire renders verbatim, alone for its pair.
+        let wire = scene.graphical_wires().first().expect("stored wire");
+        let from = scene.pin_anchor("R1", 0).expect("R1 pin 0 anchor");
+        let to = scene.pin_anchor("R2", 0).expect("R2 pin 0 anchor");
+        assert_eq!(
+            wire.points(),
+            via_wire_points(from, &[(200, 50)], to).as_slice()
+        );
+        assert!(
+            scene
+                .wires()
+                .iter()
+                .filter(|segment| segment.net() == "n")
+                .all(|segment| segment.graphical_wire_index().is_some()),
+            "no routed n segment survives beside the stored wire"
+        );
+        assert_eq!(scene.routed_bend_at(bend.point().x, bend.point().y), None);
+        // The other net's lane is untouched by the suppression.
+        assert!(
+            scene
+                .wires()
+                .iter()
+                .any(|segment| segment.net() == "gnd" && segment.graphical_wire_index().is_none()),
+            "gnd lane still routed: {:?}",
+            scene.wires()
+        );
+    }
+
+    #[test]
+    fn multi_pin_bus_lane_has_no_bend_but_astar_chain_links_do() {
+        // Eligibility honesty: a three-pin net routed as a shared
+        // bus lane has no definite pair — neither its trunk
+        // junctions nor any other point is a materializable bend.
+        let bus = Schematic::new("buslane")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["n", "a"]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["n", "b"]))
+            .expect("add R2")
+            .with_instance(resistor("R3", &["n", "c"]))
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 100))
+            .expect("position R2")
+            .with_position("R3", (800, 200))
+            .expect("position R3");
+        let scene = SchematicScene::layout(&bus);
+        let n_segments: Vec<&WireSegment> = scene
+            .wires()
+            .iter()
+            .filter(|segment| segment.net() == "n")
+            .collect();
+        assert!(!n_segments.is_empty());
+        assert!(
+            n_segments
+                .iter()
+                .all(|segment| segment.routed_endpoints().is_none()),
+            "shared bus-lane segments belong to no pair: {n_segments:?}"
+        );
+        assert!(
+            scene.routed_bends().is_empty(),
+            "no bus-lane bend is materializable: {:?}",
+            scene.routed_bends()
+        );
+
+        // The same three-pin net forced onto the A* chain (R4 sits
+        // across the bus-lane stubs): each link is a definite pair,
+        // the obstructed R1-R2 link has bends, and a stored wire on
+        // R1-R2 suppresses only that link.
+        let chain = Schematic::new("chainlane")
+            .expect("schematic")
+            .with_instance(resistor("R1", &["n", "a"]))
+            .expect("add R1")
+            .with_instance(resistor("R2", &["n", "b"]))
+            .expect("add R2")
+            .with_instance(resistor("R3", &["n", "c"]))
+            .expect("add R3")
+            .with_instance(resistor("R4", &["aa", "bb"]))
+            .expect("add R4")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (600, 0))
+            .expect("position R2")
+            .with_position("R3", (1200, 0))
+            .expect("position R3")
+            .with_position("R4", (300, 0))
+            .expect("position R4");
+        let scene = SchematicScene::layout(&chain);
+        assert!(scene.warnings().is_empty(), "{:?}", scene.warnings());
+        let link1 = (pin_ref("R1", 0), pin_ref("R2", 0));
+        let link2 = (pin_ref("R2", 0), pin_ref("R3", 0));
+        assert!(
+            scene
+                .wires()
+                .iter()
+                .any(|segment| { segment.routed_endpoints() == Some((&link1.0, &link1.1)) }),
+            "link R1-R2 is definite: {:?}",
+            scene.wires()
+        );
+        assert!(
+            scene
+                .wires()
+                .iter()
+                .any(|segment| { segment.routed_endpoints() == Some((&link2.0, &link2.1)) }),
+            "link R2-R3 is definite: {:?}",
+            scene.wires()
+        );
+        let bend = scene
+            .routed_bends()
+            .into_iter()
+            .find(|bend| bend.from_pin() == &link1.0 && bend.to_pin() == &link1.1)
+            .expect("obstructed link bends are materializable");
+        assert_eq!(
+            scene.routed_bend_at(bend.point().x, bend.point().y),
+            Some(bend.clone())
+        );
+
+        let stored = chain
+            .clone()
+            .with_wire(Wire {
+                from: link1.0.clone(),
+                to: link1.1.clone(),
+                via: vec![(100, 200)],
+            })
+            .expect("stored wire on link R1-R2");
+        let scene = SchematicScene::layout(&stored);
+        assert!(
+            !scene
+                .wires()
+                .iter()
+                .any(|segment| segment.routed_endpoints() == Some((&link1.0, &link1.1))),
+            "stored wire suppresses its link: {:?}",
+            scene.wires()
+        );
+        assert!(
+            scene
+                .wires()
+                .iter()
+                .any(|segment| segment.routed_endpoints() == Some((&link2.0, &link2.1))),
+            "the other link still routes: {:?}",
+            scene.wires()
+        );
+        assert_eq!(scene.routed_bend_at(bend.point().x, bend.point().y), None);
     }
 
     #[test]

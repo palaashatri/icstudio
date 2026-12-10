@@ -975,6 +975,49 @@ struct PendingViaDrag {
     moved: bool,
 }
 
+/// An in-progress Wire-mode drag that materializes one bend vertex
+/// of an auto-routed named-net lane into a stored via wire.
+///
+/// Pressing within [`VIA_POINT_HIT_TOLERANCE`] of a bend (see
+/// [`SchematicScene::routed_bend_at`]) starts this drag; eligibility
+/// is exactly the scene's definite-pair rule (see the module docs in
+/// `schematic_scene`): a two-pin net's lane (bus-lane, A* chain, or
+/// fallback) and each consecutive link of a multi-pin net's A* chain
+/// have a definite endpoint pin pair, while a multi-pin bus lane's
+/// shared stubs/trunk, a straight segment, a pin anchor, an instance
+/// box, and a bus glyph do not, and presses there start nothing.
+/// The preview is an ephemeral in-memory wire copy — endpoints the
+/// lane's definite pair, one via at the dragged snapped point —
+/// repainted through a patched layout, so the preview shows
+/// endpoint -> via -> endpoint and (by scene precedence) the routed
+/// lane it replaces disappears. Release after real movement commits
+/// exactly that one wire through the existing patch path (one
+/// revision store-backed, in-memory patch ephemeral); an unmoved
+/// press/release commits nothing. Esc cancels the drag first
+/// (preview discarded, committed scene repainted, no revision);
+/// a further Esc then follows the normal unwind (see
+/// [`Workbench::handle_key_down`]).
+#[derive(Debug, Clone, PartialEq)]
+struct RoutedBendDrag {
+    /// Definite endpoint pin pair of the lane: (instance, pin index)
+    /// for the first pin.
+    from: (String, usize),
+    /// Definite endpoint pin pair: (instance, pin index) for the
+    /// second pin.
+    to: (String, usize),
+    /// The bend vertex grabbed, in scene coordinates.
+    bend: ScenePoint,
+    /// Latest preview via list: always the one dragged point,
+    /// snapped to IR. Starts at the snapped bend.
+    preview_via: Vec<(i64, i64)>,
+    /// Pointer scene position when the drag started.
+    start: (f32, f32),
+    /// Pointer scene position at the latest move.
+    current: (f32, f32),
+    /// Whether the pointer moved past the click jitter threshold.
+    moved: bool,
+}
+
 /// Inline net-label editor opened by double-clicking empty canvas.
 #[derive(Debug, Clone, PartialEq)]
 struct LabelEdit {
@@ -1836,7 +1879,7 @@ impl CanvasMode {
             }
             CanvasMode::Move => "drag the instance, or arrows nudge it",
             CanvasMode::Wire => {
-                "click or drag from a pin to a second pin; click a wire, then empty canvas to add a via"
+                "click or drag from a pin to a second pin; click a wire, then empty canvas to add a via; drag a routed bend to make it editable"
             }
             CanvasMode::Measure => "click two points to measure",
             CanvasMode::Probe => "click a net to highlight it; 0-7 picks the group",
@@ -2277,6 +2320,12 @@ pub struct Workbench {
     /// with `via_drag` (a committed-wire drag never starts while
     /// creation is armed, and vice versa).
     pending_via_drag: Option<PendingViaDrag>,
+    /// Wire-mode routed-bend materialize drag in progress, if any.
+    /// Mutually exclusive with `via_drag`/`pending_via_drag` (a bend
+    /// press starts no drag while creation is armed or another via
+    /// drag is running, and no other drag starts while this one is
+    /// running) and with `pending_pin` (creation takes precedence).
+    routed_bend_drag: Option<RoutedBendDrag>,
     /// Pin whose synthesised click event must be ignored because a
     /// press-drag-release wire gesture already consumed it.
     suppress_next_pin_click: Option<(String, usize)>,
@@ -2715,6 +2764,7 @@ impl Workbench {
             wire_drag: None,
             via_drag: None,
             pending_via_drag: None,
+            routed_bend_drag: None,
             suppress_next_pin_click: None,
             label_edit: None,
             label_input: None,
@@ -3011,6 +3061,7 @@ impl Workbench {
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
+        self.routed_bend_drag = None;
         self.cancel_pending_wire();
         self.label_edit = None;
         let scene = SchematicScene::layout(&schematic);
@@ -3049,6 +3100,7 @@ impl Workbench {
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
+        self.routed_bend_drag = None;
         self.cancel_pending_wire();
         self.label_edit = None;
         let (canvas, warning) = Self::schematic_canvas_for(root, name, schematic);
@@ -5116,6 +5168,7 @@ impl Workbench {
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
+        self.routed_bend_drag = None;
         self.label_edit = None;
         self.cancel_pending_wire();
         self.pending_merge = None;
@@ -5153,6 +5206,7 @@ impl Workbench {
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
+        self.routed_bend_drag = None;
         self.label_edit = None;
         self.cancel_pending_wire();
         self.pending_merge = None;
@@ -8432,6 +8486,213 @@ impl Workbench {
         }
     }
 
+    // --- Routed-bend materialization ---
+    //
+    // Pressing near a bend vertex of an auto-routed named-net lane
+    // (within `VIA_POINT_HIT_TOLERANCE`, the same tolerance family
+    // as a stored via point) begins a preview-only drag of an
+    // ephemeral in-memory wire copy whose endpoints are that lane's
+    // definite pin pair and whose only via is the dragged snapped
+    // point. The preview repaints endpoint -> via -> endpoint
+    // through a patched layout (where scene precedence suppresses
+    // the routed lane being replaced); release after real movement
+    // commits exactly that one wire through the existing patch path
+    // (`add_wire_between_via`: revision-checked store save, or the
+    // in-memory patch for an ephemeral schematic) and selects the
+    // new wire's via point, so ordinary via drag/Delete and
+    // Select-mode wire selection work on it immediately. An
+    // unmoved press/release and an Esc-cancelled drag commit
+    // nothing. Eligibility is the scene's definite-pair rule (see
+    // `schematic_scene`): two-pin lanes and multi-pin A* chain
+    // links have a bend to press; a multi-pin bus lane's shared
+    // stubs/trunk, a straight segment, a pin anchor, an instance
+    // box, and a bus glyph start no drag.
+
+    /// Starts a routed-bend materialize drag at a scene point, when
+    /// the point is within [`VIA_POINT_HIT_TOLERANCE`] of a bend
+    /// vertex ([`SchematicScene::routed_bend_at`]) on otherwise bare
+    /// canvas. Returns whether a drag started. A press under an
+    /// instance box, bus glyph, pin, label, or stored via point
+    /// keeps that element's meaning and starts nothing; so does a
+    /// press while click-to-place creation is armed (creation takes
+    /// precedence), while another via drag is running, or when a
+    /// stored wire already joins the bend's pin pair (scene
+    /// precedence has already suppressed the lane then, and the
+    /// duplicate would be rejected anyway). Only drag state is
+    /// recorded: nothing is previewed until the pointer moves past
+    /// the click jitter threshold, and nothing commits here.
+    fn begin_routed_bend_drag_at_scene(&mut self, scene: (f32, f32)) -> bool {
+        if self.pending_pin.is_some()
+            || self.via_drag.is_some()
+            || self.pending_via_drag.is_some()
+            || self.routed_bend_drag.is_some()
+        {
+            return false;
+        }
+        let Some(bend) = self
+            .schematic
+            .as_ref()
+            .filter(|canvas| {
+                canvas.scene.hit_test(scene.0, scene.1).is_none()
+                    && canvas.scene.bus_glyph_at(scene.0, scene.1).is_none()
+                    && canvas.scene.via_point_at(scene.0, scene.1).is_none()
+                    && !canvas.scene.labels().iter().any(|label| {
+                        let anchor = label.position();
+                        scene.0 >= anchor.x
+                            && scene.0 <= anchor.x + label.net().len() as f32 * 8.0
+                            && scene.1 >= anchor.y - 2.0
+                            && scene.1 <= anchor.y + 16.0
+                    })
+            })
+            .and_then(|canvas| canvas.scene.routed_bend_at(scene.0, scene.1))
+        else {
+            return false;
+        };
+        if self.pin_at_scene(scene).is_some() {
+            return false;
+        }
+        let Some(source) = self.schematic_source() else {
+            return false;
+        };
+        let already_stored = source.wires().iter().any(|wire| {
+            (&wire.from == bend.from_pin() && &wire.to == bend.to_pin())
+                || (&wire.from == bend.to_pin() && &wire.to == bend.from_pin())
+        });
+        if already_stored {
+            return false;
+        }
+        self.routed_bend_drag = Some(RoutedBendDrag {
+            from: (bend.from_pin().instance.clone(), bend.from_pin().pin),
+            to: (bend.to_pin().instance.clone(), bend.to_pin().pin),
+            bend: bend.point(),
+            preview_via: vec![canvas_position_to_ir(bend.point())],
+            start: scene,
+            current: scene,
+            moved: false,
+        });
+        true
+    }
+
+    /// Tracks a routed-bend drag to a scene point: past the click
+    /// jitter threshold the dragged point's snapped position feeds
+    /// an ephemeral in-memory wire copy (the definite pair plus the
+    /// one via), repainted through a patched layout. The committed
+    /// schematic is never mutated by the preview, and nothing is
+    /// committed by movement.
+    fn update_routed_bend_drag_at_scene(&mut self, scene: (f32, f32)) {
+        let Some(source) = self.schematic_source() else {
+            return;
+        };
+        let Some(drag) = self.routed_bend_drag.as_mut() else {
+            return;
+        };
+        drag.current = scene;
+        let dx = scene.0 - drag.start.0;
+        let dy = scene.1 - drag.start.1;
+        if dx * dx + dy * dy > 4.0 {
+            drag.moved = true;
+        }
+        if !drag.moved {
+            return;
+        }
+        let preview_via = vec![canvas_position_to_ir(ScenePoint::new(scene.0, scene.1))];
+        if preview_via == drag.preview_via {
+            return;
+        }
+        let operation = (|| {
+            PatchOp::add_wire_with_via(
+                PinRef::new(drag.from.0.clone(), drag.from.1)?,
+                PinRef::new(drag.to.0.clone(), drag.to.1)?,
+                preview_via.clone(),
+            )
+        })();
+        let Ok(operation) = operation else {
+            return;
+        };
+        let Ok(preview) = SchematicPatch::new(vec![operation]).apply(&source) else {
+            return;
+        };
+        drag.preview_via = preview_via;
+        let placements = self
+            .schematic
+            .as_ref()
+            .map(|canvas| canvas.placements.clone())
+            .unwrap_or_default();
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.scene = SchematicScene::layout_with_positions(&preview, &placements);
+        }
+    }
+
+    /// Tracks a routed-bend drag to a window position.
+    fn update_routed_bend_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        let scene = self.canvas_to_scene(position);
+        self.update_routed_bend_drag_at_scene(scene);
+    }
+
+    /// Releases a routed-bend drag at a scene point: a moved drag
+    /// commits exactly one wire (the definite pair carrying the one
+    /// previewed via) through the existing patch path and selects
+    /// that via point; an unmoved press/release commits nothing and
+    /// repaints the committed routed lane. A commit that does not
+    /// land (a stale revision, a duplicate) repaints the committed
+    /// scene and keeps the recorded error.
+    fn finish_routed_bend_drag_at_scene(&mut self, scene: (f32, f32)) {
+        if self.routed_bend_drag.is_none() {
+            return;
+        }
+        self.update_routed_bend_drag_at_scene(scene);
+        let Some(drag) = self.routed_bend_drag.take() else {
+            return;
+        };
+        if !drag.moved {
+            self.rebuild_schematic_scene();
+            return;
+        }
+        let Some(source) = self.schematic_source() else {
+            self.rebuild_schematic_scene();
+            return;
+        };
+        // The commit appends the wire, so its IR index is the
+        // pre-commit wire count; verify that slot afterwards
+        // instead of trusting the patch path's error side channel.
+        let expected_index = source.wires().len();
+        self.add_wire_between_via(&drag.from, &drag.to, drag.preview_via.clone());
+        let committed = self
+            .schematic_source()
+            .and_then(|next| next.wires().get(expected_index).cloned())
+            .is_some_and(|wire| {
+                wire.via == drag.preview_via
+                    && ((wire.from.instance == drag.from.0
+                        && wire.from.pin == drag.from.1
+                        && wire.to.instance == drag.to.0
+                        && wire.to.pin == drag.to.1)
+                        || (wire.from.instance == drag.to.0
+                            && wire.from.pin == drag.to.1
+                            && wire.to.instance == drag.from.0
+                            && wire.to.pin == drag.from.1))
+            });
+        if committed {
+            self.select_wire_via(expected_index, 0);
+        } else {
+            self.rebuild_schematic_scene();
+        }
+    }
+
+    /// Releases a routed-bend drag at a window position.
+    fn finish_routed_bend_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>) {
+        let scene = self.canvas_to_scene(position);
+        self.finish_routed_bend_drag_at_scene(scene);
+    }
+
+    /// Cancels a routed-bend drag, repainting the committed routed
+    /// lane. The selection is kept. This is the first Esc unwind
+    /// level during such a drag (see [`Workbench::handle_key_down`]).
+    fn cancel_routed_bend_drag(&mut self) {
+        if self.routed_bend_drag.take().is_some() {
+            self.rebuild_schematic_scene();
+        }
+    }
+
     /// Creates the inline label text field on first use.
     fn ensure_label_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.label_input.is_none() {
@@ -9012,6 +9273,16 @@ impl Workbench {
                     // reaches the `pending_pin` branch below and
                     // cancels the whole gesture.
                     self.cancel_pending_via_drag();
+                } else if self.routed_bend_drag.is_some() {
+                    // Documented unwind for a routed-bend materialize
+                    // drag: the first Esc cancels only the drag -- its
+                    // preview wire is discarded, the committed routed
+                    // lane is repainted untouched, and no revision is
+                    // written. A second Esc (the drag now gone) follows
+                    // the normal unwind below: pending merge/creation
+                    // gesture, marquee, draw/pcell levels, then label,
+                    // pin, and wire selection, then the tool itself.
+                    self.cancel_routed_bend_drag();
                 } else if self.pending_merge.is_some() {
                     self.pending_merge = None;
                 } else if self.pending_pin.is_some() {
@@ -9166,6 +9437,7 @@ impl Workbench {
         self.cancel_wire_drag();
         self.cancel_via_drag();
         self.cancel_pending_via_drag();
+        self.cancel_routed_bend_drag();
         // The wire selection survives Wire <-> Select switches (in
         // Select, Delete removes the wire; in Wire, Delete removes a
         // via); every other mode drops it.
@@ -15816,15 +16088,23 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                         {
                             this.append_pending_wire_via(ScenePoint::new(scene.0, scene.1));
                         }
-                    } else if active == ActiveCanvas::Schematic
-                        && this.mode() == CanvasMode::Wire
-                        && this.selected_wire_index().is_some()
-                    {
-                        // Wire mode with a wire selected: a press on empty
-                        // canvas inserts a via point at the snapped
-                        // position on the nearest segment (one revision).
+                    } else if active == ActiveCanvas::Schematic && this.mode() == CanvasMode::Wire {
+                        // Wire mode, no creation gesture armed: a press
+                        // near a routed-lane bend vertex (within
+                        // `VIA_POINT_HIT_TOLERANCE`) begins a
+                        // materialize drag instead (see
+                        // `begin_routed_bend_drag_at_scene` for the
+                        // eligibility rule); presses elsewhere on a
+                        // segment, instance, bus glyph, or pin start
+                        // nothing of theirs here. Failing that, with
+                        // a wire selected, a press on empty canvas
+                        // inserts a via point at the snapped position
+                        // on the nearest segment (one revision).
                         let scene = this.canvas_to_scene(event.position);
-                        if this.schematic_canvas_is_empty(scene) {
+                        if !this.begin_routed_bend_drag_at_scene(scene)
+                            && this.selected_wire_index().is_some()
+                            && this.schematic_canvas_is_empty(scene)
+                        {
                             this.insert_via_point(ScenePoint::new(scene.0, scene.1));
                         }
                     } else if active == ActiveCanvas::Schematic
@@ -15875,6 +16155,12 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     // branch so the cursor tail does not also move.
                     this.update_pending_via_drag(event.position);
                     cx.notify();
+                } else if this.routed_bend_drag.is_some() {
+                    // Routed-bend materialize drag: the ephemeral
+                    // preview wire follows the dragged point (no
+                    // revision until release).
+                    this.update_routed_bend_drag(event.position);
+                    cx.notify();
                 } else if this.pending_pin.is_some() {
                     // Click-to-place creation preview follows the
                     // snapped cursor (start pin -> placed vias -> cursor).
@@ -15910,6 +16196,10 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     }
                     if this.pending_via_drag.is_some() {
                         this.finish_pending_via_drag(event.position);
+                        changed = true;
+                    }
+                    if this.routed_bend_drag.is_some() {
+                        this.finish_routed_bend_drag(event.position);
                         changed = true;
                     }
                     if this.layout_draw_active()
@@ -15949,6 +16239,10 @@ fn canvas(panels: CanvasPanels<'_>, cx: &mut Context<Workbench>) -> impl IntoEle
                     }
                     if this.pending_via_drag.is_some() {
                         this.finish_pending_via_drag(event.position);
+                        changed = true;
+                    }
+                    if this.routed_bend_drag.is_some() {
+                        this.finish_routed_bend_drag(event.position);
                         changed = true;
                     }
                     if this.layout_draw_active()
@@ -28661,7 +28955,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert_eq!(
                 window.find("status-mode-hint").value(),
                 Some(
-                    "click or drag from a pin to a second pin; click a wire, then empty canvas to add a via"
+                    "click or drag from a pin to a second pin; click a wire, then empty canvas to add a via; drag a routed bend to make it editable"
                 )
             );
 
@@ -31058,6 +31352,396 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let stored = SchematicStore::open(root.path(), "wired").expect("reopen schematic");
         assert_eq!(stored.revision(), 1, "no commit happened");
         assert_eq!(stored.wires()[0].via, [(0, 200), (400, 200)]);
+    }
+
+    /// A named net `n` (R1.0-R2.0) whose bus lane is obstructed by
+    /// R3, so it routes as an A* chain with bend vertices: the
+    /// routed-bend materialization fixture.
+    fn routed_bend_fixture() -> Schematic {
+        Schematic::new("bend")
+            .expect("schematic")
+            .with_instance(
+                Instance::primitive(
+                    "R1",
+                    DeviceKind::Resistor,
+                    vec!["n".into(), "a".into()],
+                    "1k",
+                )
+                .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive(
+                    "R2",
+                    DeviceKind::Resistor,
+                    vec!["n".into(), "b".into()],
+                    "2k",
+                )
+                .expect("R2"),
+            )
+            .expect("add R2")
+            .with_instance(
+                Instance::primitive(
+                    "R3",
+                    DeviceKind::Resistor,
+                    vec!["aa".into(), "bb".into()],
+                    "3k",
+                )
+                .expect("R3"),
+            )
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (600, 200))
+            .expect("position R2")
+            .with_position("R3", (300, 100))
+            .expect("position R3")
+    }
+
+    /// The first materializable bend of `schematic`'s routed lanes:
+    /// its definite pin pair and scene point.
+    fn first_routed_bend(schematic: &Schematic) -> (PinRef, PinRef, ScenePoint) {
+        let scene = SchematicScene::layout(schematic);
+        let bend = scene
+            .routed_bends()
+            .into_iter()
+            .next()
+            .expect("obstructed routed lane has a bend");
+        (bend.from_pin().clone(), bend.to_pin().clone(), bend.point())
+    }
+
+    #[gpui_kit::test]
+    fn dragging_routed_bend_materializes_wire_and_it_edits_like_any_stored_wire(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = routed_bend_fixture();
+        let (from_pin, to_pin, bend) = first_routed_bend(&fixture);
+        let target = ScenePoint::new(bend.x + 100.0, bend.y + 100.0);
+        let expected_via = canvas_position_to_ir(target);
+        let (root, window) = schematic_window(cx, fixture);
+        let reopen = |revision: u64| {
+            let stored = SchematicStore::open(root.path(), "bend").expect("reopen schematic");
+            assert_eq!(stored.revision(), revision, "durable revision");
+            stored
+        };
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+            assert_eq!(reopen(1).wires().len(), 0);
+
+            // Press the bend, drag it 100x100 scene units: the live
+            // preview is an ephemeral wire (its via dot renders)
+            // and still commits nothing.
+            let at_bend = schematic_scene_window_point(r1_bounds, bend.x, bend.y);
+            let at_target = schematic_scene_window_point(r1_bounds, target.x, target.y);
+            mouse_down_at(window, cx, at_bend, 1);
+            mouse_move_at(window, cx, at_target, true);
+            assert!(
+                window.find("schematic-wire-via-0-0").visible(),
+                "materialize preview shows the dragged via point"
+            );
+            let during = reopen(1);
+            assert!(during.wires().is_empty(), "preview commits nothing");
+
+            // Release commits exactly one revision: the definite
+            // pair carrying the one dragged via, terminals untouched.
+            mouse_up_at(window, cx, at_target);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(2);
+            assert_eq!(
+                stored.wires(),
+                [Wire {
+                    from: from_pin.clone(),
+                    to: to_pin.clone(),
+                    via: vec![expected_via],
+                }]
+            );
+            assert_eq!(stored.instances()["R1"].terminals(), ["n", "a"]);
+            assert_eq!(stored.instances()["R2"].terminals(), ["n", "b"]);
+
+            // The lane is replaced by the verbatim polyline: anchors
+            // plus the via, no routed segment left for the pair.
+            let scene = SchematicScene::layout(&stored);
+            let wire = scene.graphical_wires().first().expect("materialized wire");
+            let from = scene
+                .pin_anchor(&from_pin.instance, from_pin.pin)
+                .expect("from anchor");
+            let to = scene
+                .pin_anchor(&to_pin.instance, to_pin.pin)
+                .expect("to anchor");
+            assert_eq!(
+                wire.points(),
+                crate::schematic_scene::via_wire_points(from, &[expected_via], to).as_slice()
+            );
+            assert!(
+                scene
+                    .wires()
+                    .iter()
+                    .filter(|segment| segment.net() == "n")
+                    .all(|segment| segment.graphical_wire_index().is_some()),
+                "routed lane replaced by the stored wire"
+            );
+
+            // Requirement 4: the materialized wire is ordinary.
+            // Its via drags (one more revision, endpoints intact)...
+            let via_dot = window.find("schematic-wire-via-0-0").bounds();
+            let via_from = via_dot.center();
+            // Drag back to the original bend point (open canvas), so
+            // the moved dot stays clickable for the Delete step.
+            window.drag(via_from, at_bend, cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(3);
+            assert_eq!(stored.wires().len(), 1);
+            assert_eq!(stored.wires()[0].from, from_pin);
+            assert_eq!(stored.wires()[0].to, to_pin);
+            assert_ne!(stored.wires()[0].via, [expected_via], "via point moved");
+            assert_eq!(stored.wires()[0].via[0].0 % SCHEMATIC_GRID, 0);
+            assert_eq!(stored.wires()[0].via[0].1 % SCHEMATIC_GRID, 0);
+
+            // ...Delete in Wire mode removes its via point (the drag
+            // above already left it individually selected)...
+            window.press("delete", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(4);
+            assert_eq!(stored.wires().len(), 1);
+            assert!(stored.wires()[0].via.is_empty(), "via deleted, wire kept");
+
+            // ...and in Select mode clicking the wire selects it
+            // and Delete removes the whole wire.
+            window.click("mode-select", cx);
+            assert_eq!(reopen(4).wires().len(), 1, "mode switch commits nothing");
+            window.click("schematic-wire-n-1", cx);
+            assert_eq!(reopen(4).wires().len(), 1, "segment click commits nothing");
+            window.render_frame(cx);
+            let row = window.find("inspector-selected-wire");
+            let selected = row.value().expect("wire row").to_string();
+            assert!(selected.contains("(Delete removes the wire)"), "{selected}");
+            window.press("delete", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let stored = reopen(5);
+            assert!(stored.wires().is_empty(), "wire deleted as a whole");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn escape_during_routed_bend_drag_cancels_without_a_revision(cx: &mut TestAppContext) {
+        let fixture = routed_bend_fixture();
+        let (_, _, bend) = first_routed_bend(&fixture);
+        let target = ScenePoint::new(bend.x + 100.0, bend.y + 100.0);
+        let (root, window) = schematic_window(cx, fixture);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+            let at_bend = schematic_scene_window_point(r1_bounds, bend.x, bend.y);
+            let at_target = schematic_scene_window_point(r1_bounds, target.x, target.y);
+            mouse_down_at(window, cx, at_bend, 1);
+            mouse_move_at(window, cx, at_target, true);
+            assert!(window.find("schematic-wire-via-0-0").visible());
+
+            // First Esc cancels only the materialize drag: preview
+            // gone, lane untouched, gesture state clean, and the
+            // following release commits nothing.
+            window.press("escape", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("schematic-wire-via-0-0").is_none());
+            assert!(window.try_find("inspector-error").is_none());
+            mouse_up_at(window, cx, at_target);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "bend").expect("reopen schematic");
+        assert_eq!(stored.revision(), 1, "Esc committed nothing");
+        assert!(stored.wires().is_empty());
+        assert_eq!(
+            SchematicScene::layout(&stored),
+            SchematicScene::layout(&routed_bend_fixture()),
+            "routed lane unchanged after Esc"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn unmoved_press_on_routed_bend_commits_nothing(cx: &mut TestAppContext) {
+        let fixture = routed_bend_fixture();
+        let (_, _, bend) = first_routed_bend(&fixture);
+        let (root, window) = schematic_window(cx, fixture);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("mode-wire", cx);
+            let r1_bounds = window.find("schematic-instance-R1").bounds();
+            let at_bend = schematic_scene_window_point(r1_bounds, bend.x, bend.y);
+            mouse_down_at(window, cx, at_bend, 1);
+            mouse_up_at(window, cx, at_bend);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("schematic-wire-via-0-0").is_none());
+        })
+        .unwrap();
+
+        let stored = SchematicStore::open(root.path(), "bend").expect("reopen schematic");
+        assert_eq!(stored.revision(), 1, "unmoved press committed nothing");
+        assert!(stored.wires().is_empty());
+    }
+
+    #[test]
+    fn routed_bend_drag_materializes_on_ephemeral_schematics() {
+        // The in-memory path (no store session): creation armed
+        // takes precedence over a bend press; cancelled, the press
+        // starts a drag whose preview mutates nothing, release
+        // stores the one-via wire on the ephemeral copy and selects
+        // its via, and ordinary Wire/Select Delete then work on it.
+        let fixture = routed_bend_fixture();
+        let (from_pin, to_pin, bend) = first_routed_bend(&fixture);
+        let target = ScenePoint::new(bend.x + 100.0, bend.y + 100.0);
+        let expected_via = canvas_position_to_ir(target);
+        let mut workbench = Workbench::new(None, None).with_schematic(fixture);
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            canvas.mode = CanvasMode::Wire;
+        }
+        workbench.pin_clicked("R1", 0);
+        assert!(
+            !workbench.begin_routed_bend_drag_at_scene((bend.x, bend.y)),
+            "creation armed: a bend press starts no materialize drag"
+        );
+        workbench.cancel_pending_wire();
+
+        assert!(workbench.begin_routed_bend_drag_at_scene((bend.x, bend.y)));
+        workbench.update_routed_bend_drag_at_scene((target.x, target.y));
+        {
+            let canvas = workbench.schematic.as_ref().expect("canvas");
+            assert!(
+                canvas
+                    .ephemeral
+                    .as_ref()
+                    .expect("ephemeral")
+                    .wires()
+                    .is_empty(),
+                "preview commits nothing to the ephemeral copy"
+            );
+            assert_eq!(
+                canvas
+                    .scene
+                    .graphical_wires()
+                    .first()
+                    .expect("preview wire")
+                    .via_points(),
+                [ir_position_to_canvas(expected_via)].as_slice()
+            );
+        }
+        workbench.finish_routed_bend_drag_at_scene((target.x, target.y));
+        assert!(workbench.routed_bend_drag.is_none());
+        assert_eq!(workbench.selected_wire_index(), Some(0));
+        {
+            let canvas = workbench.schematic.as_ref().expect("canvas");
+            assert_eq!(canvas.selected_via, Some(0));
+            assert_eq!(
+                canvas.ephemeral.as_ref().expect("ephemeral").wires(),
+                [Wire {
+                    from: from_pin,
+                    to: to_pin,
+                    via: vec![expected_via],
+                }]
+            );
+        }
+        assert_eq!(workbench.last_error, None);
+
+        // Ordinary editing: Wire-mode Delete removes the via point,
+        // Select-mode Delete removes the wire.
+        workbench.delete_selection();
+        {
+            let canvas = workbench.schematic.as_ref().expect("canvas");
+            let wire = &canvas.ephemeral.as_ref().expect("ephemeral").wires()[0];
+            assert!(wire.via.is_empty());
+        }
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            canvas.mode = CanvasMode::Select;
+        }
+        workbench.select_wire(0);
+        workbench.delete_selection();
+        {
+            let canvas = workbench.schematic.as_ref().expect("canvas");
+            assert!(
+                canvas
+                    .ephemeral
+                    .as_ref()
+                    .expect("ephemeral")
+                    .wires()
+                    .is_empty()
+            );
+        }
+        assert_eq!(workbench.last_error, None);
+    }
+
+    #[test]
+    fn routed_bend_press_on_multi_pin_bus_lane_starts_no_drag() {
+        // Eligibility honesty at the workbench gate: a three-pin
+        // net on a shared bus lane has trunk junctions that look
+        // like bends but belong to no definite pair, so a press
+        // there (or on an instance, or on a pin anchor) starts no
+        // drag and commits nothing.
+        let fixture = Schematic::new("buslane")
+            .expect("schematic")
+            .with_instance(resistor_for_bend_test("R1", &["n", "a"]))
+            .expect("add R1")
+            .with_instance(resistor_for_bend_test("R2", &["n", "b"]))
+            .expect("add R2")
+            .with_instance(resistor_for_bend_test("R3", &["n", "c"]))
+            .expect("add R3")
+            .with_position("R1", (0, 0))
+            .expect("position R1")
+            .with_position("R2", (400, 100))
+            .expect("position R2")
+            .with_position("R3", (800, 200))
+            .expect("position R3");
+        let scene = SchematicScene::layout(&fixture);
+        let junction = scene
+            .wires()
+            .iter()
+            .find(|segment| segment.net() == "n" && segment.vertical())
+            .expect("bus-lane trunk")
+            .from();
+        let root = TempRoot::new();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save schematic");
+        let mut workbench = Workbench::open_schematic(root.path(), "buslane").expect("open");
+        {
+            let canvas = workbench.schematic.as_mut().expect("canvas");
+            canvas.mode = CanvasMode::Wire;
+        }
+        assert!(
+            !workbench.begin_routed_bend_drag_at_scene((junction.x, junction.y)),
+            "multi-pin trunk junction is not materializable"
+        );
+        assert!(!workbench.begin_routed_bend_drag_at_scene((30.0, 30.0)));
+        let anchor = scene.pin_anchor("R1", 0).expect("R1 pin 0 anchor");
+        assert!(!workbench.begin_routed_bend_drag_at_scene((anchor.x, anchor.y)));
+        assert!(workbench.routed_bend_drag.is_none());
+        let stored = SchematicStore::open(root.path(), "buslane").expect("reopen schematic");
+        assert_eq!(stored.revision(), 1);
+        assert!(stored.wires().is_empty());
+    }
+
+    /// Two-terminal resistor for the bus-lane eligibility fixture.
+    fn resistor_for_bend_test(name: &str, terminals: &[&str]) -> Instance {
+        Instance::primitive(
+            name,
+            DeviceKind::Resistor,
+            terminals
+                .iter()
+                .map(|terminal| terminal.to_string())
+                .collect(),
+            "1k",
+        )
+        .expect("resistor instance")
     }
 
     #[test]
