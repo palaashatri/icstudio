@@ -42,7 +42,8 @@ const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
 /// OASIS/GDS interchange format selected by `format` for `layout.export`
 /// and `layout.import` (the OASIS/GDS subsets of `icstudio-project`; LEF/DEF
-/// have parsers only and no writers, so they are not offered), mirroring the
+/// writers exist at library level but there is no Layout↔DefDesign/
+/// LefLibrary mapping, so they are not offered), mirroring the
 /// CLI `LayoutFormat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutFormat {

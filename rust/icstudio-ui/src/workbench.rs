@@ -111,8 +111,8 @@ const NEW_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
 /// OASIS/GDS interchange format chosen by the Hierarchy "Layout file"
 /// controls, mirroring CLI/MCP `layout export`/`layout import` `--format`
-/// (`oasis|gds`; LEF/DEF have parsers only and no writers, so they are not
-/// offered). The GUI default is GDS for both export and import.
+/// (`oasis|gds`; LEF/DEF writers exist at library level but there is no
+/// Layout↔DefDesign/LefLibrary mapping, so they are not offered). The GUI default is GDS for both export and import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayoutFileFormat {
     Oasis,
