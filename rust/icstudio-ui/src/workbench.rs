@@ -30,7 +30,8 @@ use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
     Geometry, Layout, LayoutShape, LayoutStore, LayoutStoreError, LinkKind, Rect as LayoutRect,
-    Transform as LayoutTransform, ViewLink, ViewLinks,
+    RouterOptions, Transform as LayoutTransform, ViewLink, ViewLinks,
+    route_net as route_layout_net,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_vcd, write_csv,
@@ -95,6 +96,26 @@ const RESULTS_DIRECTORY: &str = ".icstudio/results";
 const DRC_REPORT_FILE: &str = "report.json";
 /// Length of a pin created from the symbol editor form, in database units.
 const DEFAULT_SYMBOL_PIN_LENGTH: i64 = 100;
+
+/// Routing grid for the layout editor's "Route net" action, in database
+/// units: the draw tools' snap step ([`ds::draw::SNAP_DBU`]), so terminal
+/// centres snapped to the grid land where drawn geometry lands.
+const ROUTE_GRID_DBU: i64 = ds::draw::SNAP_DBU;
+/// Routing wire width for "Route net", in database units: the draw path
+/// tool's documented default width ([`ds::draw::DEFAULT_PATH_WIDTH_DBU`]).
+const ROUTE_WIDTH_DBU: i64 = ds::draw::DEFAULT_PATH_WIDTH_DBU;
+/// Edge-to-edge clearance the "Route net" action keeps from obstacles, in
+/// database units (the router adds half the wire width on top of this for
+/// its centreline margin). There is no draw-tool clearance default to
+/// reuse, so this is the documented routing default.
+const ROUTE_CLEARANCE_DBU: i64 = 20;
+/// A* cost of one direction change while routing, in grid steps: prefer
+/// fewer bends among equally short routes without detouring for bends.
+const ROUTE_BEND_PENALTY: i64 = 1;
+/// Maximum A* states expanded per routed leg by "Route net". The search
+/// is unbounded in space, so this documented cap is how an enclosed or
+/// over-large net is reported as unroutable instead of searching forever.
+const ROUTE_MAX_EXPANSIONS: usize = 100_000;
 
 /// What a hierarchy row points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5426,6 +5447,143 @@ impl Workbench {
         Ok(width)
     }
 
+    /// Routes the probed net with the project maze router and commits the
+    /// result as exactly one revision.
+    ///
+    /// Terminals are the centres of the shapes the existing cross-probe
+    /// association names for the probed net ([`crate::cross_probe::net_labels`]
+    /// over the scene, the same shapes the flight lines anchor on), read in
+    /// scene-root layout coordinates ([`ShapeRef::layout_center`]) and
+    /// snapped to [`ROUTE_GRID_DBU`]. Routing happens in the cell being
+    /// edited ([`Self::layout_current_cell`]): the router sees that cell's
+    /// shapes on the LSW active layer as obstacles — which includes any
+    /// previously routed geometry committed there — except the terminal
+    /// shapes themselves, which are endpoints, not obstacles to their own
+    /// connection, so they are removed from the router's copy of the cell.
+    /// Width, clearance and grid are the documented defaults above
+    /// ([`ROUTE_WIDTH_DBU`], [`ROUTE_CLEARANCE_DBU`], [`ROUTE_GRID_DBU`]).
+    ///
+    /// Every segment is committed by one
+    /// [`LayoutOperation::AddShapes`] through
+    /// [`Self::commit_layout_operation`], so success advances the store by
+    /// exactly one revision and a router failure (or a stale revision)
+    /// commits nothing, leaves the revision unchanged, and shows the named
+    /// router error. On success the net's flight lines are replaced by the
+    /// committed route: the net leaves its highlight group and stops being
+    /// the probed net, which is exactly the existing hiding rule for flight
+    /// lines (they paint only while the probed net is held by a group).
+    fn route_selected_net(&mut self) -> Result<(), String> {
+        let prepared = (|| -> Result<(String, String, Vec<LayoutShape>), String> {
+            let canvas = self
+                .layout
+                .as_ref()
+                .ok_or_else(|| "route net: no layout is open".to_string())?;
+            let session = canvas
+                .session
+                .as_ref()
+                .ok_or_else(|| "route net: no editable layout is open".to_string())?;
+            let net = self
+                .probed_net
+                .clone()
+                .ok_or_else(|| "route net: no net is probed; probe a net first".to_string())?;
+            let (layer, datatype) = canvas.active_layer.ok_or_else(|| {
+                "route net: no active layer is picked in the LSW; pick a layer first".to_string()
+            })?;
+            let cell_name = self
+                .layout_current_cell()
+                .ok_or_else(|| "route net: no editable layout is open".to_string())?;
+            let layout = &session.layout;
+            let routing_cell = layout.cells.get(&cell_name).ok_or_else(|| {
+                format!(
+                    "route net: cell '{cell_name}' does not exist in layout '{}'",
+                    layout.name
+                )
+            })?;
+
+            // Existing cross-probe association for the singleton net label,
+            // in deterministic ShapeKey order (as the flight lines chain).
+            let keys = crate::cross_probe::matching_shapes(
+                &canvas.scene,
+                &crate::cross_probe::net_labels(&net),
+            );
+            let mut terminals: Vec<(i64, i64)> = Vec::new();
+            let mut terminal_indices: Vec<usize> = Vec::new();
+            for key in &keys {
+                let shape = canvas.scene.shape(key).ok_or_else(|| {
+                    format!("route net '{net}': associated shape {key:?} is not in the scene")
+                })?;
+                let terminal = snap_point(shape.layout_center(), ROUTE_GRID_DBU);
+                if !terminals.contains(&terminal) {
+                    terminals.push(terminal);
+                }
+                if crate::layout_edit::cell_name_at(layout, key.instance_path()).as_deref()
+                    == Some(cell_name.as_str())
+                {
+                    terminal_indices.push(key.shape_index());
+                }
+            }
+            if terminals.len() < 2 {
+                return Err(format!(
+                    "route net '{net}': fewer than two distinct associated shape centres in the layout (found {})",
+                    terminals.len()
+                ));
+            }
+
+            // The router's copy of the routing cell without the terminal
+            // shapes themselves; every other shape in the cell (including
+            // previously routed segments) stays an obstacle on its layer.
+            let mut router_cell = routing_cell.clone();
+            terminal_indices.sort_unstable();
+            terminal_indices.dedup();
+            for index in terminal_indices.iter().rev() {
+                if *index < router_cell.shapes.len() {
+                    router_cell.shapes.remove(*index);
+                }
+            }
+
+            let options = RouterOptions {
+                layer,
+                datatype,
+                layers: Vec::new(),
+                via: None,
+                via_cost: 0,
+                grid: ROUTE_GRID_DBU,
+                width: ROUTE_WIDTH_DBU,
+                clearance: ROUTE_CLEARANCE_DBU,
+                bend_penalty: ROUTE_BEND_PENALTY,
+                max_expansions: ROUTE_MAX_EXPANSIONS,
+                max_ripup_iterations: 0,
+            };
+            // Previously routed geometry already lives in the routing cell,
+            // so it is an obstacle through the cell itself and the router's
+            // `existing` argument stays empty.
+            let result = route_layout_net(&router_cell, &terminals, &options, &[])
+                .map_err(|error| format!("route net '{net}': {error}"))?;
+            if result.segments.is_empty() {
+                return Err(format!("route net '{net}': router produced no segments"));
+            }
+            Ok((net, cell_name, result.segments))
+        })();
+        let (net, cell, shapes) = match prepared {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.commit_layout_operation(LayoutOperation::AddShapes { cell, shapes })?;
+        // The committed route replaces the net's flight lines: drop the
+        // net from its highlight group and as the probed net, which is the
+        // existing flight-line hiding rule.
+        if let Some(group) = self.highlights.group_of(&net) {
+            self.highlights.clear(group);
+        }
+        if self.probed_net.as_deref() == Some(net.as_str()) {
+            self.probed_net = None;
+        }
+        Ok(())
+    }
+
     /// Builds one drawn shape (resolving its layer) and commits it as a
     /// single [`LayoutOperation::AddShape`] through the revision-checked
     /// store: exactly one revision per committed shape, and a rejected or
@@ -10559,6 +10717,8 @@ struct HierarchyPanels<'a> {
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
     display_error: Option<&'a str>,
+    /// Net most recently probed; enables the layout panel's Route net button.
+    probed_net: Option<&'a str>,
 }
 
 /// Hierarchy panel content: the project tree (libraries -> cells -> views)
@@ -10576,6 +10736,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         project_path,
         display_resources,
         display_error,
+        probed_net,
     } = panels;
     let mut content = div()
         .flex()
@@ -10678,7 +10839,13 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
     }
 
     if let Some(layout) = layout {
-        content = content.child(layout_tree(layout, display_resources, display_error, cx));
+        content = content.child(layout_tree(
+            layout,
+            display_resources,
+            display_error,
+            probed_net,
+            cx,
+        ));
     }
 
     // Typed project-root picker: this gpui-kit version has no native file
@@ -12655,6 +12822,7 @@ fn dock_content(
                     project_path: workbench.project_path.as_ref(),
                     display_resources: workbench.display_resources.as_ref(),
                     display_error: workbench.display_error.as_deref(),
+                    probed_net: workbench.probed_net.as_deref(),
                 },
                 cx,
             )));
@@ -13033,6 +13201,7 @@ fn layout_tree(
     canvas: &LayoutCanvas,
     display_resources: Option<&DisplayResources>,
     display_error: Option<&str>,
+    probed_net: Option<&str>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut panel = div()
@@ -13306,6 +13475,48 @@ fn layout_tree(
         .id("layout-active-layer")
         .text_size(gpui_kit::px(type_.caption))
         .text_color(ink(palette.muted)),
+    );
+
+    // Route net: maze-route the probed net on the LSW active layer. The
+    // button is enabled only while a net is probed (and the layout is
+    // editable); the click itself reports the named error for a missing
+    // active layer, too few terminals, or an unroutable net.
+    panel = panel.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs))
+            .child(
+                Button::new("layout-route-net")
+                    .label("Route net")
+                    .compact()
+                    .tooltip(format!(
+                        "Route the probed net on the active layer (grid {ROUTE_GRID_DBU} dbu, width {ROUTE_WIDTH_DBU} dbu, clearance {ROUTE_CLEARANCE_DBU} dbu)"
+                    ))
+                    .disabled(canvas.session.is_none() || probed_net.is_none())
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.focus_shell(window, cx);
+                            let _ = this.route_selected_net();
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                Label::new(match probed_net {
+                    Some(net) => format!(
+                        "route net: {net} \u{00b7} grid {ROUTE_GRID_DBU} \u{00b7} width {ROUTE_WIDTH_DBU} \u{00b7} clearance {ROUTE_CLEARANCE_DBU}"
+                    ),
+                    None => "route net: no net probed".to_string(),
+                })
+                .id("layout-route-net-status")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.muted)),
+            ),
     );
 
     // PCell palette: one button per registry built-in. Selecting a cell
@@ -23922,6 +24133,228 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             assert!(window.try_find("flight-line-1-0").is_none());
         })
         .unwrap();
+    }
+
+    /// Routing fixture: two pad shapes under the instance named after the
+    /// net `out` (centres (50, 50) and (450, 50) in TOP coordinates), with
+    /// a layer-1 obstacle between them in TOP. When `enclosed`, four
+    /// layer-1 walls box in the second pad so no route can reach it.
+    fn route_layout(enclosed: bool) -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(10, 0, 0, 0, 100, 100),
+                rectangle(10, 0, 400, 0, 500, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let mut top_shapes = vec![rectangle(1, 0, 200, -100, 300, 200)];
+        if enclosed {
+            top_shapes.extend([
+                rectangle(1, 0, 380, 120, 520, 140),
+                rectangle(1, 0, 380, -40, 520, -20),
+                rectangle(1, 0, 380, -40, 400, 140),
+                rectangle(1, 0, 500, -40, 520, 140),
+            ]);
+        }
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: top_shapes,
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn route_net_commits_one_revision_detouring_the_obstacle(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save");
+        assert_eq!(saved, 1);
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No net probed yet: Route net is disabled.
+            assert_eq!(window.find("layout-route-net").disabled(), Some(true));
+            assert_eq!(
+                window.find("layout-route-net-status").value(),
+                Some("route net: no net probed")
+            );
+
+            // Pick the routing layer in the LSW, then probe net `out`.
+            window.click("layout-layer-1-0", cx);
+            assert_eq!(
+                window.find("layout-active-layer").value(),
+                Some("active layer: 1/0")
+            );
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+            assert_ne!(window.find("layout-route-net").disabled(), Some(true));
+            // Flight lines show the still-unrouted net.
+            assert!(window.find("flight-line-0-0").visible());
+
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+
+            // Exactly one new revision, and the committed route replaces
+            // the flight lines (the probed net is released).
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+            assert!(window.try_find("flight-line-0-0").is_none());
+            assert_eq!(window.find("layout-route-net").disabled(), Some(true));
+        })
+        .unwrap();
+
+        // Verified from disk: one revision was committed, carrying path
+        // shapes on the active layer that detour around the obstacle.
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let top = &on_disk.cells["TOP"];
+        assert_eq!(
+            top.shapes[0].geometry,
+            rectangle(1, 0, 200, -100, 300, 200).geometry
+        );
+        let routed = &top.shapes[1..];
+        assert_eq!(routed.len(), 3, "a three-run detour: {routed:?}");
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        let mut total_length: i64 = 0;
+        for shape in routed {
+            assert_eq!((shape.layer, shape.datatype), (1, 0), "on the active layer");
+            let Geometry::Path {
+                points: segment,
+                width,
+            } = &shape.geometry
+            else {
+                panic!("route segment is not a path: {shape:?}");
+            };
+            assert_eq!(*width, ROUTE_WIDTH_DBU);
+            assert_eq!(segment.len(), 2, "one straight run per segment");
+            points.extend(segment.iter().copied());
+            for pair in segment.windows(2) {
+                total_length += (pair[0].0 - pair[1].0).abs() + (pair[0].1 - pair[1].1).abs();
+                // No segment comes within the router margin of the
+                // obstacle (200,-100)-(300,200) expanded by clearance 20
+                // plus half the width 10.
+                let (min_x, max_x) = (pair[0].0.min(pair[1].0), pair[0].0.max(pair[1].0));
+                let (min_y, max_y) = (pair[0].1.min(pair[1].1), pair[0].1.max(pair[1].1));
+                assert!(
+                    max_x < 170 || min_x > 330 || max_y < -130 || min_y > 230,
+                    "segment {pair:?} violates obstacle clearance"
+                );
+            }
+        }
+        assert_eq!(total_length, 800, "400 across plus a 200 detour each way");
+        assert!(points.contains(&(50, 50)), "first terminal: {points:?}");
+        assert!(points.contains(&(450, 50)), "second terminal: {points:?}");
+        assert!(
+            points.iter().any(|point| point.1 >= 250 || point.1 <= -150),
+            "route detours north or south of the obstacle: {points:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn route_net_enclosed_terminal_errors_without_a_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = LayoutStore::save_at(root.path(), 0, &route_layout(true)).expect("save");
+        assert_eq!(saved, 1);
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("route error label")
+                .to_string();
+            assert!(error.contains("route net 'out'"), "{error}");
+            assert!(error.contains("no route between terminal"), "{error}");
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 1"),
+                "an unroutable net commits nothing"
+            );
+        })
+        .unwrap();
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "revision is unchanged after the failure");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            5,
+            "obstacle plus four walls, and no route shapes"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn route_net_button_is_disabled_without_a_probed_net(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save layout");
+        let workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        let (window, _content) = open_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("layout-route-net").disabled(), Some(true));
+            assert_eq!(
+                window.find("layout-route-net-status").value(),
+                Some("route net: no net probed")
+            );
+            // Picking an active layer alone does not enable routing: a
+            // probed net is required.
+            window.click("layout-layer-1-0", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("layout-route-net").disabled(), Some(true));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn route_net_without_a_probed_net_is_a_named_error() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(error.contains("no net is probed"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (_layout, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "no commit without a probed net");
     }
 
     // --- Design system and direct manipulation ---

@@ -69,6 +69,20 @@ pub enum LayoutOperation {
         /// Shape to append.
         shape: LayoutShape,
     },
+    /// Append a batch of shapes to a cell, atomically.
+    ///
+    /// Every shape is validated before any is appended, and an empty
+    /// batch is rejected, so a failed batch leaves the layout untouched
+    /// (the pure apply returns no layout at all). Committing this one
+    /// operation through the revision-checked store records exactly one
+    /// revision for the whole batch — the shape the maze router's
+    /// segments need.
+    AddShapes {
+        /// Target cell name.
+        cell: String,
+        /// Shapes to append, in order.
+        shapes: Vec<LayoutShape>,
+    },
     /// Remove one shape from the cell reached by `instance_path`.
     RemoveShape {
         /// Instance names from the top cell to the owning cell.
@@ -198,6 +212,21 @@ impl LayoutOperation {
                 "add shape layer {}/{} to {cell}",
                 shape.layer, shape.datatype
             ),
+            LayoutOperation::AddShapes { cell, shapes } => match shapes.first() {
+                Some(first)
+                    if shapes.iter().all(|shape| {
+                        (shape.layer, shape.datatype) == (first.layer, first.datatype)
+                    }) =>
+                {
+                    format!(
+                        "add {} shapes layer {}/{} to {cell}",
+                        shapes.len(),
+                        first.layer,
+                        first.datatype
+                    )
+                }
+                _ => format!("add {} shapes to {cell}", shapes.len()),
+            },
             LayoutOperation::RemoveShape {
                 instance_path,
                 shape_index,
@@ -472,6 +501,29 @@ pub fn apply_layout_operation(
                 ))
             })?;
             target.shapes.push(shape.clone());
+            Ok(next)
+        }
+        LayoutOperation::AddShapes { cell, shapes } => {
+            if shapes.is_empty() {
+                return Err(LayoutError(format!(
+                    "cannot add an empty shape batch to cell '{cell}'"
+                )));
+            }
+            // Validate the whole batch before cloning/appending anything:
+            // one invalid shape rejects the batch as a unit.
+            for (index, shape) in shapes.iter().enumerate() {
+                shape.validate().map_err(|error| {
+                    LayoutError(format!("shape {index} in batch for cell '{cell}': {error}"))
+                })?;
+            }
+            let mut next = layout.clone();
+            let target = next.cells.get_mut(cell).ok_or_else(|| {
+                LayoutError(format!(
+                    "cell '{cell}' does not exist in layout '{}'",
+                    next.name
+                ))
+            })?;
+            target.shapes.extend(shapes.iter().cloned());
             Ok(next)
         }
         LayoutOperation::RemoveShape {
@@ -1157,6 +1209,136 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.0.contains("GHOST"), "{error}");
+    }
+
+    #[test]
+    fn add_shapes_appends_the_whole_batch_in_order() {
+        let layout = fixture();
+        let batch = vec![
+            rectangle(5, 5, 15, 15),
+            LayoutShape {
+                layer: 1,
+                datatype: 0,
+                geometry: Geometry::Path {
+                    points: vec![(0, 0), (50, 0)],
+                    width: 4,
+                },
+            },
+            rectangle(20, 20, 30, 30),
+        ];
+        let operation = LayoutOperation::AddShapes {
+            cell: "TOP".to_string(),
+            shapes: batch.clone(),
+        };
+        let added = apply_layout_operation(&layout, &operation).unwrap();
+        assert_eq!(
+            added.cells["TOP"].shapes.len(),
+            4,
+            "1 original + 3 appended"
+        );
+        assert_eq!(added.cells["TOP"].shapes[1..], batch[..]);
+        assert_eq!(layout.cells["TOP"].shapes.len(), 1, "input is untouched");
+        assert_eq!(
+            operation.describe(),
+            "add 3 shapes layer 1/0 to TOP",
+            "uniform layers are named in the history description"
+        );
+
+        // A mixed-layer batch is described without a single layer pair.
+        let mixed = LayoutOperation::AddShapes {
+            cell: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(1, 1, 2, 2),
+                LayoutShape {
+                    layer: 7,
+                    datatype: 3,
+                    geometry: Geometry::Rectangle(Rect::new(3, 3, 4, 4).unwrap()),
+                },
+            ],
+        };
+        assert_eq!(mixed.describe(), "add 2 shapes to LEAF");
+        let added = apply_layout_operation(&layout, &mixed).unwrap();
+        assert_eq!(added.cells["LEAF"].shapes.len(), 3);
+    }
+
+    #[test]
+    fn add_shapes_is_atomic_when_any_shape_is_invalid() {
+        let layout = fixture();
+        // The invalid shape sits in the middle of the batch: nothing in the
+        // batch may be appended, and the input layout is untouched.
+        let invalid_path = LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Path {
+                points: vec![(0, 0)],
+                width: 4,
+            },
+        };
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::AddShapes {
+                cell: "TOP".to_string(),
+                shapes: vec![
+                    rectangle(5, 5, 15, 15),
+                    invalid_path,
+                    rectangle(20, 20, 30, 30),
+                ],
+            },
+        )
+        .unwrap_err();
+        assert!(
+            error.0.contains("shape 1 in batch for cell 'TOP'"),
+            "{error}"
+        );
+        assert!(error.0.contains("at least 2 points"), "{error}");
+        assert_eq!(
+            layout.cells["TOP"].shapes.len(),
+            1,
+            "a rejected batch appends nothing"
+        );
+
+        // An inverted rectangle is likewise rejected with its batch index.
+        let inverted = LayoutShape {
+            layer: 1,
+            datatype: 0,
+            geometry: Geometry::Rectangle(Rect {
+                min_x: 10,
+                min_y: 10,
+                max_x: 0,
+                max_y: 0,
+            }),
+        };
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::AddShapes {
+                cell: "TOP".to_string(),
+                shapes: vec![inverted],
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("shape 0 in batch"), "{error}");
+        assert_eq!(layout.cells["TOP"].shapes.len(), 1);
+
+        // An empty batch and a missing cell are named rejections too.
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::AddShapes {
+                cell: "TOP".to_string(),
+                shapes: Vec::new(),
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("empty shape batch"), "{error}");
+        let error = apply_layout_operation(
+            &layout,
+            &LayoutOperation::AddShapes {
+                cell: "GHOST".to_string(),
+                shapes: vec![rectangle(0, 0, 1, 1)],
+            },
+        )
+        .unwrap_err();
+        assert!(error.0.contains("GHOST"), "{error}");
+        assert_eq!(layout.cells["TOP"].shapes.len(), 1, "input is untouched");
     }
 
     #[test]

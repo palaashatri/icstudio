@@ -328,6 +328,10 @@ pub struct ShapeRef {
     datatype: u16,
     depth: usize,
     bbox: Rect,
+    /// Unclipped bounding box in scene-root layout coordinates (database
+    /// units, before the viewport mapping), so routing can use a shape's
+    /// centre without depending on the current viewport or clipping.
+    layout_bbox: LayoutRect,
     geometry: SceneGeometry,
 }
 
@@ -370,6 +374,26 @@ impl ShapeRef {
     /// Canvas bounding box.
     pub fn bbox(&self) -> Rect {
         self.bbox
+    }
+
+    /// Unclipped bounding box in scene-root layout coordinates.
+    pub fn layout_bbox(&self) -> LayoutRect {
+        self.layout_bbox
+    }
+
+    /// Centre of [`Self::layout_bbox`] in scene-root layout coordinates
+    /// (database units): the routing terminal of this shape. Unlike
+    /// [`Self::center`] this is neither viewport-mapped nor clipped, so a
+    /// shape hanging off the canvas still routes from its true centre.
+    pub fn layout_center(&self) -> (i64, i64) {
+        fn midpoint(min: i64, max: i64) -> i64 {
+            let midpoint = i128::from(min) + (i128::from(max) - i128::from(min)).div_euclid(2);
+            midpoint.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+        }
+        (
+            midpoint(self.layout_bbox.min_x, self.layout_bbox.max_x),
+            midpoint(self.layout_bbox.min_y, self.layout_bbox.max_y),
+        )
     }
 
     /// Centre of the canvas bounding box: the flight-line anchor of a shape.
@@ -852,7 +876,7 @@ impl Builder<'_> {
         });
 
         for (shape_index, shape) in cell.shapes.iter().enumerate() {
-            if let Some(geometry) = self.project(shape, &transform) {
+            if let Some((geometry, layout_bbox)) = self.project(shape, &transform) {
                 let bbox = geometry.bbox();
                 self.shapes.push(ShapeRef {
                     cell_path: cell_path.clone(),
@@ -862,6 +886,7 @@ impl Builder<'_> {
                     datatype: shape.datatype,
                     depth,
                     bbox,
+                    layout_bbox,
                     geometry,
                 });
             }
@@ -888,7 +913,14 @@ impl Builder<'_> {
         }
     }
 
-    fn project(&self, shape: &LayoutShape, transform: &Affine) -> Option<SceneGeometry> {
+    /// Projects one shape, returning its clipped canvas geometry together
+    /// with its unclipped bounding box in scene-root layout coordinates
+    /// (paths expanded by half their width, matching [`layout_bounds`]).
+    fn project(
+        &self,
+        shape: &LayoutShape,
+        transform: &Affine,
+    ) -> Option<(SceneGeometry, LayoutRect)> {
         let viewport = self.viewport.bounds();
         match &shape.geometry {
             Geometry::Rectangle(rect) => {
@@ -898,15 +930,25 @@ impl Builder<'_> {
                     (rect.max_x, rect.max_y),
                     (rect.min_x, rect.max_y),
                 ];
+                let layout_points: Vec<(i128, i128)> = corners
+                    .iter()
+                    .map(|(x, y)| transform.apply(*x, *y))
+                    .collect();
+                let layout_bbox = layout_rect_of_points(&layout_points, 0);
                 let points = corners.map(|(x, y)| {
                     let (x, y) = transform.apply(x, y);
                     self.viewport.screen(x, y)
                 });
                 let bbox = Rect::from_points(&points)?;
                 let clipped = bbox.intersect(&viewport)?;
-                Some(SceneGeometry::Rect(clipped))
+                Some((SceneGeometry::Rect(clipped), layout_bbox))
             }
             Geometry::Polygon(points) => {
+                let layout_points: Vec<(i128, i128)> = points
+                    .iter()
+                    .map(|(x, y)| transform.apply(*x, *y))
+                    .collect();
+                let layout_bbox = layout_rect_of_points(&layout_points, 0);
                 let mapped: Vec<Point> = points
                     .iter()
                     .map(|(x, y)| {
@@ -918,9 +960,15 @@ impl Builder<'_> {
                 if clipped.len() < 3 {
                     return None;
                 }
-                Some(SceneGeometry::Polygon { points: clipped })
+                Some((SceneGeometry::Polygon { points: clipped }, layout_bbox))
             }
             Geometry::Path { points, width } => {
+                let layout_points: Vec<(i128, i128)> = points
+                    .iter()
+                    .map(|(x, y)| transform.apply(*x, *y))
+                    .collect();
+                let half = i128::from(*width).div_euclid(2) + i128::from(*width).rem_euclid(2);
+                let layout_bbox = layout_rect_of_points(&layout_points, half);
                 let mapped: Vec<Point> = points
                     .iter()
                     .map(|(x, y)| {
@@ -933,10 +981,13 @@ impl Builder<'_> {
                     return None;
                 }
                 let width = (*width as f64 * f64::from(self.viewport.scale)).max(1.0) as f32;
-                Some(SceneGeometry::Polyline {
-                    points: clipped,
-                    width,
-                })
+                Some((
+                    SceneGeometry::Polyline {
+                        points: clipped,
+                        width,
+                    },
+                    layout_bbox,
+                ))
             }
         }
     }
@@ -1019,6 +1070,26 @@ pub fn layout_bounds(layout: &Layout, top_cell: &str) -> Option<LayoutRect> {
 
 fn saturate_i64(value: i128) -> i64 {
     value.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+/// Bounding box of layout-space points, expanded by `expand` on every side
+/// (saturating back into `i64`). An empty point list yields a zero box at
+/// the origin; the callers only reach this with a non-empty shape.
+fn layout_rect_of_points(points: &[(i128, i128)], expand: i128) -> LayoutRect {
+    let first = points.first().copied().unwrap_or((0, 0));
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.0, first.1, first.0, first.1);
+    for (x, y) in &points[1..] {
+        min_x = min_x.min(*x);
+        min_y = min_y.min(*y);
+        max_x = max_x.max(*x);
+        max_y = max_y.max(*y);
+    }
+    LayoutRect {
+        min_x: saturate_i64(min_x - expand),
+        min_y: saturate_i64(min_y - expand),
+        max_x: saturate_i64(max_x + expand),
+        max_y: saturate_i64(max_y + expand),
+    }
 }
 
 /// Exact signed-permutation affine map: `x' = xx*x + xy*y + tx`.
@@ -1405,6 +1476,14 @@ mod tests {
         assert_eq!(shape.cell_path_text(), "TOP / MID / LEAF");
         assert_eq!(shape.instance_path(), ["mid", "leaf"]);
         assert_eq!(shape.depth(), 2);
+        // The unclipped layout-space centre follows the same composed
+        // transform: bbox (45,15)-(75,35), centre (60,25) — this is the
+        // routing terminal the workbench reads for an associated shape.
+        assert_eq!(
+            shape.layout_bbox(),
+            LayoutRect::new(45, 15, 75, 35).unwrap()
+        );
+        assert_eq!(shape.layout_center(), (60, 25));
     }
 
     #[test]
