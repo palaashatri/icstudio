@@ -17,7 +17,7 @@ pub use export::{
 };
 pub use vcd::{
     VCD_MAX_SAMPLES, VCD_MAX_SIGNALS, VcdScalar, VcdSignal, VcdTrace, float_signal_threshold,
-    float_signals_to_vcd_trace, read_fst, read_vcd, write_vcd,
+    float_signals_to_vcd_trace, read_fst, read_vcd, write_fst, write_vcd,
 };
 
 /// Maximum samples per signal in the M1 implementation.
