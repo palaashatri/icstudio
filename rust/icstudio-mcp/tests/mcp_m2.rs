@@ -158,7 +158,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "waveform.export_vcd",
             "waveform.export",
             "layout.export",
-            "layout.import"
+            "layout.import",
+            "schematic.import"
         ]
     );
     for tool in &tools[2..] {
@@ -1314,6 +1315,397 @@ fn schematic_create_requires_an_active_project() {
     let responses = serve(
         &server,
         &[tool_call(27, "schematic.create", "{\"name\":\"fresh\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
+}
+
+#[test]
+fn schematic_import_cdl_two_subckts_inspect_agrees_and_store_reopens_at_revision_1() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    std::fs::write(
+        root.join("import.cdl"),
+        "* imported inverter\n\
+         *.SUBCKT inv in out vdd vss\n\
+         *.PARAM w=1u l=0.15u\n\
+         M1 out in vdd vdd pmos w=2u l=0.15u\n\
+         R1 out vss 1k\n\
+         *.ENDS inv\n\
+         *.SUBCKT top a y vdd vss\n\
+         X1 a y vdd vss inv\n\
+         R2 y vss 2k\n\
+         *.ENDS top\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                30,
+                "schematic.import",
+                "{\"path\":\"import.cdl\",\"format\":\"cdl\"}",
+            ),
+            tool_call(31, "schematic.inspect", "{\"name\":\"inv\"}"),
+            tool_call(32, "schematic.inspect", "{\"name\":\"top\"}"),
+        ],
+    );
+    let imported = structured(&responses[0]);
+    let entries = imported.get("schematics").unwrap().as_array().unwrap();
+    let names: Vec<Option<&str>> = entries
+        .iter()
+        .map(|entry| entry.get("name").and_then(|value| value.as_str()))
+        .collect();
+    assert_eq!(names, [Some("inv"), Some("top")]);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.get("revision").and_then(|value| value.as_i64()) == Some(1))
+    );
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["divider".to_string(), "inv".to_string(), "top".to_string()]
+    );
+
+    let instance_master = |summary: &JsonValue, name: &str| -> Option<(String, String)> {
+        let instances = summary.get("instances")?.as_array()?;
+        let instance = instances
+            .iter()
+            .find(|item| item.get("name").and_then(|value| value.as_str()) == Some(name))?;
+        Some((
+            instance.get("master")?.as_str()?.to_string(),
+            instance.get("modelOrValue")?.as_str()?.to_string(),
+        ))
+    };
+    let ports_of = |summary: &JsonValue| -> Vec<String> {
+        summary
+            .get("ports")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|port| port.as_str().map(str::to_string))
+            .collect()
+    };
+
+    let inv_inspect = structured(&responses[1]);
+    assert_eq!(inv_inspect.get("revision").unwrap().as_i64(), Some(1));
+    assert_eq!(ports_of(inv_inspect), ["in", "out", "vdd", "vss"]);
+    assert_eq!(
+        inv_inspect
+            .get("parameters")
+            .unwrap()
+            .get("w")
+            .unwrap()
+            .as_str(),
+        Some("1u")
+    );
+    assert_eq!(
+        inv_inspect
+            .get("parameters")
+            .unwrap()
+            .get("l")
+            .unwrap()
+            .as_str(),
+        Some("0.15u")
+    );
+    assert_eq!(
+        instance_master(inv_inspect, "M1"),
+        Some(("primitive:mosfet".to_string(), "pmos".to_string()))
+    );
+    assert_eq!(
+        instance_master(inv_inspect, "R1"),
+        Some(("primitive:resistor".to_string(), "1k".to_string()))
+    );
+
+    let top_inspect = structured(&responses[2]);
+    assert_eq!(top_inspect.get("revision").unwrap().as_i64(), Some(1));
+    assert_eq!(ports_of(top_inspect), ["a", "y", "vdd", "vss"]);
+    assert_eq!(
+        instance_master(top_inspect, "X1"),
+        Some(("subckt:inv".to_string(), String::new()))
+    );
+    assert_eq!(
+        instance_master(top_inspect, "R2"),
+        Some(("primitive:resistor".to_string(), "2k".to_string()))
+    );
+
+    // The store reopens both imported schematics at revision 1 with the
+    // same structure `schematic.inspect` reported.
+    let inv = SchematicStore::open(&root, "inv").unwrap();
+    assert_eq!(inv.revision(), 1);
+    assert_eq!(inv.ports(), ["in", "out", "vdd", "vss"]);
+    assert_eq!(inv.parameters().get("w").unwrap(), "1u");
+    assert_eq!(inv.parameters().get("l").unwrap(), "0.15u");
+    assert!(inv.positions().is_empty());
+    assert!(inv.wires().is_empty());
+    assert!(inv.labels().is_empty());
+    let m1 = inv.instances().get("M1").unwrap();
+    assert_eq!(m1.master().text(), "primitive:mosfet");
+    assert_eq!(m1.terminals(), ["out", "in", "vdd", "vdd"]);
+    assert_eq!(m1.model_or_value(), "pmos");
+    assert_eq!(m1.parameters().get("w").unwrap(), "2u");
+    assert_eq!(m1.parameters().get("l").unwrap(), "0.15u");
+
+    let top = SchematicStore::open(&root, "top").unwrap();
+    assert_eq!(top.revision(), 1);
+    assert_eq!(top.ports(), ["a", "y", "vdd", "vss"]);
+    let x1 = top.instances().get("X1").unwrap();
+    assert_eq!(x1.master().text(), "subckt:inv");
+    assert_eq!(x1.master().name(), "inv");
+    assert_eq!(x1.terminals(), ["a", "y", "vdd", "vss"]);
+    assert_eq!(x1.model_or_value(), "");
+}
+
+#[test]
+fn schematic_import_spectre_inspects_and_reopens_at_revision_1() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    std::fs::write(
+        root.join("import.spectre"),
+        "simulator lang=spectre insensitive=yes\n\
+         subckt inv (in out vdd vss)\n\
+         parameters w=1u l=0.15u\n\
+         M1 (out in vdd vdd) pmos w=2u l=0.15u\n\
+         R1 (out vss) resistor r=1k\n\
+         ends inv\n\
+         subckt top (a y vdd vss)\n\
+         X1 (a y vdd vss) inv\n\
+         ends top\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                35,
+                "schematic.import",
+                "{\"path\":\"import.spectre\",\"format\":\"spectre\"}",
+            ),
+            tool_call(36, "schematic.inspect", "{\"name\":\"inv\"}"),
+            tool_call(37, "schematic.inspect", "{\"name\":\"top\"}"),
+        ],
+    );
+    let imported = structured(&responses[0]);
+    let entries = imported.get("schematics").unwrap().as_array().unwrap();
+    let names: Vec<Option<&str>> = entries
+        .iter()
+        .map(|entry| entry.get("name").and_then(|value| value.as_str()))
+        .collect();
+    assert_eq!(names, [Some("inv"), Some("top")]);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| entry.get("revision").and_then(|value| value.as_i64()) == Some(1))
+    );
+
+    let inv_inspect = structured(&responses[1]);
+    let inv_ports: Vec<&str> = inv_inspect
+        .get("ports")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(inv_ports, ["in", "out", "vdd", "vss"]);
+    assert_eq!(
+        inv_inspect
+            .get("parameters")
+            .unwrap()
+            .get("w")
+            .unwrap()
+            .as_str(),
+        Some("1u")
+    );
+    let top_inspect = structured(&responses[2]);
+    let top_instances = top_inspect.get("instances").unwrap().as_array().unwrap();
+    let x1 = top_instances
+        .iter()
+        .find(|item| item.get("name").and_then(|value| value.as_str()) == Some("X1"))
+        .expect("X1 in inspect summary");
+    assert_eq!(x1.get("master").unwrap().as_str(), Some("subckt:inv"));
+    assert_eq!(x1.get("modelOrValue").unwrap().as_str(), Some(""));
+
+    let inv = SchematicStore::open(&root, "inv").unwrap();
+    assert_eq!(inv.revision(), 1);
+    assert_eq!(inv.ports(), ["in", "out", "vdd", "vss"]);
+    assert!(inv.positions().is_empty());
+    let m1 = inv.instances().get("M1").unwrap();
+    assert_eq!(m1.master().text(), "primitive:mosfet");
+    assert_eq!(m1.terminals(), ["out", "in", "vdd", "vdd"]);
+    assert_eq!(m1.model_or_value(), "pmos");
+    let r1 = inv.instances().get("R1").unwrap();
+    assert_eq!(r1.master().text(), "primitive:resistor");
+    assert_eq!(r1.model_or_value(), "resistor");
+    assert_eq!(r1.parameters().get("r").unwrap(), "1k");
+
+    let top = SchematicStore::open(&root, "top").unwrap();
+    assert_eq!(top.revision(), 1);
+    assert_eq!(top.ports(), ["a", "y", "vdd", "vss"]);
+    assert_eq!(
+        top.instances().get("X1").unwrap().master().text(),
+        "subckt:inv"
+    );
+}
+
+#[test]
+fn schematic_import_duplicate_name_is_atomic_and_writes_nothing() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    SchematicStore::save(&root, 0, &Schematic::new("top").unwrap()).unwrap();
+    std::fs::write(
+        root.join("import.cdl"),
+        "*.SUBCKT inv in out vdd vss\n\
+         M1 out in vdd vdd pmos w=2u\n\
+         *.ENDS inv\n\
+         *.SUBCKT top a y vdd vss\n\
+         X1 a y vdd vss inv\n\
+         *.ENDS top\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            40,
+            "schematic.import",
+            "{\"path\":\"import.cdl\",\"format\":\"cdl\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("schematic 'top' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    // Atomicity: the clashing `top` is one of several circuits, yet nothing
+    // was written -- `inv` is absent and `top` is untouched.
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["divider".to_string(), "top".to_string()]
+    );
+    assert!(SchematicStore::open(&root, "inv").is_err());
+    let top = SchematicStore::open(&root, "top").unwrap();
+    assert_eq!(top.revision(), 1);
+    assert!(top.instances().is_empty());
+}
+
+#[test]
+fn malformed_schematic_import_and_missing_file_are_named_errors_and_write_nothing() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    std::fs::write(
+        root.join("bad.cdl"),
+        "*.SUBCKT bad a b\nQ1 a b c model\n*.ENDS bad\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                41,
+                "schematic.import",
+                "{\"path\":\"bad.cdl\",\"format\":\"cdl\"}",
+            ),
+            tool_call(
+                42,
+                "schematic.import",
+                "{\"path\":\"no-such.cdl\",\"format\":\"cdl\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("invalid cdl netlist 'bad.cdl':"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("cannot read input 'no-such.cdl':"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["divider".to_string()]
+    );
+    assert!(SchematicStore::open(&root, "bad").is_err());
+}
+
+#[test]
+fn schematic_import_rejects_unknown_format_escapes_and_bad_arguments() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    std::fs::write(
+        root.join("import.cdl"),
+        "*.SUBCKT inv a b\nR1 a b 1k\n*.ENDS inv\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[
+            // Unknown format.
+            tool_call(
+                50,
+                "schematic.import",
+                "{\"path\":\"import.cdl\",\"format\":\"verilog\"}",
+            ),
+            // Absolute and escaping paths.
+            tool_call(
+                51,
+                "schematic.import",
+                "{\"path\":\"/tmp/import.cdl\",\"format\":\"cdl\"}",
+            ),
+            tool_call(
+                52,
+                "schematic.import",
+                "{\"path\":\"../import.cdl\",\"format\":\"cdl\"}",
+            ),
+            tool_call(
+                53,
+                "schematic.import",
+                "{\"path\":\"netlists/../import.cdl\",\"format\":\"cdl\"}",
+            ),
+            tool_call(54, "schematic.import", "{\"path\":\"\",\"format\":\"cdl\"}"),
+            // Missing fields.
+            tool_call(55, "schematic.import", "{}"),
+            tool_call(56, "schematic.import", "{\"format\":\"cdl\"}"),
+            tool_call(57, "schematic.import", "{\"path\":\"import.cdl\"}"),
+            // Wrong-typed fields.
+            tool_call(58, "schematic.import", "{\"path\":42,\"format\":\"cdl\"}"),
+            tool_call(
+                59,
+                "schematic.import",
+                "{\"path\":\"import.cdl\",\"format\":42}",
+            ),
+        ],
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(error_code(response), -32602, "response {index}");
+    }
+    assert!(
+        error_message(&responses[0])
+            .contains("unknown schematic import format 'verilog'; expected 'cdl|spectre'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    // None of the rejected calls wrote anything.
+    assert_eq!(
+        SchematicStore::list(&root).unwrap(),
+        vec!["divider".to_string()]
+    );
+}
+
+#[test]
+fn schematic_import_requires_an_active_project() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[tool_call(
+            60,
+            "schematic.import",
+            "{\"path\":\"import.cdl\",\"format\":\"cdl\"}",
+        )],
     );
     assert_eq!(error_code(&responses[0]), -32003);
 }

@@ -120,6 +120,131 @@ impl McpServer {
         }
     }
 
+    /// `schematic.import`: read a project-relative CDL or Spectre netlist,
+    /// convert every circuit to a stored schematic, and save each at
+    /// revision 1, mirroring the CLI `schematic import` semantics.
+    ///
+    /// Absolute paths and any `..` component are invalid parameters
+    /// (`-32602`), as are missing or mistyped `path`/`format` fields and an
+    /// unknown format (only `"cdl"` and `"spectre"` are accepted). With no
+    /// active project the tool reports `-32003`. A missing file
+    /// (`cannot read input '<path>': ...`), a malformed netlist
+    /// (`invalid <format> netlist '<path>': ...`), a circuit that cannot be
+    /// converted or validated, an existing schematic of any destination
+    /// name, and store failures are execution failures (`-32001`). Every
+    /// circuit is converted and validated and every destination name is
+    /// checked against the store before anything is written, so those
+    /// failures leave the store untouched. On success the response is one
+    /// bounded JSON object `{"schematics":[{"name":...,"revision":1},...]}`
+    /// (the CLI `schematic import` shape), at most [`MAX_ENTRIES`] entries;
+    /// every imported schematic is stored at revision 1.
+    pub(crate) fn schematic_import_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let path = match required_string(arguments, "path") {
+            Ok(path) => path,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let format_text = match required_string(arguments, "format") {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let import_format = match SchematicImportFormat::parse(&format_text) {
+            Ok(format) => format,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Err(message) = validate_schematic_import_path(&path) {
+            return error_response(id, -32602, &message);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let file = active.join(Path::new(&path));
+        let text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(error) => {
+                return error_response(id, -32001, &format!("cannot read input '{path}': {error}"));
+            }
+        };
+        let netlist = match import_format.parse_netlist(&text) {
+            Ok(netlist) => netlist,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "invalid {} netlist '{path}': {}",
+                        import_format.as_str(),
+                        error.0
+                    ),
+                );
+            }
+        };
+        // Convert and validate EVERY circuit, and check EVERY destination
+        // name against the store, before writing anything: a parse,
+        // conversion, validation, or name-clash failure therefore leaves
+        // the store untouched (atomicity for those failures; the saves
+        // below are the first writes).
+        let mut schematics = Vec::new();
+        for circuit in netlist.circuits().values() {
+            let schematic = match circuit_to_schematic(circuit) {
+                Ok(schematic) => schematic,
+                Err(error) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!(
+                            "cannot import {} circuit '{}' from '{path}': {}",
+                            import_format.as_str(),
+                            circuit.name(),
+                            error.0
+                        ),
+                    );
+                }
+            };
+            schematics.push(schematic);
+        }
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        for schematic in &schematics {
+            if available
+                .iter()
+                .any(|candidate| candidate == schematic.name())
+            {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "schematic '{}' already exists; available: {}",
+                        schematic.name(),
+                        bounded_names(&available)
+                    ),
+                );
+            }
+        }
+        // Success output: one bounded JSON object
+        // {"schematics":[{"name":...,"revision":1},...]} (the CLI
+        // `schematic import` shape), at most MAX_ENTRIES entries; every
+        // imported schematic is stored at revision 1.
+        let mut created = Vec::new();
+        for schematic in &schematics {
+            match SchematicStore::save(active, 0, schematic) {
+                Ok(saved) => created.push(format!(
+                    "{{\"name\":{},\"revision\":{}}}",
+                    json_string(saved.name()),
+                    saved.revision()
+                )),
+                Err(error) => return error_response(id, -32001, &error.0),
+            }
+        }
+        let shown = created
+            .iter()
+            .take(MAX_ENTRIES)
+            .cloned()
+            .collect::<Vec<_>>();
+        tool_result(id, &format!("{{\"schematics\":[{}]}}", shown.join(",")))
+    }
+
     pub(crate) fn schematic_patch_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -904,6 +1029,106 @@ impl McpServer {
     }
 }
 
+/// Netlist interchange format selected by `format` for `schematic.import`
+/// (the CDL/Spectre subsets of `icstudio-netlist`), mirroring the CLI
+/// `SchematicImportFormat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchematicImportFormat {
+    Cdl,
+    Spectre,
+}
+
+impl SchematicImportFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            SchematicImportFormat::Cdl => "cdl",
+            SchematicImportFormat::Spectre => "spectre",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "cdl" => Ok(SchematicImportFormat::Cdl),
+            "spectre" => Ok(SchematicImportFormat::Spectre),
+            other => Err(format!(
+                "unknown schematic import format '{other}'; expected 'cdl|spectre'"
+            )),
+        }
+    }
+
+    fn parse_netlist(
+        self,
+        text: &str,
+    ) -> Result<icstudio_netlist::Netlist, icstudio_netlist::NetlistError> {
+        match self {
+            SchematicImportFormat::Cdl => icstudio_netlist::cdl::parse(text),
+            SchematicImportFormat::Spectre => icstudio_netlist::spectre::parse(text),
+        }
+    }
+}
+
+/// Converts one netlist circuit into a structural schematic: the circuit
+/// name and ordered ports become the schematic name and ports, circuit
+/// parameters become schematic parameters, and every instance keeps its
+/// name, terminals, and parameters. A primitive device kind
+/// (resistor/capacitor/voltage_source/current_source/mosfet) becomes
+/// [`Master::Primitive`] with the netlist model-or-value; a subcircuit
+/// instance becomes [`Master::Subcircuit`] named by its model-or-value
+/// (the subcircuit name, which is then the master, not a stored
+/// model-or-value).
+///
+/// Bounds: subcircuit masters are referenced by name and may name a
+/// schematic that was not itself imported -- resolving them against the
+/// schematic library is the netlister's job at netlist time (see
+/// `icstudio_schematic::netlist`), so import does not require the master
+/// circuit to be present. No graphical data (positions, orientations,
+/// wires, labels) is created: imported schematics are structural only,
+/// and the editor's auto-layout applies when one is opened. The netlist
+/// title and declared globals have no schematic fields and are not
+/// carried over (global nets still appear verbatim as terminals).
+fn circuit_to_schematic(
+    circuit: &icstudio_netlist::Circuit,
+) -> Result<Schematic, icstudio_schematic::SchematicError> {
+    let mut schematic = Schematic::new(circuit.name())?;
+    for port in circuit.ports() {
+        schematic = schematic.with_port(port.clone())?;
+    }
+    for (name, value) in circuit.parameters() {
+        schematic = schematic.with_parameter(name.clone(), value.clone())?;
+    }
+    for instance in circuit.instances().values() {
+        let (master, model_or_value) = match instance.kind {
+            icstudio_netlist::DeviceKind::Subcircuit => (
+                Master::Subcircuit(instance.model_or_value.clone()),
+                String::new(),
+            ),
+            kind => (Master::Primitive(kind), instance.model_or_value.clone()),
+        };
+        let converted = Instance::from_parts(
+            instance.name.clone(),
+            master,
+            instance.terminals.clone(),
+            model_or_value,
+            instance.parameters.clone(),
+        )?;
+        schematic = schematic.with_instance(converted)?;
+    }
+    schematic.validate()?;
+    Ok(schematic)
+}
+
+/// Names kept from a list for an error message, bounded at [`MAX_ENTRIES`].
+fn bounded_names(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    let mut shown: Vec<&str> = names.iter().take(MAX_ENTRIES).map(String::as_str).collect();
+    if names.len() > shown.len() {
+        shown.push("...");
+    }
+    shown.join(", ")
+}
+
 fn schematic_summary(schematic: &Schematic) -> String {
     let instances = schematic
         .instances()
@@ -1070,6 +1295,44 @@ fn validate_netlist_path(value: &str) -> Result<(), String> {
     if !has_normal {
         return Err(format!(
             "netlist path '{value}' must name a file under the active project"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `schematic.import` `path` argument: a non-empty path
+/// relative to the active project, with no `..` component escaping it.
+/// Mirrors `validate_layout_path` in `layout.rs`.
+fn validate_schematic_import_path(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("schematic import path must not be empty".to_string());
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return Err(format!(
+            "schematic import path '{value}' must be relative to the active project"
+        ));
+    }
+    let mut has_normal = false;
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => has_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "schematic import path '{value}' must not contain '..': it escapes the active project"
+                ));
+            }
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(format!(
+                    "schematic import path '{value}' must be relative to the active project"
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(format!(
+            "schematic import path '{value}' must name a file under the active project"
         ));
     }
     Ok(())

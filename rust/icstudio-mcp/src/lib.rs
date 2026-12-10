@@ -184,6 +184,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"layout.import\",\"title\":\"Import layout from OASIS or GDS\",\
 \"description\":\"Read a project-relative OASIS or GDSII file (absolute paths and '..' are rejected), rename the parsed layout to name (the top cell is unchanged), validate it, and store it at revision 1, refusing to clobber an existing layout of the same name. Returns the same bounded summary as layout.inspect.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New layout name\"},\"format\":{\"type\":\"string\",\"enum\":[\"oasis\",\"gds\"],\"description\":\"Import format\"},\"path\":{\"type\":\"string\",\"description\":\"Input path relative to the active project, e.g. layouts/chip.oasis ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"schematic.import\",\"title\":\"Import schematics from CDL or Spectre netlist\",\
+\"description\":\"Read a project-relative CDL or Spectre netlist file (absolute paths and '..' are rejected), convert every circuit to a stored schematic and save each at revision 1, refusing to write anything if any destination name already exists. Returns a schematics list of name and revision entries, bounded to 64 entries.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Input path relative to the active project, e.g. netlists/chip.cdl ('..' and absolute paths are rejected)\"},\"format\":{\"type\":\"string\",\"enum\":[\"cdl\",\"spectre\"],\"description\":\"Import format\"}},\"required\":[\"path\",\"format\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}}\
 ]}";
 
@@ -544,6 +548,7 @@ impl McpServer {
             }
             "schematic.create"
             | "schematic.inspect"
+            | "schematic.import"
             | "schematic.patch"
             | "simulate"
             | "drc.run"
@@ -576,6 +581,7 @@ impl McpServer {
                 match name.as_str() {
                     "schematic.create" => self.schematic_create_tool(id, &arguments),
                     "schematic.inspect" => self.schematic_inspect_tool(id, &arguments),
+                    "schematic.import" => self.schematic_import_tool(id, &arguments),
                     "schematic.patch" => self.schematic_patch_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
