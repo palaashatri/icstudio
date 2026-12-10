@@ -52,6 +52,8 @@ Commands:\n\
 \x20 layout list --path PATH\n\
 \x20 layout show --path PATH --name NAME\n\
 \x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
+\x20 layout export --path PATH --name NAME --output FILE --format oasis|gds\n\
+\x20 layout import --path PATH --name NAME --input FILE --format oasis|gds\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results export --path PATH --run ID --output FILE [--threshold N]\n\
@@ -1180,7 +1182,53 @@ fn parameters_json(parameters: &std::collections::BTreeMap<String, String>) -> S
 /// `--dbu` is given.
 const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 
-/// `layout list|show|create|patch --path PATH ...`.
+/// OASIS/GDS interchange format selected by `--format` for `layout
+/// export` and `layout import` (the OASIS/GDS subsets of
+/// `icstudio-project`; LEF/DEF have parsers only and no writers, so they
+/// are not offered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutFormat {
+    Oasis,
+    Gds,
+}
+
+impl LayoutFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            LayoutFormat::Oasis => "oasis",
+            LayoutFormat::Gds => "gds",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, CliError> {
+        match text {
+            "oasis" => Ok(LayoutFormat::Oasis),
+            "gds" => Ok(LayoutFormat::Gds),
+            other => Err(usage(format!(
+                "unknown layout format '{other}'; expected 'oasis|gds'"
+            ))),
+        }
+    }
+
+    fn write(
+        self,
+        layout: &icstudio_project::Layout,
+    ) -> Result<Vec<u8>, icstudio_project::LayoutError> {
+        match self {
+            LayoutFormat::Oasis => icstudio_project::write_oasis(layout),
+            LayoutFormat::Gds => icstudio_project::write_gds(layout),
+        }
+    }
+
+    fn read(self, bytes: &[u8]) -> Result<icstudio_project::Layout, icstudio_project::LayoutError> {
+        match self {
+            LayoutFormat::Oasis => icstudio_project::read_oasis(bytes),
+            LayoutFormat::Gds => icstudio_project::read_gds(bytes),
+        }
+    }
+}
+
+/// `layout list|show|create|export|import|patch --path PATH ...`.
 fn layout_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1273,6 +1321,116 @@ fn layout_command(
             // A new layout is based on expected revision 0; the store
             // assigns revision 1 to the first save, as `schematic create`
             // and the GUI/MCP layout saves do through `save_at`.
+            let revision = icstudio_project::LayoutStore::save_at(&path, 0, &layout)?;
+            writeln!(out, "{}", layout_summary_json(&layout, revision))?;
+            Ok(())
+        }
+        "export" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("layout export requires --name"))?;
+            let output = take_option(args, "--output")?
+                .ok_or_else(|| usage("layout export requires --output"))?;
+            let layout_format = take_option(args, "--format")?
+                .map(|text| LayoutFormat::parse(&text))
+                .transpose()?
+                .ok_or_else(|| usage("layout export requires --format"))?;
+            require_empty(args)?;
+            // Same named error as `layout show` for an unknown layout.
+            let available = icstudio_project::LayoutStore::list(&path)?;
+            if !available.contains(&name) {
+                return Err(CliError::Failure(format!(
+                    "unknown layout '{name}'; available: {}",
+                    bounded_names(&available)
+                )));
+            }
+            let (layout, revision) = icstudio_project::LayoutStore::open(&path, &name)?;
+            let bytes = layout_format.write(&layout).map_err(|error| {
+                CliError::Failure(format!(
+                    "cannot export layout '{name}' as {}: {}",
+                    layout_format.as_str(),
+                    error.0
+                ))
+            })?;
+            // Overwrite policy: like `results export`, the destination is
+            // `resolve(root, --output)` written with `std::fs::write`,
+            // which truncates and replaces any existing file (parent
+            // directories are created first). There is deliberately no
+            // existence check, so re-exporting replaces the old file.
+            let destination = resolve(root, &output);
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    CliError::Failure(format!(
+                        "cannot write {} layout '{output}': {error}",
+                        layout_format.as_str()
+                    ))
+                })?;
+            }
+            std::fs::write(&destination, &bytes).map_err(|error| {
+                CliError::Failure(format!(
+                    "cannot write {} layout '{output}': {error}",
+                    layout_format.as_str()
+                ))
+            })?;
+            // Success output: one bounded JSON line
+            // {"name":...,"format":"oasis"|"gds","output":<as given>,
+            //  "bytes":N,"top":...,"revision":N,
+            //  "cells":[{"name":...,"shapes":N,"instances":N},...]}
+            // reusing the `layout_summary_json` fields (name/top/revision/
+            // per-cell counts) plus format, the output path as given, and
+            // the byte count, as `results export` reports output/bytes.
+            let cells = layout_patch_cells_json(&layout);
+            writeln!(
+                out,
+                "{{\"name\":{},\"format\":{},\"output\":{},\"bytes\":{},\"top\":{},\"revision\":{revision},\"cells\":{cells}}}",
+                json_string(&layout.name),
+                json_string(layout_format.as_str()),
+                json_string(&output),
+                bytes.len(),
+                json_string(&layout.top)
+            )?;
+            Ok(())
+        }
+        "import" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("layout import requires --name"))?;
+            let input = take_option(args, "--input")?
+                .ok_or_else(|| usage("layout import requires --input"))?;
+            let layout_format = take_option(args, "--format")?
+                .map(|text| LayoutFormat::parse(&text))
+                .transpose()?
+                .ok_or_else(|| usage("layout import requires --format"))?;
+            require_empty(args)?;
+            let bytes = read_input_bytes(root, &path, &input, "layout")?;
+            let mut layout = layout_format.read(&bytes).map_err(|error| {
+                CliError::Failure(format!(
+                    "invalid {} layout '{input}': {}",
+                    layout_format.as_str(),
+                    error.0
+                ))
+            })?;
+            // The destination `--name` wins: the parsed layout is renamed
+            // to it before storing (the source library name in the file is
+            // discarded; for OASIS the reader names the layout after its
+            // top cell). The top cell is unchanged.
+            layout.name = name.clone();
+            // Validate here so a bad name is a named CLI error before
+            // anything is written, as in `layout create`.
+            layout.validate().map_err(|error| {
+                CliError::Failure(format!("invalid layout '{name}': {}", error.0))
+            })?;
+            // Refuse to clobber a stored layout of the same name, leaving
+            // the stored layout untouched.
+            let available = icstudio_project::LayoutStore::list(&path)?;
+            if available.contains(&name) {
+                return Err(CliError::Failure(format!(
+                    "layout '{name}' already exists; available: {}",
+                    bounded_names(&available)
+                )));
+            }
+            // A new layout is based on expected revision 0; the store
+            // assigns revision 1 to the first save, as `layout create`.
             let revision = icstudio_project::LayoutStore::save_at(&path, 0, &layout)?;
             writeln!(out, "{}", layout_summary_json(&layout, revision))?;
             Ok(())
@@ -1620,6 +1778,20 @@ fn read_input_text(
 ) -> Result<String, CliError> {
     let file = resolve_input_path(root, project, display);
     std::fs::read_to_string(&file)
+        .map_err(|error| CliError::Failure(format!("cannot read {label} '{display}': {error}")))
+}
+
+/// Reads a binary input file named as the user gave it, with the same
+/// project-then-root resolution and `cannot read ...` error as
+/// [`read_input_text`].
+fn read_input_bytes(
+    root: &Path,
+    project: &Path,
+    display: &str,
+    label: &str,
+) -> Result<Vec<u8>, CliError> {
+    let file = resolve_input_path(root, project, display);
+    std::fs::read(&file)
         .map_err(|error| CliError::Failure(format!("cannot read {label} '{display}': {error}")))
 }
 
@@ -2725,6 +2897,8 @@ mod tests {
             "layout list --path PATH",
             "layout show --path PATH --name NAME",
             "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
+            "layout export --path PATH --name NAME --output FILE --format oasis|gds",
+            "layout import --path PATH --name NAME --input FILE --format oasis|gds",
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results export --path PATH --run ID --output FILE [--threshold N]",
@@ -4413,6 +4587,468 @@ mod tests {
             .map(|entry| entry.get("name").and_then(|value| value.as_str()))
             .collect();
         assert_eq!(names, [Some("created"), Some("custom")]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_export_import_oasis_and_gds_round_trip() {
+        let root = new_commands_project("layoutio");
+        let path = root.to_string_lossy().to_string();
+        let shapes = vec![
+            signoff_shape(1, 0, 0, 0, 10, 20),
+            signoff_shape(2, 1, 20, 30, 35, 60),
+        ];
+        let layout = signoff_layout("alpha", 1e-9, shapes.clone());
+        icstudio_project::LayoutStore::save(&root, &layout).expect("save layout");
+        let (stored, stored_revision) =
+            icstudio_project::LayoutStore::open(&root, "alpha").expect("reopen stored layout");
+        assert_eq!(stored_revision, 1);
+        assert_eq!(stored.top, "TOP");
+        assert_eq!(stored.cells["TOP"].shapes, shapes);
+
+        for (format, extension, imported_name) in [
+            ("oasis", "oasis", "alpha-oasis"),
+            ("gds", "gds", "alpha-gds"),
+        ] {
+            // Export the stored layout in this format.
+            let output = root.join(format!("alpha.{extension}"));
+            let output_text = output.to_string_lossy().to_string();
+            let (status, out, err) = run_capture(&[
+                "layout",
+                "export",
+                "--path",
+                &path,
+                "--name",
+                "alpha",
+                "--output",
+                &output_text,
+                "--format",
+                format,
+            ]);
+            assert_eq!(status, 0, "{format}: {err}");
+            assert!(err.is_empty(), "{format}");
+            assert_eq!(out.lines().count(), 1, "{format}");
+            let exported = summary(&out);
+            assert_eq!(
+                exported.get("name").and_then(|value| value.as_str()),
+                Some("alpha")
+            );
+            assert_eq!(
+                exported.get("format").and_then(|value| value.as_str()),
+                Some(format)
+            );
+            assert_eq!(
+                exported.get("output").and_then(|value| value.as_str()),
+                Some(output_text.as_str())
+            );
+            assert_eq!(
+                exported.get("top").and_then(|value| value.as_str()),
+                Some("TOP")
+            );
+            assert_eq!(
+                exported.get("revision").and_then(|value| value.as_i64()),
+                Some(1)
+            );
+            let bytes = std::fs::read(&output).expect("read exported layout");
+            assert_eq!(
+                exported.get("bytes").and_then(|value| value.as_i64()),
+                Some(bytes.len() as i64)
+            );
+            let cells = exported
+                .get("cells")
+                .and_then(|value| value.as_array())
+                .unwrap();
+            assert_eq!(cells.len(), 1);
+            assert_eq!(
+                cells[0].get("shapes").and_then(|value| value.as_i64()),
+                Some(2)
+            );
+
+            // The bytes parse back with the matching reader and carry the
+            // same top cell and shape geometry. (The GDS library name is
+            // preserved; the OASIS reader names the layout after its top
+            // cell, which the import rename below discards anyway.)
+            let parsed = if format == "oasis" {
+                icstudio_project::read_oasis(&bytes).expect("parse exported OASIS")
+            } else {
+                icstudio_project::read_gds(&bytes).expect("parse exported GDS")
+            };
+            assert_eq!(parsed.top, stored.top, "{format}");
+            assert_eq!(parsed.cells.len(), stored.cells.len(), "{format}");
+            assert_eq!(
+                parsed.cells["TOP"].shapes, stored.cells["TOP"].shapes,
+                "{format}"
+            );
+            assert_eq!(
+                parsed
+                    .cells
+                    .values()
+                    .map(|cell| cell.shapes.len())
+                    .sum::<usize>(),
+                2,
+                "{format}"
+            );
+            assert_eq!(parsed.name, if format == "oasis" { "TOP" } else { "alpha" });
+
+            // Import the same bytes under a new name: the destination name
+            // wins, the top cell is unchanged, and the summary is exactly
+            // the `layout show` shape at revision 1.
+            let (status, import_out, err) = run_capture(&[
+                "layout",
+                "import",
+                "--path",
+                &path,
+                "--name",
+                imported_name,
+                "--input",
+                &output_text,
+                "--format",
+                format,
+            ]);
+            assert_eq!(status, 0, "{format}: {err}");
+            let imported = summary(&import_out);
+            assert_eq!(
+                imported.get("name").and_then(|value| value.as_str()),
+                Some(imported_name)
+            );
+            assert_eq!(
+                imported.get("top").and_then(|value| value.as_str()),
+                Some("TOP")
+            );
+            assert_eq!(
+                imported.get("revision").and_then(|value| value.as_i64()),
+                Some(1)
+            );
+            let cells = imported
+                .get("cells")
+                .and_then(|value| value.as_array())
+                .unwrap();
+            assert_eq!(cells.len(), 1);
+            assert_eq!(
+                cells[0].get("shapes").and_then(|value| value.as_i64()),
+                Some(2)
+            );
+
+            let (status, show_out, err) =
+                run_capture(&["layout", "show", "--path", &path, "--name", imported_name]);
+            assert_eq!(status, 0, "{format}: {err}");
+            assert_eq!(show_out, import_out, "{format}");
+
+            // The reopened layout carries the same cells and geometry.
+            let (reopened, revision) =
+                icstudio_project::LayoutStore::open(&root, imported_name).expect("reopen import");
+            assert_eq!(revision, 1);
+            assert_eq!(reopened.name, imported_name);
+            assert_eq!(reopened.top, stored.top);
+            assert_eq!(reopened.cells, stored.cells, "{format}");
+            assert!(
+                (reopened.dbu_in_meters - stored.dbu_in_meters).abs()
+                    <= stored.dbu_in_meters * 1e-9,
+                "{format}: dbu {} vs {}",
+                reopened.dbu_in_meters,
+                stored.dbu_in_meters
+            );
+            reopened.validate().expect("imported layout is valid");
+
+            // A duplicate import is refused by name and leaves the stored
+            // layout byte-for-byte unchanged at revision 1.
+            let stored_file =
+                icstudio_project::LayoutStore::path(&root, imported_name).expect("layout path");
+            let before = std::fs::read(&stored_file).expect("stored layout bytes");
+            let (status, out, err) = run_capture(&[
+                "layout",
+                "import",
+                "--path",
+                &path,
+                "--name",
+                imported_name,
+                "--input",
+                &output_text,
+                "--format",
+                format,
+            ]);
+            assert_eq!(status, 1, "{format}");
+            assert!(out.is_empty(), "{format}");
+            assert!(
+                err.contains(&format!("layout '{imported_name}' already exists")),
+                "{format}: {err}"
+            );
+            assert_eq!(std::fs::read(&stored_file).unwrap(), before, "{format}");
+            let (again, revision) =
+                icstudio_project::LayoutStore::open(&root, imported_name).expect("reopen import");
+            assert_eq!(revision, 1);
+            assert_eq!(again, reopened, "{format}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_export_overwrites_existing_output_and_rejects_bad_invocations() {
+        let root = new_commands_project("layoutexport");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
+
+        // Overwrite policy (mirroring `results export`): an existing
+        // output file is replaced, not refused.
+        let output = root.join("alpha.oasis");
+        let output_text = output.to_string_lossy().to_string();
+        std::fs::write(&output, b"sentinel-to-be-replaced").expect("write sentinel");
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--output",
+            &output_text,
+            "--format",
+            "oasis",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let bytes = std::fs::read(&output).expect("read overwritten output");
+        assert_ne!(bytes, b"sentinel-to-be-replaced");
+        assert_eq!(
+            summary(&out).get("bytes").and_then(|value| value.as_i64()),
+            Some(bytes.len() as i64)
+        );
+        let parsed = icstudio_project::read_oasis(&bytes).expect("parse overwritten OASIS");
+        assert_eq!(parsed.top, "TOP");
+        assert_eq!(parsed.cells["TOP"].shapes.len(), 1);
+        // Exporting again, in the other format over the same path, also
+        // replaces the previous file.
+        let (status, _, err) = run_capture(&[
+            "layout",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--output",
+            &output_text,
+            "--format",
+            "gds",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = icstudio_project::read_gds(&std::fs::read(&output).unwrap())
+            .expect("parse overwritten GDS");
+        assert_eq!(parsed.top, "TOP");
+        assert_eq!(parsed.name, "alpha");
+
+        // An unknown layout names the missing layout, lists what exists,
+        // and writes nothing.
+        let missing_output = root.join("missing.oasis");
+        let missing_text = missing_output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "missing",
+            "--output",
+            &missing_text,
+            "--format",
+            "oasis",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout 'missing'"), "{err}");
+        assert!(err.contains("alpha"), "{err}");
+        assert!(!missing_output.exists());
+
+        // An unknown format is a usage error listing oasis|gds and writes
+        // nothing.
+        let bad_output = root.join("alpha.lef");
+        let bad_text = bad_output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout", "export", "--path", &path, "--name", "alpha", "--output", &bad_text,
+            "--format", "lef",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout format 'lef'"), "{err}");
+        assert!(err.contains("oasis|gds"), "{err}");
+        assert!(!bad_output.exists());
+
+        // Missing --name/--output/--format are usage errors in sibling style.
+        for (arguments, needle) in [
+            (
+                vec![
+                    "layout", "export", "--path", &path, "--name", "alpha", "--format", "oasis",
+                ],
+                "icstudio: layout export requires --output\n",
+            ),
+            (
+                vec![
+                    "layout",
+                    "export",
+                    "--path",
+                    &path,
+                    "--name",
+                    "alpha",
+                    "--output",
+                    &output_text,
+                ],
+                "icstudio: layout export requires --format\n",
+            ),
+            (
+                vec![
+                    "layout",
+                    "export",
+                    "--path",
+                    &path,
+                    "--output",
+                    &output_text,
+                    "--format",
+                    "oasis",
+                ],
+                "icstudio: layout export requires --name\n",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}");
+            assert!(err.starts_with(needle), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_rejects_malformed_missing_and_bad_invocations() {
+        let root = new_commands_project("layoutimport");
+        let path = root.to_string_lossy().to_string();
+        icstudio_project::LayoutStore::save(&root, &sample_layout()).expect("save layout");
+        let only_alpha = vec!["alpha".to_string()];
+
+        // A missing input names the path as given and stores nothing.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported",
+            "--input",
+            "missing.oasis",
+            "--format",
+            "oasis",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("cannot read layout 'missing.oasis':"), "{err}");
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            only_alpha
+        );
+
+        // Malformed bytes for either format are a named invalid-layout
+        // error and store nothing.
+        for format in ["oasis", "gds"] {
+            let bad = root.join(format!("bad.{format}"));
+            std::fs::write(&bad, b"not a layout").expect("write malformed layout");
+            let bad_text = bad.to_string_lossy().to_string();
+            let target = format!("bad-{format}");
+            let (status, out, err) = run_capture(&[
+                "layout", "import", "--path", &path, "--name", &target, "--input", &bad_text,
+                "--format", format,
+            ]);
+            assert_eq!(status, 1, "{format}");
+            assert!(out.is_empty(), "{format}");
+            assert!(
+                err.contains(&format!("invalid {format} layout '{bad_text}':")),
+                "{format}: {err}"
+            );
+            assert_eq!(
+                icstudio_project::LayoutStore::list(&root).unwrap(),
+                only_alpha
+            );
+        }
+
+        // An unknown format is a usage error listing oasis|gds and stores
+        // nothing (it is rejected before the input is read).
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported",
+            "--input",
+            "missing.oasis",
+            "--format",
+            "lef",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown layout format 'lef'"), "{err}");
+        assert!(err.contains("oasis|gds"), "{err}");
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            only_alpha
+        );
+
+        // Missing --name/--input/--format are usage errors in sibling style.
+        for (arguments, needle) in [
+            (
+                vec![
+                    "layout", "import", "--path", &path, "--name", "imported", "--format", "oasis",
+                ],
+                "icstudio: layout import requires --input\n",
+            ),
+            (
+                vec![
+                    "layout", "import", "--path", &path, "--input", "x.oasis", "--format", "oasis",
+                ],
+                "icstudio: layout import requires --name\n",
+            ),
+            (
+                vec![
+                    "layout", "import", "--path", &path, "--name", "imported", "--input", "x.oasis",
+                ],
+                "icstudio: layout import requires --format\n",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}");
+            assert!(err.starts_with(needle), "{err}");
+            assert_eq!(
+                icstudio_project::LayoutStore::list(&root).unwrap(),
+                only_alpha
+            );
+        }
+
+        // Importing under an existing name (here the stored GDS stream of
+        // `alpha` itself) is refused and leaves the stored layout
+        // byte-for-byte unchanged.
+        let alpha_file = icstudio_project::LayoutStore::path(&root, "alpha").expect("layout path");
+        let alpha_text = alpha_file.to_string_lossy().to_string();
+        let before = std::fs::read(&alpha_file).expect("stored layout bytes");
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "alpha",
+            "--input",
+            &alpha_text,
+            "--format",
+            "gds",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("layout 'alpha' already exists"), "{err}");
+        assert_eq!(std::fs::read(&alpha_file).unwrap(), before);
+        assert_eq!(
+            icstudio_project::LayoutStore::revision(&root, "alpha").unwrap(),
+            1
+        );
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            only_alpha
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
