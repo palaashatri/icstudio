@@ -49,6 +49,11 @@ pub use router::{
 mod layout_store;
 pub use layout_store::{GDS_EXTENSION, LAYOUTS_DIRECTORY, LayoutStore, LayoutStoreError};
 
+mod tech_store;
+pub use tech_store::{
+    LEF_EXTENSION, TECHNOLOGIES_DIRECTORY, TechnologyStore, TechnologyStoreError,
+};
+
 mod view_links;
 pub use view_links::{
     LinkKind, VIEW_LINKS_FILE, VIEW_LINKS_SCHEMA_VERSION, VIEW_LINKS_TEMP_FILE, ViewLink,

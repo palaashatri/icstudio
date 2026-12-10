@@ -63,6 +63,10 @@ Commands:\n\
 \x20 lef inspect --input FILE\n\
 \x20 lef emit --input FILE --output FILE\n\
 \x20 lef technology --input FILE [--name NAME]\n\
+\x20 technology import --path PATH --name NAME --input FILE\n\
+\x20 technology list --path PATH\n\
+\x20 technology show --path PATH --name NAME\n\
+\x20 technology export --path PATH --name NAME --output FILE\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -115,6 +119,12 @@ impl From<icstudio_schematic::SchematicError> for CliError {
 
 impl From<icstudio_project::LayoutStoreError> for CliError {
     fn from(error: icstudio_project::LayoutStoreError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_project::TechnologyStoreError> for CliError {
+    fn from(error: icstudio_project::TechnologyStoreError) -> Self {
         CliError::Failure(error.to_string())
     }
 }
@@ -245,6 +255,7 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         "schematic" => schematic_command(&root, &mut args, out),
         "layout" => layout_command(&root, &mut args, out),
         "lef" => lef_command(&root, &mut args, out),
+        "technology" => technology_command(&root, &mut args, out),
         "results" => results_command(&root, &mut args, out),
         "tapeout" => tapeout_command(&root, &mut args, out),
         "tapeout.package" => {
@@ -1892,11 +1903,12 @@ fn layout_summary_json(layout: &icstudio_project::Layout, revision: u64) -> Stri
 
 /// `lef inspect|emit|technology --input FILE [--output FILE] [--name NAME]`.
 ///
-/// LEF is parsed and emitted as a standalone file surface only: there is
-/// deliberately no project technology attachment here (no `--path`, nothing
-/// is stored in a project). Attaching a LEF library to a project technology
-/// remains the #29/#36 design work; until then LEF reaches layouts only as
-/// the `layout import --format def --lef` companion.
+/// LEF is parsed and emitted as a standalone file surface only: this group
+/// takes no `--path` and stores nothing in a project. Project storage is
+/// the separate `technology` group (see `technology_command`), which stores
+/// a parsed LEF library under a name but does not attach it to any library
+/// or cell; LEF also reaches layouts only as the
+/// `layout import --format def --lef` companion.
 ///
 /// `lef technology` is a read-only conversion surface only: it builds the
 /// technology view in memory, prints it, and stores nothing -- no project
@@ -2113,6 +2125,131 @@ fn lef_technology_json(technology: &icstudio_project::Technology) -> String {
 /// A LEF optional string as a JSON string, or `null` when absent.
 fn lef_optional_string_json(value: Option<&str>) -> String {
     value.map(json_string).unwrap_or_else(|| "null".to_string())
+}
+
+/// `technology import|list|show|export --path PATH ...`.
+///
+/// Bounds: storage only. A stored technology is not attached to any library
+/// or cell yet, and storing is create-only with no revisioning (a duplicate
+/// import is refused and leaves the stored file unchanged; updating a
+/// stored technology is a future revision-checked slice). The stored bytes
+/// are the canonical [`icstudio_project::write_lef`] re-emission of the
+/// parsed library, not the original file text.
+///
+/// `technology import` reads and parses the LEF file first (the
+/// [`load_lef_library`] errors: `cannot read lef library '<input>': ...` /
+/// `invalid lef library '<input>': ...`), so a missing or malformed input
+/// stores nothing; it then stores through
+/// [`icstudio_project::TechnologyStore::save_new`], so a clobber is the
+/// named `technology '<name>' already exists` error and also stores
+/// nothing. On success it prints one bounded JSON line
+/// `{"name":...,"layers":N,"vias":N,"macros":N,"dbuPerMicron":N}` with the
+/// exact counts of the stored library (the canonical stored bytes re-parse
+/// to the same library, so these are the stored counts).
+///
+/// `technology list` prints `{"technologies":[{"name":...},...]}` sorted,
+/// mirroring the `layout list` shape. `technology show` prints the same
+/// bounded summary as `lef inspect` (see [`lef_summary_json`]).
+/// `technology export` serializes the stored library with
+/// [`icstudio_project::write_lef`] before writing anything, then
+/// truncates/replaces `--output` (parent directories created, mirroring
+/// `lef emit`/`layout export`) and prints one bounded JSON line
+/// `{"name":...,"output":<as given>,"bytes":N,"layers":N,"vias":N,"macros":N}`.
+fn technology_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    if args.is_empty() {
+        return Err(usage("technology requires a subcommand"));
+    }
+    let subcommand = args.remove(0);
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("technology requires --path"))?;
+    match subcommand.as_str() {
+        "import" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("technology import requires --name"))?;
+            let input = take_option(args, "--input")?
+                .ok_or_else(|| usage("technology import requires --input"))?;
+            require_empty(args)?;
+            // Read and parse first, so a missing or malformed input (and a
+            // duplicate name, refused by the store) stores nothing.
+            let library = load_lef_library(root, &input)?;
+            icstudio_project::TechnologyStore::save_new(&path, &name, &library)?;
+            writeln!(
+                out,
+                "{{\"name\":{},\"layers\":{},\"vias\":{},\"macros\":{},\"dbuPerMicron\":{}}}",
+                json_string(&name),
+                library.layers.len(),
+                library.vias.len(),
+                library.macros.len(),
+                library.dbu_per_micron
+            )?;
+            Ok(())
+        }
+        "list" => {
+            require_empty(args)?;
+            let mut entries = Vec::new();
+            for name in icstudio_project::TechnologyStore::list(&path)? {
+                entries.push(format!("{{\"name\":{}}}", json_string(&name)));
+            }
+            writeln!(out, "{{\"technologies\":[{}]}}", entries.join(","))?;
+            Ok(())
+        }
+        "show" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("technology show requires --name"))?;
+            require_empty(args)?;
+            // A missing name is the store's named `unknown technology
+            // '<name>'` error.
+            let library = icstudio_project::TechnologyStore::open(&path, &name)?;
+            writeln!(out, "{}", lef_summary_json(&library))?;
+            Ok(())
+        }
+        "export" => {
+            let name = take_option(args, "--name")?
+                .ok_or_else(|| usage("technology export requires --name"))?;
+            let output = take_option(args, "--output")?
+                .ok_or_else(|| usage("technology export requires --output"))?;
+            require_empty(args)?;
+            // Same named error as `technology show` for an unknown
+            // technology (nothing is written on that path).
+            let library = icstudio_project::TechnologyStore::open(&path, &name)?;
+            // Serialize before writing anything, as `lef emit` does.
+            let text = icstudio_project::write_lef(&library).map_err(|error| {
+                CliError::Failure(format!("cannot emit lef library '{name}': {error}"))
+            })?;
+            // Overwrite policy: like `lef emit` and `layout export`, the
+            // destination is `resolve(root, --output)` written with
+            // `std::fs::write`, which truncates and replaces any existing
+            // file (parent directories are created first).
+            let destination = resolve(root, &output);
+            if let Some(parent) = destination.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    CliError::Failure(format!("cannot write lef library '{output}': {error}"))
+                })?;
+            }
+            std::fs::write(&destination, &text).map_err(|error| {
+                CliError::Failure(format!("cannot write lef library '{output}': {error}"))
+            })?;
+            writeln!(
+                out,
+                "{{\"name\":{},\"output\":{},\"bytes\":{},\"layers\":{},\"vias\":{},\"macros\":{}}}",
+                json_string(&name),
+                json_string(&output),
+                text.len(),
+                library.layers.len(),
+                library.vias.len(),
+                library.macros.len()
+            )?;
+            Ok(())
+        }
+        other => Err(usage(format!("unknown technology command '{other}'"))),
+    }
 }
 
 /// Maximum violation entries in one bounded DRC summary (as in the MCP tool).
@@ -3581,6 +3718,7 @@ mod tests {
             "schematic",
             "layout",
             "lef",
+            "technology",
             "results",
             "help",
         ] {
@@ -3627,6 +3765,10 @@ mod tests {
             "lef inspect --input FILE",
             "lef emit --input FILE --output FILE",
             "lef technology --input FILE [--name NAME]",
+            "technology import --path PATH --name NAME --input FILE",
+            "technology list --path PATH",
+            "technology show --path PATH --name NAME",
+            "technology export --path PATH --name NAME --output FILE",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -9682,6 +9824,373 @@ END LIBRARY
         assert!(err.contains("lef emit --input FILE --output FILE"), "{err}");
         assert!(
             err.contains("lef technology --input FILE [--name NAME]"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn technology_import_list_show_and_export_round_trip() {
+        let project = new_commands_project("technologydemo");
+        let path = project.to_string_lossy().to_string();
+        let input = write_text_file(&project, "design.lef", LEF_CLI_FIXTURE);
+
+        // An empty project lists no technologies.
+        let (status, out, err) = run_capture(&["technology", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("technologies")
+                .and_then(|value| value.as_array())
+                .unwrap()
+                .len(),
+            0
+        );
+
+        // Import out of sorted order: `zeta` first, then `alpha`.
+        for name in ["zeta", "alpha"] {
+            let (status, out, err) = run_capture(&[
+                "technology",
+                "import",
+                "--path",
+                &path,
+                "--name",
+                name,
+                "--input",
+                &input,
+            ]);
+            assert_eq!(status, 0, "{err}");
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(out.lines().count(), 1, "{out}");
+            let imported = summary(&out);
+            assert_eq!(
+                imported.get("name").and_then(|value| value.as_str()),
+                Some(name)
+            );
+            assert_eq!(
+                imported.get("layers").and_then(|value| value.as_i64()),
+                Some(3)
+            );
+            assert_eq!(
+                imported.get("vias").and_then(|value| value.as_i64()),
+                Some(1)
+            );
+            assert_eq!(
+                imported.get("macros").and_then(|value| value.as_i64()),
+                Some(2)
+            );
+            assert_eq!(
+                imported
+                    .get("dbuPerMicron")
+                    .and_then(|value| value.as_i64()),
+                Some(2000)
+            );
+        }
+
+        let (status, out, err) = run_capture(&["technology", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let technologies = listed
+            .get("technologies")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(technologies.len(), 2);
+        assert_eq!(
+            technologies[0].get("name").and_then(|value| value.as_str()),
+            Some("alpha")
+        );
+        assert_eq!(
+            technologies[1].get("name").and_then(|value| value.as_str()),
+            Some("zeta")
+        );
+
+        // `technology show` is exactly the `lef inspect` summary shape.
+        let (status, inspect_out, err) = run_capture(&["lef", "inspect", "--input", &input]);
+        assert_eq!(status, 0, "{err}");
+        let (status, show_out, err) =
+            run_capture(&["technology", "show", "--path", &path, "--name", "zeta"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(show_out, inspect_out);
+        assert_eq!(
+            summary(&show_out)
+                .get("dbuPerMicron")
+                .and_then(|value| value.as_i64()),
+            Some(2000)
+        );
+
+        // Export truncates/replaces the destination (sentinel first),
+        // creates parent directories, and writes the canonical bytes.
+        let output = project.join("nested").join("exported.lef");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::write(&output, "sentinel-to-be-replaced").unwrap();
+        let output_text = output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "zeta",
+            "--output",
+            &output_text,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.lines().count(), 1, "{out}");
+        let exported = summary(&out);
+        assert_eq!(
+            exported.get("name").and_then(|value| value.as_str()),
+            Some("zeta")
+        );
+        assert_eq!(
+            exported.get("output").and_then(|value| value.as_str()),
+            Some(output_text.as_str())
+        );
+        assert_eq!(
+            exported.get("layers").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            exported.get("vias").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            exported.get("macros").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let text = std::fs::read_to_string(&output).expect("read exported LEF");
+        assert_ne!(text, "sentinel-to-be-replaced");
+        assert_eq!(
+            exported.get("bytes").and_then(|value| value.as_i64()),
+            Some(text.len() as i64)
+        );
+        let original = icstudio_project::parse_lef(LEF_CLI_FIXTURE).expect("parse fixture LEF");
+        assert_eq!(text, icstudio_project::write_lef(&original).unwrap());
+        assert_eq!(
+            icstudio_project::parse_lef(&text).expect("parse exported LEF"),
+            original
+        );
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_import_refuses_clobber_and_errors_store_nothing() {
+        let project = new_commands_project("technologyerr");
+        let path = project.to_string_lossy().to_string();
+        let input = write_text_file(&project, "design.lef", LEF_CLI_FIXTURE);
+
+        let (status, _, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &input,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let stored_path = icstudio_project::TechnologyStore::path(&project, "tech1").unwrap();
+        let before = std::fs::read(&stored_path).unwrap();
+
+        // A duplicate import is refused and leaves the stored file unchanged.
+        let other = write_text_file(
+            &project,
+            "other.lef",
+            "LAYER m1\n  TYPE ROUTING ;\nEND m1\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &other,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("technology 'tech1' already exists"), "{err}");
+        assert_eq!(std::fs::read(&stored_path).unwrap(), before);
+
+        // A malformed input is named and stores nothing.
+        let malformed = write_text_file(
+            &project,
+            "malformed.lef",
+            "LAYER metal1\n  TYPE ROUTING ;\n",
+        );
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "broken",
+            "--input",
+            &malformed,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("invalid lef library '{malformed}'")),
+            "{err}"
+        );
+        assert!(
+            !icstudio_project::TechnologyStore::path(&project, "broken")
+                .unwrap()
+                .exists()
+        );
+
+        // A missing input is named and stores nothing.
+        let missing = project.join("absent.lef");
+        let missing_text = missing.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "absent",
+            "--input",
+            &missing_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains(&format!("cannot read lef library '{missing_text}'")),
+            "{err}"
+        );
+        assert!(
+            !icstudio_project::TechnologyStore::path(&project, "absent")
+                .unwrap()
+                .exists()
+        );
+
+        // An invalid name is named and stores nothing.
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "a/b",
+            "--input",
+            &input,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("technology name 'a/b'"), "{err}");
+        assert_eq!(
+            icstudio_project::TechnologyStore::list(&project).unwrap(),
+            ["tech1"]
+        );
+
+        // Unknown names are named errors for show and export, and export
+        // writes nothing.
+        let (status, out, err) =
+            run_capture(&["technology", "show", "--path", &path, "--name", "missing"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown technology 'missing'"), "{err}");
+
+        let output = project.join("exported.lef");
+        let output_text = output.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "technology",
+            "export",
+            "--path",
+            &path,
+            "--name",
+            "missing",
+            "--output",
+            &output_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("unknown technology 'missing'"), "{err}");
+        assert!(!output.exists());
+        let _ = std::fs::remove_dir_all(project);
+    }
+
+    #[test]
+    fn technology_usage_errors_name_the_missing_option_or_subcommand() {
+        let path = "/tmp/icstudio-cli-technology-usage";
+        for (arguments, needle) in [
+            (vec!["technology"], "technology requires a subcommand"),
+            (vec!["technology", "list"], "technology requires --path"),
+            (
+                vec![
+                    "technology",
+                    "import",
+                    "--name",
+                    "tech1",
+                    "--input",
+                    "design.lef",
+                ],
+                "technology requires --path",
+            ),
+            (
+                vec!["technology", "import", "--path", path],
+                "technology import requires --name",
+            ),
+            (
+                vec!["technology", "import", "--path", path, "--name", "tech1"],
+                "technology import requires --input",
+            ),
+            (
+                vec!["technology", "show", "--path", path],
+                "technology show requires --name",
+            ),
+            (
+                vec!["technology", "export", "--path", path],
+                "technology export requires --name",
+            ),
+            (
+                vec!["technology", "export", "--path", path, "--name", "tech1"],
+                "technology export requires --output",
+            ),
+            (
+                vec![
+                    "technology",
+                    "import",
+                    "--path",
+                    path,
+                    "--name",
+                    "tech1",
+                    "--input",
+                    "design.lef",
+                    "--bogus",
+                    "x",
+                ],
+                "unexpected arguments: --bogus x",
+            ),
+            (
+                vec!["technology", "frobnicate", "--path", path],
+                "unknown technology command 'frobnicate'",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}");
+            assert!(
+                err.starts_with(&format!("icstudio: {needle}\n")),
+                "{needle}: {err}"
+            );
+        }
+        // Usage errors print the usage text, which documents each command.
+        let (status, _, err) = run_capture(&["technology", "frobnicate", "--path", path]);
+        assert_eq!(status, 1);
+        assert!(
+            err.contains("technology import --path PATH --name NAME --input FILE"),
+            "{err}"
+        );
+        assert!(err.contains("technology list --path PATH"), "{err}");
+        assert!(
+            err.contains("technology show --path PATH --name NAME"),
+            "{err}"
+        );
+        assert!(
+            err.contains("technology export --path PATH --name NAME --output FILE"),
             "{err}"
         );
     }
