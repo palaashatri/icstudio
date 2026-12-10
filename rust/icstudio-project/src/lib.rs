@@ -38,6 +38,7 @@ pub use lefdef::{
     DEFAULT_DBU_PER_MICRON, DEFAULT_ROUTE_WIDTH_DBU, DefComponent, DefConnection, DefDesign,
     DefError, DefNet, DefRoutePoint, LefDefError, LefError, LefLayer, LefLayerType, LefLibrary,
     LefMacro, LefObsRect, LefVia, LefViaRect, Technology, TechnologyLayer, parse_def, parse_lef,
+    write_def, write_lef,
 };
 pub use oasis::{read_oasis, write_oasis};
 pub use router::{

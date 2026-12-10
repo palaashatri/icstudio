@@ -3,7 +3,8 @@
 //! Clean-room implementation from the public LEF/DEF language-reference
 //! concepts: text statements, `#` comments, quoted header strings, and the
 //! statements listed below. This module reads text into the native layout
-//! model; it has no writer.
+//! model and writes that model back in the same bounded subset
+//! ([`write_lef`]/[`write_def`]).
 //!
 //! # LEF subset accepted
 //!
@@ -101,6 +102,50 @@
 //! | FS  | MX        |
 //! | FW  | MXR90     |
 //! | FE  | MYR90     |
+//!
+//! # Writers
+//!
+//! [`write_lef`] emits exactly the subset [`parse_lef`] accepts: `VERSION`
+//! (only when `Some`), quoted `BUSBITCHARS`/`DIVIDERCHAR`, `UNITS DATABASE
+//! MICRONS`, each `LAYER` (`TYPE` plus `WIDTH`/`SPACING`/`PITCH`/`DIRECTION`/
+//! `RESISTANCE RPERSQ`/`CAPACITANCE CPERSQDIST` only when present), each
+//! `VIA` (`LAYER`/`RECT` groups in stored order, preceded by a restated
+//! `LAYER` whenever the rect layer changes, plus `RESISTANCE` when present),
+//! each `MACRO` (`CLASS`/`SIZE`/`SITE` only when present, `ORIGIN` always —
+//! an undeclared origin defaults to `(0, 0)` when parsed, so it cannot be
+//! distinguished from a declared `(0, 0)` — and an `OBS` block only when the
+//! macro has rects), and `END LIBRARY`.
+//!
+//! [`write_def`] emits exactly the subset [`parse_def`] accepts: `DESIGN`,
+//! `UNITS DISTANCE MICRONS`, `DIEAREA ( min ) ( max )`, `COMPONENTS` (every
+//! component as `+ PLACED ( x y ) orient`, inverting the orientation table
+//! above; the model retains no `PLACED`/`FIXED`/`COVER` status, and an
+//! `UNPLACED` component parses to origin `(0, 0)`/`N`, which `PLACED`
+//! reproduces), `NETS` (connections exactly as stored, plus `+ ROUTED`
+//! routing only when the net has routing points), and `END DESIGN`.
+//! Routing is emitted in the grammar [`parse_def`] accepts, mirroring its
+//! segment state machine: a layer token starts a segment (`NEW` is emitted
+//! first when the previous parser state would otherwise read the layer as a
+//! via name, and the current layer is restated when a via-bearing point
+//! follows a via-bearing point on the same layer), a via token precedes the
+//! point it attaches to, and each point is `( x y )`. Routing layer/via
+//! tokens equal (case-insensitively) to `NEW`, `TAPER`, `STYLE`, `RECT`,
+//! `VIRTUAL` or `PROPERTY`, or equal to `*`, `+` or `;`, are rejected because
+//! the parser would not read them back as layer/via tokens.
+//!
+//! Both writers render collections in stored order (no sorting), so output
+//! is deterministic for a given model. Floating-point values use Rust's
+//! `Debug` formatting for `f64`, the shortest representation that
+//! round-trips to the identical value. Names and other single-token values
+//! containing whitespace or control characters — or characters that would
+//! split the token in the lexer (`(`, `)`, `;`, `,`, `#`, `"`), empty
+//! tokens, and bare or non-digit-signed `+`/`-` tokens — are rejected with a
+//! named [`LefDefError`], as are values the parser itself rejects on
+//! re-read: non-positive DBU-per-micron, negative `WIDTH`/`SPACING`/`PITCH`/
+//! layer or via `RESISTANCE`/`CAPACITANCE` in LEF, non-finite numbers,
+//! duplicate layer/via/macro/component/net names, `VIA`/`OBS` layers not
+//! declared in the library, an inverted DEF die area, and `END` as a LEF
+//! section name. A model those checks accept re-parses to an equal model.
 //!
 //! # Conversion
 //!
@@ -1860,6 +1905,464 @@ impl DefDesign {
 }
 
 // ---------------------------------------------------------------------------
+// Writers
+// ---------------------------------------------------------------------------
+
+fn validate_write_token(value: &str, context: &str) -> Result<(), LefDefError> {
+    if value.is_empty() {
+        return Err(LefDefError::new(format!(
+            "invalid {context}: name/token must not be empty"
+        )));
+    }
+    if value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(LefDefError::new(format!(
+            "invalid {context} '{value}': contains whitespace or a control character and would not re-parse as a single token"
+        )));
+    }
+    if let Some(c) = value
+        .chars()
+        .find(|c| matches!(c, '(' | ')' | ';' | ',' | '#' | '"'))
+    {
+        return Err(LefDefError::new(format!(
+            "invalid {context} '{value}': contains '{c}', which would split it into multiple tokens and it would not re-parse"
+        )));
+    }
+    if value == "+" || value == "-" {
+        return Err(LefDefError::new(format!(
+            "invalid {context} '{value}': a bare '+'/'-' is a separate lexer token and would not re-parse as a name"
+        )));
+    }
+    if let Some(first) = value.chars().next()
+        && (first == '+' || first == '-')
+        && let Some(second) = value.chars().nth(1)
+        && !second.is_ascii_digit()
+    {
+        return Err(LefDefError::new(format!(
+            "invalid {context} '{value}': a leading '+'/'-' not followed by a digit is a separate lexer token and would not re-parse as a name"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_write_section_name(value: &str, context: &str) -> Result<(), LefDefError> {
+    validate_write_token(value, context)?;
+    if value.eq_ignore_ascii_case("END") {
+        return Err(LefDefError::new(format!(
+            "invalid {context} '{value}': 'END' is reserved as a section terminator and would not re-parse as a name"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_quoted_write_value(value: &str, context: &str) -> Result<(), LefDefError> {
+    if value.chars().any(|c| c == '"' || c.is_control()) {
+        return Err(LefDefError::new(format!(
+            "invalid {context} {value:?}: contains a double quote or a control character and would not re-parse as a quoted LEF/DEF string"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_routing_token(value: &str, context: &str) -> Result<(), LefDefError> {
+    validate_write_token(value, context)?;
+    const RESERVED_ROUTING_TOKENS: &[&str] =
+        &["NEW", "TAPER", "STYLE", "RECT", "VIRTUAL", "PROPERTY", "*"];
+    if RESERVED_ROUTING_TOKENS
+        .iter()
+        .any(|keyword| value.eq_ignore_ascii_case(keyword))
+    {
+        return Err(LefDefError::new(format!(
+            "invalid {context} '{value}': reserved DEF routing token would not re-parse as a layer or via name"
+        )));
+    }
+    Ok(())
+}
+
+fn format_write_f64(value: f64, context: &str) -> Result<String, LefDefError> {
+    if !value.is_finite() {
+        return Err(LefDefError::new(format!(
+            "{context} value {value} is not finite and would not re-parse as a number"
+        )));
+    }
+    // `Debug` formatting for `f64` is the shortest representation that
+    // round-trips to the identical value.
+    Ok(format!("{value:?}"))
+}
+
+fn format_write_nonnegative_f64(value: f64, context: &str) -> Result<String, LefDefError> {
+    let formatted = format_write_f64(value, context)?;
+    if value < 0.0 {
+        return Err(LefDefError::new(format!(
+            "{context} must be non-negative, found {value}, and would not re-parse"
+        )));
+    }
+    Ok(formatted)
+}
+
+/// Invert the module-level DEF orientation table.
+///
+/// `Transform` currently has exactly the eight variants in that table, so
+/// the wildcard arm is defensive: it names an error if a variant is ever
+/// added without a DEF token here.
+#[allow(unreachable_patterns)]
+fn def_orientation_token(
+    transform: Transform,
+    component_name: &str,
+) -> Result<&'static str, LefDefError> {
+    Ok(match transform {
+        Transform::R0 => "N",
+        Transform::R90 => "W",
+        Transform::R180 => "S",
+        Transform::R270 => "E",
+        Transform::MY => "FN",
+        Transform::MX => "FS",
+        Transform::MXR90 => "FW",
+        Transform::MYR90 => "FE",
+        _ => {
+            return Err(LefDefError::new(format!(
+                "unsupported DEF orientation '{transform:?}' for component '{component_name}'"
+            )));
+        }
+    })
+}
+
+/// Write a LEF library in exactly the subset [`parse_lef`] accepts; see the
+/// module documentation for the emitted statements and the values rejected
+/// with a named [`LefDefError`] because they would not re-parse. Output
+/// order is the stored order of layers, vias and macros.
+pub fn write_lef(library: &LefLibrary) -> Result<String, LefDefError> {
+    if library.dbu_per_micron <= 0 {
+        return Err(LefDefError::new(format!(
+            "LEF dbu_per_micron must be positive, found {}, and would not re-parse",
+            library.dbu_per_micron
+        )));
+    }
+    let mut layer_names: BTreeSet<&str> = BTreeSet::new();
+    for layer in &library.layers {
+        validate_write_section_name(&layer.name, "LEF layer name")?;
+        if !layer_names.insert(layer.name.as_str()) {
+            return Err(LefDefError::new(format!(
+                "duplicate LEF layer '{}' would not re-parse",
+                layer.name
+            )));
+        }
+    }
+    let mut via_names: BTreeSet<&str> = BTreeSet::new();
+    for via in &library.vias {
+        validate_write_section_name(&via.name, "LEF via name")?;
+        if !via_names.insert(via.name.as_str()) {
+            return Err(LefDefError::new(format!(
+                "duplicate LEF via '{}' would not re-parse",
+                via.name
+            )));
+        }
+        for rect in &via.rects {
+            validate_write_token(
+                &rect.layer,
+                &format!("layer referenced by LEF VIA '{}'", via.name),
+            )?;
+            if !layer_names.contains(rect.layer.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "unknown layer '{}' referenced by LEF VIA '{}': not declared in the library and would not re-parse",
+                    rect.layer, via.name
+                )));
+            }
+        }
+    }
+    let mut macro_names: BTreeSet<&str> = BTreeSet::new();
+    for mac in &library.macros {
+        validate_write_section_name(&mac.name, "LEF macro name")?;
+        if !macro_names.insert(mac.name.as_str()) {
+            return Err(LefDefError::new(format!(
+                "duplicate LEF macro '{}' would not re-parse",
+                mac.name
+            )));
+        }
+        for rect in &mac.obs {
+            validate_write_token(
+                &rect.layer,
+                &format!("layer referenced by OBS of LEF MACRO '{}'", mac.name),
+            )?;
+            if !layer_names.contains(rect.layer.as_str()) {
+                return Err(LefDefError::new(format!(
+                    "unknown layer '{}' referenced by OBS of LEF MACRO '{}': not declared in the library and would not re-parse",
+                    rect.layer, mac.name
+                )));
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if let Some(version) = &library.version {
+        validate_write_token(version, "LEF VERSION value")?;
+        out.push_str(&format!("VERSION {version} ;\n"));
+    }
+    validate_quoted_write_value(&library.busbitchars, "LEF BUSBITCHARS value")?;
+    out.push_str(&format!("BUSBITCHARS \"{}\" ;\n", library.busbitchars));
+    validate_quoted_write_value(&library.dividerchar, "LEF DIVIDERCHAR value")?;
+    out.push_str(&format!("DIVIDERCHAR \"{}\" ;\n", library.dividerchar));
+    out.push_str(&format!(
+        "UNITS\n  DATABASE MICRONS {} ;\nEND UNITS\n",
+        library.dbu_per_micron
+    ));
+
+    for layer in &library.layers {
+        let context = format!("LEF layer '{}'", layer.name);
+        out.push_str(&format!("LAYER {}\n", layer.name));
+        out.push_str(&format!("  TYPE {} ;\n", layer.layer_type.as_str()));
+        if let Some(width) = layer.width {
+            out.push_str(&format!(
+                "  WIDTH {} ;\n",
+                format_write_nonnegative_f64(width, &format!("WIDTH of {context}"))?
+            ));
+        }
+        if let Some(spacing) = layer.spacing {
+            out.push_str(&format!(
+                "  SPACING {} ;\n",
+                format_write_nonnegative_f64(spacing, &format!("SPACING of {context}"))?
+            ));
+        }
+        if let Some(pitch) = layer.pitch {
+            out.push_str(&format!(
+                "  PITCH {} ;\n",
+                format_write_nonnegative_f64(pitch, &format!("PITCH of {context}"))?
+            ));
+        }
+        if let Some(direction) = &layer.direction {
+            validate_write_token(direction, &format!("DIRECTION of {context}"))?;
+            out.push_str(&format!("  DIRECTION {direction} ;\n"));
+        }
+        if let Some(resistance) = layer.resistance_rpersq {
+            out.push_str(&format!(
+                "  RESISTANCE RPERSQ {} ;\n",
+                format_write_nonnegative_f64(resistance, &format!("RESISTANCE of {context}"))?
+            ));
+        }
+        if let Some(capacitance) = layer.capacitance_cpersqdist {
+            out.push_str(&format!(
+                "  CAPACITANCE CPERSQDIST {} ;\n",
+                format_write_nonnegative_f64(capacitance, &format!("CAPACITANCE of {context}"))?
+            ));
+        }
+        out.push_str(&format!("END {}\n", layer.name));
+    }
+
+    for via in &library.vias {
+        out.push_str(&format!("VIA {}\n", via.name));
+        let mut current_layer: Option<&str> = None;
+        for rect in &via.rects {
+            if current_layer != Some(rect.layer.as_str()) {
+                out.push_str(&format!("  LAYER {} ;\n", rect.layer));
+                current_layer = Some(rect.layer.as_str());
+            }
+            let rect_context = format!("RECT of LEF VIA '{}' on layer '{}'", via.name, rect.layer);
+            out.push_str(&format!(
+                "  RECT {} {} {} {} ;\n",
+                format_write_f64(rect.rect.0, &rect_context)?,
+                format_write_f64(rect.rect.1, &rect_context)?,
+                format_write_f64(rect.rect.2, &rect_context)?,
+                format_write_f64(rect.rect.3, &rect_context)?,
+            ));
+        }
+        if let Some(resistance) = via.resistance {
+            out.push_str(&format!(
+                "  RESISTANCE {} ;\n",
+                format_write_nonnegative_f64(
+                    resistance,
+                    &format!("RESISTANCE of LEF VIA '{}'", via.name)
+                )?
+            ));
+        }
+        out.push_str(&format!("END {}\n", via.name));
+    }
+
+    for mac in &library.macros {
+        let context = format!("LEF MACRO '{}'", mac.name);
+        out.push_str(&format!("MACRO {}\n", mac.name));
+        if let Some(class) = &mac.class {
+            validate_write_token(class, &format!("CLASS of {context}"))?;
+            out.push_str(&format!("  CLASS {class} ;\n"));
+        }
+        if let Some((width, height)) = mac.size {
+            out.push_str(&format!(
+                "  SIZE {} BY {} ;\n",
+                format_write_f64(width, &format!("SIZE of {context}"))?,
+                format_write_f64(height, &format!("SIZE of {context}"))?,
+            ));
+        }
+        out.push_str(&format!(
+            "  ORIGIN {} {} ;\n",
+            format_write_f64(mac.origin.0, &format!("ORIGIN of {context}"))?,
+            format_write_f64(mac.origin.1, &format!("ORIGIN of {context}"))?,
+        ));
+        if let Some(site) = &mac.site {
+            validate_write_token(site, &format!("SITE of {context}"))?;
+            out.push_str(&format!("  SITE {site} ;\n"));
+        }
+        if !mac.obs.is_empty() {
+            out.push_str("  OBS\n");
+            let mut current_layer: Option<&str> = None;
+            for rect in &mac.obs {
+                if current_layer != Some(rect.layer.as_str()) {
+                    out.push_str(&format!("    LAYER {} ;\n", rect.layer));
+                    current_layer = Some(rect.layer.as_str());
+                }
+                let rect_context = format!(
+                    "RECT of OBS of LEF MACRO '{}' on layer '{}'",
+                    mac.name, rect.layer
+                );
+                out.push_str(&format!(
+                    "    RECT {} {} {} {} ;\n",
+                    format_write_f64(rect.rect.0, &rect_context)?,
+                    format_write_f64(rect.rect.1, &rect_context)?,
+                    format_write_f64(rect.rect.2, &rect_context)?,
+                    format_write_f64(rect.rect.3, &rect_context)?,
+                ));
+            }
+            out.push_str("  END\n");
+        }
+        out.push_str(&format!("END {}\n", mac.name));
+    }
+    out.push_str("END LIBRARY\n");
+    Ok(out)
+}
+
+/// Write a DEF design in exactly the subset [`parse_def`] accepts; see the
+/// module documentation for the emitted statements, the routing encoding,
+/// and the values rejected with a named [`LefDefError`] because they would
+/// not re-parse. Output order is the stored order of components and nets.
+pub fn write_def(design: &DefDesign) -> Result<String, LefDefError> {
+    validate_write_token(&design.design, "DEF design name")?;
+    if design.dbu_per_micron <= 0 {
+        return Err(LefDefError::new(format!(
+            "DEF dbu_per_micron for design '{}' must be positive, found {}, and would not re-parse",
+            design.design, design.dbu_per_micron
+        )));
+    }
+    design.die_area.validate().map_err(|error| {
+        LefDefError::new(format!(
+            "invalid DEF die area of '{}': {error}",
+            design.design
+        ))
+    })?;
+    let mut component_names: BTreeSet<&str> = BTreeSet::new();
+    for component in &design.components {
+        validate_write_token(&component.name, "DEF component name")?;
+        validate_write_token(
+            &component.macro_name,
+            &format!("macro name of DEF component '{}'", component.name),
+        )?;
+        if !component_names.insert(component.name.as_str()) {
+            return Err(LefDefError::new(format!(
+                "duplicate DEF component '{}' would not re-parse",
+                component.name
+            )));
+        }
+    }
+    let mut net_names: BTreeSet<&str> = BTreeSet::new();
+    for net in &design.nets {
+        validate_write_token(&net.name, "DEF net name")?;
+        if !net_names.insert(net.name.as_str()) {
+            return Err(LefDefError::new(format!(
+                "duplicate DEF net '{}' would not re-parse",
+                net.name
+            )));
+        }
+        for connection in &net.connections {
+            validate_write_token(
+                &connection.component,
+                &format!("component in a connection of DEF net '{}'", net.name),
+            )?;
+            validate_write_token(
+                &connection.pin,
+                &format!("pin in a connection of DEF net '{}'", net.name),
+            )?;
+        }
+        for point in &net.routing {
+            validate_routing_token(
+                &point.layer,
+                &format!("routing layer in DEF net '{}'", net.name),
+            )?;
+            if let Some(via) = &point.via {
+                validate_routing_token(via, &format!("routing via in DEF net '{}'", net.name))?;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("DESIGN {} ;\n", design.design));
+    out.push_str(&format!(
+        "UNITS DISTANCE MICRONS {} ;\n",
+        design.dbu_per_micron
+    ));
+    out.push_str(&format!(
+        "DIEAREA ( {} {} ) ( {} {} ) ;\n",
+        design.die_area.min_x, design.die_area.min_y, design.die_area.max_x, design.die_area.max_y
+    ));
+    out.push_str(&format!("COMPONENTS {} ;\n", design.components.len()));
+    for component in &design.components {
+        let orientation = def_orientation_token(component.orientation, &component.name)?;
+        out.push_str(&format!(
+            "  - {} {} + PLACED ( {} {} ) {} ;\n",
+            component.name,
+            component.macro_name,
+            component.origin.0,
+            component.origin.1,
+            orientation
+        ));
+    }
+    out.push_str("END COMPONENTS\n");
+    out.push_str(&format!("NETS {} ;\n", design.nets.len()));
+    for net in &design.nets {
+        let mut line = format!("  - {}", net.name);
+        for connection in &net.connections {
+            line.push_str(&format!(" ( {} {} )", connection.component, connection.pin));
+        }
+        if !net.routing.is_empty() {
+            // Mirror `parse_def_routing`: track the layer the parser will
+            // believe is current and whether its next identifier would be
+            // read as a layer (`expect_layer`) rather than a via.
+            let mut current_layer: Option<&str> = None;
+            let mut expect_layer = true;
+            let mut tokens: Vec<String> = Vec::new();
+            for point in &net.routing {
+                if current_layer != Some(point.layer.as_str()) {
+                    if !expect_layer {
+                        tokens.push("NEW".to_string());
+                    }
+                    tokens.push(point.layer.clone());
+                    current_layer = Some(point.layer.as_str());
+                    expect_layer = false;
+                } else if point.via.is_some() && expect_layer {
+                    // Restate the current layer so the via token that
+                    // follows is read as a via, not as the next layer.
+                    tokens.push(point.layer.clone());
+                    expect_layer = false;
+                }
+                if let Some(via) = &point.via {
+                    tokens.push(via.clone());
+                }
+                tokens.push(format!("( {} {} )", point.point.0, point.point.1));
+                if point.via.is_some() {
+                    // The parser expects a layer identifier next.
+                    expect_layer = true;
+                }
+            }
+            line.push_str(" + ROUTED");
+            for token in &tokens {
+                line.push(' ');
+                line.push_str(token);
+            }
+        }
+        line.push_str(" ;\n");
+        out.push_str(&line);
+    }
+    out.push_str("END NETS\n");
+    out.push_str("END DESIGN\n");
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
 // Conversion
 // ---------------------------------------------------------------------------
 
@@ -2632,5 +3135,402 @@ END DESIGN
         let error = def.to_layout(&lef).unwrap_err().to_string();
         assert!(error.contains("layer 'OVERLAP'"), "{error}");
         assert!(error.contains("not a routing or cut layer"), "{error}");
+    }
+
+    #[test]
+    fn lef_writer_round_trips_sample_and_minimal_fixtures() {
+        let lef = parse_lef(LEF_SAMPLE).unwrap();
+        let text = write_lef(&lef).unwrap();
+        assert_eq!(write_lef(&lef).unwrap(), text);
+        assert!(text.contains("VERSION 5.8 ;"), "{text}");
+        assert!(text.contains("END LIBRARY"), "{text}");
+        assert_eq!(parse_lef(&text).unwrap(), lef);
+
+        let minimal = parse_lef("LAYER m\n TYPE ROUTING ;\n WIDTH 0.1 ;\nEND m\n").unwrap();
+        assert_eq!(parse_lef(&write_lef(&minimal).unwrap()).unwrap(), minimal);
+    }
+
+    #[test]
+    fn def_writer_round_trips_sample_and_minimal_fixtures() {
+        let def = parse_def(DEF_SAMPLE).unwrap();
+        let text = write_def(&def).unwrap();
+        assert_eq!(write_def(&def).unwrap(), text);
+        assert!(text.contains("DESIGN top ;"), "{text}");
+        assert!(text.ends_with("END DESIGN\n"), "{text}");
+        assert_eq!(parse_def(&text).unwrap(), def);
+
+        let minimal = parse_def("DESIGN d ;\nEND DESIGN\n").unwrap();
+        assert_eq!(parse_def(&write_def(&minimal).unwrap()).unwrap(), minimal);
+    }
+
+    #[test]
+    fn hand_built_lef_model_write_parse_round_trip() {
+        let library = LefLibrary {
+            version: Some("5.8".to_string()),
+            busbitchars: "[]".to_string(),
+            dividerchar: "/".to_string(),
+            dbu_per_micron: 2000,
+            layers: vec![
+                LefLayer {
+                    name: "metal1".to_string(),
+                    layer_type: LefLayerType::Routing,
+                    width: Some(0.1),
+                    spacing: Some(0.3),
+                    pitch: Some(0.4),
+                    direction: Some("HORIZONTAL".to_string()),
+                    resistance_rpersq: Some(0.07),
+                    capacitance_cpersqdist: Some(0.2),
+                },
+                LefLayer {
+                    name: "via1".to_string(),
+                    layer_type: LefLayerType::Cut,
+                    width: Some(0.2),
+                    spacing: None,
+                    pitch: None,
+                    direction: None,
+                    resistance_rpersq: None,
+                    capacitance_cpersqdist: None,
+                },
+                LefLayer {
+                    name: "OVERLAP".to_string(),
+                    layer_type: LefLayerType::Masterslice,
+                    width: None,
+                    spacing: None,
+                    pitch: None,
+                    direction: None,
+                    resistance_rpersq: None,
+                    capacitance_cpersqdist: None,
+                },
+            ],
+            vias: vec![
+                LefVia {
+                    name: "VIA12".to_string(),
+                    rects: vec![
+                        LefViaRect {
+                            layer: "metal1".to_string(),
+                            rect: (-0.1, -0.1, 0.1, 0.1),
+                        },
+                        LefViaRect {
+                            layer: "via1".to_string(),
+                            rect: (-0.1, -0.1, 0.1, 0.1),
+                        },
+                        LefViaRect {
+                            layer: "metal1".to_string(),
+                            rect: (-0.05, -0.05, 0.05, 0.05),
+                        },
+                    ],
+                    resistance: Some(2.5),
+                },
+                LefVia {
+                    name: "VIA_EMPTY".to_string(),
+                    rects: Vec::new(),
+                    resistance: None,
+                },
+            ],
+            macros: vec![
+                LefMacro {
+                    name: "INVX1".to_string(),
+                    class: Some("CORE".to_string()),
+                    size: Some((1.25, 2.5)),
+                    origin: (-0.5, 0.25),
+                    site: Some("core".to_string()),
+                    obs: vec![
+                        LefObsRect {
+                            layer: "metal1".to_string(),
+                            rect: (0.1, 0.1, 0.9, 0.3),
+                        },
+                        LefObsRect {
+                            layer: "metal1".to_string(),
+                            rect: (0.1, 0.4, 0.9, 0.6),
+                        },
+                        LefObsRect {
+                            layer: "via1".to_string(),
+                            rect: (0.2, 0.2, 0.4, 0.4),
+                        },
+                    ],
+                },
+                LefMacro {
+                    name: "EMPTY".to_string(),
+                    class: None,
+                    size: None,
+                    origin: (0.0, 0.0),
+                    site: None,
+                    obs: Vec::new(),
+                },
+            ],
+        };
+        let text = write_lef(&library).unwrap();
+        assert_eq!(parse_lef(&text).unwrap(), library);
+    }
+
+    #[test]
+    fn hand_built_def_model_write_parse_round_trip() {
+        let routing_point = |layer: &str, point: (i64, i64), via: Option<&str>| DefRoutePoint {
+            layer: layer.to_string(),
+            point,
+            via: via.map(str::to_string),
+        };
+        let design = DefDesign {
+            design: "top2".to_string(),
+            dbu_per_micron: 2000,
+            die_area: Rect {
+                min_x: -100,
+                min_y: -200,
+                max_x: 10000,
+                max_y: 20000,
+            },
+            components: vec![
+                DefComponent {
+                    name: "U1".to_string(),
+                    macro_name: "INVX1".to_string(),
+                    origin: (-1000, 2000),
+                    orientation: Transform::R90,
+                },
+                DefComponent {
+                    name: "U2".to_string(),
+                    macro_name: "BUFX2".to_string(),
+                    origin: (3000, 2000),
+                    orientation: Transform::MXR90,
+                },
+                DefComponent {
+                    name: "U3".to_string(),
+                    macro_name: "INVX1".to_string(),
+                    origin: (0, 0),
+                    orientation: Transform::R0,
+                },
+            ],
+            nets: vec![
+                DefNet {
+                    name: "n1".to_string(),
+                    connections: vec![
+                        DefConnection {
+                            component: "U1".to_string(),
+                            pin: "A".to_string(),
+                        },
+                        DefConnection {
+                            component: "U2".to_string(),
+                            pin: "Y".to_string(),
+                        },
+                    ],
+                    routing: vec![
+                        routing_point("metal1", (0, 0), None),
+                        routing_point("metal1", (100, 0), Some("VIA12")),
+                        routing_point("metal1", (100, 100), Some("VIA12")),
+                        routing_point("metal2", (100, 100), None),
+                        routing_point("metal2", (200, 100), Some("VIA23")),
+                        routing_point("metal1", (200, 200), None),
+                        routing_point("metal1", (300, 200), None),
+                        routing_point("metal2", (300, 200), Some("VIA23")),
+                    ],
+                },
+                DefNet {
+                    name: "n2".to_string(),
+                    connections: vec![DefConnection {
+                        component: "PIN".to_string(),
+                        pin: "a".to_string(),
+                    }],
+                    routing: Vec::new(),
+                },
+                DefNet {
+                    name: "n3".to_string(),
+                    connections: Vec::new(),
+                    routing: vec![routing_point("metal1", (5, 5), Some("VIA12"))],
+                },
+            ],
+        };
+        let text = write_def(&design).unwrap();
+        assert_eq!(parse_def(&text).unwrap(), design);
+    }
+
+    #[test]
+    fn lef_f64_formatting_round_trips_bit_exact() {
+        assert_eq!(format_write_f64(0.2, "test").unwrap(), "0.2");
+        assert_eq!(format_write_f64(1.0, "test").unwrap(), "1.0");
+        let values: [f64; 15] = [
+            0.0,
+            -0.0,
+            0.1,
+            0.2,
+            1.0,
+            -2.5,
+            1e-7,
+            1e20,
+            1e300,
+            5e-324,
+            0.30000000000000004,
+            123456.7890123,
+            2.2250738585072014e-308,
+            1.7976931348623157e308,
+            -1.5e-10,
+        ];
+        for value in values {
+            let formatted = format_write_f64(value, "test").unwrap();
+            let reparsed: f64 = formatted.parse().unwrap();
+            assert_eq!(
+                reparsed.to_bits(),
+                value.to_bits(),
+                "{value} via {formatted}"
+            );
+
+            let library = LefLibrary {
+                version: None,
+                busbitchars: "[]".to_string(),
+                dividerchar: "/".to_string(),
+                dbu_per_micron: DEFAULT_DBU_PER_MICRON,
+                layers: vec![LefLayer {
+                    name: "m".to_string(),
+                    layer_type: LefLayerType::Routing,
+                    width: None,
+                    spacing: None,
+                    pitch: None,
+                    direction: None,
+                    resistance_rpersq: None,
+                    capacitance_cpersqdist: None,
+                }],
+                vias: Vec::new(),
+                macros: vec![LefMacro {
+                    name: "M1".to_string(),
+                    class: None,
+                    size: None,
+                    origin: (value, value),
+                    site: None,
+                    obs: Vec::new(),
+                }],
+            };
+            let parsed = parse_lef(&write_lef(&library).unwrap()).unwrap();
+            assert_eq!(parsed.macros[0].origin.0.to_bits(), value.to_bits());
+            assert_eq!(parsed.macros[0].origin.1.to_bits(), value.to_bits());
+        }
+    }
+
+    #[test]
+    fn write_def_maps_all_eight_orientations() {
+        // `Transform` has exactly these eight variants, so there is no
+        // constructible unsupported orientation; the writer's error arm is
+        // defensive for a future variant. Every variant must invert here.
+        let cases: [(Transform, &str); 8] = [
+            (Transform::R0, "N"),
+            (Transform::R90, "W"),
+            (Transform::R180, "S"),
+            (Transform::R270, "E"),
+            (Transform::MY, "FN"),
+            (Transform::MX, "FS"),
+            (Transform::MXR90, "FW"),
+            (Transform::MYR90, "FE"),
+        ];
+        let design = DefDesign {
+            design: "orienttop".to_string(),
+            dbu_per_micron: 1000,
+            die_area: Rect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 0,
+                max_y: 0,
+            },
+            components: cases
+                .iter()
+                .enumerate()
+                .map(|(index, (transform, _))| DefComponent {
+                    name: format!("U{index}"),
+                    macro_name: "INVX1".to_string(),
+                    origin: (index as i64 * 1000, 0),
+                    orientation: *transform,
+                })
+                .collect(),
+            nets: Vec::new(),
+        };
+        let text = write_def(&design).unwrap();
+        for (_, code) in cases {
+            assert!(text.contains(&format!(") {code} ;")), "{code} in {text}");
+        }
+        assert_eq!(parse_def(&text).unwrap(), design);
+    }
+
+    #[test]
+    fn writers_reject_whitespace_and_control_names() {
+        let mut lef = parse_lef(LEF_SAMPLE).unwrap();
+        lef.layers[0].name = "bad name".to_string();
+        let error = write_lef(&lef).unwrap_err().to_string();
+        assert!(error.contains("LEF layer name"), "{error}");
+        assert!(error.contains("bad name"), "{error}");
+        assert!(error.contains("whitespace"), "{error}");
+
+        let mut lef = parse_lef(LEF_SAMPLE).unwrap();
+        lef.layers[0].name = "bad\u{7}name".to_string();
+        let error = write_lef(&lef).unwrap_err().to_string();
+        assert!(error.contains("control"), "{error}");
+
+        let mut def = parse_def(DEF_SAMPLE).unwrap();
+        def.components[0].name = "bad component".to_string();
+        let error = write_def(&def).unwrap_err().to_string();
+        assert!(error.contains("DEF component name"), "{error}");
+        assert!(error.contains("bad component"), "{error}");
+        assert!(error.contains("whitespace"), "{error}");
+
+        let mut def = parse_def(DEF_SAMPLE).unwrap();
+        def.design = "bad design".to_string();
+        let error = write_def(&def).unwrap_err().to_string();
+        assert!(error.contains("DEF design name"), "{error}");
+        assert!(error.contains("whitespace"), "{error}");
+    }
+
+    #[test]
+    fn writers_reject_unreparseable_values() {
+        let mut lef = parse_lef(LEF_SAMPLE).unwrap();
+        lef.layers[0].width = Some(-1.0);
+        let error = write_lef(&lef).unwrap_err().to_string();
+        assert!(error.contains("WIDTH of LEF layer 'metal1'"), "{error}");
+        assert!(error.contains("non-negative"), "{error}");
+
+        let mut lef = parse_lef(LEF_SAMPLE).unwrap();
+        lef.macros[0].origin = (f64::NAN, 0.0);
+        let error = write_lef(&lef).unwrap_err().to_string();
+        assert!(error.contains("ORIGIN of LEF MACRO 'INVX1'"), "{error}");
+        assert!(error.contains("not finite"), "{error}");
+
+        let mut lef = parse_lef(LEF_SAMPLE).unwrap();
+        lef.dbu_per_micron = 0;
+        let error = write_lef(&lef).unwrap_err().to_string();
+        assert!(error.contains("dbu_per_micron must be positive"), "{error}");
+
+        let mut lef = parse_lef(LEF_SAMPLE).unwrap();
+        lef.vias[0].rects[0].layer = "ghost".to_string();
+        let error = write_lef(&lef).unwrap_err().to_string();
+        assert!(error.contains("unknown layer 'ghost'"), "{error}");
+        assert!(error.contains("VIA 'VIA12'"), "{error}");
+
+        let mut lef = parse_lef(LEF_SAMPLE).unwrap();
+        let duplicate = lef.layers[0].clone();
+        lef.layers.push(duplicate);
+        let error = write_lef(&lef).unwrap_err().to_string();
+        assert!(error.contains("duplicate LEF layer 'metal1'"), "{error}");
+
+        let mut def = parse_def(DEF_SAMPLE).unwrap();
+        def.dbu_per_micron = 0;
+        let error = write_def(&def).unwrap_err().to_string();
+        assert!(error.contains("dbu_per_micron"), "{error}");
+        assert!(error.contains("must be positive"), "{error}");
+
+        let mut def = parse_def(DEF_SAMPLE).unwrap();
+        def.nets[0].routing[0].layer = "NEW".to_string();
+        let error = write_def(&def).unwrap_err().to_string();
+        assert!(error.contains("routing layer in DEF net 'n1'"), "{error}");
+        assert!(error.contains("reserved DEF routing token"), "{error}");
+
+        let mut def = parse_def(DEF_SAMPLE).unwrap();
+        def.nets[0].routing[2].via = Some("*".to_string());
+        let error = write_def(&def).unwrap_err().to_string();
+        assert!(error.contains("routing via in DEF net 'n1'"), "{error}");
+        assert!(error.contains("reserved DEF routing token"), "{error}");
+
+        let mut def = parse_def(DEF_SAMPLE).unwrap();
+        def.die_area = Rect {
+            min_x: 10,
+            min_y: 0,
+            max_x: 0,
+            max_y: 10,
+        };
+        let error = write_def(&def).unwrap_err().to_string();
+        assert!(error.contains("invalid DEF die area"), "{error}");
     }
 }
