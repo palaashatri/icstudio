@@ -47,17 +47,22 @@
 //! or variable types fail the whole read with a named error rather than
 //! dropping a signal.
 //!
-//! FST export ([`write_fst`]) emits only the scalar and integer-vector
+//! FST export ([`write_fst`]) emits the scalar, integer-vector, and real
 //! subset that reader accepts: at most [`VCD_MAX_SIGNALS`] signals whose
-//! values are NaN or non-negative integers exactly representable in `f64`
-//! (at most 2^53) and whose samples lie on one shared, strictly increasing,
-//! finite, non-negative, integer-valued axis; analog signals (negative,
-//! fractional, infinite, or above 2^53 values) are out of subset. A signal
+//! samples lie on one shared, strictly increasing, finite, non-negative,
+//! integer-valued axis. Per signal, classification runs in order: a signal
 //! whose finite values are all at most 1 — including all-zero and all-NaN
-//! signals — is a scalar; any signal with a finite value above 1 is a
-//! vector whose width is the number of bits needed for its maximum finite
-//! value. The writer declares timescale exponent 0 (1s units), so axis
-//! numbers are written verbatim as timescale units and are not converted.
+//! signals — is a scalar; a signal whose values are all NaN or
+//! non-negative integers exactly representable in `f64` (at most 2^53) with
+//! some finite value above 1 is a vector whose width is the number of bits
+//! needed for its maximum finite value; anything else (negative,
+//! fractional, infinite, or above-2^53 values) is a real, emitted as raw
+//! native-order `f64` bits, so every `f64` value — infinities and NaN
+//! bit patterns included — is representable and round-trips bitwise.
+//! String and sparse-array variables remain outside the subset (named
+//! whole-read errors on import; the writer never emits them). The writer
+//! declares timescale exponent 0 (1s units), so axis numbers are written
+//! verbatim as timescale units and are not converted.
 //! This round trip is verified only against this crate's own reader, which
 //! itself has not yet been validated against real GTKWave files; byte-level
 //! interop with external tools remains unverified.
@@ -722,8 +727,10 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 /// Only facts about the wire format are implemented here, written from
 /// public format documentation — the GTKWave `block_format.txt` layout note
 /// and the public `fstapi.h` enum definitions, Tim Hutt's independent "FST
-/// Format Specification" draft, and the public Cisco Talos GTKWave FST
-/// advisories describing reader parsing. No implementation code was copied.
+/// Format Specification" draft (its geometry, bits-array, and waves
+/// sections pin the real encodings below), and the public Cisco Talos
+/// GTKWave FST advisories describing reader parsing. No implementation
+/// code was copied.
 ///
 /// Supported framing, after a mandatory header block: each block is a `u8`
 /// type plus a big-endian `u64` section length (counting the length field
@@ -767,12 +774,32 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 /// exactly as written, in the file's timescale units, mirroring
 /// [`read_vcd`].
 ///
+/// Real-valued variables (types 3 `VCD_REAL`, 4 `VCD_REAL_PARAMETER`, 20
+/// `VCD_REALTIME`, and 29 `SV_SHORTREAL` — the last emitted as a double
+/// rather than a float, per the `fstapi.h` comment) carry fixed 8-byte
+/// native-endian `f64` payloads. Tim Hutt's draft describes the bits
+/// snapshot as native-endian `f64` bytes for reals, the geometry block as
+/// recording length 0 for them, and real wave changes as
+/// `(index delta << 1) | 1` followed by the native-endian `f64`, or
+/// `(index delta << 1)` followed by 64 ASCII bit characters (most
+/// significant bit first) in the flag-0 ASCII form; there is no separate
+/// pack type for reals (the pack
+/// type byte still governs chain compression). Native byte order is the
+/// one the header real-endianness test value declares. The reader ignores
+/// the geometry and hierarchy length fields for real handles and always
+/// takes the 8-byte payload, so both length conventions writers use
+/// (8 bytes, or a bit count) read the same stream. Real values are the
+/// `f64` bit patterns verbatim — negative, fractional, infinite, and NaN
+/// values decode exactly as written — and are sampled over the union axis
+/// identically to every other signal.
+///
 /// Unsupported inputs fail the whole read with a named error (never a
 /// silently dropped signal): the LZ4 hierarchy blocks (6, 7), the
 /// whole-file wrapper (254), unknown block
-/// types, fastlz/lz4 wave pack types, and real-, string-, or sparse-array
-/// variable types. The same bounds as VCD apply ([`VCD_MAX_SIGNALS`]
-/// flattened names, [`VCD_MAX_SAMPLES`] changes and samples). Values map
+/// types, fastlz/lz4 wave pack types, and string (`GEN_STRING`, 21) or
+/// sparse-array (`VCD_SPARRAY`, 19) variable types. The same bounds as VCD
+/// apply ([`VCD_MAX_SIGNALS`] flattened names, [`VCD_MAX_SAMPLES`] changes
+/// and samples). Non-real values map
 /// like VCD: `0`→0, `1`→1, `x`/`z` (and the other IEEE-1164 letters)→NaN;
 /// a vector is its unsigned value, or NaN when any bit is not `0`/`1`.
 /// Every variable is sampled over the union of the bits-array begin times
@@ -799,13 +826,20 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
     // The timescale exponent defines the time unit (0 = 1s, -9 = 1ns) but,
     // like VCD $timescale, is documented rather than applied: axis values
     // stay in the file's own timescale units.
-    let _timescale_exponent = fst_header(bytes, &blocks[0])?;
+    let (_timescale_exponent, real_big_endian) = fst_header(bytes, &blocks[0])?;
     let hier = fst_hierarchy(bytes, &blocks)?;
     let geom = fst_geometry(bytes, &blocks)?;
     let distinct = hier.handle_count;
     // Effective bit length per distinct handle: geometry wins when present.
+    // Real handles carry fixed 8-byte payloads (geometry records 0 for
+    // them), so their entry is 0 and sizing branches on `handle_real` in
+    // the value-change decoder instead.
     let mut lengths: Vec<u64> = Vec::with_capacity(distinct);
     for handle in 0..distinct {
+        if hier.handle_real[handle] {
+            lengths.push(0);
+            continue;
+        }
         let length = match &geom {
             Some(geom) => {
                 if handle >= geom.len() {
@@ -843,8 +877,12 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
             fst_vc_block(
                 bytes,
                 block,
-                &lengths,
-                &hier.handle_names,
+                &FstVcParams {
+                    lengths: &lengths,
+                    handle_real: &hier.handle_real,
+                    real_big_endian,
+                    handle_names: &hier.handle_names,
+                },
                 &mut changes,
                 &mut times,
                 &mut change_count,
@@ -884,90 +922,142 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
 }
 
 /// How [`write_fst`] classifies one signal for emission: a 1-bit scalar
-/// using the reader's packed one-bit wave codes, or an integer vector of
-/// `width` bits using ASCII wave codes.
+/// using the reader's packed one-bit wave codes, an integer vector of
+/// `width` bits using ASCII wave codes, or a real carrying raw `f64` bits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FstWriteKind {
     /// Every finite value is 0 or 1 (all-zero and all-NaN signals included).
     Scalar,
     /// Some finite value exceeds 1; `width` is the bit count of the maximum.
     Vector { width: usize },
+    /// Some value is negative, fractional, infinite, or above 2^53: the
+    /// signal is emitted as a real (`f64` bit patterns verbatim).
+    Real,
 }
 
 impl FstWriteKind {
+    /// Bit length for logic kinds (hierarchy length and snapshot ASCII
+    /// bytes); for a real, the snapshot/wave payload size in bytes (8).
     fn width(self) -> usize {
         match self {
             FstWriteKind::Scalar => 1,
             FstWriteKind::Vector { width } => width,
+            FstWriteKind::Real => 8,
         }
     }
 
-    fn is_vector(self) -> bool {
-        matches!(self, FstWriteKind::Vector { .. })
+    /// Hierarchy length varint: the logic width, or 8 (the byte count of
+    /// the double) for a real.
+    fn hierarchy_length(self) -> u64 {
+        match self {
+            FstWriteKind::Scalar => 1,
+            FstWriteKind::Vector { width } => width as u64,
+            FstWriteKind::Real => 8,
+        }
+    }
+
+    /// Geometry length varint: the logic width, or 0 for a real (the
+    /// spec's geometry marker for doubles).
+    fn geometry_length(self) -> u64 {
+        match self {
+            FstWriteKind::Scalar => 1,
+            FstWriteKind::Vector { width } => width as u64,
+            FstWriteKind::Real => 0,
+        }
     }
 }
 
-/// Largest finite value [`write_fst`] accepts for a vector sample: 2^53, the
-/// largest integer up to which every integer is exactly representable in
-/// `f64`.
+/// One signal's classified samples for [`write_fst`]: logic values
+/// (`None` is NaN/`x`) for scalar/vector kinds, or the `f64` values
+/// verbatim for a real.
+#[derive(Debug, Clone, PartialEq)]
+enum FstWriteValues {
+    Logic(Vec<Option<u64>>),
+    Real(Vec<f64>),
+}
+
+impl FstWriteValues {
+    /// Whether sample `index` (which is at least 1) differs from its
+    /// predecessor: by logic value, or by exact bit pattern for a real
+    /// (so `-0.0` after `0.0`, and distinct NaN payloads, are changes).
+    fn changed_at(&self, index: usize) -> bool {
+        match self {
+            FstWriteValues::Logic(values) => values[index] != values[index - 1],
+            FstWriteValues::Real(values) => values[index].to_bits() != values[index - 1].to_bits(),
+        }
+    }
+
+    fn at(&self, index: usize) -> FstWriteValue {
+        match self {
+            FstWriteValues::Logic(values) => FstWriteValue::Logic(values[index]),
+            FstWriteValues::Real(values) => FstWriteValue::Real(values[index]),
+        }
+    }
+}
+
+/// One classified sample awaiting wave emission.
+#[derive(Debug, Clone, Copy)]
+enum FstWriteValue {
+    Logic(Option<u64>),
+    Real(f64),
+}
+
+/// Largest finite value that still classifies as a vector sample: 2^53,
+/// the largest integer up to which every integer is exactly representable
+/// in `f64`. Larger (or negative, fractional, infinite) values fall
+/// through to the real kind instead of failing.
 const FST_WRITE_MAX_VECTOR_VALUE: f64 = 9_007_199_254_740_992.0;
 
-/// Validates one signal's samples for [`write_fst`] and classifies it.
+/// Classifies one signal's samples for [`write_fst`], in order:
 ///
-/// NaN is the unknown (`x`) value (`None` here); `-0.0` is logic 0, as in
-/// the scalar writer, and reads back as `0.0`. Every other value must be a
-/// finite, non-negative, integer-valued `f64` at most 2^53; violations fail
-/// with an error naming the signal, its index, and the reason. The signal
-/// is a scalar when its maximum finite value is at most 1 (so all-zero and
-/// all-NaN signals are scalars, and a `{0, 1, NaN}` signal stays scalar
-/// byte-for-byte); otherwise it is a vector whose width is the number of
-/// bits needed for that maximum (minimum 1 in general, but a vector by this
-/// rule has a maximum of at least 2, so its width is at least 2).
-fn fst_classify_write_signal(
-    signal: &Signal,
-) -> Result<(FstWriteKind, Vec<Option<u64>>), ResultError> {
-    let mut values: Vec<Option<u64>> = Vec::with_capacity(signal.values.len());
+/// * Scalar — every value is NaN or a finite integer in `[0, 1]` (`-0.0`
+///   counts as logic 0 and reads back as `0.0`). This keeps `{0, 1, NaN}`,
+///   all-zero, and all-NaN signals scalar byte-for-byte.
+/// * Vector — every value is NaN or a finite, non-negative,
+///   integer-valued `f64` at most 2^53, and some value exceeds 1; the
+///   width is the bit count of the maximum (at least 2 by this rule).
+/// * Real — anything else. No value is rejected: real payloads are raw
+///   `f64` bits, so negative, fractional, infinite, above-2^53, and NaN
+///   values (payloads included) are all representable verbatim.
+fn fst_classify_write_signal(signal: &Signal) -> (FstWriteKind, FstWriteValues) {
+    let mut logic: Vec<Option<u64>> = Vec::with_capacity(signal.values.len());
+    let mut scalar = true;
+    let mut vector = true;
     let mut maximum: u64 = 0;
-    for (index, value) in signal.values.iter().enumerate() {
+    for value in &signal.values {
         if value.is_nan() {
-            values.push(None);
+            logic.push(None);
             continue;
         }
-        if value.is_infinite() {
-            return Err(invalid(format!(
-                "cannot write FST: signal '{}' value {value} at index {index} is infinite; FST scalar/vector values must be finite or NaN",
-                signal.name
-            )));
+        let integer_ok = value.is_finite()
+            && *value >= 0.0
+            && value.fract() == 0.0
+            && *value <= FST_WRITE_MAX_VECTOR_VALUE;
+        if integer_ok {
+            let integer = *value as u64;
+            maximum = maximum.max(integer);
+            if integer > 1 {
+                scalar = false;
+            }
+            logic.push(Some(integer));
+        } else {
+            scalar = false;
+            vector = false;
+            // Placeholder, unused once the signal classifies as real.
+            logic.push(None);
         }
-        if *value < 0.0 {
-            return Err(invalid(format!(
-                "cannot write FST: signal '{}' value {value} at index {index} is negative; FST scalar/vector values must be non-negative integers or NaN",
-                signal.name
-            )));
-        }
-        if value.fract() != 0.0 {
-            return Err(invalid(format!(
-                "cannot write FST: signal '{}' value {value} at index {index} is fractional (not integer-valued); FST scalar/vector values must be integers or NaN, so analog export is out of the supported subset",
-                signal.name
-            )));
-        }
-        if *value > FST_WRITE_MAX_VECTOR_VALUE {
-            return Err(invalid(format!(
-                "cannot write FST: signal '{}' value {value} at index {index} exceeds 2^53 ({FST_WRITE_MAX_VECTOR_VALUE}), the largest integer exactly representable in f64; FST vector values must be at most 2^53",
-                signal.name
-            )));
-        }
-        let integer = *value as u64;
-        maximum = maximum.max(integer);
-        values.push(Some(integer));
     }
-    let kind = if maximum > 1 {
+    if scalar {
+        (FstWriteKind::Scalar, FstWriteValues::Logic(logic))
+    } else if vector && maximum > 1 {
         let width = 64 - maximum.leading_zeros() as usize;
-        FstWriteKind::Vector { width }
+        (FstWriteKind::Vector { width }, FstWriteValues::Logic(logic))
     } else {
-        FstWriteKind::Scalar
-    };
-    Ok((kind, values))
+        (
+            FstWriteKind::Real,
+            FstWriteValues::Real(signal.values.clone()),
+        )
+    }
 }
 
 /// Appends one value's ASCII bits, most significant bit first, padded to
@@ -1026,8 +1116,8 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
     })
 }
 
-/// Writes a [`ResultSet`] as FST bytes in the scalar and integer-vector
-/// subset [`read_fst`] accepts.
+/// Writes a [`ResultSet`] as FST bytes in the scalar, integer-vector, and
+/// real subset [`read_fst`] accepts.
 ///
 /// # Validation and per-signal classification (errors name the signal)
 ///
@@ -1040,21 +1130,26 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 /// signal set and an empty axis are also rejected with named errors, rather
 /// than emitting a stream the reader would sample over no times.
 ///
-/// Every value must be NaN (written `x`) or a non-negative integer-valued
-/// `f64` exactly representable, i.e. at most 2^53; `-0.0` is written as
-/// logic 0 and reads back as `0.0`. Negative, fractional, infinite, and
-/// above-2^53 values (analog export) are rejected naming the signal, the
-/// index, and the reason. Classification is then deterministic per signal:
+/// Classification is deterministic per signal, in this order (no sample
+/// value is ever rejected):
 ///
-/// * Scalar — the maximum finite value is at most 1. This covers
+/// * Scalar — every value is NaN (written `x`) or a finite integer in
+///   `[0, 1]`; `-0.0` is logic 0 here and reads back as `0.0`. This covers
 ///   `{0.0, 1.0, NaN}` signals, all-zero signals, and all-NaN signals; all
 ///   are emitted with bit length 1 and the scalar wave codes, so a
 ///   scalar-only set produces exactly the bytes the scalar-only writer
 ///   produced.
-/// * Vector — some finite value exceeds 1. The width is the number of bits
-///   needed for the maximum finite value (2 for 2..=3, 4 for 15, 9 for
-///   256, 54 for 2^53; the general minimum of 1 never applies here because
-///   a vector's maximum is at least 2).
+/// * Vector — every value is NaN or a non-negative integer-valued `f64`
+///   exactly representable, i.e. at most 2^53, and some finite value
+///   exceeds 1. The width is the number of bits needed for the maximum
+///   finite value (2 for 2..=3, 4 for 15, 9 for 256, 54 for 2^53; the
+///   general minimum of 1 never applies here because a vector's maximum
+///   is at least 2).
+/// * Real — anything else (a negative, fractional, infinite, or
+///   above-2^53 value). Real payloads are raw `f64` bits, so infinities
+///   and NaN bit patterns are representable and round-trip bitwise
+///   exactly like finite values; a real signal's `-0.0` samples keep
+///   their sign bit, unlike a scalar's.
 ///
 /// # Emitted layout
 ///
@@ -1070,40 +1165,47 @@ fn fst_write_zlib(data: &[u8]) -> Result<Vec<u8>, ResultError> {
 ///   `$timescale`.
 /// * Geometry: stored raw (the declared uncompressed length equals the
 ///   stored length, which the reader takes as the raw path), one varint
-///   bit length per handle: 1 for a scalar, the vector width otherwise.
-///   The reader lets geometry win over the hierarchy length, and both are
-///   written with the same width here.
+///   bit length per handle: 1 for a scalar, the vector width for a vector,
+///   and 0 for a real (the spec's geometry marker for doubles). For logic
+///   handles the reader lets geometry win over the hierarchy length, and
+///   both are written with the same width here.
 /// * Hierarchy: zlib-compressed scope/var entries. The scope tree comes
 ///   from the dotted signal names: all but the last component are scopes,
 ///   the last is the variable name (a single-component name has no scope).
 ///   Signals are visited in [`ResultSet`] BTreeMap (sorted-name) order and
 ///   handles are assigned `0..count` in that order, each with alias 0 (one
-///   distinct handle per signal, no structural aliases). Variables use
-///   type 16 (`VCD_WIRE`) — the code the reader expects and accepts for
-///   both widths — direction 0, and bit length 1 or the vector width.
+///   distinct handle per signal, no structural aliases). Logic variables
+///   use type 16 (`VCD_WIRE`) — the code the reader expects and accepts
+///   for both widths — direction 0, and bit length 1 or the vector width;
+///   a real uses type 3 (`VCD_REAL`), direction 0, and hierarchy length 8,
+///   the byte count of its double payload.
 /// * One plain `FST_BL_VCDATA` (type 1) block, chosen over
 ///   `FST_BL_VCDATA_DYN_ALIAS2` because the reader's plain position table
 ///   is unsigned varints (odd cumulative chain-offset deltas, even
 ///   zero-runs) and this writer never needs dynamic aliases. Its bits
 ///   array snapshot carries every signal's value at `axis[0]`: one ASCII
 ///   byte for a scalar, `width` ASCII bytes (most significant bit first,
-///   NaN as all `x`) for a vector. The reader's bits snapshot already
-///   handles vectors that way (it takes `lengths[handle]` ASCII bytes per
-///   handle and maps any non-binary bit to NaN), so vector initial values
-///   ride in the snapshot and need no first-frame wave. Later changes are
+///   NaN as all `x`) for a vector, and the 8 native-order `f64` bytes for
+///   a real (big-endian here, matching the header endianness test written
+///   above). The reader's bits snapshot already handles vectors that way
+///   (it takes `lengths[handle]` ASCII bytes per handle and maps any
+///   non-binary bit to NaN), so vector and real initial values ride in
+///   the snapshot and need no first-frame wave. Later changes are
 ///   per-handle wave chains against a raw time table of unsigned deltas of
 ///   the absolute axis times: scalars use the reader's one-bit packed
 ///   codes — `(index_delta << 2)` for 0, `(index_delta << 2) | 2` for 1,
 ///   and `(index_delta << 4) | 1` (extended code 0, `X`) for NaN — while
 ///   vectors use `(index_delta << 1) | 1` followed by `width` ASCII bytes,
-///   the reader's ASCII path for wider-than-one-bit changes. Packed bits
+///   the reader's ASCII path for wider-than-one-bit changes (packed bits
 ///   would also be accepted for finite vector values, but they cannot
-///   express NaN, so ASCII is used for every vector change. A time at
-///   which no signal changes emits no changed-signal entries, except one
-///   redundant wave for handle 0 (scalar code or vector ASCII, matching
-///   handle 0's kind): the reader builds its union axis from change
-///   times, so without it a no-change axis time (for example a constant
-///   signal's later samples) would vanish on re-import.
+///   express NaN, so ASCII is used for every vector change), and reals
+///   use `(index_delta << 1) | 1` followed by the 8 native-order `f64`
+///   bytes. A time at which no signal changes emits no changed-signal
+///   entries, except one redundant wave for handle 0 (scalar code, vector
+///   ASCII, or real bytes, matching handle 0's kind): the reader builds
+///   its union axis from change times, so without it a no-change axis time
+///   (for example a constant signal's later samples) would vanish on
+///   re-import.
 ///
 /// Output bytes are deterministic for equal inputs: signal order is the
 /// sorted result-map order, all ordering is insertion-ordered `Vec`s, and
@@ -1203,11 +1305,11 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
         previous = Some(converted);
         axis_u64.push(converted);
     }
-    // Per-signal classification and validated samples (`None` is NaN/`x`).
+    // Per-signal classification (scalar, then vector, then real).
     let mut kinds: Vec<FstWriteKind> = Vec::with_capacity(signals.len());
-    let mut classified: Vec<Vec<Option<u64>>> = Vec::with_capacity(signals.len());
+    let mut classified: Vec<FstWriteValues> = Vec::with_capacity(signals.len());
     for signal in &signals {
-        let (kind, values) = fst_classify_write_signal(signal)?;
+        let (kind, values) = fst_classify_write_signal(signal);
         kinds.push(kind);
         classified.push(values);
     }
@@ -1215,19 +1317,18 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
     let axis_len = first.axis.len();
     // Whether any signal changes at each axis index after the first.
     let mut any_changed = vec![false; axis_len];
-    for index in 1..axis_len {
-        any_changed[index] = classified
-            .iter()
-            .any(|values| values[index] != values[index - 1]);
+    for (index, changed) in any_changed.iter_mut().enumerate().skip(1) {
+        *changed = classified.iter().any(|values| values.changed_at(index));
     }
     // Per-handle wave changes. Handle 0 also carries one redundant wave at
     // each no-change time so that timestamp survives the reader's union axis.
-    let mut waves_per_handle: Vec<Vec<(usize, Option<u64>)>> = Vec::with_capacity(classified.len());
+    let mut waves_per_handle: Vec<Vec<(usize, FstWriteValue)>> =
+        Vec::with_capacity(classified.len());
     for (handle, values) in classified.iter().enumerate() {
         let mut waves = Vec::new();
-        for index in 1..axis_len {
-            if values[index] != values[index - 1] || (handle == 0 && !any_changed[index]) {
-                waves.push((index, values[index]));
+        for (index, &any_change) in any_changed.iter().enumerate().skip(1) {
+            if values.changed_at(index) || (handle == 0 && !any_change) {
+                waves.push((index, values.at(index)));
             }
         }
         waves_per_handle.push(waves);
@@ -1262,11 +1363,13 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
             scopes.push(scope);
             scope_count += 1;
         }
-        hier_raw.push(16);
+        // Logic kinds are type 16 (`VCD_WIRE`); a real is type 3
+        // (`VCD_REAL`) with hierarchy length 8, its double's byte count.
+        hier_raw.push(if *kind == FstWriteKind::Real { 3 } else { 16 });
         hier_raw.push(0);
         hier_raw.extend_from_slice(components[components.len() - 1].as_bytes());
         hier_raw.push(0);
-        fst_write_varint(&mut hier_raw, kind.width() as u64);
+        fst_write_varint(&mut hier_raw, kind.hierarchy_length());
         fst_write_varint(&mut hier_raw, 0);
     }
     while scopes.pop().is_some() {
@@ -1285,10 +1388,11 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
     header_data[56..64].copy_from_slice(&1u64.to_be_bytes());
     header_data[64] = 0;
 
-    // Geometry block payload: raw varint lengths, one per handle.
+    // Geometry block payload: raw varint lengths, one per handle (0 for a
+    // real, per spec).
     let mut geom_raw: Vec<u8> = Vec::new();
     for kind in &kinds {
-        fst_write_varint(&mut geom_raw, kind.width() as u64);
+        fst_write_varint(&mut geom_raw, kind.geometry_length());
     }
     let mut geom_payload: Vec<u8> = Vec::new();
     fst_write_u64(&mut geom_payload, geom_raw.len() as u64);
@@ -1305,7 +1409,16 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
     let bits_capacity: usize = kinds.iter().map(|kind| kind.width()).sum();
     let mut bits_raw: Vec<u8> = Vec::with_capacity(bits_capacity);
     for (kind, values) in kinds.iter().zip(&classified) {
-        fst_write_ascii_value(&mut bits_raw, kind.width(), values[0]);
+        match values.at(0) {
+            // The header endianness test is written big-endian below, so
+            // this writer's native order for real payloads is big-endian.
+            FstWriteValue::Real(value) => {
+                bits_raw.extend_from_slice(&value.to_be_bytes());
+            }
+            FstWriteValue::Logic(value) => {
+                fst_write_ascii_value(&mut bits_raw, kind.width(), value);
+            }
+        }
     }
     let mut chains: Vec<u8> = Vec::new();
     let mut chain_refs: Vec<Option<u64>> = Vec::with_capacity(signals.len());
@@ -1321,22 +1434,32 @@ pub fn write_fst(set: &ResultSet) -> Result<Vec<u8>, ResultError> {
         for &(index, value) in waves {
             let delta = (index - previous_index) as u64;
             previous_index = index;
-            if kind.is_vector() {
-                // The reader's ASCII path for wider-than-one-bit changes:
-                // `(delta << 1) | 1`, then `width` ASCII bits. Packed bits
-                // cannot express NaN, so ASCII carries every vector wave.
-                fst_write_varint(&mut chains, (delta << 1) | 1);
-                fst_write_ascii_value(&mut chains, kind.width(), value);
-            } else {
-                let encoded = match value {
-                    Some(0) => delta << 2,
-                    Some(1) => (delta << 2) | 2,
-                    None => (delta << 4) | 1,
-                    Some(_) => {
-                        unreachable!("scalar-classified values are 0, 1, or NaN")
-                    }
-                };
-                fst_write_varint(&mut chains, encoded);
+            match (kind, value) {
+                (FstWriteKind::Vector { .. }, FstWriteValue::Logic(value)) => {
+                    // The reader's ASCII path for wider-than-one-bit changes:
+                    // `(delta << 1) | 1`, then `width` ASCII bits. Packed bits
+                    // cannot express NaN, so ASCII carries every vector wave.
+                    fst_write_varint(&mut chains, (delta << 1) | 1);
+                    fst_write_ascii_value(&mut chains, kind.width(), value);
+                }
+                (FstWriteKind::Real, FstWriteValue::Real(value)) => {
+                    // Real waves: `(delta << 1) | 1` then the 8 native-byte
+                    // (here big-endian) f64 bit pattern, verbatim.
+                    fst_write_varint(&mut chains, (delta << 1) | 1);
+                    chains.extend_from_slice(&value.to_be_bytes());
+                }
+                (FstWriteKind::Scalar, FstWriteValue::Logic(value)) => {
+                    let encoded = match value {
+                        Some(0) => delta << 2,
+                        Some(1) => (delta << 2) | 2,
+                        None => (delta << 4) | 1,
+                        Some(_) => {
+                            unreachable!("scalar-classified values are 0, 1, or NaN")
+                        }
+                    };
+                    fst_write_varint(&mut chains, encoded);
+                }
+                _ => unreachable!("classified values match their kind"),
             }
         }
         chain_refs.push(Some(offset));
@@ -1575,8 +1698,10 @@ fn fst_unique_block<'a>(
     Ok(found)
 }
 
-/// Validates the header block and returns its timescale exponent.
-fn fst_header(bytes: &[u8], block: &FstBlock) -> Result<i8, ResultError> {
+/// Validates the header block; returns its timescale exponent and whether
+/// the file's native `f64` byte order (the order real payloads use) is
+/// big-endian, detected from the real-endianness test value.
+fn fst_header(bytes: &[u8], block: &FstBlock) -> Result<(i8, bool), ResultError> {
     let data = fst_slice(bytes, block.data_start, block.end, "header block")?;
     // Fields through timezero occupy 321 data bytes (section length 329).
     if data.len() < 321 {
@@ -1591,13 +1716,17 @@ fn fst_header(bytes: &[u8], block: &FstBlock) -> Result<i8, ResultError> {
     }
     let endian_bytes: [u8; 8] = data[16..24].try_into().expect("length checked");
     let e = std::f64::consts::E;
-    if f64::from_be_bytes(endian_bytes) != e && f64::from_le_bytes(endian_bytes) != e {
+    let big_endian = if f64::from_be_bytes(endian_bytes) == e {
+        true
+    } else if f64::from_le_bytes(endian_bytes) == e {
+        false
+    } else {
         return Err(fst_err(
             block.data_start + 16,
             "bad FST header: real-endianness test value mismatch at offset; this is not an FST file",
         ));
-    }
-    Ok(data[64] as i8)
+    };
+    Ok((data[64] as i8, big_endian))
 }
 
 fn fst_zlib(data: &[u8], expected: u64, what: &str, offset: usize) -> Result<Vec<u8>, ResultError> {
@@ -1840,6 +1969,8 @@ struct FstHierarchy {
     handle_count: usize,
     handle_lengths: Vec<Option<u64>>,
     handle_names: Vec<String>,
+    /// Per distinct handle: declared with a double-valued (real) type.
+    handle_real: Vec<bool>,
     offset: usize,
 }
 
@@ -1909,6 +2040,7 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut handle_lengths: Vec<Option<u64>> = Vec::new();
     let mut handle_names: Vec<String> = Vec::new();
+    let mut handle_real: Vec<bool> = Vec::new();
     while cursor.remaining() > 0 {
         let tag_offset = cursor.offset();
         let tag = cursor.byte("hierarchy")?;
@@ -1979,11 +2111,14 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
                     flat.push('.');
                 }
                 flat.push_str(&name);
-                if matches!(tag, 3 | 4 | 19 | 20 | 21 | 29) {
+                // Double-valued types (3/4/20/29) decode as reals below;
+                // string and sparse-array variables stay whole-read errors.
+                let is_real = matches!(tag, 3 | 4 | 20 | 29);
+                if matches!(tag, 19 | 21) {
                     return Err(fst_err(
                         tag_offset,
                         format!(
-                            "unsupported FST variable type {tag} ({}) for signal '{flat}' at offset {tag_offset}: real, string, and sparse-array variables are not in the supported subset",
+                            "unsupported FST variable type {tag} ({}) for signal '{flat}' at offset {tag_offset}: string and sparse-array variables are not in the supported subset",
                             fst_var_type_name(tag)
                         ),
                     ));
@@ -2005,6 +2140,7 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
                     let handle = handle_lengths.len();
                     handle_lengths.push(Some(bit_length));
                     handle_names.push(flat.clone());
+                    handle_real.push(is_real);
                     handle
                 } else {
                     let target = usize::try_from(alias - 1).map_err(|_| {
@@ -2050,6 +2186,7 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
         decls,
         handle_lengths,
         handle_names,
+        handle_real,
         offset: block.offset,
     })
 }
@@ -2076,6 +2213,42 @@ fn fst_ascii_value(digits: &[u8], offset: usize, signal: &str) -> Result<f64, Re
         }
     }
     Ok(value)
+}
+
+/// An 8-byte native-endian `f64` payload (bits snapshot or binary real
+/// wave) to its value, preserving the exact bit pattern.
+fn fst_f64_from_native(bytes: &[u8], big_endian: bool) -> f64 {
+    debug_assert_eq!(bytes.len(), 8);
+    let stored: [u8; 8] = bytes.try_into().expect("callers take exactly 8 bytes");
+    f64::from_bits(if big_endian {
+        u64::from_be_bytes(stored)
+    } else {
+        u64::from_le_bytes(stored)
+    })
+}
+
+/// A real wave's flag-0 ASCII form: 64 bit characters, most significant
+/// bit first, read as the `f64` bit pattern. Any non-binary bit makes the
+/// whole value NaN, mirroring [`fst_ascii_value`].
+fn fst_real_ascii_value(digits: &[u8], offset: usize, signal: &str) -> Result<f64, ResultError> {
+    let mut bits: u64 = 0;
+    for digit in digits {
+        match digit.to_ascii_lowercase() {
+            b'0' => bits <<= 1,
+            b'1' => bits = (bits << 1) | 1,
+            b'x' | b'z' | b'h' | b'u' | b'w' | b'l' | b'-' | b'?' => return Ok(f64::NAN),
+            other => {
+                return Err(fst_err(
+                    offset,
+                    format!(
+                        "malformed FST value for signal '{signal}' at offset {offset}: invalid bit character '{}'",
+                        other as char
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(f64::from_bits(bits))
 }
 
 /// The scalar letters for the extended one-bit codes, in code order.
@@ -2387,15 +2560,28 @@ fn fst_resolve_chain(
     }
 }
 
+/// Per-handle decode inputs for one value-change block.
+struct FstVcParams<'a> {
+    lengths: &'a [u64],
+    handle_real: &'a [bool],
+    real_big_endian: bool,
+    handle_names: &'a [String],
+}
+
 fn fst_vc_block(
     bytes: &[u8],
     block: &FstBlock,
-    lengths: &[u64],
-    handle_names: &[String],
+    params: &FstVcParams<'_>,
     changes: &mut [Vec<(u64, f64)>],
     times: &mut BTreeSet<u64>,
     change_count: &mut usize,
 ) -> Result<(), ResultError> {
+    let FstVcParams {
+        lengths,
+        handle_real,
+        real_big_endian,
+        handle_names,
+    } = *params;
     let handle_count = lengths.len();
     let data = fst_slice(bytes, block.data_start, block.end, "value-change block")?;
     if data.len() < 24 {
@@ -2585,17 +2771,24 @@ fn fst_vc_block(
     let mut bits_cursor = FstCursor::new(&bits_raw, bits_offset);
     let frame_count = usize::try_from(frame_maxhandle).expect("checked against handle_count");
     for handle in 0..frame_count {
-        let bit_len = usize::try_from(lengths[handle]).map_err(|_| {
-            fst_err(
-                block.offset,
-                format!(
-                    "malformed FST bits array for signal '{}' at offset {}: bit length overflows",
-                    handle_names[handle], block.offset
-                ),
-            )
-        })?;
-        let digits = bits_cursor.take(bit_len, "value-change bits")?;
-        let value = fst_ascii_value(digits, bits_offset, &handle_names[handle])?;
+        // Real snapshot payloads are 8 native-endian f64 bytes, not ASCII
+        // bits; every other handle is one ASCII byte per bit.
+        let value = if handle_real[handle] {
+            let stored = bits_cursor.take(8, "value-change bits")?;
+            fst_f64_from_native(stored, real_big_endian)
+        } else {
+            let bit_len = usize::try_from(lengths[handle]).map_err(|_| {
+                fst_err(
+                    block.offset,
+                    format!(
+                        "malformed FST bits array for signal '{}' at offset {}: bit length overflows",
+                        handle_names[handle], block.offset
+                    ),
+                )
+            })?;
+            let digits = bits_cursor.take(bit_len, "value-change bits")?;
+            fst_ascii_value(digits, bits_offset, &handle_names[handle])?
+        };
         fst_push_change(
             &mut changes[handle],
             times,
@@ -2720,7 +2913,34 @@ fn fst_vc_block(
         while pairs.remaining() > 0 {
             let pair_offset = pairs.offset();
             let vli = pairs.varint32("value-change chain")?;
-            if bit_len == 1 {
+            if handle_real[handle] {
+                // Real waves: `(delta << 1) | 1` carries the 8 native-byte
+                // f64; `(delta << 1)` carries its 64 ASCII bits instead.
+                let delta = (vli >> 1) as usize;
+                time_index = time_index.checked_add(delta).ok_or_else(|| {
+                    fst_err(
+                        pair_offset,
+                        format!("malformed FST chain for signal '{signal}' at offset {pair_offset}: time index overflows"),
+                    )
+                })?;
+                let time = read_time(time_index)?;
+                let value = if vli & 1 == 1 {
+                    let stored = pairs.take(8, "value-change chain")?;
+                    fst_f64_from_native(stored, real_big_endian)
+                } else {
+                    let digits = pairs.take(64, "value-change chain")?;
+                    fst_real_ascii_value(digits, pair_offset, signal)?
+                };
+                fst_push_change(
+                    &mut changes[handle],
+                    times,
+                    change_count,
+                    time,
+                    value,
+                    pair_offset,
+                    signal,
+                )?;
+            } else if bit_len == 1 {
                 let (delta, value) = if vli & 1 == 0 {
                     (
                         (vli >> 2) as usize,
@@ -3183,11 +3403,21 @@ b1x10 !
         Scalar(u8),
         Ascii(String),
         Packed(u64),
+        /// Real binary wave: `(delta << 1) | 1` + 8 big-endian f64 bytes
+        /// (the builder's header writes the endianness test big-endian, so
+        /// big-endian is the file's native order).
+        Real(f64),
+        /// Real binary wave in little-endian (for files whose header test
+        /// value is patched to little-endian).
+        RealLe(f64),
+        /// Real flag-0 ASCII wave: `(delta << 1)` + 64 ASCII bit characters
+        /// of the given f64 bit pattern, most significant bit first.
+        RealAscii(u64),
     }
 
     #[derive(Clone)]
     struct FstTestHandle {
-        bits: String,
+        bits: Vec<u8>,
         waves: Vec<(usize, FstTestWave)>,
     }
 
@@ -3227,6 +3457,20 @@ b1x10 !
                         out.push(((shifted >> (8 * shift)) & 0xff) as u8);
                     }
                 }
+                FstTestWave::Real(value) => {
+                    fst_put_varint(&mut out, (delta << 1) | 1);
+                    out.extend_from_slice(&value.to_be_bytes());
+                }
+                FstTestWave::RealLe(value) => {
+                    fst_put_varint(&mut out, (delta << 1) | 1);
+                    out.extend_from_slice(&value.to_le_bytes());
+                }
+                FstTestWave::RealAscii(bits) => {
+                    fst_put_varint(&mut out, delta << 1);
+                    for shift in (0..64).rev() {
+                        out.push(if (bits >> shift) & 1 == 1 { b'1' } else { b'0' });
+                    }
+                }
             }
         }
         out
@@ -3263,7 +3507,7 @@ b1x10 !
         // Bits array: one ASCII byte per bit for every listed handle.
         let mut bits_raw = Vec::new();
         for handle in &spec.handles {
-            bits_raw.extend_from_slice(handle.bits.as_bytes());
+            bits_raw.extend_from_slice(&handle.bits);
         }
         let bits_stored = if spec.compress_bits {
             fst_zlib(&bits_raw)
@@ -3431,9 +3675,13 @@ b1x10 !
 
     fn fst_handle(bits: &str, waves: Vec<(usize, FstTestWave)>) -> FstTestHandle {
         FstTestHandle {
-            bits: bits.to_string(),
+            bits: bits.as_bytes().to_vec(),
             waves,
         }
+    }
+
+    fn fst_handle_bytes(bits: Vec<u8>, waves: Vec<(usize, FstTestWave)>) -> FstTestHandle {
+        FstTestHandle { bits, waves }
     }
 
     fn fst_minimal() -> Vec<u8> {
@@ -4134,30 +4382,181 @@ b1x10 !
         bytes.extend_from_slice(&fst_block(6, &[1, 2, 3]));
         let error = read_fst(&bytes).unwrap_err();
         assert!(error.0.contains("unsupported FST block type 6"), "{error}");
-        // Real-valued variable type fails the whole read, naming the signal.
+        // String (21) and sparse-array (19) variable types still fail the
+        // whole read, naming the signal; real types are supported now
+        // (see the real reader tests).
+        for (typ, name, typename) in [(21u8, "label", "GEN_STRING"), (19, "sparse", "VCD_SPARRAY")]
+        {
+            let hier = vec![
+                FstTestHier::Scope(0, "top".to_string(), String::new()),
+                FstTestHier::Var {
+                    typ,
+                    dir: 0,
+                    name: name.to_string(),
+                    len: 0,
+                    alias: 0,
+                },
+                FstTestHier::Upscope,
+            ];
+            let bytes = fst_assemble(
+                fst_header_block(0, 0, 1, 1, 1, 0, -9),
+                &[],
+                None,
+                Some(fst_hier_block(&hier)),
+            );
+            let error = read_fst(&bytes).unwrap_err();
+            assert!(
+                error
+                    .0
+                    .contains(&format!("unsupported FST variable type {typ} ({typename})")),
+                "{error}"
+            );
+            assert!(error.0.contains(&format!("top.{name}")), "{error}");
+            assert!(error.0.contains("string and sparse-array"), "{error}");
+        }
+    }
+
+    #[test]
+    fn fst_real_vars_snapshot_binary_and_ascii_waves() {
+        // Types 3 (VCD_REAL) and 29 (SV_SHORTREAL, emitted as a double):
+        // snapshot is 8 native f64 bytes, waves are `(delta << 1) | 1` +
+        // 8 bytes, or `(delta << 1)` + 64 ASCII bits. Geometry is 0.
         let hier = vec![
             FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "clk".to_string(),
+                len: 1,
+                alias: 0,
+            },
             FstTestHier::Var {
                 typ: 3,
                 dir: 0,
                 name: "volts".to_string(),
-                len: 0,
+                len: 8,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 29,
+                dir: 0,
+                name: "phase".to_string(),
+                len: 8,
                 alias: 0,
             },
             FstTestHier::Upscope,
         ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 20,
+            bit_lens: vec![1, 64, 64],
+            handles: vec![
+                fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))]),
+                fst_handle_bytes(
+                    (-1.5f64).to_be_bytes().to_vec(),
+                    vec![
+                        (1, FstTestWave::Real(0.25)),
+                        (2, FstTestWave::RealAscii(f64::INFINITY.to_bits())),
+                    ],
+                ),
+                fst_handle_bytes(
+                    0.5f64.to_be_bytes().to_vec(),
+                    vec![(2, FstTestWave::Real(f64::NAN))],
+                ),
+            ],
+            times: vec![0, 10, 20],
+            // Stored raw: this 17-byte snapshot zlib-compresses to exactly
+            // 17 bytes, which the reader's raw-path heuristic would take
+            // for uncompressed data.
+            compress_bits: false,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
+            packtype: b'Z',
+        };
         let bytes = fst_assemble(
-            fst_header_block(0, 0, 1, 1, 1, 0, -9),
-            &[],
-            None,
+            fst_header_block(0, 20, 1, 3, 3, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1, 0, 0], false)),
             Some(fst_hier_block(&hier)),
         );
-        let error = read_fst(&bytes).unwrap_err();
-        assert!(
-            error.0.contains("unsupported FST variable type 3"),
-            "{error}"
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(&set, "top.clk", &[0.0, 10.0, 20.0], &[0.0, 1.0, 1.0]);
+        assert_fst_signal(
+            &set,
+            "top.volts",
+            &[0.0, 10.0, 20.0],
+            &[-1.5, 0.25, f64::INFINITY],
         );
-        assert!(error.0.contains("top.volts"), "{error}");
+        assert_fst_signal(&set, "top.phase", &[0.0, 10.0, 20.0], &[0.5, 0.5, f64::NAN]);
+        // Non-NaN reals are bit-exact, including the ASCII-wave infinity.
+        let volts = &set.signals()["top.volts"];
+        for (actual, expected) in volts.values.iter().zip([-1.5, 0.25, f64::INFINITY]) {
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+        assert!(set.signals()["top.phase"].values[2].is_nan());
+    }
+
+    #[test]
+    fn fst_real_var_types_and_little_endian_native_order() {
+        // Types 4 (VCD_REAL_PARAMETER) and 20 (VCD_REALTIME) are reals
+        // too. With the header endianness test stored little-endian, the
+        // snapshot/wave payloads are little-endian f64 bytes.
+        for typ in [3u8, 4, 20, 29] {
+            let hier = vec![
+                FstTestHier::Scope(0, "top".to_string(), String::new()),
+                FstTestHier::Var {
+                    typ,
+                    dir: 0,
+                    name: "sig".to_string(),
+                    len: 8,
+                    alias: 0,
+                },
+                FstTestHier::Upscope,
+            ];
+            let vc = FstTestVc {
+                beg: 0,
+                end: 10,
+                bit_lens: vec![64],
+                handles: vec![fst_handle_bytes(
+                    2.5f64.to_le_bytes().to_vec(),
+                    vec![(1, FstTestWave::RealLe(-0.75))],
+                )],
+                times: vec![0, 10],
+                compress_bits: false,
+                compress_waves: false,
+                compress_time: false,
+                dyn_alias2: false,
+                dyn_alias: false,
+                alias_targets: vec![],
+                raw_alias_handles: vec![],
+                packtype: b'Z',
+            };
+            let mut bytes = fst_assemble(
+                fst_header_block(0, 10, 1, 1, 1, 1, -9),
+                &[fst_vc_block_bytes(&vc)],
+                // One iteration also exercises the no-geometry path.
+                (typ != 4).then(|| fst_geom_block(&[0], false)),
+                Some(fst_hier_block(&hier)),
+            );
+            // Header data starts at file offset 9; the endianness test
+            // value is data bytes 16..24, i.e. file bytes 25..33.
+            bytes[25..33].copy_from_slice(&std::f64::consts::E.to_le_bytes());
+            let set = read_fst(&bytes).unwrap();
+            let signal = &set.signals()["top.sig"];
+            assert_eq!(
+                signal
+                    .values
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                vec![2.5f64.to_bits(), (-0.75f64).to_bits()],
+                "type {typ}"
+            );
+        }
     }
 
     #[test]
@@ -4525,9 +4924,11 @@ b1x10 !
         ] {
             let axis = vec![0.0; values.len()];
             let signal = fst_write_signal("top.sig", &axis, &values);
-            let (kind, _) = fst_classify_write_signal(&signal).unwrap();
+            let (kind, _) = fst_classify_write_signal(&signal);
             assert_eq!(kind, FstWriteKind::Scalar, "{values:?}");
             assert_eq!(kind.width(), 1, "{values:?}");
+            assert_eq!(kind.geometry_length(), 1, "{values:?}");
+            assert_eq!(kind.hierarchy_length(), 1, "{values:?}");
         }
         // Vector when some finite value exceeds 1; width is the bit count
         // of the maximum finite value.
@@ -4540,13 +4941,48 @@ b1x10 !
         ] {
             let axis = vec![0.0; values.len()];
             let signal = fst_write_signal("top.sig", &axis, &values);
-            let (kind, _) = fst_classify_write_signal(&signal).unwrap();
+            let (kind, _) = fst_classify_write_signal(&signal);
             assert_eq!(kind, FstWriteKind::Vector { width }, "{values:?}");
         }
         // `-0.0` classifies as the integer 0, NaN as the unknown.
         let signal = fst_write_signal("top.sig", &[0.0, 0.0, 0.0], &[-0.0, f64::NAN, 2.0]);
-        let (_, values) = fst_classify_write_signal(&signal).unwrap();
-        assert_eq!(values, vec![Some(0), None, Some(2)]);
+        let (_, values) = fst_classify_write_signal(&signal);
+        assert_eq!(values, FstWriteValues::Logic(vec![Some(0), None, Some(2)]));
+        // Real when any value is negative, fractional, infinite, or above
+        // 2^53 — including a fractional value mixed with a vector-range
+        // integer. Geometry is 0, hierarchy length is the byte count 8.
+        for values in [
+            vec![0.5],
+            vec![-1.0],
+            vec![0.0, -0.25],
+            vec![f64::INFINITY],
+            vec![f64::NEG_INFINITY, 0.5],
+            vec![18_014_398_509_481_984.0],
+            vec![2.0, 0.5],
+            vec![f64::NAN, -1.5],
+        ] {
+            let axis = vec![0.0; values.len()];
+            let signal = fst_write_signal("top.sig", &axis, &values);
+            let (kind, classified) = fst_classify_write_signal(&signal);
+            assert_eq!(kind, FstWriteKind::Real, "{values:?}");
+            assert_eq!(kind.geometry_length(), 0, "{values:?}");
+            assert_eq!(kind.hierarchy_length(), 8, "{values:?}");
+            // Bit-exact (NaN payloads included), not PartialEq on f64.
+            match &classified {
+                FstWriteValues::Real(classified_values) => assert_eq!(
+                    classified_values
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    values
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    "{values:?}"
+                ),
+                other => panic!("expected Real values, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -4674,30 +5110,66 @@ b1x10 !
     }
 
     #[test]
-    fn fst_write_rejects_non_integer_values_naming_the_signal() {
-        // 2.0 was rejected by the scalar-only writer; it is now a valid
-        // width-2 vector value (asserted after the rejection cases).
-        for (value, reason) in [
-            (0.5, "fractional"),
-            (1.5, "fractional"),
-            (-1.0, "negative"),
-            (18_014_398_509_481_984.0, "2^53"),
-            (f64::INFINITY, "infinite"),
-            (f64::NEG_INFINITY, "infinite"),
+    fn fst_write_round_trip_analog_values_as_reals() {
+        // Values the scalar/vector writer rejected are now real signals:
+        // fractional, negative, above-2^53, and infinite f64 bit patterns
+        // all round-trip bitwise (infinities included, since real payloads
+        // are raw f64 bytes).
+        for value in [
+            0.5,
+            1.5,
+            -1.0,
+            -0.25,
+            18_014_398_509_481_984.0,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            5.0e-324,
+            f64::MAX,
         ] {
             let set = fst_write_set(vec![fst_write_signal(
-                "top.bad",
+                "top.analog",
                 &[0.0, 1.0],
                 &[0.0, value],
             )]);
-            let error = write_fst(&set).unwrap_err();
-            assert!(
-                error.0.contains("top.bad") && error.0.contains(reason),
-                "{value}: {error}"
-            );
+            assert_fst_write_round_trip(&set);
         }
         let vector = fst_write_set(vec![fst_write_signal("top.ok", &[0.0, 1.0], &[0.0, 2.0])]);
         assert_fst_write_round_trip(&vector);
+    }
+
+    #[test]
+    fn fst_write_round_trip_mixed_scalar_vector_and_real() {
+        let axis = [0.0, 5.0, 10.0, 15.0, 20.0, 25.0];
+        let set = fst_write_set(vec![
+            fst_write_signal("top.clk", &axis, &[0.0, 1.0, 0.0, 1.0, f64::NAN, 0.0]),
+            fst_write_signal("top.bus", &axis, &[0.0, 10.0, f64::NAN, 15.0, 5.0, 0.0]),
+            fst_write_signal(
+                "top.volts",
+                &axis,
+                &[-1.5, 0.25, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.0],
+            ),
+            fst_write_signal(
+                "a.big",
+                &axis,
+                &[18_014_398_509_481_984.0, 1.0e308, 5.0e-324, -2.5, 0.0, 3.75],
+            ),
+        ]);
+        assert_fst_write_round_trip(&set);
+    }
+
+    #[test]
+    fn fst_write_round_trip_constant_real_keeps_every_axis_time() {
+        // A constant real as handle 0: its redundant placeholder waves at
+        // no-change times carry the 8-byte real payload and keep every
+        // axis timestamp in the reader's union axis.
+        let set = fst_write_set(vec![
+            fst_write_signal("a.volts", &[0.0, 5.0, 10.0], &[-2.5, -2.5, -2.5]),
+            fst_write_signal("top.clk", &[0.0, 5.0, 10.0], &[1.0, 1.0, 1.0]),
+        ]);
+        assert_fst_write_round_trip(&set);
+
+        let single = fst_write_set(vec![fst_write_signal("top.only", &[7.0], &[f64::INFINITY])]);
+        assert_fst_write_round_trip(&single);
     }
 
     #[test]
