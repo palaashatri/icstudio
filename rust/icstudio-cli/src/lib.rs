@@ -63,6 +63,7 @@ Commands:\n\
 \x20 experiment delete --path PATH --name NAME\n\
 \x20 experiment run --path PATH --name NAME\n\
 \x20 experiment history --path PATH [--schematic NAME] [--kind KIND] [--limit N]\n\
+\x20 experiment check --path PATH [--schematic NAME] [--kind KIND] [--min-yield F64] [--mean-range LOW:HIGH] [--max-objective F64]\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n\
@@ -104,6 +105,12 @@ Commands:\n\
 enum CliError {
     Usage(String),
     Failure(String),
+    /// The command already printed its normal output and the result
+    /// itself determines the exit status (`experiment check` when at
+    /// least one evaluated entry fails). No error line is written: the
+    /// printed output carries the outcome, as it does for a successful
+    /// command, and only the status differs.
+    Status(i32),
 }
 
 fn usage(reason: impl Into<String>) -> CliError {
@@ -212,6 +219,7 @@ pub fn run(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
             let _ = writeln!(err, "icstudio: {message}");
             1
         }
+        Err(CliError::Status(code)) => code,
     }
 }
 
@@ -828,6 +836,7 @@ fn experiment_command(
         "delete" => experiment_delete_command(root, args, out),
         "run" => experiment_run_command(root, args, out, err),
         "history" => experiment_history_command(root, args, out),
+        "check" => experiment_check_command(root, args, out),
         other => Err(usage(format!("unknown experiment command '{other}'"))),
     }
 }
@@ -3445,6 +3454,408 @@ fn experiment_history_command(
         shown_entries.len()
     )?;
     Ok(())
+}
+
+/// The spec bounds of `experiment check`: at least one must be given
+/// (see [`experiment_check_command`]).
+struct ExperimentCheckBounds {
+    /// Minimum recorded `yield` fraction a yield entry must reach.
+    min_yield: Option<f64>,
+    /// Inclusive `[LOW, HIGH]` range a corners/montecarlo summary mean
+    /// or a sensitivity nominal output must lie in.
+    mean_range: Option<(f64, f64)>,
+    /// Maximum recorded `objective` an optimize entry must not exceed.
+    max_objective: Option<f64>,
+}
+
+/// `experiment check --path PATH [--schematic NAME] [--kind KIND] [--min-yield F64] [--mean-range LOW:HIGH] [--max-objective F64]`.
+///
+/// Evaluates the recorded run history (read through
+/// [`ExperimentStore::read_history`], exactly as `experiment history`
+/// reads it) against caller-supplied spec bounds. `--schematic` and
+/// `--kind` filter by exact match on the record's fields, as in
+/// `experiment history`; an unknown `--kind` is a usage error listing
+/// the kinds. At least one spec bound is required — giving none is a
+/// usage error listing the three spec options — and each bound must be
+/// finite (see [`parse_experiment_check_mean_range`] for the range
+/// grammar). A missing history file is an empty history, not an error:
+/// the command succeeds with every count zero. Blank lines are
+/// ignored, and any other corrupt line fails the whole command with
+/// the store's named line error, exactly as `experiment history`.
+///
+/// Per-entry evaluation, by recorded `kind` (the recorded summary
+/// shapes are documented at [`record_experiment_history`]):
+///
+/// - `yield`: pass iff the recorded `yield` is a finite number and
+///   `>= --min-yield`.
+/// - `corners`/`montecarlo`: pass iff the recorded inner `summary` is
+///   present with a finite `mean` and `--mean-range` is given and the
+///   mean lies in `[LOW, HIGH]` inclusive. A `null` (or mean-less)
+///   summary fails with the distinct reason `no successful
+///   corners/samples`, so "nothing succeeded" is never confused with
+///   "succeeded but out of range".
+/// - `optimize`: pass iff the recorded `objective` is a finite number
+///   and `<= --max-objective`.
+/// - `sensitivity`: pass iff the recorded `nominal` lies in
+///   `--mean-range` when given. The sensitivity `nominal` is a
+///   measured output voltage, so it deliberately reuses the
+///   `--mean-range` bound and its inclusive-range semantics rather
+///   than having a separate option.
+/// - An entry whose kind has no corresponding bound — or whose kind
+///   is not one of the five recorded kinds at all — is `skipped` with
+///   a reason naming the missing bound option (the missing-bound
+///   check comes first, so a null-summary corners entry with no
+///   `--mean-range` is skipped, not failed). A bound that applies
+///   but whose recorded metric is absent, `null`, or non-finite is a
+///   `fail` with a `no recorded ...` reason, never a pass.
+///
+/// Prints one bounded JSON line:
+/// `{"total":N,"evaluated":N,"passed":N,"failed":N,"skipped":N,"entries":[{"seq":..,"kind":..,"schematic":..,"status":"pass"|"fail"|"skipped","reason":...}...]}`
+/// where `total` counts every record matching the filters,
+/// `evaluated` is `passed + failed`, and entries are in `seq` order.
+/// Every matching entry is shown — there is deliberately no cap,
+/// mirroring the `experiment history` default of showing every
+/// matching record: history logs are CLI-scale (one short line per
+/// completed arm), and an uncapped listing keeps
+/// `entries.len() == total == evaluated + skipped` an invariant a
+/// reader can check at a glance. Every entry carries a `reason`
+/// string: passes name the satisfied bound, failures name the
+/// violated one (or the missing measurement), and skips name the
+/// bound that was not given.
+///
+/// Exit status: `0` when no evaluated entry fails, `1` when at least
+/// one does; skipped entries never fail the command. The JSON line is
+/// printed first either way (via [`CliError::Status`], so a failing
+/// check writes nothing to standard error). Usage, validation, and
+/// corrupt-history failures follow the existing conventions (exit 1
+/// with a named error, plus the usage text for usage errors).
+fn experiment_check_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment check requires --path"))?;
+    let schematic_filter = take_option(args, "--schematic")?;
+    let kind_filter = take_option(args, "--kind")?;
+    let min_yield_text = take_option(args, "--min-yield")?;
+    let mean_range_text = take_option(args, "--mean-range")?;
+    let max_objective_text = take_option(args, "--max-objective")?;
+    require_empty(args)?;
+    if let Some(kind) = &kind_filter
+        && !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str())
+    {
+        return Err(experiment_unknown_kind(kind));
+    }
+    if min_yield_text.is_none() && mean_range_text.is_none() && max_objective_text.is_none() {
+        return Err(usage(
+            "experiment check requires at least one spec bound: --min-yield F64, \
+             --mean-range LOW:HIGH, or --max-objective F64",
+        ));
+    }
+    let bounds = ExperimentCheckBounds {
+        min_yield: match &min_yield_text {
+            Some(text) => Some(parse_experiment_check_bound(text, "--min-yield")?),
+            None => None,
+        },
+        mean_range: match &mean_range_text {
+            Some(text) => Some(parse_experiment_check_mean_range(text)?),
+            None => None,
+        },
+        max_objective: match &max_objective_text {
+            Some(text) => Some(parse_experiment_check_bound(text, "--max-objective")?),
+            None => None,
+        },
+    };
+    // The store owns the log path, the missing-file rule, and every
+    // corrupt-line validation (with the same named errors as
+    // `experiment history`); this command only filters and evaluates
+    // what the store read.
+    let mut records = ExperimentStore::read_history(&path)?;
+    // Entries are reported in `seq` order. Writer-produced logs are
+    // already in that order; the stable sort only matters for a
+    // hand-edited log whose lines were renumbered out of order.
+    records.sort_by_key(experiment_check_seq);
+    let mut entries: Vec<String> = Vec::new();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    for record in &records {
+        if let Some(schematic) = &schematic_filter
+            && record.get("schematic").and_then(JsonValue::as_str) != Some(schematic.as_str())
+        {
+            continue;
+        }
+        if let Some(kind) = &kind_filter
+            && record.get("kind").and_then(JsonValue::as_str) != Some(kind.as_str())
+        {
+            continue;
+        }
+        let kind = record
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        let schematic = record
+            .get("schematic")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        let (status, reason) = experiment_check_entry(record, kind, &bounds);
+        match status {
+            "pass" => passed += 1,
+            "fail" => failed += 1,
+            _ => skipped += 1,
+        }
+        entries.push(format!(
+            "{{\"seq\":{},\"kind\":{},\"schematic\":{},\"status\":{},\"reason\":{}}}",
+            experiment_check_seq(record),
+            json_string(kind),
+            json_string(schematic),
+            json_string(status),
+            json_string(&reason)
+        ));
+    }
+    let total = entries.len();
+    writeln!(
+        out,
+        "{{\"total\":{total},\"evaluated\":{},\"passed\":{passed},\"failed\":{failed},\"skipped\":{skipped},\"entries\":[{}]}}",
+        passed + failed,
+        entries.join(",")
+    )?;
+    if failed > 0 {
+        Err(CliError::Status(1))
+    } else {
+        Ok(())
+    }
+}
+
+/// Evaluates one history `record` of the given `kind` against
+/// `bounds`, returning the entry status (`"pass"`, `"fail"`, or
+/// `"skipped"`) and its reason (see [`experiment_check_command`] for
+/// the per-kind rules and reason wordings).
+fn experiment_check_entry(
+    record: &JsonValue,
+    kind: &str,
+    bounds: &ExperimentCheckBounds,
+) -> (&'static str, String) {
+    // The recorded per-kind summary object, if the record carries one
+    // at all; a missing/non-object summary simply yields no metric
+    // below, which is a `fail` (when a bound applies), not a crash.
+    let summary = record.get("summary");
+    let metric = |field: &str| experiment_check_number(summary.and_then(|value| value.get(field)));
+    match kind {
+        "yield" => match bounds.min_yield {
+            None => (
+                "skipped",
+                "no --min-yield bound given for yield entries".to_string(),
+            ),
+            Some(min_yield) => match metric("yield") {
+                Some(value) if value >= min_yield => (
+                    "pass",
+                    format!(
+                        "yield {} >= --min-yield {}",
+                        json_number(value),
+                        json_number(min_yield)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "yield {} below --min-yield {}",
+                        json_number(value),
+                        json_number(min_yield)
+                    ),
+                ),
+                None => ("fail", "no recorded yield".to_string()),
+            },
+        },
+        "corners" | "montecarlo" => match bounds.mean_range {
+            None => (
+                "skipped",
+                format!("no --mean-range bound given for {kind} entries"),
+            ),
+            Some((low, high)) => {
+                let mean = experiment_check_number(
+                    summary
+                        .and_then(|value| value.get("summary"))
+                        .and_then(|value| value.get("mean")),
+                );
+                match mean {
+                    Some(mean) if (low..=high).contains(&mean) => (
+                        "pass",
+                        format!(
+                            "mean {} within --mean-range {}:{}",
+                            json_number(mean),
+                            json_number(low),
+                            json_number(high)
+                        ),
+                    ),
+                    Some(mean) => (
+                        "fail",
+                        format!(
+                            "mean {} outside --mean-range {}:{}",
+                            json_number(mean),
+                            json_number(low),
+                            json_number(high)
+                        ),
+                    ),
+                    // A null inner summary (no corner/sample
+                    // succeeded) or a mean-less one: distinctly
+                    // named, never an out-of-range verdict on a
+                    // measurement that does not exist.
+                    None => ("fail", "no successful corners/samples".to_string()),
+                }
+            }
+        },
+        "optimize" => match bounds.max_objective {
+            None => (
+                "skipped",
+                "no --max-objective bound given for optimize entries".to_string(),
+            ),
+            Some(max_objective) => match metric("objective") {
+                Some(value) if value <= max_objective => (
+                    "pass",
+                    format!(
+                        "objective {} <= --max-objective {}",
+                        json_number(value),
+                        json_number(max_objective)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "objective {} above --max-objective {}",
+                        json_number(value),
+                        json_number(max_objective)
+                    ),
+                ),
+                None => ("fail", "no recorded objective".to_string()),
+            },
+        },
+        "sensitivity" => match bounds.mean_range {
+            // The sensitivity `nominal` is a measured output voltage:
+            // the same `--mean-range` bound and inclusive-range
+            // semantics as a corners/montecarlo mean (see the command
+            // docs).
+            None => (
+                "skipped",
+                "no --mean-range bound given for sensitivity entries".to_string(),
+            ),
+            Some((low, high)) => match metric("nominal") {
+                Some(value) if (low..=high).contains(&value) => (
+                    "pass",
+                    format!(
+                        "nominal {} within --mean-range {}:{}",
+                        json_number(value),
+                        json_number(low),
+                        json_number(high)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "nominal {} outside --mean-range {}:{}",
+                        json_number(value),
+                        json_number(low),
+                        json_number(high)
+                    ),
+                ),
+                None => ("fail", "no recorded nominal".to_string()),
+            },
+        },
+        other => (
+            "skipped",
+            format!("unknown kind '{other}'; no spec bound applies to this kind"),
+        ),
+    }
+}
+
+/// The finite `f64` a recorded JSON number denotes, if it is a number
+/// at all and finite (JSON parse already rejects non-finite literal
+/// spellings, but a parsed `1e999` is infinite).
+fn experiment_check_number(value: Option<&JsonValue>) -> Option<f64> {
+    value
+        .and_then(JsonValue::as_f64)
+        .filter(|number| number.is_finite())
+}
+
+/// The positive-integer `seq` of a validated history record (the
+/// store's `read_history` has already rejected any record without
+/// one, so the `0` fallback is unreachable in practice).
+fn experiment_check_seq(record: &JsonValue) -> u64 {
+    match record.get("seq") {
+        Some(JsonValue::Number(raw)) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|seq| *seq > 0)
+            .or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|number| {
+                        number.is_finite()
+                            && number.fract() == 0.0
+                            && *number >= 1.0
+                            && *number <= u64::MAX as f64
+                    })
+                    .map(|number| number as u64)
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Parses a scalar `experiment check` bound (`--min-yield` /
+/// `--max-objective`): a finite `f64`, echoed in the usage error.
+/// No range restriction beyond finiteness: an out-of-range bound
+/// simply fails (or passes) every entry it applies to, which the
+/// per-entry reasons then state plainly.
+fn parse_experiment_check_bound(text: &str, option: &str) -> Result<f64, CliError> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            usage(format!(
+                "experiment check {option} requires a finite number, found '{text}'"
+            ))
+        })
+}
+
+/// Parses the `--mean-range LOW:HIGH` of `experiment check`.
+///
+/// The text must be exactly two finite `f64` bounds separated by one
+/// `:`, with `low <= high`; `low == high` is allowed (an exact-value
+/// range, as with `experiment yield`'s `--spec`). A missing or extra
+/// `:`, an unparseable bound, a non-finite bound, and `low > high`
+/// are usage errors echoing the offending text. Mirrors
+/// [`parse_experiment_yield_spec`] with this option's name.
+fn parse_experiment_check_mean_range(text: &str) -> Result<(f64, f64), CliError> {
+    let invalid = |reason: String| {
+        usage(format!(
+            "invalid --mean-range '{text}': {reason}; expected LOW:HIGH"
+        ))
+    };
+    let finite_arg = |part: &str, what: &str| -> Result<f64, CliError> {
+        let part = part.trim();
+        part.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid(format!("{what} must be a finite number")))
+    };
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() != 2 {
+        return Err(invalid(format!(
+            "expected exactly one ':' separating LOW and HIGH, found {} part(s)",
+            parts.len()
+        )));
+    }
+    let low = finite_arg(parts[0], "low bound")?;
+    let high = finite_arg(parts[1], "high bound")?;
+    if low > high {
+        return Err(invalid(format!(
+            "bounds must satisfy low <= high (low > high), got ({low}, {high})"
+        )));
+    }
+    Ok((low, high))
 }
 
 /// The circuit and sweep parameters of a DC analysis, kept so the CLI can name
@@ -8133,6 +8544,7 @@ mod tests {
             "experiment delete --path PATH --name NAME",
             "experiment run --path PATH --name NAME",
             "experiment history --path PATH [--schematic NAME] [--kind KIND] [--limit N]",
+            "experiment check --path PATH [--schematic NAME] [--kind KIND] [--min-yield F64] [--mean-range LOW:HIGH] [--max-objective F64]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -12758,6 +13170,540 @@ mod tests {
             "{err}"
         );
         assert!(experiment_history_file(&root).is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_check_evaluates_seeded_history_per_entry() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Seed the history with actual experiment runs, one per shape:
+        // a good corners sweep (mean of 0.5 and 1/3), a yield run
+        // passing everything (yield 1), an optimize run starting at
+        // its target (objective ~0), a sensitivity run (nominal 0.5),
+        // then the structured-partial failures: corners with no
+        // successful corner (null summary), a yield run with every
+        // measure failed (yield 0), and an optimize run whose first
+        // objective evaluation fails (null objective).
+        let seed_runs = [
+            experiment_corners_args(&path, "divider", "rval", "1k,2k", "out"),
+            experiment_yield_args(
+                &path,
+                "divider",
+                "out",
+                "42",
+                "4",
+                &["rval=uniform(1000,3000)"],
+                "0.25:0.5",
+            ),
+            experiment_optimize_args(
+                &path,
+                "divider",
+                "out",
+                "0.5",
+                &["rval=500:2000:1000", "r2val=500:2000:1000"],
+                &[],
+            ),
+            experiment_sensitivity_args(&path, "divider", "out", &["rval"], &[]),
+            experiment_corners_args(&path, "divider", "rval", "1k,2k", "missing-node"),
+            experiment_yield_args(
+                &path,
+                "divider",
+                "missing-node",
+                "42",
+                "4",
+                &["rval=uniform(1000,3000)"],
+                "0.25:0.5",
+            ),
+            experiment_optimize_args(
+                &path,
+                "divider",
+                "missing-node",
+                "0.5",
+                &["rval=500:3000:1000"],
+                &[],
+            ),
+        ];
+        for args in &seed_runs {
+            let (status, _out, err) = run_capture(args);
+            assert_eq!(status, 0, "{err}");
+        }
+        // Ground the expectations in the recorded shapes themselves.
+        let records = experiment_history_records(&root);
+        assert_eq!(records.len(), 7);
+        let kinds: Vec<Option<&str>> = records
+            .iter()
+            .map(|record| record.get("kind").and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                Some("corners"),
+                Some("yield"),
+                Some("optimize"),
+                Some("sensitivity"),
+                Some("corners"),
+                Some("yield"),
+                Some("optimize"),
+            ]
+        );
+        let corners_mean = records[0]
+            .get("summary")
+            .and_then(|summary| summary.get("summary"))
+            .and_then(|summary| summary.get("mean"))
+            .and_then(|mean| mean.as_f64())
+            .expect("corners mean");
+        assert!(
+            (corners_mean - (0.5 + 1.0 / 3.0) / 2.0).abs() < 1e-9,
+            "corners mean {corners_mean}"
+        );
+        assert_eq!(
+            records[1]
+                .get("summary")
+                .and_then(|summary| summary.get("yield"))
+                .and_then(|value| value.as_f64()),
+            Some(1.0)
+        );
+        // Starting at the target, the recorded objective is the
+        // squared SPICE residual at the start (numerically ~1e-19
+        // here, not bit-exact 0); keep its exact recorded text for
+        // the inclusive-bound check below.
+        let optimize_objective_text = match records[2]
+            .get("summary")
+            .and_then(|summary| summary.get("objective"))
+        {
+            Some(JsonValue::Number(raw)) => raw.clone(),
+            other => panic!("optimize objective number, got {other:?}"),
+        };
+        let optimize_objective: f64 = optimize_objective_text.parse().expect("objective f64");
+        assert!(
+            (0.0..1e-12).contains(&optimize_objective),
+            "objective {optimize_objective}"
+        );
+        let sensitivity_nominal = records[3]
+            .get("summary")
+            .and_then(|summary| summary.get("nominal"))
+            .and_then(|value| value.as_f64())
+            .expect("sensitivity nominal");
+        assert!(
+            (sensitivity_nominal - 0.5).abs() < 1e-6,
+            "nominal {sensitivity_nominal}"
+        );
+        assert_eq!(
+            records[4]
+                .get("summary")
+                .and_then(|summary| summary.get("summary")),
+            Some(&JsonValue::Null)
+        );
+        assert_eq!(
+            records[5]
+                .get("summary")
+                .and_then(|summary| summary.get("yield"))
+                .and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        assert_eq!(
+            records[6]
+                .get("summary")
+                .and_then(|summary| summary.get("objective")),
+            Some(&JsonValue::Null)
+        );
+
+        let check = |extra: &[&str]| {
+            let mut args: Vec<&str> = vec!["experiment", "check", "--path", &path];
+            args.extend(extra.iter().copied());
+            run_capture(&args)
+        };
+        // (seq, kind, schematic, status, reason) per printed entry.
+        let entries_of = |out: &str| -> Vec<(i64, String, String, String, String)> {
+            let parsed = summary(out);
+            parsed
+                .get("entries")
+                .and_then(|value| value.as_array())
+                .expect("entries array")
+                .iter()
+                .map(|entry| {
+                    (
+                        entry
+                            .get("seq")
+                            .and_then(|value| value.as_i64())
+                            .expect("entry seq"),
+                        entry
+                            .get("kind")
+                            .and_then(|value| value.as_str())
+                            .expect("entry kind")
+                            .to_string(),
+                        entry
+                            .get("schematic")
+                            .and_then(|value| value.as_str())
+                            .expect("entry schematic")
+                            .to_string(),
+                        entry
+                            .get("status")
+                            .and_then(|value| value.as_str())
+                            .expect("entry status")
+                            .to_string(),
+                        entry
+                            .get("reason")
+                            .and_then(|value| value.as_str())
+                            .expect("entry reason")
+                            .to_string(),
+                    )
+                })
+                .collect()
+        };
+        // (total, evaluated, passed, failed, skipped) of a check output.
+        let counts_of = |out: &str| -> (i64, i64, i64, i64, i64) {
+            let parsed = summary(out);
+            let count = |field: &str| {
+                parsed
+                    .get(field)
+                    .and_then(|value| value.as_i64())
+                    .unwrap_or_else(|| panic!("count {field}"))
+            };
+            (
+                count("total"),
+                count("evaluated"),
+                count("passed"),
+                count("failed"),
+                count("skipped"),
+            )
+        };
+        let statuses_of = |out: &str| -> Vec<(i64, String, String)> {
+            entries_of(out)
+                .into_iter()
+                .map(|(seq, kind, _schematic, status, _reason)| (seq, kind, status))
+                .collect()
+        };
+
+        // All three bounds: corners mean in range, yield above the
+        // minimum, objective at/below the cap pass; the sensitivity
+        // nominal is out of range, the null-summary corners and
+        // null-objective entries fail with their distinct reasons,
+        // and the zero yield fails. Any failure exits 1.
+        let (status, out, err) = check(&[
+            "--min-yield",
+            "0.5",
+            "--mean-range",
+            "0.4:0.45",
+            "--max-objective",
+            "0.1",
+        ]);
+        assert_eq!(status, 1, "{out} {err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        assert_eq!(counts_of(&out), (7, 7, 3, 4, 0), "{out}");
+        assert_eq!(
+            statuses_of(&out),
+            [
+                (1, "corners".to_string(), "pass".to_string()),
+                (2, "yield".to_string(), "pass".to_string()),
+                (3, "optimize".to_string(), "pass".to_string()),
+                (4, "sensitivity".to_string(), "fail".to_string()),
+                (5, "corners".to_string(), "fail".to_string()),
+                (6, "yield".to_string(), "fail".to_string()),
+                (7, "optimize".to_string(), "fail".to_string()),
+            ]
+        );
+        let entries = entries_of(&out);
+        assert!(entries.iter().all(|entry| entry.2 == "divider"), "{out}");
+        assert!(
+            entries[0].4.contains("within --mean-range 0.4:0.45"),
+            "{out}"
+        );
+        assert_eq!(entries[1].4, "yield 1 >= --min-yield 0.5", "{out}");
+        assert!(entries[2].4.contains("<= --max-objective 0.1"), "{out}");
+        assert!(
+            entries[3].4.contains("outside --mean-range 0.4:0.45"),
+            "{out}"
+        );
+        assert_eq!(entries[4].4, "no successful corners/samples", "{out}");
+        assert_eq!(entries[5].4, "yield 0 below --min-yield 0.5", "{out}");
+        assert_eq!(entries[6].4, "no recorded objective", "{out}");
+
+        // Only --min-yield: corners/sensitivity entries skip for the
+        // missing --mean-range (including the null-summary corners,
+        // whose missing bound takes precedence over its null
+        // summary), optimize entries skip for --max-objective, and
+        // the two yield entries are evaluated.
+        let (status, out, err) = check(&["--min-yield", "0.5"]);
+        assert_eq!(status, 1, "{out} {err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(counts_of(&out), (7, 2, 1, 1, 5), "{out}");
+        assert_eq!(
+            statuses_of(&out),
+            [
+                (1, "corners".to_string(), "skipped".to_string()),
+                (2, "yield".to_string(), "pass".to_string()),
+                (3, "optimize".to_string(), "skipped".to_string()),
+                (4, "sensitivity".to_string(), "skipped".to_string()),
+                (5, "corners".to_string(), "skipped".to_string()),
+                (6, "yield".to_string(), "fail".to_string()),
+                (7, "optimize".to_string(), "skipped".to_string()),
+            ]
+        );
+        let entries = entries_of(&out);
+        assert!(
+            entries[0].4.contains("--mean-range"),
+            "corners skip: {}",
+            entries[0].4
+        );
+        assert!(
+            entries[2].4.contains("--max-objective"),
+            "optimize skip: {}",
+            entries[2].4
+        );
+        assert!(
+            entries[3].4.contains("--mean-range"),
+            "sensitivity skip: {}",
+            entries[3].4
+        );
+        assert!(
+            entries[4].4.contains("--mean-range"),
+            "null-summary corners skip names the missing bound: {}",
+            entries[4].4
+        );
+
+        // Only skipped entries: nothing evaluated, nothing fails,
+        // exit 0.
+        let (status, out, err) = check(&["--kind", "corners", "--min-yield", "0.5"]);
+        assert_eq!(status, 0, "{out} {err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(counts_of(&out), (2, 0, 0, 0, 2), "{out}");
+        assert_eq!(
+            statuses_of(&out),
+            [
+                (1, "corners".to_string(), "skipped".to_string()),
+                (5, "corners".to_string(), "skipped".to_string()),
+            ]
+        );
+
+        // Yield entries skip naming --min-yield when only another
+        // bound is given.
+        let (status, out, err) = check(&["--kind", "yield", "--max-objective", "0.1"]);
+        assert_eq!(status, 0, "{out} {err}");
+        assert_eq!(counts_of(&out), (2, 0, 0, 0, 2), "{out}");
+        for entry in entries_of(&out) {
+            assert!(entry.4.contains("--min-yield"), "{}", entry.4);
+        }
+
+        // Bounds are inclusive: yield exactly at --min-yield and
+        // objective exactly at --max-objective pass.
+        let (status, out, err) = check(&["--kind", "yield", "--min-yield", "1"]);
+        assert_eq!(status, 1, "{out} {err}");
+        assert_eq!(
+            statuses_of(&out),
+            [
+                (2, "yield".to_string(), "pass".to_string()),
+                (6, "yield".to_string(), "fail".to_string()),
+            ]
+        );
+        assert_eq!(entries_of(&out)[0].4, "yield 1 >= --min-yield 1", "{out}");
+        let (status, out, err) = check(&[
+            "--kind",
+            "optimize",
+            "--max-objective",
+            &optimize_objective_text,
+        ]);
+        assert_eq!(status, 1, "{out} {err}");
+        assert_eq!(
+            statuses_of(&out),
+            [
+                (3, "optimize".to_string(), "pass".to_string()),
+                (7, "optimize".to_string(), "fail".to_string()),
+            ]
+        );
+        assert_eq!(
+            entries_of(&out)[0].4,
+            format!(
+                "objective {} <= --max-objective {}",
+                json_number(optimize_objective),
+                json_number(optimize_objective)
+            ),
+            "{out}"
+        );
+
+        // The sensitivity nominal passes inside --mean-range (the
+        // documented reuse of the mean bound for a measured voltage).
+        let (status, out, err) = check(&["--kind", "sensitivity", "--mean-range", "0.4:0.6"]);
+        assert_eq!(status, 0, "{out} {err}");
+        assert_eq!(counts_of(&out), (1, 1, 1, 0, 0), "{out}");
+        assert!(
+            entries_of(&out)[0]
+                .4
+                .contains("within --mean-range 0.4:0.6"),
+            "{out}"
+        );
+
+        // Filters combine by exact match, as in `experiment history`.
+        let (status, out, err) = check(&[
+            "--schematic",
+            "divider",
+            "--kind",
+            "yield",
+            "--min-yield",
+            "0.5",
+        ]);
+        assert_eq!(status, 1, "{out} {err}");
+        assert_eq!(counts_of(&out), (2, 2, 1, 1, 0), "{out}");
+        assert_eq!(
+            statuses_of(&out),
+            [
+                (2, "yield".to_string(), "pass".to_string()),
+                (6, "yield".to_string(), "fail".to_string()),
+            ]
+        );
+        // A schematic with no records matches nothing (not an error).
+        let (status, out, err) = check(&["--schematic", "absent", "--min-yield", "0.5"]);
+        assert_eq!(status, 0, "{out} {err}");
+        assert_eq!(
+            out.trim(),
+            "{\"total\":0,\"evaluated\":0,\"passed\":0,\"failed\":0,\"skipped\":0,\"entries\":[]}",
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_check_missing_history_no_bounds_usage_and_corrupt() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let history_file = experiment_history_file(&root);
+
+        // A missing history file is an empty history: success with
+        // every count zero, and checking creates nothing.
+        let (status, out, err) =
+            run_capture(&["experiment", "check", "--path", &path, "--min-yield", "0.5"]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(
+            out.trim(),
+            "{\"total\":0,\"evaluated\":0,\"passed\":0,\"failed\":0,\"skipped\":0,\"entries\":[]}",
+            "{out}"
+        );
+        assert!(!history_file.exists());
+
+        // No spec bound at all is a usage error listing the three
+        // spec options.
+        let (status, out, err) = run_capture(&["experiment", "check", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("experiment check requires at least one spec bound"),
+            "{err}"
+        );
+        for option in ["--min-yield", "--mean-range", "--max-objective"] {
+            assert!(err.contains(option), "{err}");
+        }
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Missing --path.
+        let (status, out, err) = run_capture(&["experiment", "check", "--min-yield", "0.5"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("experiment check requires --path"), "{err}");
+
+        // Unknown --kind lists the kinds, as in `experiment history`.
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "check",
+            "--path",
+            &path,
+            "--kind",
+            "bogus",
+            "--min-yield",
+            "0.5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown experiment kind 'bogus'"), "{err}");
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            assert!(err.contains(kind), "{err}");
+        }
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Malformed bounds are usage errors naming the option.
+        for (extra, expected) in [
+            (
+                &["--min-yield", "abc"][..],
+                "--min-yield requires a finite number",
+            ),
+            (
+                &["--min-yield", "NaN"][..],
+                "--min-yield requires a finite number",
+            ),
+            (
+                &["--max-objective", "inf"][..],
+                "--max-objective requires a finite number",
+            ),
+            (&["--mean-range", "0.5"][..], "invalid --mean-range '0.5'"),
+            (
+                &["--mean-range", "0.6:0.5"][..],
+                "invalid --mean-range '0.6:0.5'",
+            ),
+            (
+                &["--mean-range", "inf:1"][..],
+                "invalid --mean-range 'inf:1'",
+            ),
+        ] {
+            let mut args: Vec<&str> = vec!["experiment", "check", "--path", &path];
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{extra:?}");
+            assert!(out.is_empty(), "{extra:?}: {out}");
+            assert!(err.contains(expected), "{extra:?}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{extra:?}: {err}");
+        }
+
+        // Corrupt line: the whole command fails naming the line
+        // number, exactly as `experiment history` does.
+        let valid = r#"{"seq":1,"kind":"corners","schematic":"divider","measure":"out","setup":null,"summary":{"failed":0,"summary":{"count":2,"mean":0.5,"stddev":0,"min":0.5,"max":0.5,"p05":0.5,"p50":0.5,"p95":0.5}},"inputHash":"0000000000000001"}"#;
+        std::fs::create_dir_all(history_file.parent().unwrap()).unwrap();
+        std::fs::write(&history_file, format!("{valid}\nnot json\n")).unwrap();
+        let (status, out, err) =
+            run_capture(&["experiment", "check", "--path", &path, "--min-yield", "0.5"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("invalid experiment history line 2"), "{err}");
+
+        // A valid-JSON non-record line is corrupt at its line too.
+        std::fs::write(&history_file, format!("{valid}\n[1,2]\n")).unwrap();
+        let (status, out, err) =
+            run_capture(&["experiment", "check", "--path", &path, "--min-yield", "0.5"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("invalid experiment history line 2"), "{err}");
+
+        // Entries are reported in `seq` order even when a
+        // hand-edited log lists them out of order.
+        let second = r#"{"seq":2,"kind":"yield","schematic":"divider","measure":"out","setup":null,"summary":{"passing":4,"samples":4,"yield":1,"failedMeasures":0},"inputHash":"0000000000000002"}"#;
+        std::fs::write(&history_file, format!("{second}\n{valid}\n")).unwrap();
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "check",
+            "--path",
+            &path,
+            "--min-yield",
+            "0.5",
+            "--mean-range",
+            "0:1",
+        ]);
+        assert_eq!(status, 0, "{out} {err}");
+        let parsed = summary(&out);
+        let seqs: Vec<i64> = parsed
+            .get("entries")
+            .and_then(|value| value.as_array())
+            .expect("entries array")
+            .iter()
+            .map(|entry| {
+                entry
+                    .get("seq")
+                    .and_then(|value| value.as_i64())
+                    .expect("entry seq")
+            })
+            .collect();
+        assert_eq!(seqs, [1, 2], "{out}");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -20506,6 +21452,9 @@ END LIBRARY
             ),
             CliError::Usage(message) => {
                 panic!("usage error, expected revision conflict: {message}")
+            }
+            CliError::Status(code) => {
+                panic!("silent exit {code}, expected revision conflict")
             }
         }
         // Nothing was written by the rejected commit.
