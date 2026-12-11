@@ -4,18 +4,19 @@
 //! uses the MCP tool argument names per kind:
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
-//!   temperatureCelsius?, persist?}`
+//!   temperatureCelsius?, modelPackage?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
-//!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, persist?}`
+//!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
+//!   persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
-//!   temperatureCelsius?, persist?}`
+//!   temperatureCelsius?, modelPackage?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
-//!   temperatureCelsius?, persist?}`
+//!   temperatureCelsius?, modelPackage?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
-//!   spec:{low,high}, temperatureCelsius?, persist?}` (variations in the
-//!   montecarlo shape)
+//!   spec:{low,high}, temperatureCelsius?, modelPackage?, persist?}`
+//!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
 //! stores its result through the direct one-shot arm's `--persist` /
@@ -44,6 +45,37 @@
 //! but in integrated flows the store's save/read refusal above fires
 //! first.
 //!
+//! A spec of any kind may also carry the optional string
+//! `modelPackage`: when present it must be a string naming exactly
+//! `open_demo_level1` or `open_demo_bsim4`. A wrong-typed value
+//! (including a present `null`, boolean, or number) is refused at save
+//! (and at read) with `'modelPackage' must be a string` (the wording of
+//! [`experiment_string_value`], as for every other string field here);
+//! any other string is refused with the spice wording
+//! `unknown model package '<name>'; expected 'open_demo_level1' or
+//! 'open_demo_bsim4'`, kept verbatim because that shape is also this
+//! validator's `unknown kind '<name>'; expected ...` voice, so the same
+//! refusal reads identically at the store boundary and at
+//! synthesis/handler time. An absent key stays valid everywhere
+//! (byte-identical legacy specs). An explicit `open_demo_level1` is
+//! accepted and, by surface design, is equivalent to absent in run
+//! identity and history descriptors (the surfaces fold the default
+//! package in only when it differs). The check applies on every kind
+//! (corners, montecarlo, optimize, sensitivity, and yield), at the same
+//! point in each branch's ordering as the neighbouring
+//! `temperatureCelsius` check: temperature, then `modelPackage`, then
+//! `persist`. The accepted names are the exact set in
+//! [`EXPERIMENT_MODEL_PACKAGES`], mirroring the two names
+//! `icstudio_spice::device_model_package` accepts in its `simulate`
+//! module: this crate cannot depend on `icstudio-spice` to ask it
+//! directly, because `icstudio-spice` already depends on this crate
+//! (adding the reverse edge would create a dependency cycle), so spice
+//! remains the authority enforced at synthesis/handler time and this
+//! mirror is the store-boundary defence in depth in front of it. The
+//! CLI/MCP synthesis likewise still defensively refuses a bad stored
+//! value by name, but in integrated flows the store's save/read refusal
+//! above fires first.
+//!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
 //! (`"experiment"`, 1..=128 bytes of `[A-Za-z0-9_.-]`, never `.` or `..`),
@@ -61,9 +93,10 @@
 //! right JSON types (strings where strings belong, finite numbers where
 //! numbers belong, unsigned integers for `seed`/`samples`/`maxIterations`,
 //! arrays of the right element type, exactly one of `uniform`/`normal`
-//! per variation, an optional boolean `persist` on every kind, and an
+//! per variation, an optional boolean `persist` on every kind, an
 //! optional finite `temperatureCelsius` above absolute zero on every
-//! kind). Full
+//! kind, and an optional string `modelPackage` naming a known model
+//! package on every kind). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -76,9 +109,9 @@
 //! [`experiment_canonical_json`] re-emits compact JSON with object keys
 //! sorted recursively and number text preserved exactly (full precision, no
 //! rounding). Extra keys in the spec are preserved in the stored document
-//! and ignored at run time, except the validated `persist` handling and
-//! the validated `temperatureCelsius` handling above (both on every
-//! kind).
+//! and ignored at run time, except the validated `persist` handling,
+//! the validated `temperatureCelsius` handling, and the validated
+//! `modelPackage` handling above (all on every kind).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -137,6 +170,20 @@ pub const MAX_EXPERIMENT_SETUP_BYTES: usize = 64 * 1024;
 /// `experiment` subcommands it can be re-run as.
 pub const EXPERIMENT_SETUP_KINDS: [&str; 5] =
     ["corners", "montecarlo", "optimize", "sensitivity", "yield"];
+
+/// The compact device-model package names an optional saved-spec
+/// `modelPackage` may name: exactly the two names
+/// `icstudio_spice::device_model_package` accepts (`open_demo_level1`,
+/// the default, then `open_demo_bsim4`).
+///
+/// This is a deliberate mirror, not a lookup: `icstudio-project`
+/// depends only on `icstudio-platform`, while `icstudio-spice` already
+/// depends on `icstudio-project`, so depending back on spice to call
+/// `device_model_package(name).is_some()` would create a dependency
+/// cycle. Spice therefore remains the authority, enforced at
+/// synthesis/handler time; this set is the store-boundary check in
+/// front of it and must be kept in step with spice's two names.
+pub const EXPERIMENT_MODEL_PACKAGES: [&str; 2] = ["open_demo_level1", "open_demo_bsim4"];
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 
@@ -1062,6 +1109,39 @@ fn experiment_validate_optional_temperature_celsius(spec: &JsonValue) -> Result<
     Ok(())
 }
 
+/// Optional `modelPackage` on every kind: absent is valid (the legacy
+/// default package, also the meaning of an explicit
+/// `open_demo_level1` in run identity and history descriptors by
+/// surface design); a present value must be a string
+/// ([`experiment_string_value`]'s `'modelPackage' must be a string`,
+/// the wording of every other string field here -- a present `null`,
+/// boolean, or number is wrong-typed) naming exactly one of
+/// [`EXPERIMENT_MODEL_PACKAGES`]. An unknown name is refused with the
+/// spice wording `unknown model package '<name>'; expected
+/// 'open_demo_level1' or 'open_demo_bsim4'` verbatim: that shape is
+/// also this validator's `unknown kind ...; expected ...` voice, so
+/// the refusal reads identically here and at synthesis/handler time.
+/// [`EXPERIMENT_MODEL_PACKAGES`] mirrors the names
+/// `icstudio_spice::device_model_package` accepts; this crate cannot
+/// depend on spice to ask directly because spice already depends on
+/// this crate (the reverse edge would cycle), so spice remains the
+/// authority enforced at synthesis/handler time. Every kind branch
+/// calls this, at the same point in its ordering as the neighbouring
+/// `temperatureCelsius` and `persist` checks: temperature, then
+/// `modelPackage`, then `persist`.
+fn experiment_validate_optional_model_package(spec: &JsonValue) -> Result<(), String> {
+    if let Some(value) = spec.get("modelPackage") {
+        let name = experiment_string_value(value, "modelPackage")?;
+        if !EXPERIMENT_MODEL_PACKAGES.contains(&name) {
+            return Err(format!(
+                "unknown model package '{name}'; expected '{}' or '{}'",
+                EXPERIMENT_MODEL_PACKAGES[0], EXPERIMENT_MODEL_PACKAGES[1]
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1197,6 +1277,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             }
             experiment_spec_string(spec, "measure")?;
             experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1207,6 +1288,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_spec_integer(spec, "samples")?;
             experiment_validate_variations(spec)?;
             experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1258,6 +1340,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
                 experiment_number_value(tolerance, "tolerance")?;
             }
             experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1272,6 +1355,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
                 experiment_number_value(step_scale, "stepScale")?;
             }
             experiment_validate_optional_temperature_celsius(spec)?;
+            experiment_validate_optional_model_package(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2134,6 +2218,212 @@ mod tests {
                     "-300",
                     "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
                      (kelvin > 0), found '-300'",
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__VALUE__", value);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn model_package_is_validated_on_every_kind() {
+        // The mirrored accepted set is exactly spice's two names, in
+        // spice's order (the default first).
+        assert_eq!(
+            EXPERIMENT_MODEL_PACKAGES,
+            ["open_demo_level1", "open_demo_bsim4"]
+        );
+
+        // One valid-per-kind spec template per kind, with the
+        // `modelPackage` value as a replaceable placeholder (the
+        // leading comma is part of the replaced segment, so the
+        // absent-key form is the template minus that segment).
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","modelPackage":__VALUE__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"modelPackage":__VALUE__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"modelPackage":__VALUE__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"modelPackage":__VALUE__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"modelPackage":__VALUE__}"#,
+            ),
+        ];
+
+        // Both accepted names (including the explicit default
+        // `open_demo_level1`) round-trip save/open on every kind with
+        // their exact stored text.
+        let root = temporary("model-package-ok");
+        for (kind, template) in templates {
+            for package in ["open_demo_level1", "open_demo_bsim4"] {
+                let spec =
+                    parse(&template.replace("__VALUE__", &format!("\"{package}\""))).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {package}"
+                );
+                let name = format!("{kind}-{package}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let text =
+                    std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap()).unwrap();
+                assert!(
+                    text.contains(&format!("\"modelPackage\":\"{package}\"")),
+                    "{kind} {text}"
+                );
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {package}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {package}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // An absent key stays valid on every kind (byte-identical
+        // legacy specs; the pre-existing tests exercise this
+        // throughout).
+        for (kind, template) in templates {
+            let spec = parse(&template.replace(",\"modelPackage\":__VALUE__", "")).unwrap();
+            assert!(
+                experiment_validate_spec(kind, &spec).is_ok(),
+                "{kind} absent"
+            );
+        }
+
+        // Wrong-typed values (present null, boolean, and number) are
+        // the named string error on every kind, at validation and at
+        // save_new, storing nothing.
+        for (kind, template) in templates {
+            for value in ["null", "true", "42"] {
+                let spec = parse(&template.replace("__VALUE__", value)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    "'modelPackage' must be a string",
+                    "{kind} {value}"
+                );
+                let directory = temporary("model-package-wrong-type");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    "'modelPackage' must be a string",
+                    "{kind} {value}"
+                );
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {value}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Unknown names -- a near-miss, the empty string, and case
+        // variants (matching is exact) -- are the named
+        // unknown-package error echoing the name and the expected
+        // set, on every kind, at validation and at save_new, storing
+        // nothing.
+        for (kind, template) in templates {
+            for package in ["open_demo_bsim5", "", "Open_demo_bsim4", "OPEN_DEMO_LEVEL1"] {
+                let spec =
+                    parse(&template.replace("__VALUE__", &format!("\"{package}\""))).unwrap();
+                let needle = format!(
+                    "unknown model package '{package}'; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                );
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {package}"
+                );
+                let directory = temporary("model-package-unknown");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {package}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {package}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind, named as a corrupt setup; a valid
+        // hand-written value opens.
+        let root = temporary("model-package-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            let good_text = template.replace("__VALUE__", "\"open_demo_bsim4\"");
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("good-{kind}.json")),
+                format!(r#"{{"kind":"{kind}","spec":{good_text}}}"#),
+            )
+            .unwrap();
+            assert!(
+                ExperimentStore::open(&root, &format!("good-{kind}")).is_ok(),
+                "{kind}"
+            );
+            for (case, value, needle) in [
+                (
+                    "badnull",
+                    "null",
+                    "'modelPackage' must be a string".to_string(),
+                ),
+                (
+                    "badbool",
+                    "true",
+                    "'modelPackage' must be a string".to_string(),
+                ),
+                (
+                    "badnumber",
+                    "42",
+                    "'modelPackage' must be a string".to_string(),
+                ),
+                (
+                    "badnear",
+                    "\"open_demo_bsim5\"",
+                    "unknown model package 'open_demo_bsim5'; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                        .to_string(),
+                ),
+                (
+                    "badempty",
+                    "\"\"",
+                    "unknown model package ''; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                        .to_string(),
+                ),
+                (
+                    "badcase",
+                    "\"OPEN_DEMO_LEVEL1\"",
+                    "unknown model package 'OPEN_DEMO_LEVEL1'; expected 'open_demo_level1' or \
+                     'open_demo_bsim4'"
+                        .to_string(),
                 ),
             ] {
                 let name = format!("{case}-{kind}");
