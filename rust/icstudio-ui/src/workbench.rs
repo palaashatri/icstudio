@@ -1286,7 +1286,9 @@ impl SimulationAnalysisChoice {
 }
 
 /// Compact device-model package chosen in the inspector Simulation
-/// section, for the Simulate button only.
+/// section: the ONE canvas-level package choice, shared by the
+/// Simulate button and every experiment arm (corners, Monte Carlo,
+/// optimize, sensitivity, yield) on this canvas.
 ///
 /// The closed list is exactly the two names `icstudio_spice`'s
 /// `device_model_package` accepts (`open_demo_level1` and
@@ -1299,10 +1301,14 @@ impl SimulationAnalysisChoice {
 /// the request [`SimulationControls::request`] builds is byte-identical
 /// to the pre-selector request and every historical run id is preserved.
 ///
-/// Bound: the selector affects the Simulate button only (both its plain
-/// and its `--param` override branch; see [`SimulationControls`]). The
-/// experiment arms (corners, Monte Carlo, optimize, sensitivity, and
-/// yield measure closures) still pin `open_demo_level1` in this slice.
+/// Bound: the selector is canvas-level form state on
+/// [`SimulationControls`], read by both the Simulate button (its plain
+/// and its `--param` override branch) and every experiment runner, so
+/// changing it affects Simulate and -- on the next run -- every
+/// experiment arm alike. There is exactly one stored choice; experiment
+/// runs never keep a second, divergent copy. At the Level1 default every
+/// runner resolves the same `open_demo_level1` package as before, so
+/// descriptors, outputs, and run ids stay byte-identical legacy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationModelPackageChoice {
     /// `open_demo_level1` (the default, byte-identical legacy behaviour).
@@ -1341,6 +1347,15 @@ impl SimulationModelPackageChoice {
         }
     }
 
+    /// The package named by a stored `modelPackage` spec member, or
+    /// `None` for any other text (see [`experiment_model_package`],
+    /// which turns `None` into its named load error).
+    fn from_name(name: &str) -> Option<SimulationModelPackageChoice> {
+        SimulationModelPackageChoice::ALL
+            .into_iter()
+            .find(|choice| choice.name() == name)
+    }
+
     /// Stable element id of the chip.
     fn id(self) -> &'static str {
         match self {
@@ -1372,11 +1387,13 @@ impl SimulationModelPackageChoice {
 /// `run_simulation` request and the `--param` override branch, whose
 /// runner (`run_simulation_with_parameter_overrides`) derives its model
 /// package from that same passed request, so measurement and any
-/// persisted re-run use the selected package. It affects the Simulate
-/// button only: the experiment arms (corners/MC/optimize/sensitivity/
-/// yield measure closures) still pin `open_demo_level1` in this slice
-/// (the selected package does not extend to the experiment arms; the
-/// temperature below now does).
+/// persisted re-run use the selected package. The SAME selection also
+/// governs every experiment arm (corners/MC/optimize/sensitivity/yield):
+/// each runner takes this choice and resolves its models from it for
+/// every evaluation and persisted re-run (see e.g.
+/// [`run_simulate_corners`]), so changing the selector changes the next
+/// Simulate run and the next experiment run alike -- it is the single
+/// canvas-level package choice, and experiment arms keep no second copy.
 /// Like the solver/adaptive choices it rides alongside, the selection is
 /// session-only canvas form state: it persists across re-renders within
 /// the session but is NOT part of workspace session persistence (no
@@ -1404,9 +1421,10 @@ impl SimulationModelPackageChoice {
 /// (the default selected package), the diode's explicit
 /// `thermal_voltage`, and linear elements are unaffected by
 /// construction (see the parser's docs). With `open_demo_bsim4`
-/// selected the typed temperature has an electrical effect through
-/// the Simulate button itself; with Level1 selected it remains
-/// identity-only.
+/// selected the typed temperature is electrically real through the
+/// Simulate button AND through every experiment arm (the same
+/// canvas-level selector choice feeds them all); with Level1 selected
+/// it remains identity-only everywhere.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SimulationControls {
     /// Chosen analysis.
@@ -1415,8 +1433,9 @@ struct SimulationControls {
     solver: SolverKind,
     /// Adaptive LTE step control (transient only; see the type docs).
     adaptive: bool,
-    /// Compact device-model package for the Simulate button (see the
-    /// type docs; session-only, defaults to Level1).
+    /// Compact device-model package: the one canvas-level choice for
+    /// Simulate and every experiment arm (see the type docs;
+    /// session-only, defaults to Level1).
     model_package: SimulationModelPackageChoice,
 }
 
@@ -1450,9 +1469,11 @@ impl SimulationControls {
         self.solver = solver;
     }
 
-    /// Selects the compact model package for the Simulate button. The
-    /// choice list is closed (see [`SimulationModelPackageChoice`]), so
-    /// an unknown package can never be selected through the UI.
+    /// Selects the compact model package (the one canvas-level choice:
+    /// later Simulate AND experiment runs both use it; see the type
+    /// docs). The choice list is closed (see
+    /// [`SimulationModelPackageChoice`]), so an unknown package can
+    /// never be selected through the UI.
     fn set_model_package(&mut self, model_package: SimulationModelPackageChoice) {
         self.model_package = model_package;
     }
@@ -1596,17 +1617,23 @@ fn parse_simulate_parameter_overrides(text: &str) -> Result<BTreeMap<String, Str
 /// 27.0 and a `None` measure temperature (the legacy behaviour,
 /// history descriptor included); a typed value sets the carried
 /// Celsius and measures at that kelvin through the temperature spice
-/// entry point. The corners measure route likewise uses the default
-/// `open_demo_level1` package, so through the Corners button a typed
-/// temperature is observable in the history descriptor (and in a
-/// persisted corner's run identity), never in a Level-1 voltage --
-/// the corners temperature test asserts exactly that, deriving the
-/// BSIM4 card's hot direction in-test to show the card itself is
-/// temperature-sensitive while the GUI route is not. Monte Carlo,
-/// optimize, sensitivity, and yield consume the same field the same
-/// way (parsed kelvin threaded through the shared measure helpers,
-/// Celsius appended to their history descriptors; through their
-/// Level-1 routes a typed temperature likewise changes only metadata,
+/// entry point. The corners measure route uses the Simulation
+/// section's selected model package (the one canvas-level selector
+/// choice, shared with Simulate -- see [`SimulationControls`]): at the
+/// Level1 default, through the Corners button a typed temperature is
+/// observable in the history descriptor (and in a persisted corner's
+/// run identity), never in a Level-1 voltage -- the corners
+/// temperature test asserts exactly that at the default selection,
+/// deriving the BSIM4 card's hot direction in-test. With BSIM4
+/// selected the same typed temperature is electrically real through
+/// the Corners button too (hot card conducts more, `out` falls), and
+/// the descriptor gains its trailing `modelPackage` member after any
+/// `temperatureCelsius` member. Monte Carlo, optimize, sensitivity,
+/// and yield consume the same field and the same selector choice the
+/// same way (parsed kelvin threaded through the shared measure
+/// helpers, Celsius and -- for a non-Level1 selection -- model
+/// package appended to their history descriptors; at the Level1
+/// default a typed temperature likewise changes only metadata,
 /// descriptor, and persisted run identity, never a voltage).
 fn parse_simulate_temperature_celsius(text: &str) -> Result<Option<f64>, String> {
     let trimmed = text.trim();
@@ -1695,6 +1722,37 @@ fn append_temperature_celsius_to_descriptor(
             )
         }
     }
+}
+
+/// Appends the presence-keyed `"modelPackage"` member to one
+/// experiment arm's history descriptor, LAST -- after the
+/// `temperatureCelsius` member when [`append_temperature_celsius_to_descriptor`]
+/// added one, otherwise after the legacy descriptor's final member --
+/// and only for a non-Level1 selection: at the Level1 default (and for
+/// an absent/blank selection, which is Level1) `legacy` is returned
+/// byte-identically, so every pre-selector descriptor and `inputHash`
+/// is unchanged. A sibling of
+/// [`append_temperature_celsius_to_descriptor`], applied after it at
+/// each experiment runner's history site, with the package name
+/// exactly as [`SimulationModelPackageChoice::name`] spells it
+/// (`open_demo_bsim4`). The spice run identity always folds the model
+/// package in on a persisted re-run; this descriptor member is the
+/// history-level record of the same choice.
+fn append_model_package_to_descriptor(
+    legacy: String,
+    model_package: SimulationModelPackageChoice,
+) -> String {
+    if model_package == SimulationModelPackageChoice::Level1 {
+        return legacy;
+    }
+    // The shared builders always end with the closing brace of their
+    // one compact object; append the package member after the last
+    // member (the temperature member when present), before that brace.
+    let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+    format!(
+        "{body},\"modelPackage\":{}}}",
+        experiment_json_string(model_package.name())
+    )
 }
 
 /// The history input descriptor of a Simulation-section corners run:
@@ -3707,12 +3765,16 @@ fn run_simulation_with_parameter_overrides(
 /// typed value sets `temperature_celsius` to the typed Celsius and
 /// measures -- probe and persisted re-run alike -- at that kelvin
 /// through [`icstudio_spice::run_netlist_simulation_with_temperature`]
-/// (see [`measure_op_with_overrides_persisted`]). The default model
-/// package here is `open_demo_level1`, whose card defines no
-/// temperature dependence, so a typed temperature changes the
-/// carried corner metadata, the history descriptor, and any
-/// persisted run identity -- never a Level-1 voltage (see the parser
-/// docs). Monte Carlo, optimize, sensitivity, and yield consume the
+/// (see [`measure_op_with_overrides_persisted`]). The model package
+/// is `model_package` -- the Simulation section's selected package,
+/// threaded from the one canvas-level selector choice shared with
+/// Simulate (see [`SimulationControls`]) and resolved here for every
+/// corner evaluation and persisted re-run alike. At the Level1
+/// default a typed temperature changes the carried corner metadata,
+/// the history descriptor, and any persisted run identity -- never a
+/// Level-1 voltage; with BSIM4 selected it moves corner voltages
+/// electrically (see the parser docs). Monte Carlo, optimize,
+/// sensitivity, and yield consume the
 /// same field through this helper's `temperature_k` threading (see
 /// [`measure_op_with_overrides_persisted`]). The stored schematic
 /// file/revision are never modified; with `persist` on, only result
@@ -3727,6 +3789,7 @@ fn run_simulate_corners(
     measure: &str,
     persist: bool,
     temperature: Option<(f64, f64)>,
+    model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateCornersReadout, String> {
     if !session_schematic.parameters().contains_key(parameter) {
         let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
@@ -3750,13 +3813,12 @@ fn run_simulate_corners(
             model_overrides: BTreeMap::new(),
         })
         .collect();
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            )
-        })?;
+    let models = icstudio_spice::device_model_package(model_package.name()).ok_or_else(|| {
+        format!(
+            "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+            model_package.name()
+        )
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             format!(
@@ -3841,8 +3903,10 @@ fn run_simulate_corners(
 /// operating point, [`icstudio_spice::AccuracyMode::Moderate`] accuracy,
 /// and the dense solver -- neither GUI sweep exposes an accuracy/solver
 /// choice, documented like the CLI. The flattened MOSFET models are
-/// checked against both default packages first, with the same messages
-/// the CLI experiment paths report. The measure node's voltage is the
+/// checked against the default device package and the caller's
+/// selected model package (`models`, resolved by each experiment
+/// runner from the one canvas-level selector choice) first, with the
+/// same messages the CLI experiment paths report. The measure node's voltage is the
 /// result; a missing or non-finite node is an error naming the node
 /// (and, when missing, the available nodes).
 ///
@@ -3914,10 +3978,12 @@ fn measure_op_with_overrides(
 /// so the temperature folds into any persisted run's identity;
 /// `None` (a blank field) keeps the historical
 /// [`icstudio_spice::run_netlist_simulation_with_solver`] entry
-/// byte-identically. Through the default `open_demo_level1` package
-/// this helper's callers use, a set temperature cannot move a
-/// voltage (see the parser docs); it is still threaded honestly so
-/// the run identity and the history descriptor record it.
+/// byte-identically. Through the caller's selected package
+/// (`models`: the one canvas-level selector choice, Level1 by
+/// default), a set temperature moves a voltage only under BSIM4 and
+/// is identity-only under Level1 (see the parser docs); it is still
+/// threaded honestly so the run identity and the history descriptor
+/// record it.
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides_persisted(
     root: &Path,
@@ -4091,12 +4157,14 @@ fn measure_op_with_overrides_persisted(
 /// measures probe and persisted re-run at that kelvin (see
 /// [`measure_op_with_overrides_persisted`]). Samples still carry no
 /// temperature corner state -- the temperature is run-level, exactly
-/// as the CLI `--temperature-celsius` flag is. The route pins the
-/// default `open_demo_level1` package (the Simulate package selector
-/// does not extend to experiment arms), whose card defines no
-/// temperature dependence, so a typed temperature changes the history
-/// descriptor and any persisted run identity -- never a Level-1
-/// voltage (see the parser docs).
+/// as the CLI `--temperature-celsius` flag is. The model package is
+/// `model_package` -- the one canvas-level selector choice shared
+/// with Simulate (see [`SimulationControls`]), resolved here for
+/// every sample evaluation and persisted re-run alike: at the
+/// Level1 default a typed temperature changes the history descriptor
+/// and any persisted run identity -- never a Level-1 voltage; with
+/// BSIM4 selected it moves sample voltages electrically (see the
+/// parser docs).
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_montecarlo(
     root: &Path,
@@ -4108,6 +4176,7 @@ fn run_simulate_montecarlo(
     measure: &str,
     persist: bool,
     temperature_k: Option<f64>,
+    model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateMonteCarloReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -4123,13 +4192,12 @@ fn run_simulate_montecarlo(
             ));
         }
     }
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            )
-        })?;
+    let models = icstudio_spice::device_model_package(model_package.name()).ok_or_else(|| {
+        format!(
+            "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+            model_package.name()
+        )
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             format!(
@@ -4271,12 +4339,14 @@ fn run_simulate_montecarlo(
 /// error -- before this runner runs): `None` (blank field) measures
 /// with no temperature, byte-identically to the legacy run; `Some`
 /// measures probe and persisted re-run at that kelvin (see
-/// [`measure_op_with_overrides_persisted`]). The route pins the
-/// default `open_demo_level1` package (the Simulate package selector
-/// does not extend to experiment arms), whose card defines no
-/// temperature dependence, so a typed temperature changes the history
-/// descriptor and any persisted run identity -- never a Level-1
-/// voltage or a pass/fail count at this route (see the parser docs).
+/// [`measure_op_with_overrides_persisted`]). The model package is
+/// `model_package` -- the one canvas-level selector choice shared
+/// with Simulate (see [`SimulationControls`]), resolved here for
+/// every sample evaluation and persisted re-run alike: at the
+/// Level1 default a typed temperature changes the history descriptor
+/// and any persisted run identity -- never a Level-1 voltage or a
+/// pass/fail count; with BSIM4 selected it moves measured voltages
+/// (and therefore counts) electrically (see the parser docs).
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_yield(
     root: &Path,
@@ -4289,6 +4359,7 @@ fn run_simulate_yield(
     measure: &str,
     persist: bool,
     temperature_k: Option<f64>,
+    model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateYieldReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -4304,13 +4375,12 @@ fn run_simulate_yield(
             ));
         }
     }
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            )
-        })?;
+    let models = icstudio_spice::device_model_package(model_package.name()).ok_or_else(|| {
+        format!(
+            "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+            model_package.name()
+        )
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             format!(
@@ -4449,11 +4519,14 @@ fn run_simulate_yield(
 /// with no temperature, byte-identically to the legacy run; `Some`
 /// measures every objective evaluation and the persisted best-point
 /// re-run at that kelvin (see [`measure_op_with_overrides_persisted`]).
-/// The route pins the default `open_demo_level1` package (the
-/// Simulate package selector does not extend to experiment arms),
-/// whose card defines no temperature dependence, so a typed
-/// temperature changes the history descriptor and any persisted run
-/// identity -- never a Level-1 voltage (see the parser docs).
+/// The model package is `model_package` -- the one canvas-level
+/// selector choice shared with Simulate (see
+/// [`SimulationControls`]), resolved here for every objective
+/// evaluation and the persisted best-point re-run alike: at the
+/// Level1 default a typed temperature changes the history descriptor
+/// and any persisted run identity -- never a Level-1 voltage; with
+/// BSIM4 selected every evaluation moves electrically (see the
+/// parser docs).
 ///
 /// # Persist (GUI-first; CLI/MCP optimize persists nothing)
 ///
@@ -4487,6 +4560,7 @@ fn run_simulate_optimize(
     options: OptimizeOptions,
     persist: bool,
     temperature_k: Option<f64>,
+    model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateOptimizeReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for name in specs.actual_bounds.keys() {
@@ -4498,13 +4572,12 @@ fn run_simulate_optimize(
             ));
         }
     }
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            )
-        })?;
+    let models = icstudio_spice::device_model_package(model_package.name()).ok_or_else(|| {
+        format!(
+            "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+            model_package.name()
+        )
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             format!(
@@ -4671,12 +4744,14 @@ fn run_simulate_optimize(
 /// with no temperature, byte-identically to the legacy run; `Some`
 /// measures nominal, perturbed, and persisted nominal re-run alike
 /// at that kelvin (see [`measure_op_with_overrides_persisted`]). The
-/// route pins the default `open_demo_level1` package (the Simulate
-/// package selector does not extend to experiment arms), whose card
-/// defines no temperature dependence, so a typed temperature changes
-/// the history descriptor and any persisted run identity -- never a
-/// Level-1 voltage or sensitivity at this route (see the parser
-/// docs).
+/// model package is `model_package` -- the one canvas-level selector
+/// choice shared with Simulate (see [`SimulationControls`]),
+/// resolved here for the nominal, every perturbed, and the persisted
+/// nominal evaluations alike: at the Level1 default a typed
+/// temperature changes the history descriptor and any persisted run
+/// identity -- never a Level-1 voltage or sensitivity; with BSIM4
+/// selected nominal/perturbed voltages (and therefore sensitivities)
+/// move electrically (see the parser docs).
 ///
 /// # Persist (nominal only)
 ///
@@ -4709,6 +4784,7 @@ fn run_simulate_sensitivity(
     step_scale: f64,
     persist: bool,
     temperature_k: Option<f64>,
+    model_package: SimulationModelPackageChoice,
 ) -> Result<SimulateSensitivityReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for parameter in parameters {
@@ -4737,13 +4813,12 @@ fn run_simulate_sensitivity(
         })?;
         nominal_parameters.insert(parameter.clone(), value);
     }
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            )
-        })?;
+    let models = icstudio_spice::device_model_package(model_package.name()).ok_or_else(|| {
+        format!(
+            "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+            model_package.name()
+        )
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             format!(
@@ -12274,9 +12349,12 @@ impl Workbench {
         }
     }
 
-    /// Selects the compact model package of the Simulation section
-    /// (Simulate button only; session-only canvas state, like the
-    /// solver/adaptive choices -- see [`SimulationControls`]).
+    /// Selects the compact model package of the Simulation section:
+    /// the one canvas-level choice governing the Simulate button and
+    /// every experiment arm on this canvas (session-only canvas
+    /// state, like the solver/adaptive choices -- see
+    /// [`SimulationControls`]), so changing it changes the next
+    /// Simulate run and the next experiment run alike.
     fn set_simulation_model_package(&mut self, model_package: SimulationModelPackageChoice) {
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.simulation_controls.set_model_package(model_package);
@@ -12523,11 +12601,15 @@ impl Workbench {
     /// 27.0 default, a `None` measure temperature, and the legacy
     /// history descriptor, all byte-identically. A typed value sets
     /// the carried Celsius and measures at that kelvin (see
-    /// [`run_simulate_corners`]); through the default Level-1 package
-    /// the measured voltages do not move, but the descriptor gains
-    /// its `temperatureCelsius` member (see
-    /// [`simulate_corners_descriptor`]) and any persisted run gains
-    /// the temperature in its identity. Monte Carlo, optimize,
+    /// [`run_simulate_corners`]), resolved through the selected model
+    /// package (the one canvas-level selector choice, shared with
+    /// Simulate): at the Level1 default the measured voltages do not
+    /// move, but the descriptor gains its `temperatureCelsius` member
+    /// (see [`simulate_corners_descriptor`]) and any persisted run
+    /// gains the temperature in its identity; with BSIM4 selected the
+    /// typed temperature moves corner voltages electrically and the
+    /// descriptor gains its trailing `modelPackage` member after any
+    /// temperature member. Monte Carlo, optimize,
     /// sensitivity, and yield runs read the same field identically
     /// (see their run actions).
     ///
@@ -12562,6 +12644,7 @@ impl Workbench {
             measure_text,
             temperature_text,
             persist,
+            model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -12574,6 +12657,7 @@ impl Workbench {
                 form.corners_measure.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_corners_persist,
+                canvas.simulation_controls.model_package,
             ))
         })
         else {
@@ -12623,6 +12707,7 @@ impl Workbench {
             measure,
             persist,
             temperature,
+            model_package,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -12652,12 +12737,15 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &simulate_corners_descriptor(
-                        &name,
-                        parameter,
-                        &values,
-                        measure,
-                        temperature.map(|(celsius, _kelvin)| celsius),
+                    &append_model_package_to_descriptor(
+                        simulate_corners_descriptor(
+                            &name,
+                            parameter,
+                            &values,
+                            measure,
+                            temperature.map(|(celsius, _kelvin)| celsius),
+                        ),
+                        model_package,
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -12717,11 +12805,15 @@ impl Workbench {
     /// temperature, simulates nothing, and keeps the previous Monte
     /// Carlo readout. A blank field is absent and byte-identical to
     /// the legacy run; a typed value measures at that kelvin (see
-    /// [`run_simulate_montecarlo`]), so through the Level-1 route the
-    /// sample voltages do not move, but the descriptor gains its
-    /// trailing `temperatureCelsius` member (see
+    /// [`run_simulate_montecarlo`]) through the selected model package
+    /// (the one canvas-level selector choice, shared with Simulate):
+    /// at the Level1 default the sample voltages do not move, but the
+    /// descriptor gains its trailing `temperatureCelsius` member (see
     /// [`append_temperature_celsius_to_descriptor`]) and any persisted
-    /// run gains the temperature in its identity.
+    /// run gains the temperature in its identity; with BSIM4 selected
+    /// the typed temperature moves sample voltages electrically and
+    /// the descriptor gains its trailing `modelPackage` member after
+    /// any temperature member.
     ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
@@ -12758,6 +12850,7 @@ impl Workbench {
             measure_text,
             temperature_text,
             persist,
+            model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -12772,6 +12865,7 @@ impl Workbench {
                 form.corners_measure.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_monte_carlo_persist,
+                canvas.simulation_controls.model_package,
             ))
         })
         else {
@@ -12831,6 +12925,7 @@ impl Workbench {
             measure,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            model_package,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -12858,15 +12953,18 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &append_temperature_celsius_to_descriptor(
-                        experiment_history_montecarlo_descriptor(
-                            &name,
-                            measure,
-                            seed,
-                            samples_count,
-                            &simulate_history_variations(&variations),
+                    &append_model_package_to_descriptor(
+                        append_temperature_celsius_to_descriptor(
+                            experiment_history_montecarlo_descriptor(
+                                &name,
+                                measure,
+                                seed,
+                                samples_count,
+                                &simulate_history_variations(&variations),
+                            ),
+                            temperature.map(|(celsius, _kelvin)| celsius),
                         ),
-                        temperature.map(|(celsius, _kelvin)| celsius),
+                        model_package,
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -12929,11 +13027,16 @@ impl Workbench {
     /// temperature, simulates nothing, and keeps the previous yield
     /// readout. A blank field is absent and byte-identical to the
     /// legacy run; a typed value measures at that kelvin (see
-    /// [`run_simulate_yield`]), so through the Level-1 route no
-    /// measured voltage or pass/fail count moves, but the descriptor
-    /// gains its trailing `temperatureCelsius` member (see
+    /// [`run_simulate_yield`]) through the selected model package
+    /// (the one canvas-level selector choice, shared with Simulate):
+    /// at the Level1 default no measured voltage or pass/fail count
+    /// moves, but the descriptor gains its trailing
+    /// `temperatureCelsius` member (see
     /// [`append_temperature_celsius_to_descriptor`]) and any persisted
-    /// run gains the temperature in its identity.
+    /// run gains the temperature in its identity; with BSIM4 selected
+    /// the typed temperature moves measured voltages (and therefore
+    /// counts) electrically and the descriptor gains its trailing
+    /// `modelPackage` member after any temperature member.
     ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
@@ -12971,6 +13074,7 @@ impl Workbench {
             spec_text,
             temperature_text,
             persist,
+            model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -12987,6 +13091,7 @@ impl Workbench {
                 form.yield_spec.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_yield_persist,
+                canvas.simulation_controls.model_package,
             ))
         })
         else {
@@ -13053,6 +13158,7 @@ impl Workbench {
             measure,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            model_package,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -13083,17 +13189,20 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &append_temperature_celsius_to_descriptor(
-                        experiment_history_yield_descriptor(
-                            &name,
-                            measure,
-                            seed,
-                            samples_count,
-                            &simulate_history_variations(&variations),
-                            spec.0,
-                            spec.1,
+                    &append_model_package_to_descriptor(
+                        append_temperature_celsius_to_descriptor(
+                            experiment_history_yield_descriptor(
+                                &name,
+                                measure,
+                                seed,
+                                samples_count,
+                                &simulate_history_variations(&variations),
+                                spec.0,
+                                spec.1,
+                            ),
+                            temperature.map(|(celsius, _kelvin)| celsius),
                         ),
-                        temperature.map(|(celsius, _kelvin)| celsius),
+                        model_package,
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -13167,11 +13276,16 @@ impl Workbench {
     /// temperature, simulates nothing, and keeps the previous
     /// optimize readout. A blank field is absent and byte-identical
     /// to the legacy run; a typed value measures every evaluation at
-    /// that kelvin (see [`run_simulate_optimize`]), so through the
-    /// Level-1 route the best point and objective do not move, but
-    /// the descriptor gains its trailing `temperatureCelsius` member
-    /// (see [`append_temperature_celsius_to_descriptor`]) and any
-    /// persisted best run gains the temperature in its identity.
+    /// that kelvin (see [`run_simulate_optimize`]) through the
+    /// selected model package (the one canvas-level selector choice,
+    /// shared with Simulate): at the Level1 default the best point
+    /// and objective do not move, but the descriptor gains its
+    /// trailing `temperatureCelsius` member (see
+    /// [`append_temperature_celsius_to_descriptor`]) and any persisted
+    /// best run gains the temperature in its identity; with BSIM4
+    /// selected every evaluation moves electrically and the
+    /// descriptor gains its trailing `modelPackage` member after any
+    /// temperature member.
     ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// target (not a finite number), bad max-iterations/tolerance
@@ -13208,6 +13322,7 @@ impl Workbench {
             measure_text,
             temperature_text,
             persist,
+            model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -13223,6 +13338,7 @@ impl Workbench {
                 form.corners_measure.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_optimize_persist,
+                canvas.simulation_controls.model_package,
             ))
         })
         else {
@@ -13297,6 +13413,7 @@ impl Workbench {
             options,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            model_package,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -13329,16 +13446,19 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &append_temperature_celsius_to_descriptor(
-                        experiment_history_optimize_descriptor(
-                            &name,
-                            measure,
-                            target,
-                            &specs.descriptor_specs,
-                            max_iterations,
-                            tolerance,
+                    &append_model_package_to_descriptor(
+                        append_temperature_celsius_to_descriptor(
+                            experiment_history_optimize_descriptor(
+                                &name,
+                                measure,
+                                target,
+                                &specs.descriptor_specs,
+                                max_iterations,
+                                tolerance,
+                            ),
+                            temperature.map(|(celsius, _kelvin)| celsius),
                         ),
-                        temperature.map(|(celsius, _kelvin)| celsius),
+                        model_package,
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -13408,11 +13528,16 @@ impl Workbench {
     /// sensitivity readout. A blank field is absent and
     /// byte-identical to the legacy run; a typed value measures
     /// nominal and perturbed evaluations at that kelvin (see
-    /// [`run_simulate_sensitivity`]), so through the Level-1 route
-    /// no voltage or sensitivity moves, but the descriptor gains its
-    /// trailing `temperatureCelsius` member (see
+    /// [`run_simulate_sensitivity`]) through the selected model
+    /// package (the one canvas-level selector choice, shared with
+    /// Simulate): at the Level1 default no voltage or sensitivity
+    /// moves, but the descriptor gains its trailing
+    /// `temperatureCelsius` member (see
     /// [`append_temperature_celsius_to_descriptor`]) and any persisted
-    /// nominal run gains the temperature in its identity.
+    /// nominal run gains the temperature in its identity; with BSIM4
+    /// selected nominal/perturbed voltages (and therefore
+    /// sensitivities) move electrically and the descriptor gains its
+    /// trailing `modelPackage` member after any temperature member.
     ///
     /// Whole-action failures -- an empty measure field, a bad params
     /// field ([`parse_simulate_sensitivity_params`]), a bad step-scale
@@ -13446,6 +13571,7 @@ impl Workbench {
             measure_text,
             temperature_text,
             persist,
+            model_package,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -13459,6 +13585,7 @@ impl Workbench {
                 form.corners_measure.read(cx).value().to_string(),
                 form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_sensitivity_persist,
+                canvas.simulation_controls.model_package,
             ))
         })
         else {
@@ -13511,6 +13638,7 @@ impl Workbench {
             step_scale,
             persist,
             temperature.map(|(_celsius, kelvin)| kelvin),
+            model_package,
         ) {
             Ok(readout) => {
                 // Exactly one history line, only on success (unlike
@@ -13538,14 +13666,17 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &append_temperature_celsius_to_descriptor(
-                        experiment_history_sensitivity_descriptor(
-                            &name,
-                            measure,
-                            &readout.nominal_parameters,
-                            step_scale,
+                    &append_model_package_to_descriptor(
+                        append_temperature_celsius_to_descriptor(
+                            experiment_history_sensitivity_descriptor(
+                                &name,
+                                measure,
+                                &readout.nominal_parameters,
+                                step_scale,
+                            ),
+                            temperature.map(|(celsius, _kelvin)| celsius),
                         ),
-                        temperature.map(|(celsius, _kelvin)| celsius),
+                        model_package,
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -13727,9 +13858,12 @@ impl Workbench {
     /// show clicked while no editable schematic was open) is applied
     /// at creation: each loaded field starts from its loaded text as
     /// its `default_value`, fields the load does not name keep their
-    /// usual defaults, and a load carrying a `persist` value sets the
+    /// usual defaults, a load carrying a `persist` value sets the
     /// corresponding Persist toggle on the new canvas (see
-    /// [`LoadedExperimentProvenance::persist_toggle`]). The queue is
+    /// [`LoadedExperimentProvenance::persist_toggle`]), and a load
+    /// carrying a `modelPackage` value restores the new canvas's
+    /// selector choice (see
+    /// [`LoadedExperimentProvenance::model_package`]). The queue is
     /// cleared once applied, and
     /// the applied load becomes the remembered history provenance
     /// (`experiment_loaded_provenance`, exactly its queued name,
@@ -13907,8 +14041,10 @@ impl Workbench {
         // cleared it; see `install_schematic`).
         if let Some(provenance) = pending_provenance {
             let persist_toggle = provenance.persist_toggle;
+            let model_package = provenance.model_package;
             self.experiment_loaded_provenance = Some(provenance);
             self.apply_loaded_persist_toggle(persist_toggle);
+            self.apply_loaded_model_package(model_package);
         }
     }
 
@@ -19749,6 +19885,20 @@ impl Workbench {
     /// the history-provenance bound (see
     /// [`LoadedExperimentProvenance`]).
     ///
+    /// Model-package restoration: a spec of any kind carrying
+    /// `modelPackage` also restores the one canvas-level selector
+    /// choice when the load applies (immediately, or at form creation
+    /// for a queued load -- see [`experiment_model_package`] and
+    /// [`Workbench::apply_loaded_model_package`]): a stored
+    /// `open_demo_bsim4` selects BSIM4, and a stored explicit
+    /// `open_demo_level1` selects Level1 again; an absent member
+    /// leaves the selector untouched, exactly as an absent
+    /// `temperatureCelsius` leaves the temperature field untouched.
+    /// Like the temperature it IS part of the history-provenance
+    /// bound when present (changing the selector after the load
+    /// invalidates the setup name identically; see
+    /// [`LoadedExperimentProvenance`]), unlike the Persist toggles.
+    ///
     /// Application timing: this window-free surface records the
     /// extracted load in `experiment_panel_load`; the GUI click path
     /// (`apply_experiment_show`, which has the window `set_value`
@@ -19822,6 +19972,7 @@ impl Workbench {
             ExperimentStore::open(&root, name.trim()).map_err(|error| error.to_string())?;
         let load = experiment_panel_load(&stored)?;
         let persist_toggle = experiment_persist_toggle(&stored)?;
+        let model_package = experiment_model_package(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -19837,6 +19988,7 @@ impl Workbench {
                 .to_string(),
             fields: load,
             persist_toggle,
+            model_package,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -19853,7 +20005,10 @@ impl Workbench {
     /// `experiment_loaded_provenance`, replacing any earlier applied
     /// load. The load's Persist-toggle restoration, if it carried one
     /// (see [`LoadedExperimentProvenance::persist_toggle`]), is
-    /// applied to the canvas toggles alongside the fields. A load put
+    /// applied to the canvas toggles alongside the fields, and its
+    /// model-package restoration, if it carried one (see
+    /// [`LoadedExperimentProvenance::model_package`]), is applied to
+    /// the canvas selector alongside them. A load put
     /// back because no form exists activates nothing yet.
     fn apply_experiment_panel_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(load) = self.experiment_panel_load.take() else {
@@ -19872,8 +20027,10 @@ impl Workbench {
             state.update(cx, |state, cx| state.set_value(text, window, cx));
         }
         let persist_toggle = load.persist_toggle;
+        let model_package = load.model_package;
         self.experiment_loaded_provenance = Some(load);
         self.apply_loaded_persist_toggle(persist_toggle);
+        self.apply_loaded_model_package(model_package);
     }
 
     /// Sets the Persist toggle a loaded spec carried (see
@@ -19901,6 +20058,25 @@ impl Workbench {
         }
     }
 
+    /// Sets the model-package selector a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::model_package`] and
+    /// [`experiment_model_package`]) on the open canvas: the carried
+    /// choice (Level1 for an explicit `open_demo_level1` member,
+    /// BSIM4 otherwise) becomes the canvas selector. `None` (the spec
+    /// carried no `modelPackage`) leaves the selector untouched,
+    /// exactly as absent optionals leave their fields untouched. A
+    /// no-op with no schematic canvas open (the queued path applies
+    /// it at form creation instead, when a canvas exists; see
+    /// `ensure_form`).
+    fn apply_loaded_model_package(&mut self, model_package: Option<SimulationModelPackageChoice>) {
+        let Some(model_package) = model_package else {
+            return;
+        };
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_controls.set_model_package(model_package);
+        }
+    }
+
     /// The history `setup` name for a panel run of the schematic
     /// named `schematic` right now: `Some(name)` iff an applied
     /// loaded provenance is remembered, `schematic` is exactly the
@@ -19922,7 +20098,19 @@ impl Workbench {
             .fields
             .iter()
             .all(|(field, text)| field.state(form).read(cx).value() == text.as_str());
-        intact.then(|| provenance.name.clone())
+        // A carried `modelPackage` joins the bound exactly like an
+        // ordinary fields entry (the temperature precedent): the
+        // selector is canvas state rather than a form field, so it
+        // is compared against the canvas choice instead of a field
+        // text -- changing the selector after the load invalidates
+        // provenance, restoring it revalidates it. An absent member
+        // (`None`) binds nothing.
+        let package_intact = provenance.model_package.is_none_or(|package| {
+            self.schematic
+                .as_ref()
+                .is_some_and(|canvas| canvas.simulation_controls.model_package == package)
+        });
+        (intact && package_intact).then(|| provenance.name.clone())
     }
 
     /// Deletes the saved experiment `name`, mirroring CLI
@@ -20062,6 +20250,12 @@ impl Workbench {
     /// `simulate temperature ...` save error with nothing stored
     /// (see [`experiment_save_spec`]).
     ///
+    /// Model package: a save of any kind stores
+    /// `"modelPackage":"open_demo_bsim4"` iff the one canvas-level
+    /// selector choice is BSIM4 at save time; the Level1 default
+    /// (blank selection) stores no key at all, byte-identical to a
+    /// pre-selector GUI save (see [`experiment_save_spec`]).
+    ///
     /// Persist: a save of any kind stores `"persist":true` iff the
     /// corresponding Persist toggle is on at save time (corners,
     /// montecarlo, optimize, sensitivity, and yield alike); toggle off
@@ -20146,6 +20340,7 @@ impl Workbench {
             corners_values: form.corners_values.read(cx).value().to_string(),
             corners_measure: form.corners_measure.read(cx).value().to_string(),
             simulate_temperature: form.simulate_temperature.read(cx).value().to_string(),
+            simulate_model_package: canvas.simulation_controls.model_package,
             corners_persist: canvas.simulation_corners_persist,
             monte_carlo_persist: canvas.simulation_monte_carlo_persist,
             monte_carlo_seed: form.monte_carlo_seed.read(cx).value().to_string(),
@@ -23809,6 +24004,24 @@ const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 /// A spec carrying no `temperatureCelsius` touches no temperature
 /// field text, so editing that field then does not affect the bound,
 /// exactly as for any absent optional.
+///
+/// The restored model package follows the temperature choice, not
+/// the toggle choice: when the spec carries `modelPackage` (any
+/// kind; an explicit `open_demo_level1` included) the carried
+/// choice *is* part of the record bound above, checked against
+/// the canvas selector in [`Workbench::loaded_experiment_setup`]
+/// exactly as an ordinary fields entry is checked against its
+/// field text -- changing the selector after application
+/// invalidates provenance identically, restoring it revalidates
+/// it -- because the history descriptor hashes the package for a
+/// non-Level1 choice. It is carried beside `fields`
+/// (`model_package`) rather than inside it only because the
+/// selector is canvas [`SimulationControls`] state, not a
+/// [`SchematicForm`] field for `set_value` to fill; behaviourally
+/// it is an ordinary fields entry in the bound. A spec carrying
+/// no `modelPackage` binds no package, so changing the selector
+/// then does not affect the bound, exactly as for any absent
+/// optional.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedExperimentProvenance {
     /// Validated stored setup name (`StoredExperiment::name`).
@@ -23825,6 +24038,14 @@ struct LoadedExperimentProvenance {
     /// form creation restores the toggle on the new canvas just like
     /// a load applied to an existing form.
     persist_toggle: Option<(ExperimentPersistToggle, bool)>,
+    /// Model-package restoration for application: `Some(choice)` when
+    /// a spec of any kind carried a `modelPackage` member (including
+    /// an explicit `open_demo_level1`, which restores Level1),
+    /// `None` when it carried none. Unlike `persist_toggle` it IS
+    /// part of the record bound (see the type docs): carried beside
+    /// `fields` because the selector is canvas state, not a form
+    /// field, but checked exactly like an ordinary fields entry.
+    model_package: Option<SimulationModelPackageChoice>,
 }
 
 /// Which Simulation-panel Persist toggle a saved spec's `persist`
@@ -24066,6 +24287,12 @@ struct ExperimentSaveTexts {
     /// is non-blank and valid at save time (see
     /// [`experiment_save_spec`]); blank stores no key.
     simulate_temperature: String,
+    /// Selected model package at save time (the one canvas-level
+    /// selector choice on the open canvas's `SimulationControls`):
+    /// every kind's save stores `"modelPackage":<name>` iff this is
+    /// not Level1 (see [`experiment_save_spec`]); Level1 (blank /
+    /// default selection) stores no key.
+    simulate_model_package: SimulationModelPackageChoice,
     /// Corners Persist toggle state at save time: a corners save stores
     /// `"persist":true` iff this is on (see [`experiment_save_spec`]).
     /// Irrelevant to every other kind.
@@ -24207,6 +24434,17 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// `simulate temperature ...` error and the builder fails before any
 /// spec is produced, so `save_current_experiment` stores nothing.
 ///
+/// Model-package inclusion rule (every kind): `"modelPackage":<name>`
+/// is stored iff the selected package at save time
+/// (`texts.simulate_model_package`, the one canvas-level selector
+/// choice) is not Level1, spelled by
+/// [`SimulationModelPackageChoice::name`] (`open_demo_bsim4`) and
+/// emitted after any `temperatureCelsius` member, before
+/// `persist`. The Level1 default stores no `modelPackage` key at
+/// all (absent, never `"open_demo_level1"`), so a default-selector
+/// GUI save is byte-identical to a pre-selector GUI save, exactly
+/// as a blank temperature field stores no `temperatureCelsius`.
+///
 /// Persist inclusion rule: `"persist":true` is the only `persist`
 /// value this builder ever emits, and only on the kind whose
 /// corresponding toggle is on at save time (corners, montecarlo,
@@ -24276,6 +24514,14 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_number(celsius)
                 ));
             }
+            // Model-package inclusion (see the docs above): stored
+            // iff the selector is not Level1 at save time.
+            if texts.simulate_model_package != SimulationModelPackageChoice::Level1 {
+                text.push_str(&format!(
+                    ",\"modelPackage\":{}",
+                    experiment_json_string(texts.simulate_model_package.name())
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the corners toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -24305,6 +24551,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 text.push_str(&format!(
                     ",\"temperatureCelsius\":{}",
                     experiment_json_number(celsius)
+                ));
+            }
+            // Model-package inclusion (see the docs above).
+            if texts.simulate_model_package != SimulationModelPackageChoice::Level1 {
+                text.push_str(&format!(
+                    ",\"modelPackage\":{}",
+                    experiment_json_string(texts.simulate_model_package.name())
                 ));
             }
             // Persist inclusion (see the docs above): the key is
@@ -24342,6 +24595,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 text.push_str(&format!(
                     ",\"temperatureCelsius\":{}",
                     experiment_json_number(celsius)
+                ));
+            }
+            // Model-package inclusion (see the docs above).
+            if texts.simulate_model_package != SimulationModelPackageChoice::Level1 {
+                text.push_str(&format!(
+                    ",\"modelPackage\":{}",
+                    experiment_json_string(texts.simulate_model_package.name())
                 ));
             }
             // Persist inclusion (see the docs above): the key is
@@ -24415,6 +24675,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_number(celsius)
                 ));
             }
+            // Model-package inclusion (see the docs above).
+            if texts.simulate_model_package != SimulationModelPackageChoice::Level1 {
+                text.push_str(&format!(
+                    ",\"modelPackage\":{}",
+                    experiment_json_string(texts.simulate_model_package.name())
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the optimize toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -24460,6 +24727,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 text.push_str(&format!(
                     ",\"temperatureCelsius\":{}",
                     experiment_json_number(celsius)
+                ));
+            }
+            // Model-package inclusion (see the docs above).
+            if texts.simulate_model_package != SimulationModelPackageChoice::Level1 {
+                text.push_str(&format!(
+                    ",\"modelPackage\":{}",
+                    experiment_json_string(texts.simulate_model_package.name())
                 ));
             }
             // Persist inclusion (see the docs above): the key is
@@ -24525,7 +24799,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
 /// fields, so there is nothing here for `set_value` to fill): this
 /// extraction tolerates and ignores it, and the toggle restoration
 /// is carried separately by [`experiment_persist_toggle`] into
-/// [`LoadedExperimentProvenance::persist_toggle`].
+/// [`LoadedExperimentProvenance::persist_toggle`]. The same holds
+/// for a `modelPackage` member (the selector is canvas state, not
+/// a form field): this extraction tolerates and ignores it, and
+/// the selector restoration is carried separately by
+/// [`experiment_model_package`] into
+/// [`LoadedExperimentProvenance::model_package`].
 ///
 /// Loaded values are the raw stored strings/numbers: extraction
 /// checks only presence and JSON type (through the shared
@@ -24712,6 +24991,50 @@ fn experiment_persist_toggle(
     let value = experiment_optional_bool(&stored.spec, "persist")
         .map_err(|reason| experiment_load_error(stored, reason))?;
     Ok(value.map(|flag| (toggle, flag)))
+}
+
+/// The model-package restoration one stored experiment's spec
+/// carries: `Some(choice)` for a spec of any kind with a
+/// `modelPackage` member, `None` when the member is absent.
+///
+/// Decision (by the temperature/persist precedents): a present member
+/// is applied on load -- including an explicit
+/// `"modelPackage":"open_demo_level1"`, which restores Level1
+/// explicitly (exactly as a present `"persist":false` turns its
+/// toggle off) -- while an absent member leaves the selector
+/// untouched, exactly as an absent `temperatureCelsius` leaves the
+/// temperature field untouched. `experiment_panel_load` tolerates
+/// and ignores the member in its field assignments (the selector is
+/// canvas state, not a form field, so there is nothing there for
+/// `set_value` to fill); this helper is the sole reader of it on the
+/// load path. A wrong-typed member is the shared named
+/// `'modelPackage' must be a string` error and an unknown name the
+/// named `'modelPackage' must be 'open_demo_level1' or
+/// 'open_demo_bsim4', found '<name>'` error, both wrapped in
+/// [`experiment_load_error`]. Through the store a wrong-typed or
+/// unknown `modelPackage` may already be refused at `open` by
+/// `ExperimentStore`'s shallow validation before a spec can be
+/// shown; this helper is the defensive half of the same check,
+/// exercised directly by the bypassing-store unit tests, mirroring
+/// [`experiment_persist_toggle`].
+fn experiment_model_package(
+    stored: &StoredExperiment,
+) -> Result<Option<SimulationModelPackageChoice>, String> {
+    let Some(value) = stored.spec.get("modelPackage") else {
+        return Ok(None);
+    };
+    let name = experiment_string_value(value, "modelPackage")
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    SimulationModelPackageChoice::from_name(name)
+        .map(Some)
+        .ok_or_else(|| {
+            experiment_load_error(
+                stored,
+                format!(
+                    "'modelPackage' must be 'open_demo_level1' or 'open_demo_bsim4', found '{name}'"
+                ),
+            )
+        })
 }
 
 /// One-line summary of a shown saved experiment:
@@ -33243,9 +33566,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // for this control (the tall windows already used by the
         // simulate tests are for the experiment rows below). Joining
         // this selection-chip row (rather than the Adaptive toggle row)
-        // keeps `aria-selected` chips together. Simulate only: the
-        // experiment arms below still pin Level1 (see
-        // `SimulationControls`).
+        // keeps `aria-selected` chips together. The one canvas-level
+        // choice: Simulate and the experiment arms below all use it
+        // (see `SimulationControls`).
         for package in SimulationModelPackageChoice::ALL {
             solver_row = solver_row.child(simulation_chip(
                 package.id(),
@@ -40928,6 +41251,61 @@ mod tests {
         assert_eq!(again_out, nominal_out);
     }
 
+    /// Direct experiment-runner spot-check (one non-corners arm): the
+    /// sensitivity runner resolves the passed model package for its
+    /// nominal/perturbed evaluations, so at BSIM4 its nominal output
+    /// differs electrically from the Level1 run on the NMOS-load
+    /// fixture, a typed temperature moves the BSIM4 nominal output
+    /// (KT1 direction, derived from the card in
+    /// `simulate_temperature_moves_bsim4_node_voltage_via_override_runner`:
+    /// hot conducts more, `out` falls) while leaving the Level1
+    /// nominal output exactly unchanged, and Level1 blank is the
+    /// legacy nominal point.
+    #[test]
+    fn experiment_sensitivity_runner_bsim4_selection_differs_electrically_from_level1() {
+        use SimulationModelPackageChoice::{Bsim4, Level1};
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "experiment-package-sensitivity-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = bsim_amp_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save amp");
+        let nominal = |package: SimulationModelPackageChoice, temperature_k: Option<f64>| {
+            run_simulate_sensitivity(
+                root.path(),
+                "bsimamp",
+                &fixture,
+                &["rval".to_string()],
+                "out",
+                1.0,
+                false,
+                temperature_k,
+                package,
+            )
+            .expect("bsimamp sensitivity run")
+            .nominal_output
+        };
+        let level1_blank = nominal(Level1, None);
+        let bsim4_blank = nominal(Bsim4, None);
+        assert_ne!(
+            bsim4_blank, level1_blank,
+            "BSIM4-selected sensitivity nominal must differ electrically from Level1"
+        );
+        let bsim4_hot = nominal(Bsim4, Some(398.15));
+        assert!(
+            bsim4_hot < bsim4_blank,
+            "hot BSIM4 must pull out down: hot {bsim4_hot} vs nominal {bsim4_blank}"
+        );
+        assert_eq!(
+            nominal(Level1, Some(398.15)),
+            level1_blank,
+            "Level1 card has no temperature dependence: nominal unchanged exactly"
+        );
+    }
+
     #[test]
     fn simulation_controls_model_package_defaults_to_level1_and_threads_bsim4() {
         // The closed list is exactly the two names the shared runner
@@ -41313,6 +41691,60 @@ mod tests {
         assert!(
             simulate_corners_descriptor("bsimamp", "rval", &values, "out", Some(20.1))
                 .contains(r#""temperatureCelsius":20.1"#)
+        );
+    }
+
+    /// The model-package descriptor append: Level1 (the default /
+    /// absent selection) returns the descriptor byte-identically --
+    /// with and without a temperature member -- while a non-Level1
+    /// selection appends `"modelPackage"` LAST, after `measure` when
+    /// no temperature is set and after `temperatureCelsius` when one
+    /// is, presence-keyed on the selection (not on any value).
+    #[test]
+    fn model_package_descriptor_append_last_only_when_non_level1() {
+        use SimulationModelPackageChoice::{Bsim4, Level1};
+        // Name resolution is the closed two-name list, exactly as the
+        // stored/load surfaces spell it.
+        assert_eq!(
+            SimulationModelPackageChoice::from_name("open_demo_level1"),
+            Some(Level1)
+        );
+        assert_eq!(
+            SimulationModelPackageChoice::from_name("open_demo_bsim4"),
+            Some(Bsim4)
+        );
+        assert_eq!(
+            SimulationModelPackageChoice::from_name("open_demo_xyz"),
+            None
+        );
+        assert_eq!(SimulationModelPackageChoice::from_name(""), None);
+
+        let values = ["10k".to_string(), "20k".to_string()];
+        let legacy = simulate_corners_descriptor("bsimamp", "rval", &values, "out", None);
+        // Level1 default: byte-identical, temperature or not.
+        assert_eq!(
+            append_model_package_to_descriptor(legacy.clone(), Level1),
+            legacy
+        );
+        let hot = append_temperature_celsius_to_descriptor(legacy.clone(), Some(125.0));
+        assert_eq!(append_model_package_to_descriptor(hot.clone(), Level1), hot);
+        // BSIM4, blank temperature: appended after `measure`, last.
+        assert_eq!(
+            append_model_package_to_descriptor(legacy.clone(), Bsim4),
+            r#"{"kind":"corners","schematic":"bsimamp","param":"rval","values":["10k","20k"],"measure":"out","modelPackage":"open_demo_bsim4"}"#
+        );
+        // BSIM4, typed temperature: appended after `temperatureCelsius`.
+        assert_eq!(
+            append_model_package_to_descriptor(hot.clone(), Bsim4),
+            r#"{"kind":"corners","schematic":"bsimamp","param":"rval","values":["10k","20k"],"measure":"out","temperatureCelsius":125,"modelPackage":"open_demo_bsim4"}"#
+        );
+        // And the hash therefore differs from both legacy forms.
+        assert_ne!(
+            experiment_history_input_hash(&append_model_package_to_descriptor(
+                legacy.clone(),
+                Bsim4
+            )),
+            experiment_history_input_hash(&legacy)
         );
     }
 
@@ -41809,19 +42241,18 @@ mod tests {
     ///
     /// What a typed temperature can show through Corners -- resolved
     /// from the code, not assumed: the corners measure route
-    /// ([`run_simulate_corners`]) uses the default
-    /// `open_demo_level1` model package (the GUI exposes no
-    /// model-package choice for a sweep), whose card defines no
-    /// temperature dependence. So with 125 typed, the corner
-    /// voltages are *unchanged by construction* -- asserted exactly
-    /// (identical readout lines), never a fabricated BSIM direction
-    /// through this route. The card premise is still derived
-    /// in-test below (the demo BSIM4 card at this fixture's bias
-    /// conducts more hot, `hot_id > nominal_id`): the *card* is
-    /// temperature-sensitive; the GUI corners route simply never
-    /// selects it (the electrical BSIM4 direction through an
-    /// explicit-package runner is asserted in
-    /// `simulate_temperature_moves_bsim4_node_voltage_via_override_runner`).
+    /// ([`run_simulate_corners`]) resolves the selected model
+    /// package (the one canvas-level selector choice, shared with
+    /// Simulate; it defaults to `open_demo_level1` here), whose card
+    /// defines no temperature dependence. So at the Level1 default
+    /// selection with 125 typed, the corner voltages are *unchanged
+    /// by construction* -- asserted exactly (identical readout
+    /// lines), never a fabricated BSIM direction through this route.
+    /// The card premise is still derived in-test below (the demo
+    /// BSIM4 card at this fixture's bias conducts more hot,
+    /// `hot_id > nominal_id`): the *card* is temperature-sensitive,
+    /// and with BSIM4 selected the corners route now shows it too
+    /// (see `simulate_corners_button_bsim4_selector_differs_electrically`).
     /// What the typed temperature observably changes here is the
     /// corners history `inputHash` (the trailing
     /// `"temperatureCelsius"` descriptor member, blank = legacy
@@ -41836,7 +42267,7 @@ mod tests {
         // override-runner temperature test for the derivation):
         // KT1 = -1e-3 dominates UTE = -1.5 at the 0.6 V bias, so the
         // hot card conducts more -- the card is temperature-sensitive
-        // even though the Level-1 corners route below cannot show it.
+        // even though the Level-1 default selection below cannot show it.
         let package = icstudio_models::DeviceModelPackage::open_demo_bsim4();
         let Some(icstudio_models::DeviceModel::Bsim4(card)) = package.device("nmos") else {
             panic!("open_demo_bsim4 nmos must be a BSIM4 card");
@@ -42065,6 +42496,196 @@ mod tests {
         );
     }
 
+    /// Through-button model-package selection for the corners sweep
+    /// on the NMOS-load fixture ([`bsim_amp_fixture`]): the Level1
+    /// default keeps the legacy readout byte-identically (typed
+    /// temperature included -- identity-only there), selecting BSIM4
+    /// through the Simulate selector chip makes the SAME corners
+    /// button differ electrically, and BSIM4 + a typed 125 C now
+    /// moves the corner voltages through the Corners button (the
+    /// previously documented inertness lifted under BSIM4 only, in
+    /// the KT1-predicted hot direction derived from the card
+    /// in-test). History hashes carry the trailing `modelPackage`
+    /// member LAST (after any `temperatureCelsius` member) exactly
+    /// when BSIM4 is selected.
+    ///
+    /// Tall-window rationale: the same one as the corners
+    /// temperature click test -- the Simulation section's experiment
+    /// rows push the Corners button below the default window's
+    /// visible fold, so the clicks need the taller window. The
+    /// package chips join the solver row and add no height.
+    #[gpui_kit::test]
+    fn simulate_corners_button_bsim4_selector_differs_electrically(cx: &mut TestAppContext) {
+        // The card premise, from the demo BSIM4 card itself (the
+        // same derivation as the through-button Simulate test): at
+        // the fixture's 0.6 V bias the hot card conducts more
+        // (`KT1 = -1e-3` dominates), so through RD the hot `out`
+        // voltage must fall below the nominal BSIM4 `out` voltage.
+        let package = icstudio_models::DeviceModelPackage::open_demo_bsim4();
+        let Some(icstudio_models::DeviceModel::Bsim4(card)) = package.device("nmos") else {
+            panic!("open_demo_bsim4 nmos must be a BSIM4 card");
+        };
+        let hot_card = icstudio_models::Bsim4Subset {
+            temperature_k: 398.15,
+            ..*card
+        };
+        assert!(
+            hot_card.drain_current(0.6, 1.0, 0.0) > card.drain_current(0.6, 1.0, 0.0),
+            "KT1 must dominate at this bias: hot conducts more"
+        );
+
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-corners-package-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &bsim_amp_fixture()).expect("save amp");
+        let workbench = Workbench::open_schematic(root.path(), "bsimamp").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let values = ["10k".to_string(), "20k".to_string()];
+        let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+            "bsimamp", "rval", &values, "out", None,
+        ));
+        let level1_hot_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+            "bsimamp",
+            "rval",
+            &values,
+            "out",
+            Some(125.0),
+        ));
+        let bsim4_descriptor = append_model_package_to_descriptor(
+            simulate_corners_descriptor("bsimamp", "rval", &values, "out", None),
+            SimulationModelPackageChoice::Bsim4,
+        );
+        assert_eq!(
+            bsim4_descriptor,
+            r#"{"kind":"corners","schematic":"bsimamp","param":"rval","values":["10k","20k"],"measure":"out","modelPackage":"open_demo_bsim4"}"#
+        );
+        let bsim4_hash = experiment_history_input_hash(&bsim4_descriptor);
+        let bsim4_hot_descriptor = append_model_package_to_descriptor(
+            simulate_corners_descriptor("bsimamp", "rval", &values, "out", Some(125.0)),
+            SimulationModelPackageChoice::Bsim4,
+        );
+        assert_eq!(
+            bsim4_hot_descriptor,
+            r#"{"kind":"corners","schematic":"bsimamp","param":"rval","values":["10k","20k"],"measure":"out","temperatureCelsius":125,"modelPackage":"open_demo_bsim4"}"#,
+            "modelPackage is appended LAST, after temperatureCelsius"
+        );
+        let bsim4_hot_hash = experiment_history_input_hash(&bsim4_hot_descriptor);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "10k,20k");
+            set_input_value(window, cx, &measure_state, "out");
+            let corner_values = |window: &Window| -> Vec<(String, f64)> {
+                [("rval=10k", "rval=10k = "), ("rval=20k", "rval=20k = ")]
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (name, prefix))| {
+                        let line = window
+                            .find(format!("inspector-simulate-corners-{index}"))
+                            .value()
+                            .expect("corner line")
+                            .to_string();
+                        let value: f64 = line
+                            .strip_prefix(prefix)
+                            .unwrap_or_else(|| panic!("line {index} names its corner: {line}"))
+                            .parse()
+                            .unwrap_or_else(|_| panic!("line {index} shows a number: {line}"));
+                        (name.to_string(), value)
+                    })
+                    .collect()
+            };
+
+            // Level1 default, blank temperature: the legacy sweep.
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let level1_blank = corner_values(window);
+
+            // Level1 + 125 C: byte-identical readout (identity-only
+            // at the default selection, exactly as before).
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(corner_values(window), level1_blank, "Level1 is temperature-inert");
+
+            // BSIM4 selected, blank temperature: the same Corners
+            // button now differs electrically on every corner.
+            set_input_value(window, cx, &temperature_state, "");
+            window.click("inspector-simulate-package-bsim4", cx);
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let bsim4_blank = corner_values(window);
+            for ((name, bsim4_value), (_, level1_value)) in
+                bsim4_blank.iter().zip(level1_blank.iter())
+            {
+                assert_ne!(
+                    bsim4_value, level1_value,
+                    "corner {name}: BSIM4 selection must differ electrically from Level1"
+                );
+            }
+
+            // BSIM4 + 125 C through the Corners button: the typed
+            // temperature is now electrically real -- hot pulls
+            // every corner `out` DOWN (KT1 direction derived above).
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let bsim4_hot = corner_values(window);
+            for ((name, hot_value), (_, blank_value)) in
+                bsim4_hot.iter().zip(bsim4_blank.iter())
+            {
+                assert!(
+                    hot_value < blank_value,
+                    "corner {name}: hot BSIM4 must pull out down: hot {hot_value} vs blank {blank_value}"
+                );
+            }
+
+            // History: legacy / level1-hot / bsim4 / bsim4-hot hashes.
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read corners history");
+            assert_eq!(records.len(), 4);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "Level1 blank keeps the legacy descriptor hash"
+            );
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(level1_hot_hash.as_str()),
+                "Level1 hot hash carries temperatureCelsius only"
+            );
+            assert_eq!(
+                records[2].get("inputHash").and_then(JsonValue::as_str),
+                Some(bsim4_hash.as_str()),
+                "BSIM4 blank hash carries modelPackage last"
+            );
+            assert_eq!(
+                records[3].get("inputHash").and_then(JsonValue::as_str),
+                Some(bsim4_hot_hash.as_str()),
+                "BSIM4 hot hash carries temperatureCelsius then modelPackage"
+            );
+        })
+        .unwrap();
+    }
+
     /// Headless Monte Carlo click path for the shared temperature
     /// field, mirroring the corners temperature test.
     ///
@@ -42073,14 +42694,15 @@ mod tests {
     /// sit toward the default window's visible fold; the tall window
     /// keeps them in view without touching any assertion).
     ///
-    /// Honest bound: the Monte Carlo measure route pins the default
-    /// `open_demo_level1` package (the Simulate package selector does
-    /// not extend to experiment arms), whose card defines no
-    /// temperature dependence, so with 125 typed the sample lines are
+    /// Honest bound: at the Level1 default selection (the Monte Carlo
+    /// measure route resolves the one canvas-level selector choice,
+    /// which defaults to `open_demo_level1`), whose card defines no
+    /// temperature dependence, with 125 typed the sample lines are
     /// *identical* to the blank-field ones -- asserted exactly, never
-    /// a fabricated electrical effect through this route (the BSIM4
-    /// direction is asserted only via the override-runner/simulate
-    /// paths). What the typed temperature observably changes is the
+    /// a fabricated electrical effect through this route (with BSIM4
+    /// selected the typed temperature is electrically real here too;
+    /// see the selector corners test). What the typed temperature
+    /// observably changes is the
     /// history `inputHash` (appended `temperatureCelsius` member) and,
     /// with Persist on, each sample's persisted run identity.
     #[gpui_kit::test]
@@ -42258,8 +42880,9 @@ mod tests {
     /// readout sit below the sensitivity controls, toward the default
     /// window's fold; the tall window keeps them in view).
     ///
-    /// Honest bound: the yield route pins `open_demo_level1` (no
-    /// temperature dependence), so 125 typed leaves the summary line
+    /// Honest bound: at the Level1 default selection (the yield route
+    /// resolves the one canvas-level selector choice; Level1 has no
+    /// temperature dependence), 125 typed leaves the summary line
     /// byte-identical; only the descriptor hash and persisted run
     /// identities change.
     #[gpui_kit::test]
@@ -42452,9 +43075,9 @@ mod tests {
     /// the default window's fold; the tall window keeps them in
     /// view).
     ///
-    /// Honest bound: the optimize route pins `open_demo_level1`
-    /// (no temperature dependence; the Simulate package selector
-    /// does not extend to experiment arms), so with 125 typed the
+    /// Honest bound: at the Level1 default selection (the optimize
+    /// route resolves the one canvas-level selector choice; Level1
+    /// has no temperature dependence), with 125 typed the
     /// summary line -- best parameters, objective, iterations -- is
     /// identical to the blank-field one; only the descriptor hash
     /// and the persisted best run's identity change. The
@@ -42615,10 +43238,10 @@ mod tests {
     /// toward the default window's fold; the tall window keeps them
     /// in view).
     ///
-    /// Honest bound: the sensitivity route pins
-    /// `open_demo_level1` (no temperature dependence; the Simulate
-    /// package selector does not extend to experiment arms), so with
-    /// 125 typed the nominal line and the sensitivity row are
+    /// Honest bound: at the Level1 default selection (the sensitivity
+    /// route resolves the one canvas-level selector choice; Level1
+    /// has no temperature dependence), with 125 typed the nominal
+    /// line and the sensitivity row are
     /// identical to the blank-field ones; only the descriptor hash
     /// and the persisted nominal run's identity change.
     #[gpui_kit::test]
@@ -53063,6 +53686,126 @@ END LIBRARY
         }
     }
 
+    /// Model-package extraction: a present `modelPackage` (BSIM4, and
+    /// an explicit `open_demo_level1`) restores its choice for every
+    /// kind while the field extraction tolerates and ignores the
+    /// member; an absent member restores nothing; a wrong-typed or
+    /// unknown-name member is the named load error in the
+    /// load-error wrapper. The wrong-type/unknown cases are
+    /// in-memory specs bypassing the store (like the persist
+    /// wrong-type precedent): `ExperimentStore::open` may already
+    /// refuse such a spec at show time once the project validator
+    /// lands, and this extraction check is the defensive half that
+    /// must name it identically.
+    #[test]
+    fn experiment_model_package_restores_only_a_present_member_for_every_kind() {
+        use SimulationModelPackageChoice::{Bsim4, Level1};
+        for (name, kind, spec_text) in [
+            (
+                "c-pkg",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","modelPackage":"open_demo_bsim4"}"#,
+            ),
+            (
+                "m-pkg",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"modelPackage":"open_demo_bsim4"}"#,
+            ),
+            (
+                "o-pkg",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"modelPackage":"open_demo_bsim4"}"#,
+            ),
+            (
+                "s-pkg",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"modelPackage":"open_demo_bsim4"}"#,
+            ),
+            (
+                "y-pkg",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"modelPackage":"open_demo_bsim4"}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            assert_eq!(
+                experiment_model_package(&stored).expect("bsim4 package extraction"),
+                Some(Bsim4),
+                "{kind} modelPackage restoration"
+            );
+            // Field extraction tolerates the member (not a field assignment).
+            experiment_panel_load(&stored)
+                .unwrap_or_else(|error| panic!("{kind} load tolerates modelPackage: {error}"));
+        }
+        // An explicit level1 member restores Level1 explicitly.
+        let stored = stored_experiment_for_load(
+            "c-pkg-l1",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","modelPackage":"open_demo_level1"}"#,
+        );
+        assert_eq!(
+            experiment_model_package(&stored).expect("explicit level1 extraction"),
+            Some(Level1)
+        );
+        // Absent on every kind: nothing restored (selector untouched).
+        for (kind, spec_text) in [
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load("absent-pkg", kind, spec_text);
+            assert_eq!(
+                experiment_model_package(&stored).expect("absent package extraction"),
+                None,
+                "{kind} without modelPackage restores nothing"
+            );
+        }
+        // Wrong-typed: the named string error in the load-error wrapper.
+        for (name, kind, spec_text) in [
+            (
+                "c-bad-pkg",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","modelPackage":123}"#,
+            ),
+            (
+                "m-bad-pkg",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"modelPackage":true}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let error = experiment_model_package(&stored).expect_err("wrong-typed modelPackage");
+            assert!(
+                error.starts_with(&format!(
+                    "invalid experiment '{name}': invalid spec for kind '{kind}':"
+                )),
+                "{kind}: {error}"
+            );
+            assert!(
+                error.contains("'modelPackage' must be a string"),
+                "{kind}: {error}"
+            );
+        }
+        // Unknown name: the named closed-list error.
+        let stored = stored_experiment_for_load(
+            "c-unknown-pkg",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","modelPackage":"open_demo_xyz"}"#,
+        );
+        let error = experiment_model_package(&stored).expect_err("unknown modelPackage name");
+        assert!(
+            error.contains(
+                "'modelPackage' must be 'open_demo_level1' or 'open_demo_bsim4', found 'open_demo_xyz'"
+            ),
+            "{error}"
+        );
+    }
+
     #[test]
     fn experiment_persist_toggle_restores_only_a_present_value_for_every_kind() {
         // `persist:true` names its toggle ON and `persist:false` OFF;
@@ -53467,6 +54210,156 @@ END LIBRARY
         .unwrap();
     }
 
+    /// Immediate-path model-package load: showing a spec carrying
+    /// `modelPackage` selects that package (BSIM4 on, explicit
+    /// `open_demo_level1` back to Level1), a spec without the member
+    /// leaves the selector untouched, and a carried package joins
+    /// the history-provenance bound exactly like the temperature
+    /// (a run right after the load records the setup name with the
+    /// `modelPackage`-suffixed descriptor hash; changing the
+    /// selector afterwards invalidates it).
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_restores_model_package_and_bounds_provenance(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, _content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-model-package",
+            &[
+                (
+                    "corner-pkg-bsim4",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","modelPackage":"open_demo_bsim4"}"#,
+                ),
+                (
+                    "corner-pkg-plain",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+                ),
+                (
+                    "corner-pkg-level1",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","modelPackage":"open_demo_level1"}"#,
+                ),
+            ],
+        );
+        let bsim4_hash = experiment_history_input_hash(&append_model_package_to_descriptor(
+            simulate_corners_descriptor(
+                "divider",
+                "rval",
+                &["1k".to_string(), "2k".to_string()],
+                "out",
+                None,
+            ),
+            SimulationModelPackageChoice::Bsim4,
+        ));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // BSIM4 spec: the selector restores to BSIM4.
+            window.click("experiment-show-corner-pkg-bsim4", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(true),
+                "stored open_demo_bsim4 restores the BSIM4 chip"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(false)
+            );
+
+            // A run of the loaded fields records the setup name and
+            // the modelPackage-suffixed descriptor hash...
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read loaded corners run");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("corner-pkg-bsim4")
+            );
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(bsim4_hash.as_str())
+            );
+
+            // ...until the selector is changed: the carried package
+            // is part of the provenance bound, so the next run
+            // records `setup: null`.
+            window.click("inspector-simulate-package-level1", cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read edited corners run");
+            assert_eq!(records.len(), 2);
+            assert!(
+                matches!(records[1].get("setup"), Some(JsonValue::Null)),
+                "changing the selector invalidates provenance: {:?}",
+                records[1].get("setup")
+            );
+
+            // Plain spec (no member): the selector is left untouched
+            // (still BSIM4 after re-selecting it by chip).
+            window.click("inspector-simulate-package-bsim4", cx);
+            window.click("experiment-show-corner-pkg-plain", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(true),
+                "an absent modelPackage leaves the selector untouched"
+            );
+
+            // Explicit level1 spec: restores Level1 explicitly.
+            window.click("experiment-show-corner-pkg-level1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(true),
+                "stored explicit open_demo_level1 restores Level1"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(false)
+            );
+
+            // And with Level1 restored, a corners run of the loaded
+            // fields hashes the legacy descriptor byte-identically
+            // (an explicit level1 member emits no descriptor suffix).
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let legacy_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+                "divider",
+                "rval",
+                &["1k".to_string(), "2k".to_string()],
+                "out",
+                None,
+            ));
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read level1 corners run");
+            let last = records.last().expect("level1 corners record");
+            assert_eq!(
+                last.get("setup").and_then(JsonValue::as_str),
+                Some("corner-pkg-level1"),
+                "restored Level1 still satisfies the provenance bound"
+            );
+            assert_eq!(
+                last.get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str()),
+                "explicit open_demo_level1 keeps the legacy descriptor"
+            );
+        })
+        .unwrap();
+    }
+
     /// Queued-path temperature load (one kind is enough -- the
     /// queued mechanism in `ensure_form` is shared by every kind,
     /// and the immediate path is covered per kind above): a show
@@ -53536,6 +54429,73 @@ END LIBRARY
         );
     }
 
+    /// Queued-path model-package load (one kind is enough -- the
+    /// queued mechanism in `ensure_form` is shared by every kind,
+    /// and the immediate path is covered above): a show clicked
+    /// with no schematic open queues its `modelPackage`, and
+    /// creating the next form restores the new canvas's selector
+    /// to the stored package.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_model_package(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-model-package",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-pkg-bsim4",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","modelPackage":"open_demo_bsim4"}"#,
+        );
+        // No schematic open: the tall window (see
+        // `saved_experiment_load_workbench`) keeps the Hierarchy Show
+        // button and the stored schematic row in view.
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-pkg-bsim4", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            // Opening the schematic creates the form, applying the
+            // queued load (fields and selector) at creation.
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(true),
+                "queued modelPackage restores the BSIM4 chip on the new canvas"
+            );
+        })
+        .unwrap();
+
+        let package = cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_controls
+                .model_package
+        });
+        assert_eq!(
+            package,
+            SimulationModelPackageChoice::Bsim4,
+            "queued modelPackage seeds the selector choice"
+        );
+    }
+
     /// Wrong-typed stored `temperatureCelsius`, via a direct file
     /// fixture bypassing `save_new` (the setup is seeded valid, the
     /// workbench lists it, then the file is overwritten): the show
@@ -53598,6 +54558,75 @@ END LIBRARY
             assert_eq!(values_state.read(cx).value().to_string(), "old-values");
             assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
             assert_eq!(temperature_state.read(cx).value().to_string(), "999");
+        })
+        .unwrap();
+    }
+
+    /// Wrong-typed stored `modelPackage`, via a direct file fixture
+    /// bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten): the show
+    /// fails naming `modelPackage` and leaves every field -- and the
+    /// selector -- untouched. Whether the refusal comes from
+    /// `ExperimentStore`'s open-time shallow validation (once the
+    /// project validator lands) or from the panel extraction's
+    /// defensive check, the error names the member; the pure
+    /// extraction test covers the latter directly.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_wrong_typed_model_package_names_it_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-bad-model-package",
+            &[(
+                "corner-pkg",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &temperature_state, "999");
+
+            // Corrupt the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-pkg")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","modelPackage":123}}"#,
+            )
+            .expect("corrupt stored experiment");
+
+            window.click("experiment-show-corner-pkg", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(error.contains("modelPackage"), "{error}");
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel, and the
+            // selector keeps its Level1 default.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(temperature_state.read(cx).value().to_string(), "999");
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(true),
+                "a refused show leaves the selector untouched"
+            );
         })
         .unwrap();
     }
@@ -54058,6 +55087,7 @@ END LIBRARY
             corners_values: "1k,2k".to_string(),
             corners_measure: "out".to_string(),
             simulate_temperature: "".to_string(),
+            simulate_model_package: SimulationModelPackageChoice::Level1,
             corners_persist: false,
             monte_carlo_persist: false,
             yield_persist: false,
@@ -54347,6 +55377,48 @@ END LIBRARY
         assert!(error.contains("unknown experiment kind 'bogus'"), "{error}");
     }
 
+    /// Save-builder model-package emission, every kind: a BSIM4
+    /// selection stores `"modelPackage":"open_demo_bsim4"` (after any
+    /// `temperatureCelsius`), the Level1 default stores no key at all
+    /// (absent, never `"open_demo_level1"`), mirroring the temperature
+    /// emission rule.
+    #[test]
+    fn experiment_save_spec_emits_model_package_for_every_kind_only_when_non_level1() {
+        let texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("modelPackage").is_none(),
+                "Level1-default {kind} save stores no modelPackage key: {spec:?}"
+            );
+        }
+        let mut bsim4 = texts.clone();
+        bsim4.simulate_model_package = SimulationModelPackageChoice::Bsim4;
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &bsim4)
+                .unwrap_or_else(|error| panic!("{kind} bsim4 spec: {error}"));
+            assert_eq!(
+                spec.get("modelPackage").and_then(JsonValue::as_str),
+                Some("open_demo_bsim4"),
+                "{kind} BSIM4 save: {spec:?}"
+            );
+        }
+        // BSIM4 with a typed temperature: both keys, package last of
+        // the two (the builder's emission order).
+        let mut both = bsim4.clone();
+        both.simulate_temperature = "125".to_string();
+        let spec = experiment_save_spec("corners", &both).expect("bsim4 hot corners spec");
+        assert_eq!(
+            spec.get("temperatureCelsius").and_then(JsonValue::as_f64),
+            Some(125.0)
+        );
+        assert_eq!(
+            spec.get("modelPackage").and_then(JsonValue::as_str),
+            Some("open_demo_bsim4")
+        );
+    }
+
     /// GUI save with the shared temperature field typed: every kind
     /// stores `temperatureCelsius` (read back through
     /// `ExperimentStore::open`), a following blank-field save stores
@@ -54519,6 +55591,111 @@ END LIBRARY
             "blank temperature field stores no key: {:?}",
             plain.spec
         );
+    }
+
+    /// GUI save with a BSIM4 selector: corners and montecarlo saves
+    /// store `"modelPackage":"open_demo_bsim4"` (read back through
+    /// `ExperimentStore::open`), a following default-selector save
+    /// stores no key. The remaining kinds are covered by the pure
+    /// builder test (`experiment_save_spec_emits_model_package_...`).
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s
+    /// (the Simulation Save buttons sit deep in the inspector; the
+    /// tall window keeps them in view).
+    #[gpui_kit::test]
+    fn simulation_save_with_bsim4_selector_stores_model_package(cx: &mut TestAppContext) {
+        let (root, window, content) =
+            saved_experiment_load_workbench(cx, "save-model-package", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (seed_state, samples_state, variations_state, mc_measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &mc_measure_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+
+            // Default (Level1) selector: a corners save stores no key.
+            set_input_value(window, cx, &name_state, "pkg-plain-corners");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("plain save confirmation")
+                    .to_string(),
+                "saved experiment 'pkg-plain-corners' (corners)"
+            );
+
+            // BSIM4 selector: corners and montecarlo saves store it.
+            window.click("inspector-simulate-package-bsim4", cx);
+            set_input_value(window, cx, &name_state, "pkg-bsim4-corners");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("bsim4 corners save confirmation")
+                    .to_string(),
+                "saved experiment 'pkg-bsim4-corners' (corners)"
+            );
+            set_input_value(window, cx, &name_state, "pkg-bsim4-mc");
+            window.click("inspector-simulate-mc-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("bsim4 mc save confirmation")
+                    .to_string(),
+                "saved experiment 'pkg-bsim4-mc' (montecarlo)"
+            );
+        })
+        .unwrap();
+
+        // Read back through the shared store.
+        let plain = icstudio_project::ExperimentStore::open(root.path(), "pkg-plain-corners")
+            .expect("reopen plain corners save");
+        assert_eq!(plain.kind, "corners");
+        assert!(
+            plain.spec.get("modelPackage").is_none(),
+            "default-selector save stores no modelPackage key: {:?}",
+            plain.spec
+        );
+        for (name, kind) in [
+            ("pkg-bsim4-corners", "corners"),
+            ("pkg-bsim4-mc", "montecarlo"),
+        ] {
+            let opened = icstudio_project::ExperimentStore::open(root.path(), name)
+                .unwrap_or_else(|e| panic!("reopen {name}: {e}"));
+            assert_eq!(opened.kind, kind, "{name}");
+            assert_eq!(
+                opened.spec.get("modelPackage").and_then(JsonValue::as_str),
+                Some("open_demo_bsim4"),
+                "{name} stored spec carries the selected package: {:?}",
+                opened.spec
+            );
+        }
     }
 
     #[gpui_kit::test]
