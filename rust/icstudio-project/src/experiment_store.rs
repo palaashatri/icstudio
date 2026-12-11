@@ -4,7 +4,8 @@
 //! uses the MCP tool argument names per kind:
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
-//!   temperatureCelsius?, modelPackage?, persist?}`
+//!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
+//!   persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
@@ -76,6 +77,30 @@
 //! value by name, but in integrated flows the store's save/read refusal
 //! above fires first.
 //!
+//! A `corners` spec may also carry the paired optional keys
+//! `supplySource` and `supplyVolts`: an explicit named-source DC
+//! override (corners is the only kind whose surfaces accept a supply).
+//! The two keys must be given together: exactly one present is refused
+//! at save (and at read) with `'supplySource' requires 'supplyVolts';
+//! supplySource and supplyVolts must be given together` (or the mirrored
+//! wording naming `supplyVolts` first); that presence pairing is checked
+//! before either value, mirroring the `variations` exactly-one check.
+//! When both are present, `supplySource` must be a non-empty string
+//! (a wrong-typed value is `'supplySource' must be a string`, the
+//! wording of [`experiment_string_value`]; `""` is `'supplySource' must
+//! be a non-empty string`) and `supplyVolts` must be a finite number of
+//! any sign, including 0 and negatives (otherwise `'supplyVolts' must
+//! be a finite number`, the wording of [`experiment_number_value`]).
+//! Both absent stays valid everywhere (byte-identical legacy specs). On
+//! every other kind (`montecarlo`, `optimize`, `sensitivity`, and
+//! `yield`) a present `supplySource`/`supplyVolts` -- even the full
+//! pair, even a present `null` -- is refused by name with `'<key>' is
+//! only valid for kind 'corners', not kind '<kind>'`: silently ignoring
+//! electrical intent on a kind that cannot honour it is worse than
+//! refusing it (the documented asymmetry). The check applies in every
+//! branch after `modelPackage` and before `persist`: temperature, then
+//! `modelPackage`, then supply, then `persist`.
+//!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
 //! (`"experiment"`, 1..=128 bytes of `[A-Za-z0-9_.-]`, never `.` or `..`),
@@ -96,7 +121,9 @@
 //! per variation, an optional boolean `persist` on every kind, an
 //! optional finite `temperatureCelsius` above absolute zero on every
 //! kind, and an optional string `modelPackage` naming a known model
-//! package on every kind). Full
+//! package on every kind, a paired optional `supplySource`/`supplyVolts`
+//! on corners only, and refusal by name of those keys on every other
+//! kind). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -109,9 +136,11 @@
 //! [`experiment_canonical_json`] re-emits compact JSON with object keys
 //! sorted recursively and number text preserved exactly (full precision, no
 //! rounding). Extra keys in the spec are preserved in the stored document
-//! and ignored at run time, except the validated `persist` handling,
-//! the validated `temperatureCelsius` handling, and the validated
-//! `modelPackage` handling above (all on every kind).
+//! and ignored at run time, except the validated `persist`,
+//! `temperatureCelsius`, and `modelPackage` handling above (all on
+//! every kind) and the validated paired `supplySource`/`supplyVolts`
+//! handling on corners only, which is refused by name on every other
+//! kind.
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1142,6 +1171,64 @@ fn experiment_validate_optional_model_package(spec: &JsonValue) -> Result<(), St
     Ok(())
 }
 
+/// Paired optional `supplySource`/`supplyVolts` on corners (the only
+/// kind whose surfaces accept a supply override): both absent is valid
+/// (the legacy default supply, byte-identical specs); exactly one
+/// present is refused by name before either value is examined --
+/// `'supplySource' requires 'supplyVolts'; supplySource and supplyVolts
+/// must be given together`, or the mirrored wording -- mirroring the
+/// structural exactly-one presence check `variations` makes before its
+/// inner fields. When both are present, `supplySource` must be a
+/// string ([`experiment_string_value`]'s `'supplySource' must be a
+/// string`) and non-empty (`'supplySource' must be a non-empty
+/// string`), and `supplyVolts` must be a finite number of any sign,
+/// including 0 and negatives ([`experiment_number_value`]'s
+/// `'supplyVolts' must be a finite number`). A present `null` counts
+/// as present for the pairing and is then wrong-typed. The corners
+/// branch calls this after `modelPackage` and before `persist`.
+fn experiment_validate_optional_supply_pair(spec: &JsonValue) -> Result<(), String> {
+    match (spec.get("supplySource"), spec.get("supplyVolts")) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(source), Some(volts)) => {
+            let name = experiment_string_value(source, "supplySource")?;
+            if name.is_empty() {
+                return Err("'supplySource' must be a non-empty string".to_string());
+            }
+            experiment_number_value(volts, "supplyVolts")?;
+            Ok(())
+        }
+    }
+}
+
+/// `supplySource`/`supplyVolts` on every non-corners kind: absent is
+/// valid; any present key -- even the full pair, even a present `null`,
+/// regardless of value or type -- is refused by name with `'<key>' is
+/// only valid for kind 'corners', not kind '<kind>'`, `supplySource`
+/// named before `supplyVolts` when both are present. Silently ignoring
+/// electrical intent on a kind that cannot honour it is worse than
+/// refusing it. Every non-corners branch calls this after
+/// `modelPackage` and before `persist`.
+fn experiment_validate_supply_absent(spec: &JsonValue, kind: &str) -> Result<(), String> {
+    for field in ["supplySource", "supplyVolts"] {
+        if spec.get(field).is_some() {
+            return Err(format!(
+                "'{field}' is only valid for kind 'corners', not kind '{kind}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1278,6 +1365,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_spec_string(spec, "measure")?;
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
+            experiment_validate_optional_supply_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1289,6 +1377,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_variations(spec)?;
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
+            experiment_validate_supply_absent(spec, kind)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1341,6 +1430,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             }
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
+            experiment_validate_supply_absent(spec, kind)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1356,6 +1446,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             }
             experiment_validate_optional_temperature_celsius(spec)?;
             experiment_validate_optional_model_package(spec)?;
+            experiment_validate_supply_absent(spec, kind)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -2441,6 +2532,331 @@ mod tests {
                     "{name}: {error}"
                 );
             }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corners_supply_pair_round_trips_and_unpaired_is_refused() {
+        // Valid pairs round-trip save/open with their exact stored text:
+        // a nominal volts, a negative volts, and an explicit 0.0.
+        let root = temporary("supply-ok");
+        for (name, source, volts) in [
+            ("nominal", "vdd", "3.3"),
+            ("negative", "vss_neg", "-1.8"),
+            ("zero", "vdd", "0.0"),
+        ] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"{source}","supplyVolts":{volts}}}"#
+            ))
+            .unwrap();
+            assert!(
+                experiment_validate_spec("corners", &spec).is_ok(),
+                "{source} {volts}"
+            );
+            ExperimentStore::save_new(&root, name, "corners", &spec).unwrap();
+            let text =
+                std::fs::read_to_string(ExperimentStore::path(&root, name).unwrap()).unwrap();
+            assert!(
+                text.contains(&format!(r#""supplySource":"{source}""#)),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!(r#""supplyVolts":{volts}"#)),
+                "{text}"
+            );
+            let opened = ExperimentStore::open(&root, name).unwrap();
+            assert_eq!(
+                experiment_canonical_json(&opened.spec),
+                experiment_canonical_json(&spec),
+                "{volts}"
+            );
+        }
+        // The exact stored bytes of the nominal case: sorted keys
+        // recursively, number text preserved.
+        assert_eq!(
+            std::fs::read_to_string(ExperimentStore::path(&root, "nominal").unwrap()).unwrap(),
+            r#"{"kind":"corners","spec":{"measure":"out","param":"rval","schematic":"divider","supplySource":"vdd","supplyVolts":3.3,"values":["1k"]}}"#
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Both absent stays valid (byte-identical legacy specs; the
+        // pre-existing corners tests exercise this throughout).
+        assert!(experiment_validate_spec("corners", &corners_spec()).is_ok());
+
+        // Exactly one present is the named pairing refusal, at
+        // validation and at save_new, storing nothing.
+        for (text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd"}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplyVolts":3.3}"#,
+                "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+        ] {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                needle,
+                "{text}"
+            );
+            let directory = temporary("supply-unpaired");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(error.to_string(), needle, "{text}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{text}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // The pairing is a presence check before either value (as the
+        // `variations` exactly-one check is): a lone wrong-typed key is
+        // still the pairing refusal, not the type refusal.
+        let lone_wrong = parse(
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplyVolts":"3.3"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            experiment_validate_spec("corners", &lone_wrong).unwrap_err(),
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+        );
+
+        // The same pairing refusals fire at open of a hand-written
+        // stored file, named as a corrupt setup.
+        let root = temporary("supply-unpaired-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (name, document, needle) in [
+            (
+                "only-source",
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd"}}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                "only-volts",
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplyVolts":3.3}}"#,
+                "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+        ] {
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                document,
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corners_supply_pair_wrong_types_and_empty_source_are_refused() {
+        // Wrong-typed values (source number/present null, volts
+        // string/present null/non-finite `1e999`) and the empty source
+        // string are the named refusals, at validation and at
+        // save_new, storing nothing. Each case carries the other key
+        // correctly, so the pairing itself is satisfied.
+        for (text, needle) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":42,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":null,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":"3.3"}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":null}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":1e999}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"","supplyVolts":3.3}"#,
+                "'supplySource' must be a non-empty string",
+            ),
+        ] {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                needle,
+                "{text}"
+            );
+            let directory = temporary("supply-wrong-type");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(error.to_string(), needle, "{text}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{text}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // The same refusals fire at open of hand-written stored files,
+        // named as corrupt setups; a valid hand-written pair opens.
+        let root = temporary("supply-wrong-type-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        std::fs::write(
+            ExperimentStore::root(&root).join("good.json"),
+            r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":3.3}}"#,
+        )
+        .unwrap();
+        assert!(ExperimentStore::open(&root, "good").is_ok());
+        for (index, (text, needle)) in [
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":42,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":null,"supplyVolts":3.3}"#,
+                "'supplySource' must be a string",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":"3.3"}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":null}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","supplyVolts":1e999}"#,
+                "'supplyVolts' must be a finite number",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"","supplyVolts":3.3}"#,
+                "'supplySource' must be a non-empty string",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("bad-{index}");
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(r#"{{"kind":"corners","spec":{text}}}"#),
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, &name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn supply_keys_are_refused_by_name_on_non_corners_kinds() {
+        // One valid-per-kind spec template per non-corners kind, with
+        // the supply segment as a replaceable placeholder (empty is
+        // the absent form).
+        let templates: &[(&str, &str)] = &[
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+
+        // Absent stays valid on every non-corners kind (byte-identical
+        // legacy specs).
+        for (kind, template) in templates {
+            let spec = parse(&template.replace("__EXTRA__", "")).unwrap();
+            assert!(
+                experiment_validate_spec(kind, &spec).is_ok(),
+                "{kind} absent"
+            );
+        }
+
+        // Any present key -- lone, the full pair (naming
+        // `supplySource` first), or a present `null` -- is refused by
+        // name on every non-corners kind, at validation and at
+        // save_new, storing nothing.
+        for (kind, template) in templates {
+            for (extra, field) in [
+                (r#","supplySource":"vdd""#, "supplySource"),
+                (r#","supplyVolts":3.3"#, "supplyVolts"),
+                (r#","supplySource":"vdd","supplyVolts":3.3"#, "supplySource"),
+                (r#","supplySource":null"#, "supplySource"),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                let needle =
+                    format!("'{field}' is only valid for kind 'corners', not kind '{kind}'");
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("supply-non-corners");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // The same refusal fires at open of a hand-written stored file
+        // on every non-corners kind, named as a corrupt setup; an
+        // absent-key hand-written spec opens.
+        let root = temporary("supply-non-corners-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            let good_text = template.replace("__EXTRA__", "");
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("good-{kind}.json")),
+                format!(r#"{{"kind":"{kind}","spec":{good_text}}}"#),
+            )
+            .unwrap();
+            assert!(
+                ExperimentStore::open(&root, &format!("good-{kind}")).is_ok(),
+                "{kind}"
+            );
+            let name = format!("bad-{kind}");
+            let spec_text =
+                template.replace("__EXTRA__", r#","supplySource":"vdd","supplyVolts":3.3"#);
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+            )
+            .unwrap();
+            let needle =
+                format!("'supplySource' is only valid for kind 'corners', not kind '{kind}'");
+            let error = ExperimentStore::open(&root, &name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                "{name}: {error}"
+            );
         }
         std::fs::remove_dir_all(root).unwrap();
     }
