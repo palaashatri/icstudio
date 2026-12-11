@@ -27,7 +27,7 @@ use icstudio_connectivity::{
 use icstudio_drc::DrcReport;
 use icstudio_experiment::{
     Corner, Distribution, MONTE_CARLO_ALGORITHM_VERSION, MonteCarlo, OptimizeOptions, Parameters,
-    Summary, Variation, minimize, run_corners_checked,
+    Summary, Variation, YieldResult, minimize, run_corners_checked,
 };
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
@@ -1050,18 +1050,36 @@ const MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS: usize = 16;
 /// Errors name the offending entry: an empty field, bad grammar,
 /// non-finite or non-numeric arguments, and a duplicate parameter are
 /// all rejected here so nothing is simulated.
+///
+/// The grammar is shared with the yield run (`Workbench::run_yield`),
+/// which draws exactly the same deterministic samples: both call
+/// [`parse_simulate_variations`] below, differing only in the action
+/// label (`"monte carlo"` here, `"yield"` there) woven into the error
+/// messages. The Monte Carlo wording is unchanged by the extraction.
 fn parse_simulate_montecarlo_variations(text: &str) -> Result<Vec<Variation>, String> {
+    parse_simulate_variations(text, "monte carlo")
+}
+
+/// Parses a Simulation-section variations field for `action` (the
+/// `"monte carlo"`/`"yield"` label in error messages), shared by
+/// [`parse_simulate_montecarlo_variations`] and the yield run's
+/// `parse_simulate_yield_variations`: see the Monte Carlo parser's docs
+/// for the grammar and discipline, which are identical for both
+/// actions (CLI `experiment montecarlo` and `experiment yield` parse
+/// `--variation` with one parser).
+fn parse_simulate_variations(text: &str, action: &str) -> Result<Vec<Variation>, String> {
     if text.trim().is_empty() {
-        return Err("simulate monte carlo requires at least one variation \
+        return Err(format!(
+            "simulate {action} requires at least one variation \
              PARAM=normal(MU,SIGMA) or PARAM=uniform(LO,HI)"
-            .to_string());
+        ));
     }
     let mut variations: Vec<Variation> = Vec::new();
     for raw_entry in text.split(';') {
         let spec = raw_entry.trim();
         let invalid = |reason: &str| {
             format!(
-                "invalid simulate monte carlo variation '{spec}': {reason}; expected \
+                "invalid simulate {action} variation '{spec}': {reason}; expected \
                  PARAM=normal(MU,SIGMA) or PARAM=uniform(LO,HI)"
             )
         };
@@ -1112,7 +1130,7 @@ fn parse_simulate_montecarlo_variations(text: &str) -> Result<Vec<Variation>, St
         };
         if variations.iter().any(|v| v.parameter == parameter) {
             return Err(format!(
-                "duplicate simulate monte carlo variation parameter '{parameter}' in \
+                "duplicate simulate {action} variation parameter '{parameter}' in \
                  '{spec}'; each parameter may be varied only once"
             ));
         }
@@ -1122,6 +1140,14 @@ fn parse_simulate_montecarlo_variations(text: &str) -> Result<Vec<Variation>, St
         });
     }
     Ok(variations)
+}
+
+/// Parses the Simulation section's yield variations field: the shared
+/// [`parse_simulate_variations`] grammar with the `"yield"` action
+/// label, so a bad yield variation names `simulate yield`, exactly as
+/// CLI `experiment yield --variation` names `experiment yield`.
+fn parse_simulate_yield_variations(text: &str) -> Result<Vec<Variation>, String> {
+    parse_simulate_variations(text, "yield")
 }
 
 /// Last Simulation-section Monte Carlo run (`Workbench::run_montecarlo`):
@@ -1192,6 +1218,146 @@ impl SimulateMonteCarloReadout {
             Some(summary) => WaveformStatsReadout::line("summary", summary),
             None => "summary: none".to_string(),
         }
+    }
+}
+
+/// Parses the Simulation section's yield spec field.
+///
+/// Format: `LOW:HIGH`, mirroring CLI `experiment yield --spec LOW:HIGH`
+/// (`parse_experiment_yield_spec` in `icstudio-cli`) on a single line:
+/// exactly one `:` separating two finite `f64` bounds on the MEASURED
+/// node voltage (argument whitespace trimmed, as in the CLI), with
+/// `low <= high`. `low == high` is allowed and means an exact-value
+/// pass: a sample passes only when its measured voltage equals that
+/// bound exactly. Passing is inclusive: a measured value in
+/// `[LOW, HIGH]` passes (see [`run_simulate_yield`]).
+///
+/// Errors name the offending text: a missing or extra `:`, an
+/// unparseable bound, a non-finite bound (`inf`/`NaN`), and
+/// `low > high` are all rejected here so nothing is simulated.
+fn parse_simulate_yield_spec(text: &str) -> Result<(f64, f64), String> {
+    let invalid = |reason: String| {
+        format!("invalid simulate yield spec '{text}': {reason}; expected LOW:HIGH")
+    };
+    let finite_arg = |part: &str, what: &str| -> Result<f64, String> {
+        let part = part.trim();
+        part.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid(format!("{what} must be a finite number")))
+    };
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() != 2 {
+        return Err(invalid(format!(
+            "expected exactly one ':' separating LOW and HIGH, found {} part(s)",
+            parts.len()
+        )));
+    }
+    let low = finite_arg(parts[0], "low bound")?;
+    let high = finite_arg(parts[1], "high bound")?;
+    if low > high {
+        return Err(invalid(format!(
+            "bounds must satisfy low <= high (low > high), got ({low}, {high})"
+        )));
+    }
+    Ok((low, high))
+}
+
+/// Two-sided standard normal quantile for a 95% interval; the same
+/// constant the library's `yield_estimate` uses (its `Z_95` is not
+/// exported, so the mirror in [`simulate_yield_outcome`] restates it,
+/// exactly as CLI `experiment yield` restates it in
+/// `EXPERIMENT_YIELD_Z_95`).
+const SIMULATE_YIELD_Z_95: f64 = 1.959_963_984_540_054;
+
+/// The yield fraction and Wilson 95% interval for `(passing, samples)`,
+/// mirroring `icstudio_experiment::yield_estimate` exactly (see
+/// [`run_simulate_yield`] for why the counting is mirrored rather than
+/// delegated): the same `z`, denominator, center, and half-width,
+/// clamped to `[0, 1]`, with the degenerate ends pinned (a zero lower
+/// bound when `passing == 0`, a unit upper bound when
+/// `passing == samples`) and the `samples == 0` case returning a `NaN`
+/// fraction with a `(0, 1)` interval. The tests cross-check this
+/// mirror against `yield_estimate` itself on a synthetic predicate.
+fn simulate_yield_outcome(passing: usize, samples: usize) -> YieldResult {
+    if samples == 0 {
+        return YieldResult {
+            samples,
+            passing,
+            yield_fraction: f64::NAN,
+            confidence_interval_95: (0.0, 1.0),
+        };
+    }
+    let n = samples as f64;
+    let p = passing as f64 / n;
+    let z_squared = SIMULATE_YIELD_Z_95 * SIMULATE_YIELD_Z_95;
+    let denominator = 1.0 + z_squared / n;
+    let center = (p + z_squared / (2.0 * n)) / denominator;
+    let half =
+        SIMULATE_YIELD_Z_95 / denominator * (p * (1.0 - p) / n + z_squared / (4.0 * n * n)).sqrt();
+    let lower = if passing == 0 {
+        0.0
+    } else {
+        (center - half).max(0.0)
+    };
+    let upper = if passing == samples {
+        1.0
+    } else {
+        (center + half).min(1.0)
+    };
+    YieldResult {
+        samples,
+        passing,
+        yield_fraction: p,
+        confidence_interval_95: (lower, upper),
+    }
+}
+
+/// Last Simulation-section yield run (`Workbench::run_yield`): the
+/// passing/samples/failed-measures accounting and the Wilson outcome
+/// ([`simulate_yield_outcome`]) over the measured samples.
+///
+/// Session-only UI state on the schematic canvas: never persisted, and
+/// the single-run Simulate summary/annotations and the corners, Monte
+/// Carlo, optimize, and sensitivity readouts are never touched by a
+/// yield run. Mirrors the CLI `experiment yield` JSON members
+/// (`samples`, `passing`, `failedMeasures`, `yield`,
+/// `confidenceInterval95`): a failed measure counts as NOT passing and
+/// in `failed_measures`, with `samples` (the total number of draws)
+/// always the denominator. Unlike Monte Carlo there are deliberately
+/// no per-sample rows in this GUI slice -- a documented GUI bound
+/// mirroring the CLI/MCP counts-only output, which likewise reports no
+/// per-sample values, only the counts, the yield fraction, and the
+/// interval. The readout is therefore the one summary line
+/// ([`Self::line`]) only.
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateYieldReadout {
+    /// Wilson outcome over `(passing, samples)` (see
+    /// [`simulate_yield_outcome`]).
+    outcome: YieldResult,
+    /// Measures that failed (an unknown or non-finite measure node, or
+    /// any other per-sample operating-point failure), counted
+    /// separately from measured out-of-spec values.
+    failed_measures: usize,
+}
+
+impl SimulateYieldReadout {
+    /// The one compact summary line, in CLI JSON field order:
+    /// `passing P/S · failedMeasures F · yield Y · CI95 [lo, hi]`,
+    /// where `Y`, `lo`, and `hi` go through the GUI's [`metric`]
+    /// formatting like the other experiment readouts (so a pinned end
+    /// renders as the literal `0` or `1`).
+    fn line(&self) -> String {
+        format!(
+            "passing {}/{} \u{00b7} failedMeasures {} \u{00b7} yield {} \
+             \u{00b7} CI95 [{}, {}]",
+            self.outcome.passing,
+            self.outcome.samples,
+            self.failed_measures,
+            metric(self.outcome.yield_fraction),
+            metric(self.outcome.confidence_interval_95.0),
+            metric(self.outcome.confidence_interval_95.1)
+        )
     }
 }
 
@@ -1690,7 +1856,8 @@ fn run_simulate_corners(
 /// Measures one node of one operating-point run with run-only parameter
 /// `overrides` applied to a copy of the session schematic, shared by the
 /// corners sweep ([`run_simulate_corners`]), the Monte Carlo run
-/// ([`run_simulate_montecarlo`]), the optimize run
+/// ([`run_simulate_montecarlo`]), the yield run
+/// ([`run_simulate_yield`]), the optimize run
 /// ([`run_simulate_optimize`], whose objective closure denormalizes its
 /// unit-box candidate into `overrides` before calling this helper), and
 /// the sensitivity run ([`run_simulate_sensitivity`], nominal and
@@ -1908,6 +2075,144 @@ fn run_simulate_montecarlo(
         samples: outcomes,
         summary,
         algorithm: MONTE_CARLO_ALGORITHM_VERSION,
+    })
+}
+
+/// Draws `samples` deterministic samples over the session schematic's
+/// declared parameters, measures one node per sample, and counts how
+/// many measured voltages fall inside the inclusive yield `spec`,
+/// mirroring CLI `experiment yield` (`experiment_yield_command` in
+/// `icstudio-cli`).
+///
+/// Every varied parameter must be declared on the session schematic
+/// (checked for all `variations` before any simulation, with a named
+/// error listing the declared parameters, exactly as the CLI refuses to
+/// vary a parameter the netlister would ignore); `variations` comes
+/// from [`parse_simulate_yield_variations`] (the parser the Monte
+/// Carlo panel uses, shared), `spec` from [`parse_simulate_yield_spec`]
+/// (`LOW:HIGH`, `low <= high`, on the measured voltage), and
+/// `seed`/`samples` are the caller's parsed
+/// `u64`/`1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`] values. Draws come
+/// from [`MonteCarlo::samples`], exactly as `experiment montecarlo`
+/// and CLI `experiment yield` draw them. Per sample, every drawn
+/// parameter overrides the session copy by its [`std::fmt::Display`]
+/// text in ABSOLUTE base units -- no suffix scaling -- the copy is
+/// flattened and measured at an operating point through
+/// [`measure_op_with_overrides`] (Moderate accuracy, dense solver, no
+/// persistence, the GUI exposing no accuracy/solver choice for a run,
+/// documented like the CLI). The stored schematic file/revision are
+/// never modified and no result set is persisted.
+///
+/// # Counting and the Wilson mirror
+///
+/// In the library, [`icstudio_experiment::yield_estimate`] applies its
+/// spec predicate to the parameter DRAWS of a Monte Carlo run. This
+/// adaptation applies the spec to the MEASURED output voltage, an
+/// outcome of a draw rather than a draw itself, so counting is done
+/// over the measured outcomes here (mirroring the CLI's manual
+/// per-sample iteration), not by calling `yield_estimate` with a
+/// predicate over the draws. A finite measured voltage inside the
+/// inclusive `[low, high]` spec passes; a finite voltage outside it
+/// does not; a failed measure (an unknown or non-finite measure node,
+/// or any other per-sample failure) counts as NOT passing and is
+/// tallied in `failed_measures`, with the total number of draws as the
+/// denominator. The yield fraction and Wilson 95% interval are then
+/// computed by [`simulate_yield_outcome`], which mirrors the library
+/// formula exactly (same `z`, clamping, and pinned ends; the tests
+/// cross-check it against `yield_estimate` on a synthetic predicate).
+///
+/// Every sample is attempted, in draw order; a failing measure never
+/// aborts the run, so this returns `Ok` with the counts-only readout
+/// even when no sample passes or every measure fails (yield 0),
+/// matching the CLI's structured-partial contract. Only pre-run
+/// failures -- an undeclared varied parameter, an unknown default
+/// package, or a project-library load failure -- return `Err`, and the
+/// caller reports those in the inspector error slot without touching
+/// any previous readout.
+#[allow(clippy::too_many_arguments)]
+fn run_simulate_yield(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    variations: &[Variation],
+    seed: u64,
+    samples: usize,
+    spec: (f64, f64),
+    measure: &str,
+) -> Result<SimulateYieldReadout, String> {
+    let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
+    for variation in variations {
+        if !session_schematic
+            .parameters()
+            .contains_key(&variation.parameter)
+        {
+            return Err(format!(
+                "simulate yield --variation '{}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                variation.parameter,
+                bounded_store_names(&declared)
+            ));
+        }
+    }
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            )
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            )
+        })?;
+    let base_library =
+        icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
+    let experiment = MonteCarlo {
+        seed,
+        samples,
+        variations: variations.to_vec(),
+    };
+    let draws = experiment.samples();
+    // Count over measured outcomes (see the function docs): a finite
+    // measured voltage inside the inclusive spec passes; a finite
+    // voltage outside it does not; every failed measure counts as not
+    // passing and is tallied separately.
+    let (spec_low, spec_high) = spec;
+    let mut passing = 0usize;
+    let mut failed_measures = 0usize;
+    for draw in &draws {
+        // Drawn values are absolute base units: the `{}` Display text is
+        // the override string (no suffix scaling).
+        let overrides: BTreeMap<String, String> = draw
+            .iter()
+            .map(|(name, value)| (name.clone(), format!("{value}")))
+            .collect();
+        let result = measure_op_with_overrides(
+            root,
+            schematic_name,
+            session_schematic,
+            &base_library,
+            &devices,
+            &models,
+            &overrides,
+            measure,
+        );
+        match result {
+            Ok(value) if value.is_finite() && (spec_low..=spec_high).contains(&value) => {
+                passing += 1;
+            }
+            Ok(value) if value.is_finite() => {}
+            Ok(_) | Err(_) => {
+                failed_measures += 1;
+            }
+        }
+    }
+    Ok(SimulateYieldReadout {
+        outcome: simulate_yield_outcome(passing, draws.len()),
+        failed_measures,
     })
 }
 
@@ -2260,6 +2565,11 @@ struct SchematicCanvas {
     /// failure, and replaced only by the next completed run -- see
     /// [`Workbench::run_montecarlo`].
     simulation_monte_carlo: Option<SimulateMonteCarloReadout>,
+    /// Last yield readout of the Simulation section; `None` until a run
+    /// completes. Kept (not cleared) by a later whole-action input
+    /// failure, and replaced only by the next completed run -- see
+    /// [`Workbench::run_yield`].
+    simulation_yield: Option<SimulateYieldReadout>,
     /// Last optimize readout of the Simulation section; `None` until a
     /// run completes. Kept (not cleared) by a later whole-action input
     /// failure, and replaced only by the next completed run -- see
@@ -3895,22 +4205,35 @@ struct SchematicForm {
     /// every Corners run.
     corners_values: Entity<InputState>,
     /// Corners sweep measure node, read by every Corners run. The
-    /// Monte Carlo run, the optimize run, and the sensitivity run reuse
-    /// this same field as their measure node (the documented coupling:
-    /// one `measure node` field in the shared param/measure row serves
-    /// all four experiment actions, so their rows need no second
-    /// measure field of their own -- see `Workbench::run_montecarlo`,
+    /// Monte Carlo run, the yield run, the optimize run, and the
+    /// sensitivity run reuse this same field as their measure node (the
+    /// documented coupling: one `measure node` field in the shared
+    /// param/measure row serves all five experiment actions, so their
+    /// rows need no second measure field of their own -- see
+    /// `Workbench::run_montecarlo`, `Workbench::run_yield`,
     /// `Workbench::run_optimize`, and `Workbench::run_sensitivity`).
     corners_measure: Entity<InputState>,
-    /// Monte Carlo seed (a `u64` decimal), read by every Monte Carlo run.
+    /// Monte Carlo seed (a `u64` decimal), read by every Monte Carlo
+    /// run and every yield run (the documented coupling: yield reuses
+    /// the Monte Carlo seed/samples/variations fields, so it needs no
+    /// second copy of them -- see `Workbench::run_yield`).
     monte_carlo_seed: Entity<InputState>,
-    /// Monte Carlo sample count (1..=256), read by every Monte Carlo run.
+    /// Monte Carlo sample count (1..=256), read by every Monte Carlo
+    /// run and every yield run (see `monte_carlo_seed`).
     monte_carlo_samples: Entity<InputState>,
     /// Monte Carlo variations (semicolon-separated
     /// `param=normal(mu,sigma)` / `param=uniform(lo,hi)` entries), read
-    /// by every Monte Carlo run. The measure node is the shared
+    /// by every Monte Carlo run and every yield run, through the one
+    /// shared parser `parse_simulate_variations` (see
+    /// `monte_carlo_seed`). The measure node is the shared
     /// `corners_measure` field above, not a field of its own.
     monte_carlo_variations: Entity<InputState>,
+    /// Yield spec (`LOW:HIGH` on the measured node voltage, inclusive;
+    /// see [`parse_simulate_yield_spec`]), read by every yield run.
+    /// Seed/samples/variations are the Monte Carlo fields above and
+    /// the measure node is the shared `corners_measure` field, so this
+    /// is the yield panel's only field of its own.
+    yield_spec: Entity<InputState>,
     /// Optimize specs (semicolon-separated `name=low:high[:start]`
     /// entries), read by every Optimize run. The measure node is the
     /// shared `corners_measure` field above, not a field of its own.
@@ -5059,6 +5382,7 @@ impl Workbench {
             simulation_controls: SimulationControls::default(),
             simulation_corners: None,
             simulation_monte_carlo: None,
+            simulation_yield: None,
             simulation_optimize: None,
             simulation_sensitivity: None,
             placements: BTreeMap::new(),
@@ -5130,6 +5454,7 @@ impl Workbench {
                 simulation_controls: SimulationControls::default(),
                 simulation_corners: None,
                 simulation_monte_carlo: None,
+                simulation_yield: None,
                 simulation_optimize: None,
                 simulation_sensitivity: None,
                 placements,
@@ -9202,6 +9527,161 @@ impl Workbench {
         }
     }
 
+    /// Runs the Simulation section's yield experiment from its fields
+    /// (`inspector-simulate-yield-spec-input` on its own row below the
+    /// sensitivity controls) plus the Monte Carlo row's seed/samples/
+    /// variations fields (`inspector-simulate-mc-seed-input`,
+    /// `inspector-simulate-mc-samples-input`, and
+    /// `inspector-simulate-mc-variations-input`) and the corners
+    /// measure field (`inspector-simulate-corners-measure-input`),
+    /// mirroring CLI `experiment yield` through
+    /// [`run_simulate_yield`].
+    ///
+    /// Field coupling (documented choices, the same as Monte Carlo):
+    /// yield reuses the Monte Carlo seed/samples/variations fields and
+    /// the corners measure field instead of dedicated copies. The
+    /// Monte Carlo row therefore serves both actions -- one typed
+    /// seed, sample count, variations list, and measure node drive
+    /// either run, and the yield surface adds only its spec field
+    /// (`LOW:HIGH` on the measured voltage, inclusive; see
+    /// [`parse_simulate_yield_spec`]). A dedicated set of fields would
+    /// have cost second copies of the same strings in the panel.
+    ///
+    /// Like Simulate, Corners, and Monte Carlo, this requires an
+    /// editable store-backed session schematic (the session copy is the
+    /// override receiver, so unsaved session edits run exactly as
+    /// Simulate sees them); without one it reports the same
+    /// `no editable schematic is open` named error. Ephemeral/read-only
+    /// canvases have no Simulation yield controls at all. The run is
+    /// operating-point only (dense, Moderate, no persistence -- see
+    /// [`run_simulate_yield`]); the analysis/solver chips of the
+    /// single-run controls do not apply to it.
+    ///
+    /// Whole-action input failures -- an empty measure field, a bad
+    /// seed (not a `u64`), a samples count outside
+    /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
+    /// ([`parse_simulate_yield_variations`]), a bad spec field
+    /// ([`parse_simulate_yield_spec`]), an undeclared varied parameter,
+    /// or a pre-run library/package failure -- land in `last_error`
+    /// (the inspector error slot shared with Simulate, Corners, and
+    /// Monte Carlo) naming the problem, simulate nothing, and leave any
+    /// previous yield readout untouched, exactly as Monte Carlo keeps
+    /// its readout on input failure. A completed run -- including one
+    /// where no sample passes (yield 0) or every measure failed --
+    /// replaces the readout with its one summary line, clears
+    /// `last_error`, and counts every failed measure as not passing
+    /// with `samples` as the denominator, matching the CLI's
+    /// structured-partial contract. There are deliberately no
+    /// per-sample rows: the counts-only summary mirrors the CLI/MCP
+    /// `experiment yield` output (see [`SimulateYieldReadout`]). The
+    /// single-run summary, pin annotations, and corners/Monte Carlo/
+    /// optimize/sensitivity readouts are never touched by a run.
+    /// Drawn values are absolute base units (see [`run_simulate_yield`]).
+    fn run_yield(&mut self, cx: &mut Context<Self>) {
+        let Some((
+            root,
+            name,
+            session_schematic,
+            seed_text,
+            samples_text,
+            variations_text,
+            measure_text,
+            spec_text,
+        )) = self.schematic.as_ref().and_then(|canvas| {
+            let session = canvas.session.as_ref()?;
+            let form = session.form.as_ref()?;
+            Some((
+                session.root.clone(),
+                session.name.clone(),
+                session.schematic.clone(),
+                // The shared Monte Carlo row fields (see the docs above).
+                form.monte_carlo_seed.read(cx).value().to_string(),
+                form.monte_carlo_samples.read(cx).value().to_string(),
+                form.monte_carlo_variations.read(cx).value().to_string(),
+                // The shared corners measure field (see the docs above).
+                form.corners_measure.read(cx).value().to_string(),
+                form.yield_spec.read(cx).value().to_string(),
+            ))
+        })
+        else {
+            self.last_error = Some("no editable schematic is open".to_string());
+            return;
+        };
+        // Whole-action validation, in the CLI's order: non-empty
+        // measure, then the seed, then the samples count, then the
+        // variations grammar, then the spec grammar, then (inside the
+        // runner) the declared-parameter check before any simulation.
+        // Any failure keeps the previous readout (see the docs above).
+        let measure = measure_text.trim();
+        if measure.is_empty() {
+            self.last_error = Some("simulate yield requires a non-empty measure value".to_string());
+            return;
+        }
+        let seed_text = seed_text.trim();
+        let seed: u64 = match seed_text.parse() {
+            Ok(seed) => seed,
+            Err(_) => {
+                self.last_error = Some(format!(
+                    "simulate yield --seed requires an unsigned 64-bit integer, \
+                     found '{seed_text}'"
+                ));
+                return;
+            }
+        };
+        let samples_text = samples_text.trim();
+        let samples_count: usize = match samples_text.parse() {
+            Ok(samples) => samples,
+            Err(_) => {
+                self.last_error = Some(format!(
+                    "simulate yield --samples requires an integer between 1 and \
+                     {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
+                ));
+                return;
+            }
+        };
+        if !(1..=MAX_SIMULATE_MONTECARLO_SAMPLES).contains(&samples_count) {
+            self.last_error = Some(format!(
+                "simulate yield --samples must be between 1 and \
+                 {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
+            ));
+            return;
+        }
+        let variations = match parse_simulate_yield_variations(&variations_text) {
+            Ok(variations) => variations,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        let spec = match parse_simulate_yield_spec(&spec_text) {
+            Ok(spec) => spec,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        match run_simulate_yield(
+            &root,
+            &name,
+            &session_schematic,
+            &variations,
+            seed,
+            samples_count,
+            spec,
+            measure,
+        ) {
+            Ok(readout) => {
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.simulation_yield = Some(readout);
+                }
+                self.last_error = None;
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
     /// Runs the Simulation section's optimize experiment from its fields
     /// (`inspector-simulate-opt-params-input` and
     /// `inspector-simulate-opt-target-input`, on their own row below the
@@ -9427,6 +9907,7 @@ impl Workbench {
                 monte_carlo_seed: cx.new(|cx| InputState::new(window, cx)),
                 monte_carlo_samples: cx.new(|cx| InputState::new(window, cx)),
                 monte_carlo_variations: cx.new(|cx| InputState::new(window, cx)),
+                yield_spec: cx.new(|cx| InputState::new(window, cx)),
                 optimize_params: cx.new(|cx| InputState::new(window, cx)),
                 optimize_target: cx.new(|cx| InputState::new(window, cx)),
                 sensitivity_params: cx.new(|cx| InputState::new(window, cx)),
@@ -26523,12 +27004,35 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // taller window helper, assertions unchanged. The measure
         // node is again the corners measure field reused as-is (the
         // documented coupling in `Workbench::run_sensitivity`): the
-        // `measure node` label above serves all four experiment
+        // `measure node` label above serves all five experiment
         // actions, keeping this surface to one row with no second
         // measure field. The comma-separated grammar rides on the
         // Sensitivity button tooltip and the field label rather than a
         // separate hint row, and is documented in full on
         // `parse_simulate_sensitivity_params`.
+        //
+        // The yield controls (CLI `experiment yield`: the same seed/
+        // samples/variations draws as Monte Carlo, a `LOW:HIGH` spec on
+        // the measured voltage, inclusive, operating point per draw,
+        // failed measures counting as not passing) get one dedicated
+        // row below the sensitivity row, reusing the Monte Carlo row's
+        // seed/samples/variations fields and the corners measure field
+        // as-is (the documented coupling in `Workbench::run_yield`) so
+        // the spec field is this surface's only field of its own.
+        // Joining the Monte Carlo row was tried first and verified not
+        // feasible: with the spec field and Yield button added beside
+        // the MC button, the Yield button fell outside the 288 px
+        // inspector at the fields' min-content widths and was not
+        // visible/clickable in the headless tests (the Monte Carlo row
+        // alone already fills its row, as above) -- one row is the
+        // minimum for a readable labelled field plus its button, so
+        // this row stands alone (appended last, displacing nothing
+        // above it) and the yield tests (like the sensitivity,
+        // optimize, and Monte Carlo tests above) use the taller
+        // window helper, assertions unchanged. The spec grammar rides
+        // on the field label (`yield spec LOW:HIGH`) and the Yield
+        // button tooltip rather than a separate hint row, and is
+        // documented in full on `parse_simulate_yield_spec`.
         if let Some(form) = canvas
             .session
             .as_ref()
@@ -26692,6 +27196,39 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-simulate-yield-spec-input",
+                        "yield spec LOW:HIGH",
+                        &form.yield_spec,
+                    ))
+                    .child(
+                        Button::new("inspector-simulate-yield-button")
+                            .label("Yield")
+                            .compact()
+                            .tooltip(
+                                "Run yield (operating point): draws the mc seed/samples/\
+                                 variations fields above and passes a sample when its \
+                                 voltage at the measure node field above is within the \
+                                 yield spec LOW:HIGH inclusive (failed measures count \
+                                 as not passing)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_yield(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
         }
         // Corners readout: one row per attempted corner
         // (`inspector-simulate-corners-<index>`, following the net-voltage
@@ -26811,6 +27348,27 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                     ),
                 ));
             }
+            simulation = simulation.child(readout);
+        }
+        // Yield readout: the one summary line
+        // (`inspector-simulate-yield-summary`: passing/samples,
+        // failedMeasures, yield, CI95 -- see
+        // [`SimulateYieldReadout::line`]). Deliberately no per-sample
+        // rows in this slice: the documented GUI bound mirrors the
+        // CLI/MCP counts-only `experiment yield` output. Rendered only
+        // after a completed run; a whole-action input failure keeps it
+        // untouched (see `Workbench::run_yield`).
+        if let Some(yield_readout) = canvas.simulation_yield.as_ref() {
+            let readout = div()
+                .id("inspector-simulate-yield-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline))
+                .child(info_row(
+                    "inspector-simulate-yield-summary",
+                    yield_readout.line(),
+                ));
             simulation = simulation.child(readout);
         }
     }
@@ -33699,6 +34257,850 @@ mod tests {
             assert!(
                 window
                     .try_find("inspector-simulate-mc-variations-input")
+                    .is_none()
+            );
+        })
+        .unwrap();
+    }
+
+    /// Temp project holding the parameterized divider, opened with its
+    /// session form created (two frames) in the taller window, for the
+    /// yield tests.
+    ///
+    /// Tall-window rationale: the yield spec field and Yield button
+    /// sit on their own row below the sensitivity row (joining the
+    /// Monte Carlo row was verified to push the Yield button outside
+    /// the inspector, see the render-site comment), and the readout
+    /// adds its summary line below the sensitivity readout. At the
+    /// default window height that row already falls toward/below the
+    /// visible fold the headless harness clicks and reads in (the
+    /// reason the sensitivity/optimize/Monte Carlo tests use this
+    /// helper), and a completed yield readout sits further down
+    /// still. The taller window (see `open_tall_workbench`) keeps the
+    /// Yield button and readout in view without touching any
+    /// assertion, the same approach as `montecarlo_workbench` for the
+    /// Monte Carlo tests.
+    fn yield_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    /// The yield field states of the open session form: the shared
+    /// Monte Carlo seed/samples/variations states, the shared measure
+    /// state (the corners measure field yield reuses), and the yield
+    /// spec state: `(seed, samples, variations, measure, spec)`.
+    #[allow(clippy::type_complexity)]
+    fn yield_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<InputState>,
+        Entity<InputState>,
+    ) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.monte_carlo_seed.clone(),
+                form.monte_carlo_samples.clone(),
+                form.monte_carlo_variations.clone(),
+                form.corners_measure.clone(),
+                form.yield_spec.clone(),
+            )
+        })
+    }
+
+    /// Sets all five yield fields (shared seed/samples/variations/
+    /// measure plus the yield spec) in one call.
+    #[allow(clippy::too_many_arguments)]
+    fn set_yield_fields(
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+        seed_state: &Entity<InputState>,
+        samples_state: &Entity<InputState>,
+        variations_state: &Entity<InputState>,
+        measure_state: &Entity<InputState>,
+        spec_state: &Entity<InputState>,
+        seed: &str,
+        samples: &str,
+        variations: &str,
+        measure: &str,
+        spec: &str,
+    ) {
+        set_input_value(window, cx, seed_state, seed);
+        set_input_value(window, cx, samples_state, samples);
+        set_input_value(window, cx, variations_state, variations);
+        set_input_value(window, cx, measure_state, measure);
+        set_input_value(window, cx, spec_state, spec);
+    }
+
+    /// Direct Wilson 95% mirror used to check yield output
+    /// independently of the production helper (same formula as the
+    /// library's `yield_estimate`: `z = 1.959963984540054`, clamped to
+    /// `[0, 1]`, degenerate ends pinned). Callers pass `samples > 0`.
+    fn yield_direct_wilson(passing: usize, samples: usize) -> (f64, f64) {
+        let n = samples as f64;
+        let p = passing as f64 / n;
+        let z: f64 = 1.959_963_984_540_054;
+        let z_squared = z * z;
+        let denominator = 1.0 + z_squared / n;
+        let center = (p + z_squared / (2.0 * n)) / denominator;
+        let half = z / denominator * (p * (1.0 - p) / n + z_squared / (4.0 * n * n)).sqrt();
+        let lower = if passing == 0 {
+            0.0
+        } else {
+            (center - half).max(0.0)
+        };
+        let upper = if passing == samples {
+            1.0
+        } else {
+            (center + half).min(1.0)
+        };
+        (lower, upper)
+    }
+
+    /// Parses the one yield summary line
+    /// (`passing P/S · failedMeasures F · yield Y · CI95 [lo, hi]`)
+    /// into `(passing, samples, failedMeasures, yield, CI low, CI high)`.
+    fn parse_yield_summary_line(line: &str) -> (usize, usize, usize, f64, f64, f64) {
+        let parts: Vec<&str> = line.split(" \u{00b7} ").collect();
+        assert_eq!(parts.len(), 4, "summary line shape: {line}");
+        let (passing_text, samples_text) = parts[0]
+            .strip_prefix("passing ")
+            .unwrap_or_else(|| panic!("summary names passing: {line}"))
+            .split_once('/')
+            .unwrap_or_else(|| panic!("summary shows P/S: {line}"));
+        let passing: usize = passing_text.parse().expect("passing count");
+        let samples: usize = samples_text.parse().expect("samples count");
+        let failed_measures: usize = parts[1]
+            .strip_prefix("failedMeasures ")
+            .unwrap_or_else(|| panic!("summary names failedMeasures: {line}"))
+            .parse()
+            .expect("failedMeasures count");
+        let yield_fraction: f64 = parts[2]
+            .strip_prefix("yield ")
+            .unwrap_or_else(|| panic!("summary names yield: {line}"))
+            .parse()
+            .expect("yield fraction");
+        let interval = parts[3]
+            .strip_prefix("CI95 [")
+            .and_then(|text| text.strip_suffix(']'))
+            .unwrap_or_else(|| panic!("summary shows CI95 [lo, hi]: {line}"));
+        let (low_text, high_text) = interval
+            .split_once(", ")
+            .unwrap_or_else(|| panic!("summary CI shows lo, hi: {line}"));
+        let low: f64 = low_text.parse().expect("CI low");
+        let high: f64 = high_text.parse().expect("CI high");
+        (passing, samples, failed_measures, yield_fraction, low, high)
+    }
+
+    #[test]
+    fn simulate_yield_wilson_mirror_matches_library_yield_estimate() {
+        // Spec parser: equal bounds are allowed (exact-value pass).
+        assert_eq!(
+            parse_simulate_yield_spec("0.5:0.5").expect("equal spec bounds"),
+            (0.5, 0.5)
+        );
+        assert_eq!(
+            parse_simulate_yield_spec("0.25:0.5").expect("spec bounds"),
+            (0.25, 0.5)
+        );
+        for bad in ["0.5", "0.5:0.25", "0.1:inf", "NaN:0.5", "0.1:0.2:0.3"] {
+            assert!(
+                parse_simulate_yield_spec(bad).is_err(),
+                "bad spec {bad} must be rejected"
+            );
+        }
+        // The production Wilson mirror agrees with the library's
+        // `yield_estimate` on a synthetic analytic predicate (the
+        // divider formula on the draws), including the degenerate ends
+        // and the empty run.
+        let experiment = MonteCarlo {
+            seed: 42,
+            samples: 16,
+            variations: vec![Variation {
+                parameter: "rval".to_string(),
+                distribution: Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let analytic = |draw: &BTreeMap<String, f64>| {
+            let out = 1000.0 / (draw["rval"] + 1000.0);
+            (0.3..=0.45).contains(&out)
+        };
+        for library in [
+            icstudio_experiment::yield_estimate(analytic, &experiment),
+            icstudio_experiment::yield_estimate(|_| false, &experiment),
+            icstudio_experiment::yield_estimate(|_| true, &experiment),
+        ] {
+            let mirror = simulate_yield_outcome(library.passing, library.samples);
+            assert_eq!(mirror.samples, library.samples);
+            assert_eq!(mirror.passing, library.passing);
+            assert!(
+                (mirror.yield_fraction - library.yield_fraction).abs() <= 1e-12,
+                "yield {} vs library {}",
+                mirror.yield_fraction,
+                library.yield_fraction
+            );
+            assert!(
+                (mirror.confidence_interval_95.0 - library.confidence_interval_95.0).abs() <= 1e-12,
+                "CI low {} vs library {}",
+                mirror.confidence_interval_95.0,
+                library.confidence_interval_95.0
+            );
+            assert!(
+                (mirror.confidence_interval_95.1 - library.confidence_interval_95.1).abs() <= 1e-12,
+                "CI high {} vs library {}",
+                mirror.confidence_interval_95.1,
+                library.confidence_interval_95.1
+            );
+        }
+        // Degenerate ends are pinned exactly, as the library pins them.
+        assert_eq!(simulate_yield_outcome(0, 16).confidence_interval_95.0, 0.0);
+        assert_eq!(simulate_yield_outcome(16, 16).confidence_interval_95.1, 1.0);
+        // The empty run mirrors the library: NaN fraction, whole interval.
+        let empty_experiment = MonteCarlo {
+            seed: 42,
+            samples: 0,
+            variations: vec![Variation {
+                parameter: "rval".to_string(),
+                distribution: Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let library_empty = icstudio_experiment::yield_estimate(|_| true, &empty_experiment);
+        let mirror_empty = simulate_yield_outcome(library_empty.passing, library_empty.samples);
+        assert_eq!(mirror_empty.samples, 0);
+        assert!(mirror_empty.yield_fraction.is_nan());
+        assert_eq!(mirror_empty.confidence_interval_95, (0.0, 1.0));
+        assert_eq!(
+            mirror_empty.confidence_interval_95,
+            library_empty.confidence_interval_95
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_uniform_draws_match_analytic_divider_and_wilson(cx: &mut TestAppContext) {
+        let (root, window, content) = yield_workbench(cx, "simulate-yield-demo");
+        let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
+        let saved = SchematicStore::open(root.path(), "divider").expect("stored divider");
+        let revision_before = saved.revision();
+        let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-yield-spec-input")
+                    .is_some()
+            );
+            assert!(window.try_find("inspector-simulate-yield-button").is_some());
+            // The shared Monte Carlo fields the yield run reuses.
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-seed-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-samples-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-variations-input")
+                    .is_some()
+            );
+            // No readout until a run completes.
+            assert!(
+                window
+                    .try_find("inspector-simulate-yield-readout")
+                    .is_none()
+            );
+
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "16",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.3:0.45",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            // A yield run never touches the single-run summary or the
+            // corners/Monte Carlo/optimize/sensitivity readouts.
+            assert!(window.try_find("inspector-simulate-run").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-readout")
+                    .is_none()
+            );
+            assert!(window.try_find("inspector-simulate-mc-readout").is_none());
+            assert!(window.try_find("inspector-simulate-opt-readout").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-readout")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-yield-readout")
+                    .is_some()
+            );
+
+            // Independent expectation from direct Monte Carlo draws
+            // plus the analytic divider formula (1 V in, fixed
+            // r2val=1000, so out = 1000 / (rval + 1000)).
+            let (spec_low, spec_high): (f64, f64) = (0.3, 0.45);
+            let direct = MonteCarlo {
+                seed: 42,
+                samples: 16,
+                variations: vec![Variation {
+                    parameter: "rval".to_string(),
+                    distribution: Distribution::Uniform {
+                        low: 1000.0,
+                        high: 3000.0,
+                    },
+                }],
+            };
+            let analytic_values: Vec<f64> = direct
+                .samples()
+                .iter()
+                .map(|draw| 1000.0 / (draw["rval"] + 1000.0))
+                .collect();
+            let expected_passing = analytic_values
+                .iter()
+                .filter(|&value| (spec_low..=spec_high).contains(value))
+                .count();
+            assert!(
+                expected_passing > 0 && expected_passing < 16,
+                "spec {spec_low}:{spec_high} must partially pass, got \
+                 {expected_passing}/16 from analytic values {analytic_values:?}"
+            );
+            let expected_yield = expected_passing as f64 / 16.0;
+            let expected_ci = yield_direct_wilson(expected_passing, 16);
+            // Cross-check: direct Wilson against the library estimate.
+            let library = icstudio_experiment::yield_estimate(
+                |draw| {
+                    let out = 1000.0 / (draw["rval"] + 1000.0);
+                    (spec_low..=spec_high).contains(&out)
+                },
+                &direct,
+            );
+            assert_eq!(library.samples, 16);
+            assert_eq!(library.passing, expected_passing);
+            assert!(
+                (expected_ci.0 - library.confidence_interval_95.0).abs() <= 1e-12,
+                "direct Wilson low {} vs library {}",
+                expected_ci.0,
+                library.confidence_interval_95.0
+            );
+            assert!(
+                (expected_ci.1 - library.confidence_interval_95.1).abs() <= 1e-12,
+                "direct Wilson high {} vs library {}",
+                expected_ci.1,
+                library.confidence_interval_95.1
+            );
+
+            // The rendered summary line carries the same counts and
+            // numbers (through the GUI `metric` formatting, so the
+            // comparison allows its 6-decimal rounding).
+            let summary_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (passing, samples, failed, yielded, low, high) =
+                parse_yield_summary_line(&summary_line);
+            assert_eq!(passing, expected_passing, "{summary_line}");
+            assert_eq!(samples, 16, "{summary_line}");
+            assert_eq!(failed, 0, "{summary_line}");
+            assert!(
+                (yielded - expected_yield).abs() <= 1e-6,
+                "yield {yielded} vs expected {expected_yield}: {summary_line}"
+            );
+            assert!(
+                (yielded - library.yield_fraction).abs() <= 1e-6,
+                "yield {yielded} vs library {}: {summary_line}",
+                library.yield_fraction
+            );
+            assert!(
+                (low - expected_ci.0).abs() <= 1e-6,
+                "CI low {low} vs expected {}: {summary_line}",
+                expected_ci.0
+            );
+            assert!(
+                (high - expected_ci.1).abs() <= 1e-6,
+                "CI high {high} vs expected {}: {summary_line}",
+                expected_ci.1
+            );
+        })
+        .unwrap();
+
+        // The stored readout is the CLI-shaped result, matching the
+        // library estimate on the analytic predicate exactly.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_yield
+                    .clone()
+            })
+            .expect("yield readout");
+        let direct = MonteCarlo {
+            seed: 42,
+            samples: 16,
+            variations: vec![Variation {
+                parameter: "rval".to_string(),
+                distribution: Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let library = icstudio_experiment::yield_estimate(
+            |draw| {
+                let out = 1000.0 / (draw["rval"] + 1000.0);
+                (0.3..=0.45).contains(&out)
+            },
+            &direct,
+        );
+        assert_eq!(readout.outcome.samples, 16);
+        assert_eq!(readout.outcome.passing, library.passing);
+        assert_eq!(readout.failed_measures, 0);
+        assert!(
+            (readout.outcome.yield_fraction - library.yield_fraction).abs() <= 1e-12,
+            "yield {} vs library {}",
+            readout.outcome.yield_fraction,
+            library.yield_fraction
+        );
+        assert!(
+            (readout.outcome.confidence_interval_95.0 - library.confidence_interval_95.0).abs()
+                <= 1e-12,
+            "CI low {} vs library {}",
+            readout.outcome.confidence_interval_95.0,
+            library.confidence_interval_95.0
+        );
+        assert!(
+            (readout.outcome.confidence_interval_95.1 - library.confidence_interval_95.1).abs()
+                <= 1e-12,
+            "CI high {} vs library {}",
+            readout.outcome.confidence_interval_95.1,
+            library.confidence_interval_95.1
+        );
+
+        // The stored schematic is untouched by the run: same bytes,
+        // same revision, same declared parameter values.
+        assert_eq!(
+            std::fs::read(&schematic_file).expect("stored schematic bytes"),
+            bytes_before
+        );
+        let stored = SchematicStore::open(root.path(), "divider").expect("reopen stored divider");
+        assert_eq!(stored.revision(), revision_before);
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_none_and_all_pass_pin_the_interval_ends(cx: &mut TestAppContext) {
+        let (_root, window, content) = yield_workbench(cx, "simulate-yield-pins");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // None pass: the analytic output range is [0.25, 0.5], so
+            // spec 0.9:1 passes nothing. The CI lower end pins to 0.
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.9:1",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let none_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("none summary line")
+                .to_string();
+            let (passing, samples, failed, yielded, low, high) =
+                parse_yield_summary_line(&none_line);
+            assert_eq!((passing, samples, failed), (0, 4, 0), "{none_line}");
+            assert_eq!(yielded, 0.0, "{none_line}");
+            assert_eq!(low, 0.0, "lower end pinned: {none_line}");
+            let expected_upper = yield_direct_wilson(0, 4).1;
+            assert!(
+                (high - expected_upper).abs() <= 1e-6,
+                "CI high {high} vs expected {expected_upper}: {none_line}"
+            );
+
+            // All pass: spec 0.2:0.6 covers the whole analytic range.
+            // The CI upper end pins to 1.
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.2:0.6",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let all_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("all summary line")
+                .to_string();
+            let (passing, samples, failed, yielded, low, high) =
+                parse_yield_summary_line(&all_line);
+            assert_eq!((passing, samples, failed), (4, 4, 0), "{all_line}");
+            assert_eq!(yielded, 1.0, "{all_line}");
+            assert_eq!(high, 1.0, "upper end pinned: {all_line}");
+            let expected_lower = yield_direct_wilson(4, 4).0;
+            assert!(
+                (low - expected_lower).abs() <= 1e-6,
+                "CI low {low} vs expected {expected_lower}: {all_line}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_unknown_measure_node_counts_every_measure_failed(cx: &mut TestAppContext) {
+        let (_root, window, content) = yield_workbench(cx, "simulate-yield-missing-node");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "missing-node",
+                "0.3:0.45",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+
+            // The action itself succeeds (structured partial results,
+            // as in the CLI): no inspector error, passing 0, every
+            // measure failed, yield 0, lower CI end pinned.
+            assert!(window.try_find("inspector-error").is_none());
+            let summary_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (passing, samples, failed, yielded, low, _high) =
+                parse_yield_summary_line(&summary_line);
+            assert_eq!((passing, samples, failed), (0, 4, 4), "{summary_line}");
+            assert_eq!(yielded, 0.0, "{summary_line}");
+            assert_eq!(low, 0.0, "{summary_line}");
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_yield
+                    .clone()
+            })
+            .expect("yield readout");
+        assert_eq!(readout.outcome.passing, 0);
+        assert_eq!(readout.outcome.samples, 4);
+        assert_eq!(readout.failed_measures, 4);
+        assert_eq!(readout.outcome.yield_fraction, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_bad_specs_are_named_errors_and_keep_previous_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = yield_workbench(cx, "simulate-yield-bad-specs");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A completed run first, so there is a readout to keep.
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.3:0.45",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("good summary line")
+                .to_string();
+
+            // Every bad spec shape is a whole-action input failure: a
+            // named inspector error, nothing simulated, and the
+            // previous readout kept untouched.
+            let cases: [(&str, &str); 4] = [
+                ("0.45:0.3", "low <= high (low > high)"),
+                ("0.3", "exactly one ':'"),
+                ("0.3:inf", "high bound must be a finite number"),
+                ("NaN:0.45", "low bound must be a finite number"),
+            ];
+            for (spec, reason) in cases {
+                set_yield_fields(
+                    window,
+                    cx,
+                    &seed_state,
+                    &samples_state,
+                    &variations_state,
+                    &measure_state,
+                    &spec_state,
+                    "42",
+                    "4",
+                    "rval=uniform(1000,3000)",
+                    "out",
+                    spec,
+                );
+                window.click("inspector-simulate-yield-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .unwrap_or_else(|| panic!("spec {spec}: named error expected"))
+                    .to_string();
+                assert!(
+                    error.contains(&format!("invalid simulate yield spec '{spec}'")),
+                    "spec {spec}: {error}"
+                );
+                assert!(error.contains(reason), "spec {spec}: {error}");
+                assert!(error.contains("expected LOW:HIGH"), "spec {spec}: {error}");
+                assert!(
+                    window
+                        .try_find("inspector-simulate-yield-readout")
+                        .is_some(),
+                    "spec {spec}: the previous readout is kept"
+                );
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-yield-summary")
+                        .value()
+                        .expect("kept summary line"),
+                    good_line.as_str(),
+                    "spec {spec}: the previous readout is unchanged"
+                );
+            }
+
+            // A completed run again replaces the readout and clears
+            // the inspector error.
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.3:0.45",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-summary")
+                    .value()
+                    .expect("restored summary line"),
+                good_line.as_str()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_undeclared_varied_parameter_is_a_named_error(cx: &mut TestAppContext) {
+        let (_root, window, content) = yield_workbench(cx, "simulate-yield-undeclared");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // A completed run first, so there is a readout to keep.
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "2",
+                "rval=uniform(1000,2000)",
+                "out",
+                "0.3:0.45",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("good summary line")
+                .to_string();
+
+            // One declared and one undeclared variation: every varied
+            // parameter is checked, so the error names the undeclared
+            // one and lists the declared parameters, and the previous
+            // readout is kept untouched.
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "2",
+                "rval=uniform(1000,2000);nope=normal(1,1)",
+                "out",
+                "0.3:0.45",
+            );
+            window.click("inspector-simulate-yield-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("undeclared-variation error")
+                .to_string();
+            assert!(
+                error.contains("--variation 'nope' is not declared on schematic 'divider'"),
+                "{error}"
+            );
+            assert!(error.contains("declared parameters:"), "{error}");
+            assert!(error.contains("rval"), "{error}");
+            assert!(error.contains("r2val"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-summary")
+                    .value()
+                    .expect("kept summary line"),
+                good_line.as_str()
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_controls_require_an_editable_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Ephemeral (non-store) schematic: no Simulation section yield
+        // controls at all, mirroring Monte Carlo/Corners/Simulate's
+        // session requirement.
+        let workbench = Workbench::new(None, None).with_schematic(divider_fixture());
+        let (window, _content) = open_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-simulate-yield-button").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-yield-spec-input")
                     .is_none()
             );
         })
