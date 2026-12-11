@@ -17,7 +17,13 @@ use icstudio_platform::{
     licence::LicencePolicy,
     parse_cargo_lock,
 };
-use icstudio_project::{LinkKind, ObjectId, Revision, ViewLink, ViewLinks};
+use icstudio_project::{
+    EXPERIMENT_SETUP_KINDS, ExperimentStore, LinkKind, ObjectId, Revision, StoredExperiment,
+    ViewLink, ViewLinks, experiment_canonical_json, experiment_integer_value,
+    experiment_number_value, experiment_required, experiment_spec_array, experiment_spec_integer,
+    experiment_spec_number, experiment_spec_string, experiment_string_value,
+    experiment_validate_spec,
+};
 
 pub mod tapeout;
 
@@ -138,6 +144,12 @@ impl From<icstudio_project::LayoutStoreError> for CliError {
 
 impl From<icstudio_project::TechnologyStoreError> for CliError {
     fn from(error: icstudio_project::TechnologyStoreError) -> Self {
+        CliError::Failure(error.to_string())
+    }
+}
+
+impl From<icstudio_project::ExperimentStoreError> for CliError {
+    fn from(error: icstudio_project::ExperimentStoreError) -> Self {
         CliError::Failure(error.to_string())
     }
 }
@@ -2683,510 +2695,36 @@ fn experiment_sensitivity_json(
     )
 }
 
-/// Directory under `.icstudio` holding saved experiment setups (CLI-local
-/// storage; see the saved-setup commands below).
-const EXPERIMENT_SETUPS_DIRECTORY: &str = "experiments";
-
 /// Maximum bytes of a saved experiment setup: the `--spec` file at save
-/// time, the canonical stored document, and the stored file at read time.
-/// Specs are small by construction (the one-shot experiment commands are
-/// themselves bounded), so 64 KiB is generous headroom, not a tight bound.
-const MAX_EXPERIMENT_SETUP_BYTES: usize = 64 * 1024;
-
-/// The experiment kinds a saved setup may name: exactly the one-shot
-/// `experiment` subcommands it can be re-run as.
-const EXPERIMENT_SETUP_KINDS: [&str; 5] =
-    ["corners", "montecarlo", "optimize", "sensitivity", "yield"];
-
-static EXPERIMENT_SETUP_TEMPORARY: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+/// time is capped here in the CLI, and the shared store applies the same
+/// bound to the canonical stored document and to the stored file at read
+/// time. Specs are small by construction (the one-shot experiment commands
+/// are themselves bounded), so 64 KiB is generous headroom, not a tight
+/// bound.
+const MAX_EXPERIMENT_SETUP_BYTES: usize = icstudio_project::MAX_EXPERIMENT_SETUP_BYTES;
 
 /// Saved experiment setups: `experiment save|list|show|delete|run`.
 ///
-/// Storage is CLI-local (no project-crate store yet): each setup lives at
-/// `<project>/.icstudio/experiments/<name>.json`, mirroring the technology
-/// store's conventions (`icstudio_project::TechnologyStore`): names are
-/// validated with `ProjectNames::component("experiment", ..)` (1..=128
-/// bytes of `[A-Za-z0-9_.-]`, never `.` or `..`), saves are create-only and
-/// refuse a clobber with `experiment '<name>' already exists` (the stored
-/// file left unchanged), a missing setup is the named error
-/// `unknown experiment '<name>'`, and publishing writes and syncs a
-/// temporary sibling file and renames it onto the destination (re-checking
-/// for an existing destination immediately before the rename).
-///
-/// The stored document is `{"kind":KIND,"spec":{...}}` where `spec` uses
-/// the MCP tool argument names per kind:
-///
-/// - corners: `{schematic, param, values:[strings], measure}`
-/// - montecarlo: `{schematic, measure, seed, samples,
-///   variations:[{parameter, uniform:{low,high}} |
-///   {parameter, normal:{mean,stddev}}]}`
-/// - optimize: `{schematic, measure, target,
-///   parameters:[{name,low,high,start?}], maxIterations?, tolerance?}`
-/// - sensitivity: `{schematic, measure, parameters:[names], stepScale?}`
-/// - yield: `{schematic, measure, seed, samples, variations:[...],
-///   spec:{low,high}}` (variations in the montecarlo shape)
-///
-/// Save-time validation is shallow by design: the spec file must parse as
-/// JSON, the kind must be known, and the required keys must be present
-/// with the right JSON types (strings where strings belong, finite numbers
-/// where numbers belong, unsigned integers for `seed`/`samples`/
-/// `maxIterations`, arrays of the right element type, and exactly one of
-/// `uniform`/`normal` per variation). Full semantic validation (declared
-/// parameters, bounds ordering, sample ranges, duplicates, finite
-/// targets) happens at run time through the one-shot arms, exactly as a
-/// direct invocation would. One encoding constraint is checked at save
-/// (and again at run conversion): a corners `values` entry must not
-/// contain `,`, because the `--values` grammar is comma-joined.
-///
-/// The stored bytes are a canonical re-emission of the parsed spec: the
-/// platform JSON reader preserves number source text and member order, and
-/// the writer here (`experiment_canonical_json`) re-emits compact JSON
-/// with object keys sorted recursively and number text preserved exactly
-/// (full precision, no rounding). Extra keys in the spec are preserved in
-/// the stored document and ignored at run time.
-///
-/// Both the `--spec` input file and the stored file are capped at
-/// [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized file is a named error
-/// naming it and its size.
-///
-/// Corrupt stored files are never silently skipped: `list`, `show`, and
-/// `run` all validate every file they read and fail the whole command
-/// with `invalid experiment '<name>': ...` naming the offending setup
-/// (a malformed JSON document, an unknown kind, a missing/non-object
-/// `spec`, or a spec that fails the same shallow validation as a save).
-/// `list` therefore prints nothing when any stored file is corrupt.
-struct StoredExperiment {
-    kind: String,
-    spec: JsonValue,
-    document: JsonValue,
-}
-
-/// `<project>/.icstudio/experiments`.
-fn experiment_setup_directory(project: &Path) -> PathBuf {
-    project
-        .join(icstudio_project::STATE_DIRECTORY)
-        .join(EXPERIMENT_SETUPS_DIRECTORY)
-}
-
-/// Validated saved-experiment name, mirroring the technology store's
-/// `checked_name`: `ProjectNames` component rules plus the `.`/`..`
-/// file-name refusal, with the same message wordings.
-fn experiment_checked_name(name: &str) -> Result<String, CliError> {
-    let checked = icstudio_project::ProjectNames::component("experiment", name.to_string())
-        .map_err(|error| CliError::Failure(error.to_string()))?;
-    if checked == "." || checked == ".." {
-        return Err(CliError::Failure(format!(
-            "experiment name '{checked}' is not a file name"
-        )));
-    }
-    Ok(checked)
-}
-
-/// Path of the stored setup `checked_name` (already validated).
-fn experiment_setup_file(project: &Path, checked_name: &str) -> PathBuf {
-    experiment_setup_directory(project).join(format!("{checked_name}.json"))
-}
-
+/// Storage is the shared [`ExperimentStore`] in `icstudio-project` (the
+/// same store the MCP `experiment.save|list|show|delete|run` tools use):
+/// each setup lives at `<project>/.icstudio/experiments/<name>.json`,
+/// names are validated exactly as the technology store validates them,
+/// saves are create-only, and publishing is temp-file-plus-sync-plus-rename.
+/// The stored document is `{"kind":KIND,"spec":{...}}` with `spec` using
+/// the MCP tool argument names per kind; save-time validation is the
+/// store's shallow [`experiment_validate_spec`], the stored bytes are its
+/// canonical re-emission (sorted keys, exact number text), and corrupt
+/// stored files fail the whole `list`/`show`/`run` command with a named
+/// `invalid experiment '<name>': ...` error. See `ExperimentStore` in
+/// `icstudio-project` for the full contract; this module keeps only the
+/// CLI-specific pieces: reading the `--spec` file, the usage-shaped
+/// unknown-kind error, and the argv synthesis that re-runs a saved setup
+/// through the one-shot arms.
 fn experiment_unknown_kind(kind: &str) -> CliError {
     usage(format!(
         "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
          'optimize', 'sensitivity', or 'yield'"
     ))
-}
-
-/// Compact canonical JSON: object keys sorted recursively, number source
-/// text preserved exactly as parsed (see the saved-setup docs above).
-fn experiment_canonical_json(value: &JsonValue) -> String {
-    match value {
-        JsonValue::Null => "null".to_string(),
-        JsonValue::Bool(flag) => flag.to_string(),
-        JsonValue::Number(raw) => raw.clone(),
-        JsonValue::String(text) => json_string(text),
-        JsonValue::Array(items) => format!(
-            "[{}]",
-            items
-                .iter()
-                .map(experiment_canonical_json)
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        JsonValue::Object(object) => {
-            let mut members: Vec<(&str, &JsonValue)> = object.iter().collect();
-            members.sort_by(|left, right| left.0.cmp(right.0));
-            format!(
-                "{{{}}}",
-                members
-                    .iter()
-                    .map(|(key, member)| format!(
-                        "{}:{}",
-                        json_string(key),
-                        experiment_canonical_json(member)
-                    ))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
-        }
-    }
-}
-
-/// Required object field, in saved-spec shallow-validation messages.
-fn experiment_required<'a>(
-    object: &'a JsonValue,
-    field: &str,
-    label: &str,
-) -> Result<&'a JsonValue, String> {
-    object
-        .get(field)
-        .ok_or_else(|| format!("missing required field '{label}'"))
-}
-
-fn experiment_string_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
-    value
-        .as_str()
-        .ok_or_else(|| format!("'{label}' must be a string"))
-}
-
-/// Finite JSON number, returned as its exact source text (full precision).
-fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
-    match value {
-        JsonValue::Number(raw) if raw.parse::<f64>().is_ok_and(|number| number.is_finite()) => {
-            Ok(raw)
-        }
-        _ => Err(format!("'{label}' must be a finite number")),
-    }
-}
-
-fn experiment_array_value<'a>(
-    value: &'a JsonValue,
-    label: &str,
-) -> Result<&'a [JsonValue], String> {
-    value
-        .as_array()
-        .ok_or_else(|| format!("'{label}' must be an array"))
-}
-
-/// Unsigned-integer JSON number (`seed`, `samples`, `maxIterations`): an
-/// integer-valued number, canonicalized to its `u64` value so spellings
-/// like `42.0` run identically to `42`.
-fn experiment_integer_value(value: &JsonValue, label: &str) -> Result<u64, String> {
-    let invalid = || format!("'{label}' must be an unsigned 64-bit integer");
-    let JsonValue::Number(raw) = value else {
-        return Err(invalid());
-    };
-    if let Ok(integer) = raw.parse::<u64>() {
-        return Ok(integer);
-    }
-    match raw.parse::<f64>() {
-        Ok(number)
-            if number.is_finite()
-                && number.fract() == 0.0
-                && (0.0..=u64::MAX as f64).contains(&number) =>
-        {
-            Ok(number as u64)
-        }
-        _ => Err(invalid()),
-    }
-}
-
-fn experiment_spec_string<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a str, String> {
-    experiment_string_value(experiment_required(spec, field, field)?, field)
-}
-
-fn experiment_spec_number<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a str, String> {
-    experiment_number_value(experiment_required(spec, field, field)?, field)
-}
-
-fn experiment_spec_integer(spec: &JsonValue, field: &str) -> Result<u64, String> {
-    experiment_integer_value(experiment_required(spec, field, field)?, field)
-}
-
-fn experiment_spec_array<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a [JsonValue], String> {
-    experiment_array_value(experiment_required(spec, field, field)?, field)
-}
-
-/// Shallow validation of one montecarlo/yield `variations` array (see the
-/// saved-setup docs): each entry is an object with a string `parameter`
-/// and exactly one distribution object holding its two finite numbers.
-fn experiment_validate_variations(spec: &JsonValue) -> Result<(), String> {
-    let variations = experiment_spec_array(spec, "variations")?;
-    for (index, entry) in variations.iter().enumerate() {
-        let label = format!("variations[{index}]");
-        if !matches!(entry, JsonValue::Object(_)) {
-            return Err(format!("'{label}' must be an object"));
-        }
-        let parameter_label = format!("{label}.parameter");
-        experiment_string_value(
-            experiment_required(entry, "parameter", &parameter_label)?,
-            &parameter_label,
-        )?;
-        let distribution_fields =
-            |distribution: &JsonValue, fields: [&str; 2], kind_label: &str| -> Result<(), String> {
-                if !matches!(distribution, JsonValue::Object(_)) {
-                    return Err(format!("'{kind_label}' must be an object"));
-                }
-                for field in fields {
-                    let field_label = format!("{kind_label}.{field}");
-                    experiment_number_value(
-                        experiment_required(distribution, field, &field_label)?,
-                        &field_label,
-                    )?;
-                }
-                Ok(())
-            };
-        match (entry.get("uniform"), entry.get("normal")) {
-            (Some(_), Some(_)) => {
-                return Err(format!(
-                    "'{label}' must contain exactly one of 'uniform' or 'normal', found both"
-                ));
-            }
-            (None, None) => {
-                return Err(format!(
-                    "'{label}' must contain exactly one of 'uniform' or 'normal', found neither"
-                ));
-            }
-            (Some(distribution), None) => {
-                distribution_fields(distribution, ["low", "high"], &format!("{label}.uniform"))?;
-            }
-            (None, Some(distribution)) => {
-                distribution_fields(distribution, ["mean", "stddev"], &format!("{label}.normal"))?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Shallow validation of a saved spec for `kind` (see the saved-setup
-/// docs): required keys present with the right JSON types. Returns the
-/// bare reason; callers add the file/experiment context.
-fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), String> {
-    if !matches!(spec, JsonValue::Object(_)) {
-        return Err("'spec' must be a JSON object".to_string());
-    }
-    match kind {
-        "corners" => {
-            experiment_spec_string(spec, "schematic")?;
-            experiment_spec_string(spec, "param")?;
-            let values = experiment_spec_array(spec, "values")?;
-            for (index, value) in values.iter().enumerate() {
-                let label = format!("values[{index}]");
-                let text = experiment_string_value(value, &label)?;
-                if text.contains(',') {
-                    return Err(format!(
-                        "'{label}' must not contain ','; corner values are joined with ',' for --values"
-                    ));
-                }
-            }
-            experiment_spec_string(spec, "measure")?;
-            Ok(())
-        }
-        "montecarlo" | "yield" => {
-            experiment_spec_string(spec, "schematic")?;
-            experiment_spec_string(spec, "measure")?;
-            experiment_spec_integer(spec, "seed")?;
-            experiment_spec_integer(spec, "samples")?;
-            experiment_validate_variations(spec)?;
-            if kind == "yield" {
-                let yield_spec = experiment_required(spec, "spec", "spec")?;
-                if !matches!(yield_spec, JsonValue::Object(_)) {
-                    return Err("'spec' must be an object".to_string());
-                }
-                experiment_number_value(
-                    experiment_required(yield_spec, "low", "spec.low")?,
-                    "spec.low",
-                )?;
-                experiment_number_value(
-                    experiment_required(yield_spec, "high", "spec.high")?,
-                    "spec.high",
-                )?;
-            }
-            Ok(())
-        }
-        "optimize" => {
-            experiment_spec_string(spec, "schematic")?;
-            experiment_spec_string(spec, "measure")?;
-            experiment_spec_number(spec, "target")?;
-            let parameters = experiment_spec_array(spec, "parameters")?;
-            for (index, entry) in parameters.iter().enumerate() {
-                let label = format!("parameters[{index}]");
-                if !matches!(entry, JsonValue::Object(_)) {
-                    return Err(format!("'{label}' must be an object"));
-                }
-                let field_label = format!("{label}.name");
-                experiment_string_value(
-                    experiment_required(entry, "name", &field_label)?,
-                    &field_label,
-                )?;
-                for field in ["low", "high"] {
-                    let field_label = format!("{label}.{field}");
-                    experiment_number_value(
-                        experiment_required(entry, field, &field_label)?,
-                        &field_label,
-                    )?;
-                }
-                if let Some(start) = entry.get("start") {
-                    let field_label = format!("{label}.start");
-                    experiment_number_value(start, &field_label)?;
-                }
-            }
-            if let Some(max_iterations) = spec.get("maxIterations") {
-                experiment_integer_value(max_iterations, "maxIterations")?;
-            }
-            if let Some(tolerance) = spec.get("tolerance") {
-                experiment_number_value(tolerance, "tolerance")?;
-            }
-            Ok(())
-        }
-        "sensitivity" => {
-            experiment_spec_string(spec, "schematic")?;
-            experiment_spec_string(spec, "measure")?;
-            let parameters = experiment_spec_array(spec, "parameters")?;
-            for (index, value) in parameters.iter().enumerate() {
-                experiment_string_value(value, &format!("parameters[{index}]"))?;
-            }
-            if let Some(step_scale) = spec.get("stepScale") {
-                experiment_number_value(step_scale, "stepScale")?;
-            }
-            Ok(())
-        }
-        other => Err(format!(
-            "unknown kind '{other}'; expected 'corners', 'montecarlo', \
-             'optimize', 'sensitivity', or 'yield'"
-        )),
-    }
-}
-
-/// Reads, caps, parses, and shallow-validates the stored setup `name`
-/// (see the saved-setup docs for the named errors: missing, oversized,
-/// and corrupt files).
-fn read_experiment_setup(project: &Path, name: &str) -> Result<StoredExperiment, CliError> {
-    let checked = experiment_checked_name(name)?;
-    let destination = experiment_setup_file(project, &checked);
-    let bytes = match std::fs::read(&destination) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(CliError::Failure(format!("unknown experiment '{checked}'")));
-        }
-        Err(error) => {
-            return Err(CliError::Failure(format!(
-                "cannot read experiment '{checked}': {error}"
-            )));
-        }
-    };
-    if bytes.len() > MAX_EXPERIMENT_SETUP_BYTES {
-        return Err(CliError::Failure(format!(
-            "stored experiment '{checked}' exceeds {MAX_EXPERIMENT_SETUP_BYTES} bytes (got {} bytes)",
-            bytes.len()
-        )));
-    }
-    let text = String::from_utf8(bytes).map_err(|error| {
-        CliError::Failure(format!(
-            "invalid experiment '{checked}': stored file is not valid UTF-8: {error}"
-        ))
-    })?;
-    let document = icstudio_platform::json::parse(&text)
-        .map_err(|error| CliError::Failure(format!("invalid experiment '{checked}': {error}")))?;
-    if !matches!(document, JsonValue::Object(_)) {
-        return Err(CliError::Failure(format!(
-            "invalid experiment '{checked}': expected a JSON object with 'kind' and 'spec'"
-        )));
-    }
-    let kind_value = document.get("kind").ok_or_else(|| {
-        CliError::Failure(format!(
-            "invalid experiment '{checked}': missing required field 'kind'"
-        ))
-    })?;
-    let kind = kind_value.as_str().ok_or_else(|| {
-        CliError::Failure(format!(
-            "invalid experiment '{checked}': 'kind' must be a string"
-        ))
-    })?;
-    if !EXPERIMENT_SETUP_KINDS.contains(&kind) {
-        return Err(CliError::Failure(format!(
-            "invalid experiment '{checked}': unknown kind '{kind}'; expected 'corners', \
-             'montecarlo', 'optimize', 'sensitivity', or 'yield'"
-        )));
-    }
-    let spec = document.get("spec").ok_or_else(|| {
-        CliError::Failure(format!(
-            "invalid experiment '{checked}': missing required field 'spec'"
-        ))
-    })?;
-    experiment_validate_spec(kind, spec).map_err(|reason| {
-        CliError::Failure(format!(
-            "invalid experiment '{checked}': invalid spec for kind '{kind}': {reason}"
-        ))
-    })?;
-    Ok(StoredExperiment {
-        kind: kind.to_string(),
-        spec: spec.clone(),
-        document,
-    })
-}
-
-/// Unique sibling temporary path for a saved-setup atomic publish.
-fn experiment_temporary_sibling(destination: &Path) -> PathBuf {
-    let sequence = EXPERIMENT_SETUP_TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let file_name = destination
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("experiment");
-    destination.with_file_name(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        sequence
-    ))
-}
-
-/// Writes and fsyncs one staged saved-setup file.
-fn experiment_write_synced(path: &Path, bytes: &[u8], name: &str) -> Result<(), CliError> {
-    let mut file = std::fs::File::create(path)
-        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
-    file.write_all(bytes)
-        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
-    file.flush()
-        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
-    file.sync_all()
-        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
-    Ok(())
-}
-
-/// Create-only publish of `document` as setup `name` (see the saved-setup
-/// docs): a clobber is refused with `experiment '<name>' already exists`
-/// and the stored file left unchanged, checked again immediately before
-/// the rename.
-fn store_experiment_setup(project: &Path, name: &str, document: &str) -> Result<(), CliError> {
-    let checked = experiment_checked_name(name)?;
-    let destination = experiment_setup_file(project, &checked);
-    if destination.exists() {
-        return Err(CliError::Failure(format!(
-            "experiment '{checked}' already exists"
-        )));
-    }
-    let directory = experiment_setup_directory(project);
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        CliError::Failure(format!(
-            "cannot create experiment directory '{}': {error}",
-            directory.display()
-        ))
-    })?;
-    let temporary = experiment_temporary_sibling(&destination);
-    let staged = (|| -> Result<(), CliError> {
-        experiment_write_synced(&temporary, document.as_bytes(), &checked)?;
-        if destination.exists() {
-            return Err(CliError::Failure(format!(
-                "experiment '{checked}' already exists"
-            )));
-        }
-        std::fs::rename(&temporary, &destination).map_err(|error| {
-            CliError::Failure(format!("cannot store experiment '{checked}': {error}"))
-        })?;
-        Ok(())
-    })();
-    if staged.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    staged
 }
 
 /// `experiment save --path PATH --name NAME --kind KIND --spec FILE`:
@@ -3210,7 +2748,7 @@ fn experiment_save_command(
     let spec_display =
         take_option(args, "--spec")?.ok_or_else(|| usage("experiment save requires --spec"))?;
     require_empty(args)?;
-    let checked = experiment_checked_name(&name)?;
+    let checked = ExperimentStore::checked_name(&name)?;
     if !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str()) {
         return Err(experiment_unknown_kind(&kind));
     }
@@ -3234,20 +2772,14 @@ fn experiment_save_command(
     let spec = icstudio_platform::json::parse(&text).map_err(|error| {
         CliError::Failure(format!("invalid experiment spec '{spec_display}': {error}"))
     })?;
+    // Pre-validate here so the failure names the spec file; the store
+    // re-validates identically before publishing the canonical document.
     experiment_validate_spec(&kind, &spec).map_err(|reason| {
         CliError::Failure(format!(
             "invalid experiment spec '{spec_display}' for kind '{kind}': {reason}"
         ))
     })?;
-    // Canonical re-emission: `kind` sorts before `spec`, and the spec is
-    // re-emitted by `experiment_canonical_json` (sorted keys, exact
-    // number text).
-    let document = format!(
-        "{{\"kind\":{},\"spec\":{}}}",
-        json_string(&kind),
-        experiment_canonical_json(&spec)
-    );
-    store_experiment_setup(&path, &checked, &document)?;
+    ExperimentStore::save_new(&path, &checked, &kind, &spec)?;
     writeln!(
         out,
         "{{\"name\":{},\"kind\":{}}}",
@@ -3270,53 +2802,16 @@ fn experiment_list_command(
         .map(|value| resolve(root, &value))
         .ok_or_else(|| usage("experiment list requires --path"))?;
     require_empty(args)?;
-    let directory = experiment_setup_directory(&path);
-    let entries = match std::fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            writeln!(out, "{{\"experiments\":[]}}")?;
-            return Ok(());
-        }
-        Err(error) => {
-            return Err(CliError::Failure(format!(
-                "cannot read experiment directory '{}': {error}",
-                directory.display()
-            )));
-        }
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            CliError::Failure(format!(
-                "cannot read experiment directory '{}': {error}",
-                directory.display()
-            ))
-        })?;
-        if !entry.file_type().map_err(CliError::from)?.is_file() {
-            continue;
-        }
-        let entry_path = entry.path();
-        if entry_path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            != Some("json")
-        {
-            continue;
-        }
-        if let Some(stem) = entry_path.file_stem().and_then(|stem| stem.to_str()) {
-            names.push(stem.to_string());
-        }
-    }
-    names.sort();
-    let mut listed = Vec::new();
-    for name in &names {
-        let stored = read_experiment_setup(&path, name)?;
-        listed.push(format!(
-            "{{\"name\":{},\"kind\":{}}}",
-            json_string(name),
-            json_string(&stored.kind)
-        ));
-    }
+    let listed: Vec<String> = ExperimentStore::list(&path)?
+        .iter()
+        .map(|stored| {
+            format!(
+                "{{\"name\":{},\"kind\":{}}}",
+                json_string(&stored.name),
+                json_string(&stored.kind)
+            )
+        })
+        .collect();
     writeln!(out, "{{\"experiments\":[{}]}}", listed.join(","))?;
     Ok(())
 }
@@ -3335,8 +2830,8 @@ fn experiment_show_command(
     let name =
         take_option(args, "--name")?.ok_or_else(|| usage("experiment show requires --name"))?;
     require_empty(args)?;
-    let checked = experiment_checked_name(&name)?;
-    let stored = read_experiment_setup(&path, &checked)?;
+    let checked = ExperimentStore::checked_name(&name)?;
+    let stored = ExperimentStore::open(&path, &checked)?;
     writeln!(out, "{}", experiment_canonical_json(&stored.document))?;
     Ok(())
 }
@@ -3355,14 +2850,7 @@ fn experiment_delete_command(
     let name =
         take_option(args, "--name")?.ok_or_else(|| usage("experiment delete requires --name"))?;
     require_empty(args)?;
-    let checked = experiment_checked_name(&name)?;
-    let destination = experiment_setup_file(&path, &checked);
-    if !destination.exists() {
-        return Err(CliError::Failure(format!("unknown experiment '{checked}'")));
-    }
-    std::fs::remove_file(&destination).map_err(|error| {
-        CliError::Failure(format!("cannot delete experiment '{checked}': {error}"))
-    })?;
+    let checked = ExperimentStore::delete(&path, &name)?;
     writeln!(
         out,
         "{{\"name\":{},\"deleted\":true}}",
@@ -3596,8 +3084,8 @@ fn experiment_run_command(
     let name =
         take_option(args, "--name")?.ok_or_else(|| usage("experiment run requires --name"))?;
     require_empty(args)?;
-    let checked = experiment_checked_name(&name)?;
-    let stored = read_experiment_setup(&path, &checked)?;
+    let checked = ExperimentStore::checked_name(&name)?;
+    let stored = ExperimentStore::open(&path, &checked)?;
     let mut argv = experiment_setup_argv(&path, &checked, &stored)?;
     match stored.kind.as_str() {
         "corners" => experiment_corners_command(root, &mut argv, out),

@@ -1,0 +1,407 @@
+//! Saved-experiment tools: `experiment.save`, `experiment.list`,
+//! `experiment.show`, `experiment.delete`, and `experiment.run` over the
+//! shared [`icstudio_project::ExperimentStore`] of the active project,
+//! mirroring the CLI `experiment save|list|show|delete|run` semantics and
+//! shapes (the CLI's argv synthesis has its MCP twin here: the stored
+//! per-kind spec is cleaned into the corresponding `experiment.*` tool's
+//! arguments and dispatched to that tool's handler).
+//!
+//! Bounds (the store documentation): setups live at
+//! `.icstudio/experiments/<name>.json`; names are single safe components;
+//! saving is create-only with a canonical (sorted-key, exact-number-text)
+//! re-emission capped at 64 KiB, shallow-validated exactly as a CLI save;
+//! corrupt stored files fail `list`/`show`/`run` wholesale with a named
+//! `invalid experiment '<name>': ...` error. `run` persists nothing: it
+//! executes through the one-shot experiment handlers, whose annotations it
+//! mirrors.
+
+use icstudio_platform::json::{JsonValue, parse};
+use icstudio_project::{
+    EXPERIMENT_SETUP_KINDS, ExperimentStore, StoredExperiment, experiment_canonical_json,
+    experiment_integer_value, experiment_number_value, experiment_required, experiment_spec_array,
+    experiment_spec_integer, experiment_spec_number, experiment_spec_string,
+    experiment_string_value, experiment_validate_spec,
+};
+
+use crate::tools::{json_string, required_string, tool_result};
+use crate::{McpServer, error_response};
+
+impl McpServer {
+    /// `experiment.list`: every saved setup under the active project,
+    /// sorted by name with its kind, in the CLI list shape
+    /// `{"experiments":[{"name":...,"kind":...},...]}`.
+    ///
+    /// With no active project the tool reports `-32003`; a store failure
+    /// (including a corrupt stored file, which fails the whole call) is an
+    /// execution failure (`-32001`). Nothing is written.
+    pub(crate) fn experiment_list_tool(&self, id: &str, _arguments: &JsonValue) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::list(active) {
+            Ok(experiments) => {
+                let entries = experiments
+                    .iter()
+                    .map(|stored| {
+                        format!(
+                            "{{\"name\":{},\"kind\":{}}}",
+                            json_string(&stored.name),
+                            json_string(&stored.kind)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                tool_result(id, &format!("{{\"experiments\":[{}]}}", entries.join(",")))
+            }
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.show`: the stored document `{"kind":..,"spec":..}` of
+    /// the setup `name`, as its canonical JSON (sorted keys, exact number
+    /// text), mirroring the CLI `experiment show`.
+    ///
+    /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. An unknown name
+    /// is the store's named `unknown experiment '<name>'` execution
+    /// failure (`-32001`), as are an invalid name and a corrupt or
+    /// oversized stored file. Nothing is written.
+    pub(crate) fn experiment_show_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::open(active, &name) {
+            Ok(stored) => tool_result(id, &experiment_canonical_json(&stored.document)),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.save`: store a new setup `name` from the `spec`
+    /// argument, which is the stored document object
+    /// `{"kind":..,"spec":{...}}` using the per-kind argument names of the
+    /// `experiment.*` tools, mirroring the CLI `experiment save`.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in the neighbouring experiment tools): `name` is a
+    /// required string, `spec` is a required object holding a string
+    /// `kind` (one of corners/montecarlo/optimize/sensitivity/yield) and
+    /// an object `spec`, and that inner spec passes the store's shallow
+    /// validation ([`experiment_validate_spec`]: required keys with the
+    /// right JSON types, exactly one distribution per variation). With no
+    /// active project the tool reports `-32003`. The store then saves
+    /// create-only: a clobber (`experiment '<name>' already exists`), an
+    /// invalid name, an oversized canonical document, and io failures are
+    /// named `-32001` errors writing nothing. On success the structured
+    /// result is the CLI save shape `{"name":...,"kind":...}`; the stored
+    /// bytes are the canonical re-emission (extra spec keys preserved and
+    /// ignored at run time).
+    pub(crate) fn experiment_save_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let document = match arguments.get("spec") {
+            Some(document @ JsonValue::Object(_)) => document.clone(),
+            Some(_) => {
+                return error_response(id, -32602, "'spec' must be a JSON object");
+            }
+            None => {
+                return error_response(id, -32602, "missing JSON object field 'spec'");
+            }
+        };
+        let kind = match required_string(&document, "kind") {
+            Ok(kind) => kind,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let spec = match document.get("spec") {
+            Some(spec @ JsonValue::Object(_)) => spec.clone(),
+            Some(_) => {
+                return error_response(id, -32602, "'spec.spec' must be a JSON object");
+            }
+            None => {
+                return error_response(id, -32602, "missing JSON object field 'spec.spec'");
+            }
+        };
+        if !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str()) {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
+                     'optimize', 'sensitivity', or 'yield'"
+                ),
+            );
+        }
+        if let Err(reason) = experiment_validate_spec(&kind, &spec) {
+            return error_response(id, -32602, &reason);
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::save_new(active, &name, &kind, &spec) {
+            Ok(stored) => tool_result(
+                id,
+                &format!(
+                    "{{\"name\":{},\"kind\":{}}}",
+                    json_string(&stored.name),
+                    json_string(&stored.kind)
+                ),
+            ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.delete`: remove the stored setup `name`, mirroring the
+    /// CLI `experiment delete`.
+    ///
+    /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. An unknown name
+    /// is the store's named `unknown experiment '<name>'` execution
+    /// failure (`-32001`). The stored document is not validated before
+    /// deletion. On success the structured result is
+    /// `{"name":...,"deleted":true}`.
+    pub(crate) fn experiment_delete_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match ExperimentStore::delete(active, &name) {
+            Ok(checked) => tool_result(
+                id,
+                &format!("{{\"name\":{},\"deleted\":true}}", json_string(&checked)),
+            ),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `experiment.run`: load the stored setup `name` and execute it
+    /// through the corresponding one-shot experiment tool
+    /// (`experiment.corners`, `experiment.montecarlo`,
+    /// `experiment.optimize`, `experiment.sensitivity`, or
+    /// `experiment.yield`), returning that tool's structured result
+    /// unchanged, mirroring the CLI `experiment run` (which synthesizes
+    /// the one-shot argv instead).
+    ///
+    /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
+    /// With no active project the tool reports `-32003`. An unknown name
+    /// and a corrupt or oversized stored file are named `-32001` errors
+    /// from the store. The stored spec is then cleaned into the target
+    /// tool's arguments exactly as the CLI argv synthesis cleans it (known
+    /// fields only, numbers in their stored source text, integer fields
+    /// canonicalized through `u64` so spellings like `42.0` run as `42`)
+    /// and dispatched to that tool's handler, inheriting its semantic
+    /// validation, error codes, and CLI-identical output JSON per kind.
+    /// Like those tools it persists nothing and never modifies the stored
+    /// setup or schematic (hence the mirrored read-only annotations).
+    pub(crate) fn experiment_run_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let name = match required_string(arguments, "name") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let stored = match ExperimentStore::open(active, &name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let run_arguments = match experiment_run_arguments(&stored) {
+            Ok(arguments) => arguments,
+            Err(reason) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!(
+                        "invalid experiment '{}': invalid spec for kind '{}': {reason}",
+                        stored.name, stored.kind
+                    ),
+                );
+            }
+        };
+        match stored.kind.as_str() {
+            "corners" => self.experiment_corners_tool(id, &run_arguments),
+            "montecarlo" => self.experiment_montecarlo_tool(id, &run_arguments),
+            "optimize" => self.experiment_optimize_tool(id, &run_arguments),
+            "sensitivity" => self.experiment_sensitivity_tool(id, &run_arguments),
+            "yield" => self.experiment_yield_tool(id, &run_arguments),
+            _ => error_response(
+                id,
+                -32001,
+                &format!(
+                    "invalid experiment '{}': unknown kind '{}'",
+                    stored.name, stored.kind
+                ),
+            ),
+        }
+    }
+}
+
+/// One montecarlo/yield variation entry in cleaned tool-argument JSON:
+/// `{parameter, uniform:{low,high}}` or `{parameter, normal:{mean,stddev}}`
+/// with numbers in their exact stored source text, mirroring the CLI's
+/// `--variation` argv synthesis.
+fn experiment_variation_json(entry: &JsonValue) -> Result<String, String> {
+    let parameter = experiment_string_value(
+        experiment_required(entry, "parameter", "variations[].parameter")?,
+        "variations[].parameter",
+    )?;
+    if let Some(uniform) = entry.get("uniform") {
+        let low = experiment_number_value(
+            experiment_required(uniform, "low", "uniform.low")?,
+            "uniform.low",
+        )?;
+        let high = experiment_number_value(
+            experiment_required(uniform, "high", "uniform.high")?,
+            "uniform.high",
+        )?;
+        Ok(format!(
+            "{{\"parameter\":{},\"uniform\":{{\"low\":{low},\"high\":{high}}}}}",
+            json_string(parameter)
+        ))
+    } else if let Some(normal) = entry.get("normal") {
+        let mean = experiment_number_value(
+            experiment_required(normal, "mean", "normal.mean")?,
+            "normal.mean",
+        )?;
+        let stddev = experiment_number_value(
+            experiment_required(normal, "stddev", "normal.stddev")?,
+            "normal.stddev",
+        )?;
+        Ok(format!(
+            "{{\"parameter\":{},\"normal\":{{\"mean\":{mean},\"stddev\":{stddev}}}}}",
+            json_string(parameter)
+        ))
+    } else {
+        Err("'variations[]' must contain exactly one of 'uniform' or 'normal'".to_string())
+    }
+}
+
+/// Converts a validated stored spec into the argument object of the
+/// corresponding one-shot experiment tool, mirroring the CLI's
+/// `experiment_setup_argv` cleaning exactly: only known fields are kept
+/// (extra keys are ignored, as at CLI run time), numbers keep their stored
+/// source text, and integer fields are canonicalized through `u64`.
+fn experiment_run_arguments(stored: &StoredExperiment) -> Result<JsonValue, String> {
+    let spec = &stored.spec;
+    let text = match stored.kind.as_str() {
+        "corners" => {
+            let parameter = experiment_spec_string(spec, "param")?;
+            // The values array is already shallow-validated (strings, no
+            // commas); its canonical form keeps the exact strings.
+            let _ = experiment_spec_array(spec, "values")?;
+            let values = spec.get("values").expect("validated values field");
+            format!(
+                "{{\"schematic\":{},\"param\":{},\"values\":{},\"measure\":{}}}",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(parameter),
+                experiment_canonical_json(values),
+                json_string(experiment_spec_string(spec, "measure")?)
+            )
+        }
+        "montecarlo" | "yield" => {
+            let seed = experiment_spec_integer(spec, "seed")?;
+            let samples = experiment_spec_integer(spec, "samples")?;
+            let variations = experiment_spec_array(spec, "variations")?;
+            let mut variation_texts = Vec::with_capacity(variations.len());
+            for entry in variations {
+                variation_texts.push(experiment_variation_json(entry)?);
+            }
+            let mut text = format!(
+                "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples},\"variations\":[{}]",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(experiment_spec_string(spec, "measure")?),
+                variation_texts.join(",")
+            );
+            if stored.kind == "yield" {
+                let yield_spec = experiment_required(spec, "spec", "spec")?;
+                let low = experiment_number_value(
+                    experiment_required(yield_spec, "low", "spec.low")?,
+                    "spec.low",
+                )?;
+                let high = experiment_number_value(
+                    experiment_required(yield_spec, "high", "spec.high")?,
+                    "spec.high",
+                )?;
+                text.push_str(&format!(",\"spec\":{{\"low\":{low},\"high\":{high}}}"));
+            }
+            text.push('}');
+            text
+        }
+        "optimize" => {
+            let target = experiment_spec_number(spec, "target")?;
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            let mut parameter_texts = Vec::with_capacity(parameters.len());
+            for (index, entry) in parameters.iter().enumerate() {
+                let label = format!("parameters[{index}]");
+                let parameter_name = experiment_string_value(
+                    experiment_required(entry, "name", &format!("{label}.name"))?,
+                    &format!("{label}.name"),
+                )?;
+                let low = experiment_number_value(
+                    experiment_required(entry, "low", &format!("{label}.low"))?,
+                    &format!("{label}.low"),
+                )?;
+                let high = experiment_number_value(
+                    experiment_required(entry, "high", &format!("{label}.high"))?,
+                    &format!("{label}.high"),
+                )?;
+                let mut text = format!(
+                    "{{\"name\":{},\"low\":{low},\"high\":{high}",
+                    json_string(parameter_name)
+                );
+                if let Some(start) = entry.get("start") {
+                    let start = experiment_number_value(start, &format!("{label}.start"))?;
+                    text.push_str(&format!(",\"start\":{start}"));
+                }
+                text.push('}');
+                parameter_texts.push(text);
+            }
+            let mut text = format!(
+                "{{\"schematic\":{},\"measure\":{},\"target\":{target},\"parameters\":[{}]",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(experiment_spec_string(spec, "measure")?),
+                parameter_texts.join(",")
+            );
+            if let Some(max_iterations) = spec.get("maxIterations") {
+                let value = experiment_integer_value(max_iterations, "maxIterations")?;
+                text.push_str(&format!(",\"maxIterations\":{value}"));
+            }
+            if let Some(tolerance) = spec.get("tolerance") {
+                let value = experiment_number_value(tolerance, "tolerance")?;
+                text.push_str(&format!(",\"tolerance\":{value}"));
+            }
+            text.push('}');
+            text
+        }
+        "sensitivity" => {
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            let mut parameter_texts = Vec::with_capacity(parameters.len());
+            for (index, value) in parameters.iter().enumerate() {
+                parameter_texts.push(json_string(experiment_string_value(
+                    value,
+                    &format!("parameters[{index}]"),
+                )?));
+            }
+            let mut text = format!(
+                "{{\"schematic\":{},\"measure\":{},\"parameters\":[{}]",
+                json_string(experiment_spec_string(spec, "schematic")?),
+                json_string(experiment_spec_string(spec, "measure")?),
+                parameter_texts.join(",")
+            );
+            if let Some(step_scale) = spec.get("stepScale") {
+                let value = experiment_number_value(step_scale, "stepScale")?;
+                text.push_str(&format!(",\"stepScale\":{value}"));
+            }
+            text.push('}');
+            text
+        }
+        _ => return Err(format!("unknown kind '{}'", stored.kind)),
+    };
+    parse(&text).map_err(|error| error.to_string())
+}

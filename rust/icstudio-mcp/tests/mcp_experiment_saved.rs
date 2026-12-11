@@ -1,0 +1,689 @@
+//! MCP saved-experiment surface: `experiment.save`, `experiment.list`,
+//! `experiment.show`, `experiment.delete`, and `experiment.run` over the
+//! shared [`icstudio_project::ExperimentStore`], mirroring the CLI
+//! `experiment save|list|show|delete|run` semantics and shapes against a
+//! stored parameterized divider, with the documented error codes
+//! (`-32602` invalid arguments, `-32001` execution/store failures,
+//! `-32003` no active project) and the neighbouring tools' annotations.
+
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use icstudio_mcp::McpServer;
+use icstudio_platform::json::{JsonValue, parse};
+use icstudio_project::{ExperimentStore, ProjectStore};
+use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+fn nets(names: &[&str]) -> Vec<String> {
+    names.iter().map(|name| name.to_string()).collect()
+}
+
+fn unique_temp() -> PathBuf {
+    let path = std::env::temp_dir().join(format!(
+        "icstudio-mcp-experiment-saved-{}-{}",
+        std::process::id(),
+        TEMPORARY.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn serve(server: &McpServer, requests: &[String]) -> Vec<JsonValue> {
+    let input = format!("{}\n", requests.join("\n"));
+    let mut output = Vec::new();
+    server
+        .serve(&mut Cursor::new(input.into_bytes()), &mut output)
+        .unwrap();
+    String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|line| parse(line).expect("response is JSON"))
+        .collect()
+}
+
+fn tool_call(id: u64, name: &str, arguments: &str) -> String {
+    format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"{name}\",\"arguments\":{arguments}}}}}"
+    )
+}
+
+fn structured(response: &JsonValue) -> &JsonValue {
+    response
+        .get("result")
+        .unwrap_or_else(|| panic!("successful result: {response:?}"))
+        .get("structuredContent")
+        .expect("structured content")
+}
+
+fn error_code(response: &JsonValue) -> i64 {
+    response
+        .get("error")
+        .expect("error response")
+        .get("code")
+        .expect("error code")
+        .as_i64()
+        .expect("integer code")
+}
+
+fn error_message(response: &JsonValue) -> &str {
+    response
+        .get("error")
+        .expect("error response")
+        .get("message")
+        .expect("error message")
+        .as_str()
+        .expect("string message")
+}
+
+/// V1 drives `in`; R1/R2 divide it onto `out`, taking their values from the
+/// schematic parameters `rval`/`r2val` (both `1k`).
+fn parameterized_divider() -> Schematic {
+    Schematic::new("divider")
+        .unwrap()
+        .with_port("in")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_parameter("rval", "1k")
+        .unwrap()
+        .with_parameter("r2val", "1k")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val").unwrap(),
+        )
+        .unwrap()
+}
+
+/// An openable project holding the parameterized divider at revision 1.
+fn parameterized_divider_project() -> PathBuf {
+    let root = unique_temp();
+    ProjectStore::create(
+        &root,
+        "saved-divider-demo",
+        icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+    )
+    .unwrap();
+    let saved = SchematicStore::save(&root, 0, &parameterized_divider()).unwrap();
+    assert_eq!(saved.revision(), 1);
+    root
+}
+
+const CORNERS_SAVE_ARGUMENTS: &str = "{\"name\":\"corners-setup\",\"spec\":{\"kind\":\"corners\",\
+    \"spec\":{\"measure\":\"out\",\"values\":[\"1k\",\"2k\",\"3k\"],\"param\":\"rval\",\"schematic\":\"divider\"}}}";
+
+#[test]
+fn saved_corners_setup_lifecycle_runs_and_deletes() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Save reports the CLI save shape and stores the canonical document
+    // (keys sorted recursively, regardless of the argument order above).
+    let responses = serve(
+        &server,
+        &[tool_call(1, "experiment.save", CORNERS_SAVE_ARGUMENTS)],
+    );
+    let saved = structured(&responses[0]).clone();
+    assert_eq!(
+        saved.get("name").and_then(JsonValue::as_str),
+        Some("corners-setup")
+    );
+    assert_eq!(
+        saved.get("kind").and_then(JsonValue::as_str),
+        Some("corners")
+    );
+    let stored_file = ExperimentStore::path(&root, "corners-setup").unwrap();
+    let stored_text = std::fs::read_to_string(&stored_file).unwrap();
+    assert_eq!(
+        stored_text,
+        "{\"kind\":\"corners\",\"spec\":{\"measure\":\"out\",\"param\":\"rval\",\
+         \"schematic\":\"divider\",\"values\":[\"1k\",\"2k\",\"3k\"]}}"
+    );
+
+    // List shows the one setup, kind read from its stored document.
+    let responses = serve(&server, &[tool_call(2, "experiment.list", "{}")]);
+    let listed = structured(&responses[0]).clone();
+    let experiments = listed
+        .get("experiments")
+        .and_then(JsonValue::as_array)
+        .expect("experiments array");
+    assert_eq!(experiments.len(), 1);
+    assert_eq!(
+        experiments[0].get("name").and_then(JsonValue::as_str),
+        Some("corners-setup")
+    );
+    assert_eq!(
+        experiments[0].get("kind").and_then(JsonValue::as_str),
+        Some("corners")
+    );
+
+    // Show returns exactly the stored document.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            3,
+            "experiment.show",
+            "{\"name\":\"corners-setup\"}",
+        )],
+    );
+    assert_eq!(structured(&responses[0]), &parse(&stored_text).unwrap());
+    let shown_spec = structured(&responses[0])
+        .get("spec")
+        .expect("shown spec")
+        .clone();
+    assert_eq!(
+        shown_spec.get("param").and_then(JsonValue::as_str),
+        Some("rval")
+    );
+    assert_eq!(
+        shown_spec.get("schematic").and_then(JsonValue::as_str),
+        Some("divider")
+    );
+
+    // Run executes the corners handler on the stored spec: its structured
+    // result equals the direct `experiment.corners` call on the same
+    // arguments (parsed-JSON equality, number text included).
+    let responses = serve(
+        &server,
+        &[
+            tool_call(4, "experiment.run", "{\"name\":\"corners-setup\"}"),
+            tool_call(
+                5,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\",\"2k\",\"3k\"],\"measure\":\"out\"}",
+            ),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    let corners = structured(&responses[0])
+        .get("corners")
+        .and_then(JsonValue::as_array)
+        .expect("corners array");
+    let values: Vec<f64> = corners
+        .iter()
+        .map(|corner| {
+            corner
+                .get("value")
+                .and_then(JsonValue::as_f64)
+                .expect("corner value")
+        })
+        .collect();
+    for (actual, expected) in values.iter().zip([0.5, 1.0 / 3.0, 0.25]) {
+        assert!(
+            (actual - expected).abs() < 1e-6,
+            "corner {actual} vs {expected}"
+        );
+    }
+    // Running persisted nothing beyond the setup itself, and the stored
+    // schematic is untouched.
+    assert_eq!(
+        ExperimentStore::open(&root, "corners-setup").unwrap().kind,
+        "corners"
+    );
+    assert_eq!(
+        SchematicStore::open(&root, "divider").unwrap().revision(),
+        1
+    );
+
+    // Deleting a missing setup is a named error; deleting the saved one
+    // works, then list is empty and run reports it missing by name.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            6,
+            "experiment.delete",
+            "{\"name\":\"missing-setup\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("unknown experiment 'missing-setup'"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            7,
+            "experiment.delete",
+            "{\"name\":\"corners-setup\"}",
+        )],
+    );
+    let deleted = structured(&responses[0]).clone();
+    assert_eq!(
+        deleted.get("name").and_then(JsonValue::as_str),
+        Some("corners-setup")
+    );
+    assert_eq!(deleted.get("deleted"), Some(&JsonValue::Bool(true)));
+    assert!(!stored_file.exists());
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(8, "experiment.list", "{}"),
+            tool_call(9, "experiment.run", "{\"name\":\"corners-setup\"}"),
+        ],
+    );
+    assert_eq!(
+        structured(&responses[0])
+            .get("experiments")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("unknown experiment 'corners-setup'"),
+        "{}",
+        error_message(&responses[1])
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_montecarlo_run_canonicalizes_integer_spellings_like_the_cli() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // `42.0`/`4.0` spellings pass the shallow integer validation and are
+    // preserved verbatim in the stored document, but run as 42/4 exactly
+    // as the CLI argv synthesis canonicalizes them.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"mc-setup\",\"spec\":{\"kind\":\"montecarlo\",\"spec\":\
+             {\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42.0,\"samples\":4.0,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}]}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_text =
+        std::fs::read_to_string(ExperimentStore::path(&root, "mc-setup").unwrap()).unwrap();
+    assert!(stored_text.contains("\"seed\":42.0"), "{stored_text}");
+    assert!(stored_text.contains("\"samples\":4.0"), "{stored_text}");
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"mc-setup\"}"),
+            tool_call(
+                3,
+                "experiment.montecarlo",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":4,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}]}",
+            ),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn duplicate_save_is_refused_create_only_and_leaves_the_file_unchanged() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(1, "experiment.save", CORNERS_SAVE_ARGUMENTS)],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_file = ExperimentStore::path(&root, "corners-setup").unwrap();
+    let before = std::fs::read(&stored_file).unwrap();
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "experiment.save",
+            "{\"name\":\"corners-setup\",\"spec\":{\"kind\":\"corners\",\"spec\":\
+             {\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"7k\"],\"measure\":\"out\"}}}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("experiment 'corners-setup' already exists"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(std::fs::read(&stored_file).unwrap(), before);
+    assert_eq!(ExperimentStore::list(&root).unwrap().len(), 1);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corrupt_saved_files_fail_list_show_and_run_with_named_errors() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let directory = ExperimentStore::root(&root);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("corrupt.json"), "not json").unwrap();
+
+    // A corrupt stored file fails the whole call with a named error,
+    // never a silently skipped listing entry.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(1, "experiment.list", "{}"),
+            tool_call(2, "experiment.show", "{\"name\":\"corrupt\"}"),
+            tool_call(3, "experiment.run", "{\"name\":\"corrupt\"}"),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32001, "{response:?}");
+        assert!(
+            error_message(response).contains("invalid experiment 'corrupt'"),
+            "{}",
+            error_message(response)
+        );
+    }
+
+    // An unknown stored kind is likewise a named corrupt-file error.
+    std::fs::remove_file(directory.join("corrupt.json")).unwrap();
+    std::fs::write(
+        directory.join("bogus.json"),
+        "{\"kind\":\"bogus\",\"spec\":{}}",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[
+            tool_call(4, "experiment.list", "{}"),
+            tool_call(5, "experiment.run", "{\"name\":\"bogus\"}"),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32001, "{response:?}");
+        assert!(error_message(response).contains("invalid experiment 'bogus'"));
+        assert!(error_message(response).contains("unknown kind 'bogus'"));
+    }
+
+    // A shallow-invalid stored spec names the kind and the bare reason.
+    std::fs::remove_file(directory.join("bogus.json")).unwrap();
+    std::fs::write(
+        directory.join("thin.json"),
+        "{\"kind\":\"corners\",\"spec\":{\"schematic\":\"divider\"}}",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(6, "experiment.run", "{\"name\":\"thin\"}")],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    let message = error_message(&responses[0]);
+    assert!(message.contains("invalid experiment 'thin'"), "{message}");
+    assert!(
+        message.contains("invalid spec for kind 'corners': missing required field 'param'"),
+        "{message}"
+    );
+
+    // Delete does not validate the document, so the corrupt setup can
+    // still be removed by name.
+    let responses = serve(
+        &server,
+        &[tool_call(7, "experiment.delete", "{\"name\":\"thin\"}")],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    assert_eq!(ExperimentStore::list(&root).unwrap(), Vec::new());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn experiment_saved_tools_require_an_active_project_after_argument_validation() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &[
+            tool_call(1, "experiment.list", "{}"),
+            tool_call(2, "experiment.show", "{\"name\":\"corners-setup\"}"),
+            tool_call(3, "experiment.save", CORNERS_SAVE_ARGUMENTS),
+            tool_call(4, "experiment.delete", "{\"name\":\"corners-setup\"}"),
+            tool_call(5, "experiment.run", "{\"name\":\"corners-setup\"}"),
+            // Argument validation precedes the active-project check, as
+            // in the neighbouring experiment tools.
+            tool_call(6, "experiment.show", "{}"),
+            tool_call(7, "experiment.delete", "{\"name\":42}"),
+            tool_call(8, "experiment.run", "{}"),
+            tool_call(9, "experiment.save", "{}"),
+            tool_call(
+                10,
+                "experiment.save",
+                "{\"name\":\"x\",\"spec\":{\"kind\":\"bogus\",\"spec\":{}}}",
+            ),
+        ],
+    );
+    for response in &responses[..5] {
+        assert_eq!(error_code(response), -32003, "{response:?}");
+    }
+    for response in &responses[5..] {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn experiment_save_rejects_bad_argument_shapes_and_stores_nothing() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let cases: &[(&str, i64, &str)] = &[
+        // (arguments, expected code, expected message fragment)
+        ("{}", -32602, "missing JSON string field 'name'"),
+        (
+            "{\"name\":42,\"spec\":{\"kind\":\"corners\",\"spec\":{}}}",
+            -32602,
+            "not a string",
+        ),
+        (
+            "{\"name\":\"x\"}",
+            -32602,
+            "missing JSON object field 'spec'",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":42}",
+            -32602,
+            "'spec' must be a JSON object",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":{}}",
+            -32602,
+            "missing JSON string field 'kind'",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"corners\"}}",
+            -32602,
+            "missing JSON object field 'spec.spec'",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"bogus\",\"spec\":{}}}",
+            -32602,
+            "unknown experiment kind 'bogus'",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"corners\",\"spec\":{\"schematic\":\"divider\"}}}",
+            -32602,
+            "missing required field 'param'",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"montecarlo\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":\"42\",\"samples\":2,\"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}]}}}",
+            -32602,
+            "'seed' must be an unsigned 64-bit integer",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"corners\",\"spec\":{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1,k\"],\"measure\":\"out\"}}}",
+            -32602,
+            "must not contain ','",
+        ),
+        // A path-like name passes argument validation and is refused by
+        // the store as a named execution failure, storing nothing.
+        (
+            "{\"name\":\"../evil\",\"spec\":{\"kind\":\"corners\",\"spec\":{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\"measure\":\"out\"}}}",
+            -32001,
+            "experiment name '../evil' contains unsupported characters",
+        ),
+    ];
+    let requests: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (arguments, _, _))| {
+            tool_call(10 + index as u64, "experiment.save", arguments)
+        })
+        .collect();
+    let responses = serve(&server, &requests);
+    assert_eq!(responses.len(), cases.len());
+    for ((_, code, needle), response) in cases.iter().zip(&responses) {
+        assert_eq!(error_code(response), *code, "{response:?}");
+        assert!(
+            error_message(response).contains(needle),
+            "{} (expected fragment {needle})",
+            error_message(response)
+        );
+    }
+    // Nothing from any rejected call was stored.
+    let responses = serve(&server, &[tool_call(99, "experiment.list", "{}")]);
+    assert_eq!(
+        structured(&responses[0])
+            .get("experiments")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.len()),
+        Some(0)
+    );
+    assert!(!root.join("evil.json").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn experiment_saved_tools_advertise_the_neighbouring_annotations() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("{name} tool"))
+    };
+    let required = |tool: &JsonValue| -> Vec<String> {
+        tool.get("inputSchema")
+            .unwrap()
+            .get("required")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    // list mirrors `technology.list` and show mirrors `technology.show`
+    // exactly: read-only, so both stay out of the parity mutating
+    // inventory.
+    let list = find("experiment.list");
+    assert_eq!(
+        list.get("annotations"),
+        find("technology.list").get("annotations")
+    );
+    assert_eq!(
+        list.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(required(list), Vec::<String>::new());
+
+    let show = find("experiment.show");
+    assert_eq!(
+        show.get("annotations"),
+        find("technology.show").get("annotations")
+    );
+    assert_eq!(required(show), ["name"]);
+
+    // save is create-only: it mirrors `technology.import` exactly
+    // (not read-only, not destructive, not idempotent: a retry after a
+    // successful save is refused as a clobber) and joins the parity
+    // mutating inventory.
+    let save = find("experiment.save");
+    assert_eq!(
+        save.get("annotations"),
+        find("technology.import").get("annotations")
+    );
+    assert_eq!(
+        save.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(required(save), ["name", "spec"]);
+    let spec_schema = save
+        .get("inputSchema")
+        .unwrap()
+        .get("properties")
+        .unwrap()
+        .get("spec")
+        .expect("spec property");
+    let kinds: Vec<&str> = spec_schema
+        .get("properties")
+        .unwrap()
+        .get("kind")
+        .unwrap()
+        .get("enum")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(
+        kinds,
+        ["corners", "montecarlo", "optimize", "sensitivity", "yield"]
+    );
+
+    // delete removes state: it mirrors the destructive mutating tools
+    // (`schematic.patch`) exactly and joins the parity mutating
+    // inventory.
+    let delete = find("experiment.delete");
+    assert_eq!(
+        delete.get("annotations"),
+        find("schematic.patch").get("annotations")
+    );
+    assert_eq!(
+        delete.get("annotations").unwrap().get("destructiveHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(required(delete), ["name"]);
+
+    // run persists nothing: it mirrors `experiment.corners` exactly
+    // (read-only, idempotent) and stays out of the parity mutating
+    // inventory.
+    let run = find("experiment.run");
+    assert_eq!(
+        run.get("annotations"),
+        find("experiment.corners").get("annotations")
+    );
+    assert_eq!(
+        run.get("annotations").unwrap().get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(required(run), ["name"]);
+    let _ = std::fs::remove_dir_all(root);
+}

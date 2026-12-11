@@ -255,7 +255,12 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "experiment.montecarlo",
             "experiment.optimize",
             "experiment.sensitivity",
-            "experiment.yield"
+            "experiment.yield",
+            "experiment.list",
+            "experiment.show",
+            "experiment.save",
+            "experiment.delete",
+            "experiment.run"
         ]
     );
 

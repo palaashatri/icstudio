@@ -795,6 +795,8 @@ pub fn authorization() -> Report {
     let documented = [
         "agent.recipe",
         "branch.create",
+        "experiment.delete",
+        "experiment.save",
         "job.cancel",
         "layout.create",
         "layout.export",

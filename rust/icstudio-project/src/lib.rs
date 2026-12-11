@@ -54,6 +54,15 @@ pub use tech_store::{
     LEF_EXTENSION, TECHNOLOGIES_DIRECTORY, TechnologyStore, TechnologyStoreError,
 };
 
+mod experiment_store;
+pub use experiment_store::{
+    EXPERIMENT_EXTENSION, EXPERIMENT_SETUP_KINDS, EXPERIMENTS_DIRECTORY, ExperimentStore,
+    ExperimentStoreError, MAX_EXPERIMENT_SETUP_BYTES, StoredExperiment, experiment_array_value,
+    experiment_canonical_json, experiment_integer_value, experiment_number_value,
+    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
+    experiment_spec_string, experiment_string_value, experiment_validate_spec,
+};
+
 mod view_links;
 pub use view_links::{
     LinkKind, VIEW_LINKS_FILE, VIEW_LINKS_SCHEMA_VERSION, VIEW_LINKS_TEMP_FILE, ViewLink,

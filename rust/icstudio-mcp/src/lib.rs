@@ -23,6 +23,7 @@ pub mod recipe;
 mod reliability;
 pub mod request;
 mod results;
+mod saved_experiments;
 mod tapeout;
 mod technology;
 mod thermal;
@@ -261,6 +262,26 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"experiment.yield\",\"title\":\"Estimate experiment yield\",\
 \"description\":\"Estimate the yield of a stored schematic over deterministic Monte Carlo samples: for each sample, in draw order, an in-memory copy with every varied parameter overridden by its drawn value (absolute base units, formatted with Display and no suffix scaling, so uniform 1000 to 3000 for a resistor is ohms) is flattened over the project library and run at an operating point (moderate accuracy, dense solver, no persistence; this slice has no accuracy, solver, or persist arguments and the stored schematic is unchanged), and the voltage of the measure node is read. Variations are objects {parameter, uniform:{low,high}} or {parameter, normal:{mean,stddev}} with exactly one finite distribution per entry and each parameter varied only once, and every varied parameter must be declared on the schematic. The spec {low,high} bounds the measured voltage inclusively (low <= high; equal bounds mean an exact-value pass); a failed measure counts as not passing and is tallied in failedMeasures, with the total number of draws as the denominator. Returns {schematic,measure,spec:{low,high},seed,samples,passing,failedMeasures,yield,confidenceInterval95}, where yield is passing / samples and confidenceInterval95 is the Wilson 95% interval; the tool succeeds even when no sample passes or every measure fails.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"measure\":{\"type\":\"string\",\"description\":\"Node whose operating-point voltage is measured\"},\"seed\":{\"type\":\"integer\",\"minimum\":0,\"description\":\"Unsigned 64-bit PRNG seed\"},\"samples\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256,\"description\":\"Number of samples to draw, 1 to 256\"},\"variations\":{\"type\":\"array\",\"minItems\":1,\"description\":\"Varied declared schematic parameters, at least one entry; each entry is {parameter, uniform:{low,high}} or {parameter, normal:{mean,stddev}} with exactly one distribution object holding finite numbers in absolute base units; each parameter may appear only once\",\"items\":{\"type\":\"object\",\"properties\":{\"parameter\":{\"type\":\"string\",\"description\":\"Declared schematic parameter to vary\"},\"normal\":{\"type\":\"object\",\"properties\":{\"mean\":{\"type\":\"number\"},\"stddev\":{\"type\":\"number\"}},\"required\":[\"mean\",\"stddev\"],\"additionalProperties\":false,\"description\":\"Normal distribution in absolute base units\"},\"uniform\":{\"type\":\"object\",\"properties\":{\"low\":{\"type\":\"number\"},\"high\":{\"type\":\"number\"}},\"required\":[\"low\",\"high\"],\"additionalProperties\":false,\"description\":\"Uniform distribution in absolute base units\"}},\"required\":[\"parameter\"],\"additionalProperties\":false}},\"spec\":{\"type\":\"object\",\"properties\":{\"low\":{\"type\":\"number\",\"description\":\"Inclusive lower bound on the measured voltage\"},\"high\":{\"type\":\"number\",\"description\":\"Inclusive upper bound on the measured voltage; low <= high (equal means an exact-value pass)\"}},\"required\":[\"low\",\"high\"],\"additionalProperties\":false,\"description\":\"Inclusive measured-voltage spec bounds; low <= high\"}},\"required\":[\"schematic\",\"measure\",\"seed\",\"samples\",\"variations\",\"spec\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"experiment.list\",\"title\":\"List saved experiments\",\
+\"description\":\"Return the saved experiment setups stored under the active project (.icstudio/experiments/<name>.json) as {experiments:[{name,kind}...]}, sorted by name, with each kind read from its stored document. A corrupt stored file fails the whole call with a named error; a missing experiments directory lists empty.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"experiment.show\",\"title\":\"Show saved experiment\",\
+\"description\":\"Open the saved experiment setup name under the active project and return its stored document {kind,spec:{...}} as canonical JSON (object keys sorted, number source text preserved). An unknown name is a named error, and a corrupt or oversized stored file fails the call naming the setup.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Saved experiment setup name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"experiment.save\",\"title\":\"Save experiment setup\",\
+\"description\":\"Store a new saved experiment setup under the active project (.icstudio/experiments/<name>.json), create-only: an existing setup of the same name is refused and nothing is written. The spec argument is the stored document object {kind,spec:{...}} using the per-kind argument names of the experiment.corners|montecarlo|optimize|sensitivity|yield tools; it is shallow-validated exactly as the CLI experiment save validates (known kind, required fields with the right JSON types, exactly one of uniform or normal per variation), and the stored bytes are the canonical re-emission (keys sorted recursively, number text preserved; extra spec keys preserved and ignored at run time). Returns {name,kind}.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New saved experiment setup name\"},\"spec\":{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"corners\",\"montecarlo\",\"optimize\",\"sensitivity\",\"yield\"],\"description\":\"Experiment kind\"},\"spec\":{\"type\":\"object\",\"description\":\"Per-kind arguments: corners {schematic,param,values,measure}; montecarlo {schematic,measure,seed,samples,variations}; optimize {schematic,measure,target,parameters,maxIterations?,tolerance?}; sensitivity {schematic,measure,parameters,stepScale?}; yield {schematic,measure,seed,samples,variations,spec:{low,high}}\"}},\"required\":[\"kind\",\"spec\"],\"additionalProperties\":false,\"description\":\"Stored document {kind,spec} to save\"}},\"required\":[\"name\",\"spec\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"experiment.delete\",\"title\":\"Delete saved experiment\",\
+\"description\":\"Remove the saved experiment setup name from under the active project (.icstudio/experiments/<name>.json) and return {name,deleted:true}; an unknown name is a named error. The stored document is not validated before deletion.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Saved experiment setup name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"experiment.run\",\"title\":\"Run saved experiment\",\
+\"description\":\"Load the saved experiment setup name under the active project, shallow-validate it exactly as a save, and execute it through the corresponding experiment tool (corners, montecarlo, optimize, sensitivity, or yield) with its stored per-kind arguments, returning that tool's structured result unchanged. Nothing is persisted and the stored setup is unchanged (the annotations mirror the experiment tools); an unknown name is a named error and a corrupt stored file fails the call naming the setup.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Saved experiment setup name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -630,6 +651,11 @@ impl McpServer {
             | "experiment.optimize"
             | "experiment.sensitivity"
             | "experiment.yield"
+            | "experiment.list"
+            | "experiment.show"
+            | "experiment.save"
+            | "experiment.delete"
+            | "experiment.run"
             | "drc.run"
             | "lvs.run"
             | "pex.run"
@@ -680,6 +706,11 @@ impl McpServer {
                     "experiment.optimize" => self.experiment_optimize_tool(id, &arguments),
                     "experiment.sensitivity" => self.experiment_sensitivity_tool(id, &arguments),
                     "experiment.yield" => self.experiment_yield_tool(id, &arguments),
+                    "experiment.list" => self.experiment_list_tool(id, &arguments),
+                    "experiment.show" => self.experiment_show_tool(id, &arguments),
+                    "experiment.save" => self.experiment_save_tool(id, &arguments),
+                    "experiment.delete" => self.experiment_delete_tool(id, &arguments),
+                    "experiment.run" => self.experiment_run_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
                     "pex.run" => self.pex_run_tool(id, &arguments),
