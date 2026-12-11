@@ -5650,12 +5650,13 @@ pub struct Workbench {
     /// the `technology-update-confirmation` label; cleared by the next
     /// stored-technology failure or by an import/show/export success.
     technology_update_confirmation: Option<String>,
-    /// Last stored-technology failure (import, show, export, or update),
-    /// rendered as `error: <message>` in the shared `technology-error`
-    /// label; cleared by the next stored-technology success. This one
-    /// shared error is deliberate (the four confirmations above stay
-    /// distinct): the controls are one compact block, so a single error
-    /// line is the latest outcome of whichever operation just ran.
+    /// Last stored-technology failure (import, show, export, update,
+    /// or attach), rendered as `error: <message>` in the shared
+    /// `technology-error` label; cleared by the next stored-technology
+    /// success. This one shared error is deliberate (the separate
+    /// confirmations stay distinct): the controls are one compact
+    /// block, so a single error line is the latest outcome of
+    /// whichever operation just ran.
     technology_error: Option<String>,
     /// Name of the stored technology most recently shown, remembered as
     /// the export/update selection. Only a successful show sets this
@@ -5674,6 +5675,28 @@ pub struct Workbench {
     /// failures leave it unchanged, so a stale revision stays stale
     /// (and keeps conflicting) until the technology is shown again.
     technology_selected_revision: Option<u64>,
+    /// Stored-technology NAME attached for this workspace session, as
+    /// persisted in the workspace file's `attachedTechnology` field
+    /// (see [`WorkspaceFile::attached_technology`]).
+    ///
+    /// Project/workspace-session record only: attaching records the
+    /// shown technology's name here and persists it through the
+    /// existing workspace save flow; it is NOT a per-library or
+    /// per-cell attachment (that remains #29), and no engine or
+    /// library consumes it yet. Seeded on workspace restore; cleared
+    /// only by attaching toggling the same shown technology off (see
+    /// [`Workbench::attach_technology`]) or by attaching a different
+    /// shown technology in its place -- a name that later disappears
+    /// from the store list renders as `(missing)` and is kept (no
+    /// auto-detach).
+    technology_attached: Option<String>,
+    /// Last successful attach/detach confirmation (`attached
+    /// technology '<name>'` / `detached technology '<name>'`),
+    /// rendered in the `technology-attach-confirmation` label;
+    /// cleared by the next stored-technology failure or by an
+    /// import/show/export/update success, like the other four
+    /// confirmations.
+    technology_attach_confirmation: Option<String>,
     /// Last successful saved-experiment show confirmation, rendered in
     /// the `experiment-show-confirmation` label; cleared by the next
     /// saved-experiment failure or by a delete/save success.
@@ -6196,6 +6219,8 @@ impl Workbench {
             technology_selected: None,
             technology_selected_library: None,
             technology_selected_revision: None,
+            technology_attached: None,
+            technology_attach_confirmation: None,
             experiment_show_confirmation: None,
             experiment_delete_confirmation: None,
             experiment_save_confirmation: None,
@@ -6205,7 +6230,7 @@ impl Workbench {
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
-        workbench.restore_display_and_router_options_from_workspace_file();
+        workbench.restore_display_router_and_attached_from_workspace_file();
         workbench
     }
 
@@ -15359,21 +15384,25 @@ impl Workbench {
             Ok(Some(file)) => {
                 let display_resources_path = file.display_resources_path;
                 let router_options = file.router_options;
+                let attached_technology = file.attached_technology;
                 self.workspace = file.current;
                 self.saved_workspaces = file.saved;
                 self.workspace_error = None;
                 self.restore_display_resources(display_resources_path);
                 self.restore_router_options(router_options);
+                self.restore_attached_technology(attached_technology);
             }
             Ok(None) => {
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
+                self.restore_attached_technology(None);
             }
             Err(error) => {
                 self.workspace = Workspace::default_layout();
                 self.workspace_error = Some(error.to_string());
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
+                self.restore_attached_technology(None);
             }
         }
     }
@@ -15396,6 +15425,20 @@ impl Workbench {
                 self.last_valid_route_options = None;
             }
         }
+    }
+
+    /// Restores the attached-technology name remembered in the
+    /// workspace file, mirroring [`Workbench::restore_router_options`]
+    /// seeding: the name becomes the session attachment verbatim (the
+    /// file parser already maps an absent, null, or blank value to
+    /// `None`; the blank filter here keeps a directly seeded blank
+    /// from attaching an empty name). The name is NOT revalidated
+    /// against the store on restore: a name whose file was deleted
+    /// externally stays attached and renders `(missing)` (see
+    /// [`Workbench::attached_technology_label`]) rather than being
+    /// dropped or failing the open.
+    fn restore_attached_technology(&mut self, remembered: Option<String>) {
+        self.technology_attached = remembered.filter(|name| !name.trim().is_empty());
     }
 
     /// Opens a display-resources file and drives the LSW and canvas colours
@@ -15475,17 +15518,18 @@ impl Workbench {
         }
     }
 
-    /// Restores only the remembered display path and routing options
-    /// from the workspace file, without touching the panel layout
-    /// (which `restore_workspace` owns).
+    /// Restores only the remembered display path, routing options,
+    /// and attached technology from the workspace file, without
+    /// touching the panel layout (which `restore_workspace` owns).
     ///
     /// `Workbench::new` calls this so every entry point (`open_layout`,
     /// `open_schematic`, `open_project`) reopens with the remembered
-    /// palette and Routing values. A missing workspace file means no
-    /// remembered path or options; a corrupt one is left for
-    /// `restore_workspace` to surface as a workspace error rather
-    /// than masquerading as a display error here.
-    fn restore_display_and_router_options_from_workspace_file(&mut self) {
+    /// palette, Routing values, and attachment. A missing workspace
+    /// file means no remembered path, options, or attachment; a
+    /// corrupt one is left for `restore_workspace` to surface as a
+    /// workspace error rather than masquerading as a display error
+    /// here.
+    fn restore_display_router_and_attached_from_workspace_file(&mut self) {
         let Some(root) = self.project_root.clone() else {
             return;
         };
@@ -15493,12 +15537,15 @@ impl Workbench {
             Ok(Some(file)) => {
                 let display_resources_path = file.display_resources_path;
                 let router_options = file.router_options;
+                let attached_technology = file.attached_technology;
                 self.restore_display_resources(display_resources_path);
                 self.restore_router_options(router_options);
+                self.restore_attached_technology(attached_technology);
             }
             Ok(None) => {
                 self.restore_display_resources(None);
                 self.restore_router_options(None);
+                self.restore_attached_technology(None);
             }
             Err(_) => {}
         }
@@ -15559,7 +15606,9 @@ impl Workbench {
     /// parsed ones (`last_valid_route_options`), never whatever
     /// unparsed or invalid text currently sits in the Routing
     /// fields; with no successful parse (and no restore) yet, the
-    /// file carries `routerOptions: null`.
+    /// file carries `routerOptions: null`. The attached technology
+    /// written here is the session attachment
+    /// (`technology_attached`), or null when nothing is attached.
     fn workspace_file(&self) -> WorkspaceFile {
         WorkspaceFile {
             current: self.workspace.clone(),
@@ -15571,6 +15620,7 @@ impl Workbench {
             router_options: self
                 .last_valid_route_options
                 .and_then(RouteNetOptions::stored),
+            attached_technology: self.technology_attached.clone(),
         }
     }
 
@@ -17009,6 +17059,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
                 self.refresh_stored();
                 Ok(confirmation)
             }
@@ -17017,6 +17068,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -17081,6 +17133,7 @@ impl Workbench {
                 self.technology_show_confirmation = Some(confirmation.clone());
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
@@ -17088,6 +17141,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -17165,6 +17219,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = Some(confirmation.clone());
                 self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
@@ -17172,6 +17227,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -17274,6 +17330,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = Some(confirmation.clone());
+                self.technology_attach_confirmation = None;
                 self.refresh_stored();
                 Ok(confirmation)
             }
@@ -17282,6 +17339,7 @@ impl Workbench {
                 self.technology_show_confirmation = None;
                 self.technology_export_confirmation = None;
                 self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
                 self.technology_error = Some(message.clone());
                 Err(message)
             }
@@ -17327,6 +17385,111 @@ impl Workbench {
             library.dbu_per_micron
         );
         Ok((name, library, revision, confirmation))
+    }
+
+    /// Attaches the currently shown (selected) stored technology to
+    /// this workspace session, or detaches it when that same
+    /// technology is already attached (toggle).
+    ///
+    /// Attachment bound, precisely: this records the shown
+    /// technology's NAME in workspace session state
+    /// ([`WorkspaceFile::attached_technology`], persisted through the
+    /// existing workspace save flow) and shows it in the
+    /// `technology-attached-label` indicator. It is a
+    /// project/workspace-session record only -- explicitly NOT a
+    /// per-library/per-cell attachment (that remains #29), it never
+    /// enters the authoritative project model, and no engine
+    /// (DRC/LVS/SPICE/PEX/router) or library consumes it yet. The
+    /// stored technology itself is not read again here: the name is
+    /// the selection [`Workbench::show_technology`] remembered (as
+    /// export/update trust their selection), so attaching a
+    /// technology deleted externally since it was shown records the
+    /// now-missing name and the indicator renders it `(missing)`.
+    ///
+    /// Toggle: with no technology shown this is the named error
+    /// `no technology is selected to attach` (the Attach button stays
+    /// enabled like Export/Update, so the click surfaces it in the
+    /// shared `technology-error` slot -- even when a technology is
+    /// attached but none is shown, e.g. straight after a reopen:
+    /// show the attached technology first, then Attach detaches it).
+    /// When the shown name equals the attached name the attachment
+    /// is cleared (`detached technology '<name>'`, persisted
+    /// `None`); otherwise the shown name becomes the attachment,
+    /// replacing any previous one (`attached technology '<name>'`).
+    ///
+    /// On success the confirmation is recorded in
+    /// `technology_attach_confirmation` -- rendered in the
+    /// `technology-attach-confirmation` label -- the shared
+    /// `technology_error` and the import/show/export/update
+    /// confirmations are cleared, the session state is persisted
+    /// through [`Workbench::persist_workspace`] (a save failure there
+    /// surfaces in `workspace_error`, as elsewhere, without undoing
+    /// the in-session attachment), and the confirmation is returned.
+    /// On failure the message is recorded in `technology_error`, all
+    /// five confirmations are cleared, and the attachment is left
+    /// unchanged.
+    pub fn attach_technology(&mut self) -> Result<String, String> {
+        match self.attach_technology_inner() {
+            Ok(confirmation) => {
+                self.technology_error = None;
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = Some(confirmation.clone());
+                self.persist_workspace();
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.technology_import_confirmation = None;
+                self.technology_show_confirmation = None;
+                self.technology_export_confirmation = None;
+                self.technology_update_confirmation = None;
+                self.technology_attach_confirmation = None;
+                self.technology_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Toggle of [`Workbench::attach_technology`] over the shown
+    /// selection: same shown name detaches, any other shown name
+    /// (including with nothing attached) attaches it in place of the
+    /// previous attachment.
+    fn attach_technology_inner(&mut self) -> Result<String, String> {
+        let selected = self
+            .technology_selected
+            .clone()
+            .ok_or_else(|| "no technology is selected to attach".to_string())?;
+        if self.technology_attached.as_deref() == Some(selected.as_str()) {
+            self.technology_attached = None;
+            Ok(format!("detached technology '{selected}'"))
+        } else {
+            self.technology_attached = Some(selected.clone());
+            Ok(format!("attached technology '{selected}'"))
+        }
+    }
+
+    /// Name of the stored technology attached for this workspace
+    /// session, when one is attached (see
+    /// [`Workbench::attach_technology`]). Session state only: the
+    /// name is restored from the workspace file and persisted back
+    /// through the workspace save flow; nothing consumes it yet.
+    pub fn attached_technology(&self) -> Option<&str> {
+        self.technology_attached.as_deref()
+    }
+
+    /// Indicator text for the attached technology: `attached: <name>`
+    /// while the name is in the current store listing, or
+    /// `attached: <name> (missing)` when it no longer is (deleted
+    /// externally -- the store has no delete, so only via filesystem
+    /// tamper). The attachment itself is kept either way: no
+    /// auto-detach on refresh or reopen. `None` when nothing is
+    /// attached.
+    pub fn attached_technology_label(&self) -> Option<String> {
+        self.technology_attached
+            .as_deref()
+            .map(|name| technology_attached_label_text(name, &self.stored.technologies))
     }
 
     /// Applies the name typed into the stored-technology controls plus
@@ -17381,6 +17544,17 @@ impl Workbench {
     fn apply_technology_update(&mut self, cx: &mut Context<Self>) {
         let text = self.lef_input_path_value(cx);
         let _ = self.update_technology(Path::new(text.trim()));
+        cx.notify();
+    }
+
+    /// Applies an Attach button click to
+    /// [`Workbench::attach_technology`]: the outcome (attachment
+    /// toggle confirmation or the named no-selection error) lands in
+    /// `technology-attach-confirmation` / `technology_error`, and a
+    /// successful toggle is persisted through the workspace save
+    /// flow inside that method.
+    fn apply_technology_attach(&mut self, cx: &mut Context<Self>) {
+        let _ = self.attach_technology();
         cx.notify();
     }
 
@@ -19958,11 +20132,14 @@ struct LefFileControls<'a> {
     emit_error: Option<&'a str>,
 }
 
-/// Borrowed state the stored-technology import/show/update/export
-/// controls render (see [`Workbench::import_technology`],
+/// Borrowed state the stored-technology import/show/update/export/
+/// attach controls render (see [`Workbench::import_technology`],
 /// [`Workbench::show_technology`], [`Workbench::update_technology`],
-/// and [`Workbench::export_technology`]). Storage only: nothing here
-/// attaches a stored technology to a library or cell.
+/// [`Workbench::export_technology`], and
+/// [`Workbench::attach_technology`]). Storage plus the
+/// workspace-session attachment record: nothing here attaches a
+/// stored technology to a library or cell or feeds it to an engine
+/// (see [`Workbench::attach_technology`] for the precise bound).
 struct StoredTechnologyControls<'a> {
     /// Stored technology names, sorted (`TechnologyStore::list` via
     /// [`Workbench::refresh_stored`]); the render bounds how many become
@@ -19983,7 +20160,15 @@ struct StoredTechnologyControls<'a> {
     /// Last update confirmation, shown in
     /// `technology-update-confirmation`.
     update_confirmation: Option<&'a str>,
-    /// Last failure of any of the four operations, shown as
+    /// Attached technology name for this workspace session, shown as
+    /// `attached: <name>` (or `attached: <name> (missing)` when the
+    /// name left the store listing) in the
+    /// `technology-attached-label` indicator beside Attach.
+    attached: Option<&'a str>,
+    /// Last attach/detach confirmation, shown in
+    /// `technology-attach-confirmation`.
+    attach_confirmation: Option<&'a str>,
+    /// Last failure of any of the five operations, shown as
     /// `error: <message>` in the shared `technology-error` label.
     error: Option<&'a str>,
 }
@@ -20972,6 +21157,22 @@ fn lef_file_controls(
     controls
 }
 
+/// Indicator text for the attached technology `name` against the
+/// current store listing: `attached: <name>`, or
+/// `attached: <name> (missing)` when the name is no longer listed
+/// (deleted externally; the store has no delete). The attachment is
+/// kept either way -- no auto-detach -- so a missing name stays
+/// visible as missing until a shown technology is attached in its
+/// place. Shared by the controls render and
+/// [`Workbench::attached_technology_label`].
+fn technology_attached_label_text(name: &str, technologies: &[String]) -> String {
+    if technologies.iter().any(|listed| listed == name) {
+        format!("attached: {name}")
+    } else {
+        format!("attached: {name} (missing)")
+    }
+}
+
 /// Maximum stored-technology buttons rendered in the stored-technology
 /// list. The store list itself is unbounded and sorted
 /// ([`TechnologyStore::list`]); only the rendering is bounded, and a
@@ -20979,15 +21180,20 @@ fn lef_file_controls(
 /// `technology-list-count` note (see `stored_technology_controls`).
 const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 
-/// Stored-technology import/show/update/export controls under the
-/// "LEF file" controls (see [`Workbench::import_technology`],
+/// Stored-technology import/show/update/export/attach controls under
+/// the "LEF file" controls (see [`Workbench::import_technology`],
 /// [`Workbench::show_technology`], [`Workbench::update_technology`],
-/// and [`Workbench::export_technology`] for the CLI/MCP-mirroring
-/// semantics). Storage only: nothing here attaches a stored technology
-/// to a library or cell, importing is create-only, updating is
-/// revision-checked against the revision captured by Show (with the
-/// store's no-journal `.lef`-then-`.rev` crash window), and the stored
-/// bytes are canonical.
+/// [`Workbench::export_technology`], and
+/// [`Workbench::attach_technology`] for the semantics). Storage plus
+/// the workspace-session attachment record: importing is create-only,
+/// updating is revision-checked against the revision captured by
+/// Show (with the store's no-journal `.lef`-then-`.rev` crash
+/// window), and the stored bytes are canonical. Attachment is bound
+/// precisely to a workspace-session record: Attach records the shown
+/// technology's name in the workspace file (`attachedTechnology`)
+/// and nothing more today -- it is NOT a per-library/per-cell
+/// attachment (that remains #29), it never enters the project model,
+/// and no engine or library consumes it yet.
 ///
 /// Element ids: name input `technology-name-input`, Import button
 /// `technology-import-button` (imports the LEF library named in the
@@ -20999,18 +21205,32 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// update confirmation `technology-update-confirmation`; one Show
 /// button per rendered technology, `technology-show-<name>`, plus the
 /// exact total in `technology-list-count` when the list is truncated
-/// (below); show confirmation `technology-show-confirmation`; export
+/// (below); show confirmation `technology-show-confirmation`; Attach
+/// button `technology-attach-button` beside Show (attaches the
+/// technology most recently shown, remembered by Show, as a
+/// workspace-session record; clicking it again while that same
+/// technology is attached detaches it; the row renders only when
+/// the store is non-empty or a technology is attached, so an empty
+/// store with nothing attached renders no attach row -- the
+/// programmatic surface still names the no-selection error),
+/// attached indicator
+/// `technology-attached-label` (`attached: <name>`, or
+/// `attached: <name> (missing)` when the attached name is no longer
+/// in the store listing -- kept, never auto-detached), attach
+/// confirmation `technology-attach-confirmation` (`attached
+/// technology '<name>'` / `detached technology '<name>'`); export
 /// path `technology-export-path-input`, Export button
 /// `technology-export-button` (exports the technology most recently
 /// shown, remembered by Show), export confirmation
 /// `technology-export-confirmation`; and the one shared failure label
-/// `technology-error` (`error: <message>`) for all four operations.
+/// `technology-error` (`error: <message>`) for all five operations.
 /// Paths are typed only (no native dialog) and resolve against the
 /// project root when relative. With no project open the list is empty
 /// (no placeholder row) and the buttons stay enabled like the LEF file
 /// buttons above, so a click surfaces the named error
 /// (`no project root is open` / `no technology is selected to export` /
-/// `no technology is selected to update`) in `technology-error`
+/// `no technology is selected to update` /
+/// `no technology is selected to attach`) in `technology-error`
 /// instead of doing nothing silently.
 ///
 /// List bound: at most the first [`MAX_STORED_TECHNOLOGIES_SHOWN`]
@@ -21025,8 +21245,13 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// Import + Update; the LEF path field is reused, not duplicated, and
 /// Update joins this row rather than adding one because it is, like
 /// Import, a store-writing operation reading that shared field), the
-/// conditional wrapping list row, and one export row (path + Export).
-/// Only the one-line confirmation/error labels are conditional.
+/// conditional wrapping list row, one attach row beside Show
+/// (Attach + the conditional attached indicator; rendered only
+/// when the store is non-empty or something is attached, so the
+/// common empty-store panel gains no row), and one export row
+/// (path + Export). Only the one-line confirmation/error labels,
+/// the attached indicator, and that conditional attach row are
+/// conditional.
 fn stored_technology_controls(
     controls_state: StoredTechnologyControls<'_>,
     cx: &mut Context<Workbench>,
@@ -21039,6 +21264,8 @@ fn stored_technology_controls(
         export_path,
         export_confirmation,
         update_confirmation,
+        attached,
+        attach_confirmation,
         error,
     } = controls_state;
     let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
@@ -21170,6 +21397,66 @@ fn stored_technology_controls(
         controls = controls.child(
             Label::new(confirmation.to_string())
                 .id("technology-show-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+
+    // Attach row beside Show: Attach toggles the workspace-session
+    // attachment of the technology most recently shown (see
+    // `Workbench::attach_technology` for the precise bound), and the
+    // attached indicator sits beside it when a technology is
+    // attached. The row renders only when the store is non-empty or
+    // a technology is attached (so an externally deleted attachment
+    // still shows its `(missing)` indicator with an empty store):
+    // with neither, there is nothing to show or attach, and an
+    // always-rendered row here would push the Hierarchy panel's
+    // fold-sensitive rows below the visible fold (the programmatic
+    // `attach_technology` surface still returns the named
+    // no-selection error in that state). With a technology stored,
+    // a click with nothing shown surfaces that named error below
+    // instead of doing nothing silently.
+    if !technologies.is_empty() || attached.is_some() {
+        let mut attach_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs));
+        attach_row = attach_row.child(
+            Button::new("technology-attach-button")
+                .label("Attach")
+                .compact()
+                .tooltip(
+                    "Attach the shown stored technology to this workspace \
+                     session (click again while it is attached to detach); \
+                     workspace-session record only -- no library, cell, or \
+                     engine uses it yet",
+                )
+                .accessibility_label("Attach shown stored technology")
+                .on_click(cx.listener(
+                    |this: &mut Workbench,
+                     _: &ClickEvent,
+                     _: &mut Window,
+                     cx: &mut Context<Workbench>| {
+                        this.apply_technology_attach(cx);
+                        cx.notify();
+                    },
+                )),
+        );
+        if let Some(name) = attached {
+            attach_row = attach_row.child(
+                Label::new(technology_attached_label_text(name, technologies))
+                    .id("technology-attached-label")
+                    .text_size(gpui_kit::px(type_.caption))
+                    .text_color(ink(palette.muted)),
+            );
+        }
+        controls = controls.child(attach_row);
+    }
+    if let Some(confirmation) = attach_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("technology-attach-confirmation")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.success)),
         );
@@ -24538,6 +24825,10 @@ fn dock_content(
                                 .as_deref(),
                             update_confirmation: workbench
                                 .technology_update_confirmation
+                                .as_deref(),
+                            attached: workbench.technology_attached.as_deref(),
+                            attach_confirmation: workbench
+                                .technology_attach_confirmation
                                 .as_deref(),
                             error: workbench.technology_error.as_deref(),
                         },
@@ -44983,6 +45274,90 @@ END LIBRARY
         );
     }
 
+    #[gpui_kit::test]
+    fn hierarchy_stored_technology_attach_button_toggles_the_shown_technology(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let library = icstudio_project::parse_lef(LEF_GUI_FIXTURE).expect("parse fixture LEF");
+        // Import-equivalent store, as GUI import stores it.
+        icstudio_project::TechnologyStore::save_new(root.path(), "tech1", &library)
+            .expect("store fixture technology");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the stored-technology controls (including
+        // the Attach row beside Show) sit below the stored-designs
+        // list, both create forms, the layout file controls, the
+        // schematic file controls, and the LEF file controls in the
+        // Hierarchy panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-show-tech1").is_some());
+            assert!(window.try_find("technology-attach-button").is_some());
+            assert!(window.try_find("technology-attached-label").is_none());
+            assert!(window.try_find("technology-attach-confirmation").is_none());
+            assert!(window.try_find("technology-error").is_none());
+
+            // Attach with nothing shown: the named error in the
+            // shared slot, and no attachment.
+            window.click("technology-attach-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("technology-error")
+                .value()
+                .expect("technology error label")
+                .to_string();
+            assert_eq!(error, "error: no technology is selected to attach");
+            assert!(window.try_find("technology-attach-confirmation").is_none());
+            assert!(window.try_find("technology-attached-label").is_none());
+
+            // Show, then Attach: indicator and confirmation, and the
+            // show confirmation is cleared by the attach success.
+            window.click("technology-show-tech1", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            window.click("technology-attach-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            assert!(window.try_find("technology-show-confirmation").is_none());
+            let label = window
+                .find("technology-attached-label")
+                .value()
+                .expect("technology attached label")
+                .to_string();
+            assert_eq!(label, "attached: tech1");
+            let confirmation = window
+                .find("technology-attach-confirmation")
+                .value()
+                .expect("technology attach confirmation label")
+                .to_string();
+            assert_eq!(confirmation, "attached technology 'tech1'");
+
+            // Attach again while the same technology is shown and
+            // attached: toggle detach, indicator gone.
+            window.click("technology-attach-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("technology-error").is_none());
+            assert!(window.try_find("technology-attached-label").is_none());
+            let confirmation = window
+                .find("technology-attach-confirmation")
+                .value()
+                .expect("technology attach confirmation label")
+                .to_string();
+            assert_eq!(confirmation, "detached technology 'tech1'");
+        })
+        .unwrap();
+
+        // The detach persisted through the workspace save flow.
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace file")
+            .expect("workspace file exists after detach");
+        assert_eq!(saved.attached_technology, None);
+    }
+
     /// Seeds one saved experiment through the shared store (the same
     /// `ExperimentStore::save_new` the CLI/MCP save paths use).
     fn save_saved_experiment(root: &Path, name: &str, kind: &str, spec_text: &str) {
@@ -47046,6 +47421,149 @@ END LIBRARY
         assert!(workbench.technology_selected.is_none());
         assert!(workbench.technology_selected_library.is_none());
         assert!(workbench.technology_selected_revision.is_none());
+    }
+
+    #[test]
+    fn stored_technology_attach_requires_show_and_persists_across_reopen() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        // Attach with nothing shown is the named no-selection error
+        // in the shared technology-error slot, and attaches nothing.
+        let error = workbench.attach_technology().unwrap_err();
+        assert_eq!(error, "no technology is selected to attach");
+        assert_eq!(
+            workbench.technology_error.as_deref(),
+            Some("no technology is selected to attach")
+        );
+        assert!(workbench.technology_attach_confirmation.is_none());
+        assert!(workbench.technology_attached.is_none());
+        assert_eq!(workbench.attached_technology(), None);
+        assert_eq!(workbench.attached_technology_label(), None);
+
+        // Import does not select either: still the named error.
+        workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .expect("import fixture technology");
+        let error = workbench.attach_technology().unwrap_err();
+        assert_eq!(error, "no technology is selected to attach");
+        assert!(workbench.technology_attached.is_none());
+
+        // Show, then Attach records the shown name as the
+        // workspace-session attachment: confirmation in words,
+        // indicator label, and the workspace save assembly carries it.
+        workbench.show_technology("tech1").expect("show technology");
+        let confirmation = workbench.attach_technology().expect("attach technology");
+        assert_eq!(confirmation, "attached technology 'tech1'");
+        assert_eq!(
+            workbench.technology_attach_confirmation.as_deref(),
+            Some("attached technology 'tech1'")
+        );
+        assert!(workbench.technology_error.is_none());
+        assert!(workbench.technology_show_confirmation.is_none());
+        assert_eq!(workbench.technology_attached.as_deref(), Some("tech1"));
+        assert_eq!(workbench.attached_technology(), Some("tech1"));
+        assert_eq!(
+            workbench.attached_technology_label().as_deref(),
+            Some("attached: tech1")
+        );
+        assert_eq!(
+            workbench.workspace_file().attached_technology,
+            Some("tech1".to_string())
+        );
+        // Persisted through the existing workspace save flow.
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace file")
+            .expect("workspace file exists after attach");
+        assert_eq!(saved.attached_technology, Some("tech1".to_string()));
+
+        // Reopen (fresh workbench over the same root): the attachment
+        // is restored from the file, but the ephemeral confirmation
+        // is not, and nothing is shown yet.
+        let mut reopened = Workbench::new(None, Some(root.path().to_path_buf()));
+        assert_eq!(reopened.technology_attached.as_deref(), Some("tech1"));
+        assert_eq!(
+            reopened.attached_technology_label().as_deref(),
+            Some("attached: tech1")
+        );
+        assert!(reopened.technology_attach_confirmation.is_none());
+        assert!(reopened.technology_selected.is_none());
+
+        // Detach toggle needs the shown selection: with nothing shown
+        // after the reopen, Attach is still the named error and the
+        // attachment is unchanged.
+        let error = reopened.attach_technology().unwrap_err();
+        assert_eq!(error, "no technology is selected to attach");
+        assert_eq!(reopened.technology_attached.as_deref(), Some("tech1"));
+
+        // Show the attached technology, then Attach again detaches
+        // it, persisted as `None`.
+        reopened
+            .show_technology("tech1")
+            .expect("reshow technology");
+        let confirmation = reopened.attach_technology().expect("detach technology");
+        assert_eq!(confirmation, "detached technology 'tech1'");
+        assert_eq!(
+            reopened.technology_attach_confirmation.as_deref(),
+            Some("detached technology 'tech1'")
+        );
+        assert!(reopened.technology_error.is_none());
+        assert!(reopened.technology_attached.is_none());
+        assert_eq!(reopened.attached_technology_label(), None);
+        assert_eq!(reopened.workspace_file().attached_technology, None);
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace file")
+            .expect("workspace file exists after detach");
+        assert_eq!(saved.attached_technology, None);
+
+        // Reopen again: the label is gone for good.
+        let reopened = Workbench::new(None, Some(root.path().to_path_buf()));
+        assert!(reopened.technology_attached.is_none());
+        assert_eq!(reopened.attached_technology_label(), None);
+    }
+
+    #[test]
+    fn stored_technology_attached_missing_after_external_delete_stays_attached() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("design.lef"), LEF_GUI_FIXTURE).expect("write fixture LEF");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .expect("import fixture technology");
+        workbench.show_technology("tech1").expect("show technology");
+        workbench.attach_technology().expect("attach technology");
+        assert_eq!(
+            workbench.attached_technology_label().as_deref(),
+            Some("attached: tech1")
+        );
+
+        // Externally delete the stored file (the store has no
+        // delete; only filesystem tamper removes one) and refresh:
+        // the listing loses the name, the indicator renders it
+        // `(missing)`, and the attachment is kept -- no auto-detach.
+        let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1").unwrap();
+        std::fs::remove_file(&stored_path).expect("delete stored technology externally");
+        workbench.refresh_stored();
+        assert!(workbench.stored.technologies.is_empty());
+        assert_eq!(workbench.technology_attached.as_deref(), Some("tech1"));
+        assert_eq!(
+            workbench.attached_technology_label().as_deref(),
+            Some("attached: tech1 (missing)")
+        );
+
+        // A reopen keeps the missing attachment named as missing
+        // (restore does not drop or fail on it).
+        let reopened = Workbench::new(None, Some(root.path().to_path_buf()));
+        assert_eq!(reopened.technology_attached.as_deref(), Some("tech1"));
+        assert_eq!(
+            reopened.attached_technology_label().as_deref(),
+            Some("attached: tech1 (missing)")
+        );
+        let saved = crate::workspace::load(root.path())
+            .expect("load workspace file")
+            .expect("workspace file exists");
+        assert_eq!(saved.attached_technology, Some("tech1".to_string()));
     }
 
     #[gpui_kit::test]

@@ -18,9 +18,10 @@ use icstudio_platform::json::{self, JsonValue};
 /// Schema version of the workspace file.
 ///
 /// Additive optional session fields (`displayResourcesPath`,
-/// `routerOptions`) do not bump this version: an absent or null field
-/// loads as `None`, and older readers ignore an unknown key, so the
-/// version only changes for a breaking shape change. The same applies
+/// `routerOptions`, `attachedTechnology`) do not bump this version:
+/// an absent or null field loads as `None`, and older readers ignore
+/// an unknown key, so the version only changes for a breaking shape
+/// change. The same applies
 /// to the additive `routerOptions.grid` key inside a present
 /// `routerOptions` object: an absent `grid` loads as
 /// [`DEFAULT_ROUTER_GRID`] (the documented routing-grid default), so
@@ -638,6 +639,19 @@ pub struct WorkspaceFile {
     /// files, or no routing form was ever successfully parsed) means
     /// the next open starts from the routing defaults.
     pub router_options: Option<StoredRouterOptions>,
+    /// Stored-technology NAME attached for this workspace session (the
+    /// Hierarchy stored-technology Attach control).
+    ///
+    /// Session state only, like the fields above: this is a
+    /// project/workspace-session attachment record only. It is NOT a
+    /// per-library or per-cell attachment (that remains the #29
+    /// design), it never enters the authoritative project model, and
+    /// no engine or library consumes it yet -- it only records which
+    /// stored technology the user attached in the workbench session
+    /// and drives the attached/(missing) indicator there. `None`
+    /// (the field is absent or null in older files) means nothing is
+    /// attached.
+    pub attached_technology: Option<String>,
 }
 
 impl Default for WorkspaceFile {
@@ -647,6 +661,7 @@ impl Default for WorkspaceFile {
             saved: BTreeMap::new(),
             display_resources_path: None,
             router_options: None,
+            attached_technology: None,
         }
     }
 }
@@ -693,6 +708,11 @@ impl WorkspaceFile {
             None => "null".to_string(),
         };
         let _ = writeln!(out, "  \"routerOptions\": {router_options},");
+        let attached_technology = match &self.attached_technology {
+            Some(name) => quote(name),
+            None => "null".to_string(),
+        };
+        let _ = writeln!(out, "  \"attachedTechnology\": {attached_technology},");
         if self.saved.is_empty() {
             out.push_str("  \"saved\": {}\n");
         } else {
@@ -754,11 +774,27 @@ impl WorkspaceFile {
             None | Some(JsonValue::Null) => None,
             Some(other) => Some(StoredRouterOptions::from_json(other)?),
         };
+        // Absent or null predates the attached-technology session
+        // field (an additive field, so `SCHEMA_VERSION` is unchanged)
+        // and loads as "nothing attached"; a present non-string is
+        // corrupt. An empty/whitespace string loads as `None`,
+        // mirroring `displayResourcesPath` above.
+        let attached_technology = match value.get("attachedTechnology") {
+            None | Some(JsonValue::Null) => None,
+            Some(other) => match other.as_str() {
+                Some(text) if !text.trim().is_empty() => Some(text.to_string()),
+                Some(_) => None,
+                None => {
+                    return Err(error("attachedTechnology is not a string"));
+                }
+            },
+        };
         Ok(WorkspaceFile {
             current,
             saved,
             display_resources_path,
             router_options,
+            attached_technology,
         })
     }
 }
@@ -960,6 +996,68 @@ mod tests {
     }
 
     #[test]
+    fn attached_technology_absent_round_trip_and_wrong_type() {
+        // Files written before the attached-technology session field
+        // existed carry no key at all; they load with nothing
+        // attached, exactly like the display-resources field. The key
+        // is still always emitted (null when unset), mirroring that
+        // precedent, and no schemaVersion bump separates the shapes.
+        let older = WorkspaceFile::default()
+            .to_json()
+            .replace("  \"attachedTechnology\": null,\n", "");
+        assert!(!older.contains("attachedTechnology"), "{older}");
+        let parsed = WorkspaceFile::parse(&older).expect("older file parses");
+        assert_eq!(parsed.attached_technology, None);
+
+        // Unset is emitted as an explicit null; a set name round-trips.
+        assert!(
+            WorkspaceFile::default()
+                .to_json()
+                .contains("\"attachedTechnology\": null")
+        );
+        let file = WorkspaceFile {
+            attached_technology: Some("tech1".to_string()),
+            ..WorkspaceFile::default()
+        };
+        let text = file.to_json();
+        assert!(text.contains("\"attachedTechnology\": \"tech1\""), "{text}");
+        assert_eq!(
+            WorkspaceFile::parse(&text)
+                .expect("round-trip")
+                .attached_technology,
+            Some("tech1".to_string())
+        );
+
+        // An empty/whitespace string loads as `None`, mirroring the
+        // display-resources path discipline.
+        for blank in [
+            "\"attachedTechnology\": \"\"",
+            "\"attachedTechnology\": \"  \"",
+        ] {
+            let blanked = WorkspaceFile::default()
+                .to_json()
+                .replace("\"attachedTechnology\": null", blank);
+            assert_eq!(
+                WorkspaceFile::parse(&blanked)
+                    .expect("blank string parses")
+                    .attached_technology,
+                None,
+                "{blanked}"
+            );
+        }
+
+        // A present non-string is a named parse error, not a fallback.
+        let bad_type = WorkspaceFile::default()
+            .to_json()
+            .replace("\"attachedTechnology\": null", "\"attachedTechnology\": 7");
+        let error = WorkspaceFile::parse(&bad_type).unwrap_err();
+        assert!(
+            error.0.contains("attachedTechnology"),
+            "{error} in {bad_type}"
+        );
+    }
+
+    #[test]
     fn router_options_round_trip_and_malformed_values_are_rejected() {
         let options = StoredRouterOptions {
             width: 40,
@@ -1059,6 +1157,7 @@ mod tests {
                 via_cost: 7,
                 max_ripup_iterations: 3,
             }),
+            attached_technology: Some("tech1".to_string()),
         };
         file.remember("review", Activity::Waveform.preset());
         save(&root, &file).expect("save");
