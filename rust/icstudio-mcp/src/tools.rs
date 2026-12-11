@@ -1667,10 +1667,12 @@ impl McpServer {
     /// non-empty array of variation objects (exactly
     /// `{parameter, uniform:{low,high}}` or
     /// `{parameter, normal:{mean,stddev}}`, parsed by the same
-    /// [`montecarlo_variations_for`] as `experiment.montecarlo`), and `spec`
+    /// [`montecarlo_variations_for`] as `experiment.montecarlo`), `spec`
     /// is a required `{low, high}` object of finite numbers with
-    /// `low <= high` (see [`experiment_yield_spec`]). `low == high` is
-    /// allowed and means an exact-value pass. With no active project the
+    /// `low <= high` (see [`experiment_yield_spec`]), and `persist` is an
+    /// optional boolean (default `false`; a wrong-typed value is a
+    /// `-32602`). `low == high` is allowed and means an exact-value pass.
+    /// With no active project the
     /// tool reports `-32003`. An unknown schematic is a named `-32001`
     /// (`unknown schematic '<name>'; available: ...`, the CLI
     /// `open_stored_schematic` wording) before any simulation, and an
@@ -1689,10 +1691,24 @@ impl McpServer {
     /// replaced by its overridden copy, MOSFET model checks against the
     /// default device and model packages, operating point via
     /// `run_netlist_simulation_with_solver` at [`AccuracyMode::Moderate`]
-    /// with the dense solver and no persistence (nothing is stored and
-    /// the stored schematic is never modified), and node-voltage
-    /// extraction with per-draw errors naming the measure node and the
-    /// available nodes.
+    /// with the dense solver, and node-voltage extraction with per-draw
+    /// errors naming the measure node and the available nodes. The
+    /// measure is taken from a first non-persisted run; only when
+    /// `persist` is true and the measure succeeded is the identical
+    /// operating point re-run through the same entry point with
+    /// `persist=true` (the `simulate --persist` path, no separate store
+    /// writer here), capturing its persisted run id, so a failing
+    /// measure stores no run and nothing is stored without the flag.
+    /// The stored schematic is never modified. Run identity is the
+    /// `icstudio-spice` one (the canonical text of the flattened netlist
+    /// with this draw's overrides is hashed), so distinct draws of a
+    /// referenced parameter store distinct runs while repeated draws
+    /// share one id and one identical result set, exactly as
+    /// `simulate --param` and the CLI do. A persistence failure on an
+    /// otherwise measured sample fails that measure (it counts in
+    /// `failedMeasures`, is not passing, and its `persistedRuns` entry
+    /// is `null`) rather than reporting an unstored value — the
+    /// `experiment.montecarlo` choice.
     ///
     /// In the library, [`icstudio_experiment::yield_estimate`] applies its
     /// spec predicate to the parameter DRAWS of a Monte Carlo run. This
@@ -1725,8 +1741,19 @@ impl McpServer {
     /// has the CLI-identical keys
     /// `{schematic,measure,spec,seed,samples,passing,failedMeasures,yield,confidenceInterval95}`:
     /// `spec` echoes `{low, high}`, `yield` is `passing / samples`, and
-    /// `confidenceInterval95` is the Wilson interval above. Numbers are
-    /// rendered exactly as `experiment.corners` renders them
+    /// `confidenceInterval95` is the Wilson interval above. Only when
+    /// `persist` is true the result gains `persistedRuns:[runId|null,...]`
+    /// after `confidenceInterval95` — the last legacy key, mirroring
+    /// `experiment.corners`/`experiment.montecarlo`, where
+    /// `persistedRuns` follows `failed`, the last legacy key there — one
+    /// entry per sample in draw order (`null` where the measure failed);
+    /// absent or false, the key is absent and the output is
+    /// byte-identical to the legacy shape. History recording is
+    /// unchanged by `persist` (it still records only the experiment
+    /// summary, never the persisted run ids — the persisted runs are
+    /// ordinary result-store runs under `.icstudio/results`, readable
+    /// like any other run). Numbers are rendered exactly as
+    /// `experiment.corners` renders them
     /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
     /// `Display` text; a non-finite value becomes `null`).
     pub(crate) fn experiment_yield_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -1761,6 +1788,10 @@ impl McpServer {
         };
         let (spec_low, spec_high) = match experiment_yield_spec(arguments) {
             Ok(spec) => spec,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
@@ -1869,78 +1900,115 @@ impl McpServer {
         // `experiment_yield_command`): the overridden copy, flattened
         // over the project library with the named schematic replaced by
         // its overridden copy, at an operating point (Moderate accuracy,
-        // dense solver, no persistence), with the measure node's voltage
-        // read from the summary.
-        let measure_sample = |overrides: &BTreeMap<String, String>| -> Result<f64, String> {
-            let top = stored
-                .with_overridden_parameters(overrides)
-                .map_err(|error| error.to_string())?;
-            let mut library = base_library.clone();
-            library.insert(top.name().to_string(), top.clone());
-            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
-            let top_circuit = flattened
-                .circuits()
-                .get(flattened.top())
-                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
-            for instance in top_circuit.instances().values() {
-                if instance.kind != DeviceKind::Mosfet {
-                    continue;
+        // dense solver), with the measure node's voltage read from the
+        // summary. Alongside the voltage it returns the persisted run id
+        // when `persist` stored this sample (`None` without the flag).
+        let measure_sample =
+            |overrides: &BTreeMap<String, String>| -> Result<(f64, Option<String>), String> {
+                let top = stored
+                    .with_overridden_parameters(overrides)
+                    .map_err(|error| error.to_string())?;
+                let mut library = base_library.clone();
+                library.insert(top.name().to_string(), top.clone());
+                let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+                let top_circuit = flattened
+                    .circuits()
+                    .get(flattened.top())
+                    .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+                for instance in top_circuit.instances().values() {
+                    if instance.kind != DeviceKind::Mosfet {
+                        continue;
+                    }
+                    if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in package '{}'",
+                            instance.model_or_value,
+                            devices.name()
+                        ));
+                    }
+                    if models.device(&instance.model_or_value).is_none() {
+                        return Err(format!(
+                            "unknown MOSFET model '{}' in model package '{}'",
+                            instance.model_or_value, models.name
+                        ));
+                    }
                 }
-                if mosfet_model(&devices, &instance.model_or_value).is_none() {
-                    return Err(format!(
-                        "unknown MOSFET model '{}' in package '{}'",
-                        instance.model_or_value,
-                        devices.name()
-                    ));
-                }
-                if models.device(&instance.model_or_value).is_none() {
-                    return Err(format!(
-                        "unknown MOSFET model '{}' in model package '{}'",
-                        instance.model_or_value, models.name
-                    ));
-                }
-            }
-            let run_summary = run_netlist_simulation_with_solver(
-                active,
-                &flattened,
-                &schematic_name,
-                &models,
-                &Analysis::Op,
-                AccuracyMode::Moderate,
-                false,
-                SolverKind::Dense,
-                false,
-            )
-            .map_err(|error| error.message().to_string())?;
-            match run_summary
-                .node_voltages()
-                .iter()
-                .find(|(node, _)| node == &measure)
-            {
-                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                Some((_, voltage)) => Err(format!(
-                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                     '{schematic_name}'"
-                )),
-                None => Err(format!(
-                    "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                    bounded_names(
-                        &run_summary
-                            .node_voltages()
-                            .iter()
-                            .map(|(node, _)| node.clone())
-                            .collect::<Vec<_>>()
+                // First run never persists: it reproduces the legacy measure
+                // exactly, and only a successful measure is persisted below,
+                // so a failing measure stores no run (see the method docs).
+                let measured = (|| {
+                    let run_summary = run_netlist_simulation_with_solver(
+                        active,
+                        &flattened,
+                        &schematic_name,
+                        &models,
+                        &Analysis::Op,
+                        AccuracyMode::Moderate,
+                        false,
+                        SolverKind::Dense,
+                        false,
                     )
-                )),
-            }
-        };
+                    .map_err(|error| error.message().to_string())?;
+                    match run_summary
+                        .node_voltages()
+                        .iter()
+                        .find(|(node, _)| node == &measure)
+                    {
+                        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                        Some((_, voltage)) => Err(format!(
+                            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                        )),
+                        None => Err(format!(
+                            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                            bounded_names(
+                                &run_summary
+                                    .node_voltages()
+                                    .iter()
+                                    .map(|(node, _)| node.clone())
+                                    .collect::<Vec<_>>()
+                            )
+                        )),
+                    }
+                })();
+                match measured {
+                    Ok(voltage) if persist => {
+                        // The same entry point with `persist=true` — the path
+                        // `simulate --persist` uses. A persistence failure
+                        // fails this measure rather than reporting an unstored
+                        // value.
+                        let persisted = run_netlist_simulation_with_solver(
+                            active,
+                            &flattened,
+                            &schematic_name,
+                            &models,
+                            &Analysis::Op,
+                            AccuracyMode::Moderate,
+                            true,
+                            SolverKind::Dense,
+                            false,
+                        )
+                        .map_err(|error| error.message().to_string())?;
+                        let run_id = persisted
+                            .persisted_run()
+                            .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                            .to_string();
+                        Ok((voltage, Some(run_id)))
+                    }
+                    Ok(voltage) => Ok((voltage, None)),
+                    Err(error) => Err(error),
+                }
+            };
         // Count over measured outcomes (see the method docs): a finite
         // measured voltage inside the inclusive spec passes; a finite
         // voltage outside it does not; every failed measure counts as
         // not passing and is tallied in `failedMeasures`, with the total
-        // number of draws as the denominator.
+        // number of draws as the denominator. The persisted run id per
+        // sample (one entry per draw, in draw order) is collected beside
+        // the counts and only printed when `persist` is true.
         let mut passing = 0usize;
         let mut failed_measures = 0usize;
+        let mut persisted_runs: Vec<Option<String>> = Vec::with_capacity(draws.len());
         for draw in &draws {
             // Drawn values are absolute base units: the `{}` Display text
             // is the override string (no suffix scaling).
@@ -1949,11 +2017,16 @@ impl McpServer {
                 .map(|(name, value)| (name.clone(), format!("{value}")))
                 .collect();
             match measure_sample(&overrides) {
-                Ok(value) if value.is_finite() && (spec_low..=spec_high).contains(&value) => {
-                    passing += 1;
+                Ok((value, run_id)) => {
+                    persisted_runs.push(run_id);
+                    if value.is_finite() && (spec_low..=spec_high).contains(&value) {
+                        passing += 1;
+                    } else if !value.is_finite() {
+                        failed_measures += 1;
+                    }
                 }
-                Ok(value) if value.is_finite() => {}
-                Ok(_) | Err(_) => {
+                Err(_) => {
+                    persisted_runs.push(None);
                     failed_measures += 1;
                 }
             }
@@ -1966,6 +2039,7 @@ impl McpServer {
             seed,
             &outcome,
             failed_measures,
+            persist.then_some(persisted_runs.as_slice()),
         );
         // Record exactly one history line after the structured result
         // (including zero passing), mirroring the CLI; silent
@@ -2465,8 +2539,10 @@ impl McpServer {
     /// check, as in `experiment.corners`): `schematic` and `measure` are
     /// required non-empty strings, `parameters` is a required array of 1 to
     /// [`MAX_EXPERIMENT_SENSITIVITY_PARAMETERS`] non-empty strings with no
-    /// duplicates, and `stepScale` is an optional positive finite number
-    /// (default 1.0). With no active project the tool reports `-32003`. An
+    /// duplicates, `stepScale` is an optional positive finite number
+    /// (default 1.0), and `persist` is an optional boolean (default
+    /// `false`; a wrong-typed value is a `-32602`). With no active project
+    /// the tool reports `-32003`. An
     /// unknown schematic is a named `-32001` (`unknown schematic '<name>';
     /// available: ...`, the CLI `open_stored_schematic` wording) before any
     /// simulation, and an undeclared parameter is a `-32602` naming the
@@ -2485,14 +2561,33 @@ impl McpServer {
     /// project library with the named schematic replaced by its overridden
     /// copy, MOSFET model checks against the default device and model
     /// packages, operating point via `run_netlist_simulation_with_solver`
-    /// at [`AccuracyMode::Moderate`] with the dense solver and no
-    /// persistence (the CLI consistency choice; this slice has no
-    /// `accuracy`/`solver`/`persist` arguments, so nothing is stored and
-    /// the stored schematic is never modified), and node-voltage
-    /// extraction. Any evaluation failure (nominal or perturbed), a
-    /// non-finite perturbed value or step, or a non-finite gradient fails
-    /// the WHOLE call with a named `-32001`: there are deliberately no
-    /// partial sensitivities.
+    /// at [`AccuracyMode::Moderate`] with the dense solver, and
+    /// node-voltage extraction. The stored schematic is never modified.
+    /// Any evaluation failure (nominal or perturbed), a non-finite
+    /// perturbed value or step, or a non-finite gradient fails the WHOLE
+    /// call with a named `-32001`: there are deliberately no partial
+    /// sensitivities.
+    ///
+    /// # Persistence (`persist`)
+    ///
+    /// The nominal and perturbed evaluations never persist, exactly as
+    /// in `experiment.corners`/`experiment.montecarlo` (the CLI
+    /// measure-first pattern): every gradient is taken from
+    /// non-persisted runs only, so the perturbations store nothing.
+    /// Only when `persist` is true and every gradient succeeded is the
+    /// identical nominal operating point re-run exactly once with no
+    /// overrides through the same entry point with `persist=true` (the
+    /// `simulate --persist` path, no separate store writer here),
+    /// capturing its persisted run id. Run identity is the
+    /// `icstudio-spice` one (the canonical text of the flattened netlist
+    /// at the nominal parameters is hashed), so the persisted run is an
+    /// ordinary result-store run under `.icstudio/results`, readable
+    /// like any other run. A persisted re-run failure after successful
+    /// sensitivities does NOT fail the whole call: the sensitivities
+    /// already succeeded and remain valid, so discarding them for a
+    /// storage failure would lose a good result; instead the call
+    /// succeeds with `persistedRun` null and a `persistError` naming
+    /// the store error (see below), mirroring `experiment.optimize`.
     ///
     /// On success the structured result has the CLI-identical keys
     /// `{schematic,measure,nominal,stepScale,sensitivities}`: the
@@ -2505,8 +2600,20 @@ impl McpServer {
     /// `value` (a zero nominal output divides by zero in the library) is
     /// emitted as `null` with `"nonFinite":true`; a finite one as a number
     /// with `"nonFinite":false`, so no invalid JSON number is ever
-    /// produced. Numbers are rendered exactly as `experiment.corners`
-    /// renders them ([`experiment_corner_number`]).
+    /// produced. Only when `persist` is true the result gains
+    /// `persistedRun` (the stored run id, or `null`) immediately after
+    /// `sensitivities`, the last legacy key — mirroring
+    /// `experiment.corners`, where `persistedRuns` follows `failed`, the
+    /// last legacy key; JSON consumers do not depend on key order, but
+    /// this gateway's tests pin this placement. `persistError` (a string
+    /// naming the persistence error) appears after `persistedRun`, and
+    /// only when the persisted nominal re-run failed. Absent or false,
+    /// both keys are absent and the output is byte-identical to the
+    /// legacy shape. History recording is unchanged by `persist` (it
+    /// still records only the nominal output, never the persisted run
+    /// id — mirroring the documented `experiment.corners` choice).
+    /// Numbers are rendered exactly as `experiment.corners` renders
+    /// them ([`experiment_corner_number`]).
     pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_sensitivity_tool_with_setup(id, arguments, None)
     }
@@ -2531,6 +2638,10 @@ impl McpServer {
         };
         let step_scale = match optional_number(arguments, "stepScale", 1.0) {
             Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
@@ -2683,9 +2794,17 @@ impl McpServer {
         // `experiment_sensitivity_command`): the overridden copy,
         // flattened over the project library with the named schematic
         // replaced by its overridden copy, at an operating point
-        // (Moderate accuracy, dense solver, no persistence), with the
-        // measure node's voltage read from the run summary.
-        let measure_evaluation = |overrides: &BTreeMap<String, String>| -> Result<f64, String> {
+        // (Moderate accuracy, dense solver), with the measure node's
+        // voltage read from the run summary. It returns the voltage
+        // beside the persisted run id when this call persisted
+        // (`None` without persistence, exactly the flag the caller
+        // passes). The nominal and perturbed evaluations always pass
+        // `persist_run=false` (see the method docs); only the single
+        // persisted nominal re-run after every gradient succeeded
+        // passes `true`.
+        let measure_evaluation = |overrides: &BTreeMap<String, String>,
+                                  persist_run: bool|
+         -> Result<(f64, Option<String>), String> {
             let top = stored
                 .with_overridden_parameters(overrides)
                 .map_err(|error| error.to_string())?;
@@ -2721,39 +2840,59 @@ impl McpServer {
                 &models,
                 &Analysis::Op,
                 AccuracyMode::Moderate,
-                false,
+                persist_run,
                 SolverKind::Dense,
                 false,
             )
             .map_err(|error| error.message().to_string())?;
-            match run_summary
+            let voltage = match run_summary
                 .node_voltages()
                 .iter()
                 .find(|(node, _)| node == &measure)
             {
-                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                Some((_, voltage)) => Err(format!(
-                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                Some((_, voltage)) if voltage.is_finite() => *voltage,
+                Some((_, voltage)) => {
+                    return Err(format!(
+                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
                          '{schematic_name}'"
-                )),
-                None => Err(format!(
-                    "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
                          available: {}",
-                    bounded_names(
-                        &run_summary
-                            .node_voltages()
-                            .iter()
-                            .map(|(node, _)| node.clone())
-                            .collect::<Vec<_>>()
-                    )
-                )),
-            }
+                        bounded_names(
+                            &run_summary
+                                .node_voltages()
+                                .iter()
+                                .map(|(node, _)| node.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    ));
+                }
+            };
+            // Only the post-gradient nominal re-run passes
+            // `persist_run=true`; the nominal probe and the perturbed
+            // evaluations return no run id here. A persisted run that
+            // produced no id is a persistence failure, exactly as in
+            // `experiment_corners_tool`.
+            let persisted_run_id = if persist_run {
+                Some(
+                    run_summary
+                        .persisted_run()
+                        .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            Ok((voltage, persisted_run_id))
         };
         // The nominal output first: if the measure node is missing or
         // non-finite there, the whole call fails named before any
         // perturbed evaluation is attempted.
-        let nominal_output = match measure_evaluation(&BTreeMap::new()) {
-            Ok(output) => output,
+        let nominal_output = match measure_evaluation(&BTreeMap::new(), false) {
+            Ok((output, _)) => output,
             Err(error) => {
                 return error_response(
                     id,
@@ -2796,8 +2935,8 @@ impl McpServer {
                     );
                 }
                 let overrides = BTreeMap::from([(parameter.clone(), format!("{perturbed}"))]);
-                match measure_evaluation(&overrides) {
-                    Ok(value) => perturbed_values.push(value),
+                match measure_evaluation(&overrides, false) {
+                    Ok((value, _)) => perturbed_values.push(value),
                     Err(error) => {
                         return error_response(
                             id,
@@ -2831,14 +2970,44 @@ impl McpServer {
             &nominal_parameters,
             nominal_output,
         );
+        // With `persist=true`, re-run the identical nominal operating
+        // point once with no overrides and persistence on — the
+        // corners/montecarlo measure-first pattern: the nominal probe
+        // and every perturbed evaluation above never persisted, and
+        // only this post-gradient re-run stores a run (the
+        // perturbations never persist). A re-run failure after
+        // successful sensitivities still succeeds (see the method docs
+        // for why): `persistedRun` null plus a `persistError` naming
+        // the store error, with the sensitivities still reported.
+        let persisted = if persist {
+            match measure_evaluation(&BTreeMap::new(), true) {
+                Ok((_, Some(run_id))) => Some(ExperimentSensitivityPersisted {
+                    run_id: Some(run_id),
+                    persist_error: None,
+                }),
+                Ok((_, None)) => Some(ExperimentSensitivityPersisted {
+                    run_id: None,
+                    persist_error: Some("simulation produced no persisted run".to_string()),
+                }),
+                Err(error) => Some(ExperimentSensitivityPersisted {
+                    run_id: None,
+                    persist_error: Some(error),
+                }),
+            }
+        } else {
+            None
+        };
         let body = experiment_sensitivity_json(
             &schematic_name,
             &measure,
             nominal_output,
             step_scale,
-            &nominal_parameters,
-            &gradient,
-            &sensitivities,
+            &ExperimentSensitivityValues {
+                nominal_parameters: &nominal_parameters,
+                gradient: &gradient,
+                sensitivities: &sensitivities,
+            },
+            persisted.as_ref(),
         );
         // Record exactly one history line after the structured result.
         // Unlike the other arms there is no structured-partial success:
@@ -4298,12 +4467,13 @@ fn json_number(value: f64) -> String {
 }
 
 /// The `,"persistedRuns":[...]` output member shared by
-/// `experiment.corners` and `experiment.montecarlo` with `persist=true`:
-/// one entry per corner/sample in input order, the stored run id for a
-/// measured-and-persisted entry and `null` for a failed one. Absent
-/// entirely (empty string) when `persist` was not given, keeping the
-/// legacy output byte-identical. The list length is bounded by the
-/// corner/sample bounds ([`MAX_EXPERIMENT_CORNER_VALUES`] /
+/// `experiment.corners`, `experiment.montecarlo`, and `experiment.yield`
+/// with `persist=true`: one entry per corner/sample in input order, the
+/// stored run id for a measured-and-persisted entry and `null` for a
+/// failed one. Absent entirely (empty string) when `persist` was not
+/// given, keeping the legacy output byte-identical. The list length is
+/// bounded by the corner/sample bounds
+/// ([`MAX_EXPERIMENT_CORNER_VALUES`] /
 /// [`MAX_EXPERIMENT_MONTECARLO_SAMPLES`]).
 fn experiment_persisted_runs_json(persisted_runs: Option<&[Option<String>]>) -> String {
     match persisted_runs {
@@ -4502,12 +4672,16 @@ fn experiment_yield_outcome(passing: usize, samples: usize) -> icstudio_experime
 /// The bounded JSON body of `experiment.yield`, with the CLI-identical
 /// keys
 /// `{schematic,measure,spec,seed,samples,passing,failedMeasures,yield,confidenceInterval95}`
-/// (see the CLI `experiment yield` output). Numbers are rendered exactly
-/// as `experiment.corners` renders them ([`experiment_corner_number`]:
-/// `0` for zero, otherwise the full `Display` text), so parsed values
-/// equal the direct computation; a non-finite yield fraction (only the
-/// `samples == 0` degenerate, unreachable through the `1..=256` samples
-/// range) becomes `null`, as JSON cannot represent it.
+/// (see the CLI `experiment yield` output), plus — only with
+/// `persist=true` — `persistedRuns` after `confidenceInterval95`, the
+/// last legacy key (the `experiment.corners`/`experiment.montecarlo`
+/// placement analogue: after `failed`, the last legacy key there).
+/// Numbers are rendered exactly as `experiment.corners` renders them
+/// ([`experiment_corner_number`]: `0` for zero, otherwise the full
+/// `Display` text), so parsed values equal the direct computation; a
+/// non-finite yield fraction (only the `samples == 0` degenerate,
+/// unreachable through the `1..=256` samples range) becomes `null`, as
+/// JSON cannot represent it.
 fn experiment_yield_json(
     schematic_name: &str,
     measure: &str,
@@ -4515,9 +4689,11 @@ fn experiment_yield_json(
     seed: u64,
     outcome: &icstudio_experiment::YieldResult,
     failed_measures: usize,
+    persisted_runs: Option<&[Option<String>]>,
 ) -> String {
+    let persisted_runs = experiment_persisted_runs_json(persisted_runs);
     format!(
-        "{{\"schematic\":{},\"measure\":{},\"spec\":{{\"low\":{},\"high\":{}}},\"seed\":{seed},\"samples\":{},\"passing\":{},\"failedMeasures\":{failed_measures},\"yield\":{},\"confidenceInterval95\":[{},{}]}}",
+        "{{\"schematic\":{},\"measure\":{},\"spec\":{{\"low\":{},\"high\":{}}},\"seed\":{seed},\"samples\":{},\"passing\":{},\"failedMeasures\":{failed_measures},\"yield\":{},\"confidenceInterval95\":[{},{}]{persisted_runs}}}",
         json_string(schematic_name),
         json_string(measure),
         experiment_corner_number(spec.0),
@@ -4620,26 +4796,54 @@ fn experiment_optimize_json(
     )
 }
 
+/// The persisted nominal re-run outcome of `experiment.sensitivity`
+/// with `persist=true`: the stored run id, or `None` when no run was
+/// stored (a failed re-run stores nothing). `persist_error` names the
+/// persistence failure and is set only when the re-run failed after
+/// every gradient succeeded. Passed to
+/// [`experiment_sensitivity_json`] as an `Option`: the outer `None`
+/// means `persist` was absent or false (no output keys at all).
+struct ExperimentSensitivityPersisted {
+    run_id: Option<String>,
+    persist_error: Option<String>,
+}
+
+/// The computed sensitivity workspace of one `experiment.sensitivity`
+/// call, borrowed into [`experiment_sensitivity_json`]: the nominal
+/// parameter values, the central-difference gradients, and the library's
+/// relative sensitivities, all keyed by parameter name. Every name in
+/// `sensitivities` also appears in the other two maps by construction.
+struct ExperimentSensitivityValues<'a> {
+    nominal_parameters: &'a BTreeMap<String, f64>,
+    gradient: &'a BTreeMap<String, f64>,
+    sensitivities: &'a BTreeMap<String, f64>,
+}
+
 /// The bounded JSON body of `experiment.sensitivity`, with the
 /// CLI-identical keys `{schematic,measure,nominal,stepScale,sensitivities}`
-/// (see the CLI `experiment sensitivity` output). `sensitivities` iterates
-/// in the library's sorted parameter order; every name it reports also
-/// appears in `nominal_parameters` and `gradient` by construction.
-/// Numbers are rendered exactly as `experiment.corners` renders them
-/// ([`experiment_corner_number`]); a non-finite sensitivity has no JSON
-/// number spelling, so it is `null` with `"nonFinite":true` instead of
-/// ever printing `inf`/`NaN`, and a finite one carries
-/// `"nonFinite":false`.
+/// (see the CLI `experiment sensitivity` output), plus — only with
+/// `persist=true` — `persistedRun` immediately after `sensitivities`
+/// (mirroring `experiment.corners`, where `persistedRuns` follows
+/// `failed`, the last legacy key; JSON consumers do not depend on key
+/// order, but the tests pin this placement), and a `persistError`
+/// string after it only when the persisted nominal re-run failed.
+/// `values.sensitivities` iterates in the library's sorted parameter
+/// order; every name it reports also appears in `values.nominal_parameters`
+/// and `values.gradient` by construction. Numbers are rendered exactly
+/// as `experiment.corners` renders them ([`experiment_corner_number`]);
+/// a non-finite sensitivity has no JSON number spelling, so it is
+/// `null` with `"nonFinite":true` instead of ever printing `inf`/`NaN`,
+/// and a finite one carries `"nonFinite":false`.
 fn experiment_sensitivity_json(
     schematic_name: &str,
     measure: &str,
     nominal_output: f64,
     step_scale: f64,
-    nominal_parameters: &BTreeMap<String, f64>,
-    gradient: &BTreeMap<String, f64>,
-    sensitivities: &BTreeMap<String, f64>,
+    values: &ExperimentSensitivityValues<'_>,
+    persisted: Option<&ExperimentSensitivityPersisted>,
 ) -> String {
-    let entries = sensitivities
+    let entries = values
+        .sensitivities
         .iter()
         .map(|(parameter, value)| {
             let (value_json, non_finite) = if value.is_finite() {
@@ -4650,13 +4854,29 @@ fn experiment_sensitivity_json(
             format!(
                 "{{\"parameter\":{},\"value\":{value_json},\"gradient\":{},\"nominal\":{},\"nonFinite\":{non_finite}}}",
                 json_string(parameter),
-                experiment_corner_number(gradient[parameter]),
-                experiment_corner_number(nominal_parameters[parameter])
+                experiment_corner_number(values.gradient[parameter]),
+                experiment_corner_number(values.nominal_parameters[parameter])
             )
         })
         .collect::<Vec<_>>();
+    // Absent entirely (empty string) when `persist` was not given,
+    // keeping the legacy output byte-identical.
+    let persisted = match persisted {
+        Some(outcome) => {
+            let run_id = match &outcome.run_id {
+                Some(run_id) => json_string(run_id),
+                None => "null".to_string(),
+            };
+            let persist_error = match &outcome.persist_error {
+                Some(error) => format!(",\"persistError\":{}", json_string(error)),
+                None => String::new(),
+            };
+            format!(",\"persistedRun\":{run_id}{persist_error}")
+        }
+        None => String::new(),
+    };
     format!(
-        "{{\"schematic\":{},\"measure\":{},\"nominal\":{},\"stepScale\":{},\"sensitivities\":[{}]}}",
+        "{{\"schematic\":{},\"measure\":{},\"nominal\":{},\"stepScale\":{},\"sensitivities\":[{}]{persisted}}}",
         json_string(schematic_name),
         json_string(measure),
         experiment_corner_number(nominal_output),

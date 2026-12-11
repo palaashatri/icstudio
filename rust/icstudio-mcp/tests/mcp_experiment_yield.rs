@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
+use icstudio_results::ResultStore;
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -40,6 +41,15 @@ fn serve(server: &McpServer, requests: &[String]) -> Vec<JsonValue> {
         .lines()
         .map(|line| parse(line).expect("response is JSON"))
         .collect()
+}
+
+fn serve_raw(server: &McpServer, requests: &[String]) -> String {
+    let input = format!("{}\n", requests.join("\n"));
+    let mut output = Vec::new();
+    server
+        .serve(&mut Cursor::new(input.into_bytes()), &mut output)
+        .unwrap();
+    String::from_utf8(output).unwrap()
 }
 
 fn tool_call(id: u64, name: &str, arguments: &str) -> String {
@@ -887,5 +897,253 @@ fn yield_tool_list_entry_mirrors_the_corners_annotations() {
             "spec bound '{bound}'"
         );
     }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn yield_persist_stores_each_successful_sample_and_reports_persisted_runs() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // 4 draws of rval uniform(1000,3000) against the fixed 1k r2val:
+    // every analytic output 1000/(rval+1000) lies in [0.25, 0.5], so
+    // every measure succeeds (and passes the 0.25:0.5 spec).
+    let raw = serve_raw(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.yield",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true}"#,
+        )],
+    );
+    // `persistedRuns` sits immediately after `confidenceInterval95`,
+    // the last legacy key (the corners/montecarlo placement analogue).
+    let ci_at = raw
+        .find("\"confidenceInterval95\":")
+        .expect("confidenceInterval95 key");
+    let runs_at = raw.find("\"persistedRuns\":").expect("persistedRuns key");
+    assert!(ci_at < runs_at, "persistedRuns placement: {raw}");
+    assert!(
+        raw[ci_at..].contains("],\"persistedRuns\":["),
+        "persistedRuns follows the confidence interval array: {raw}"
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let body = structured(&response);
+    assert_eq!(body.get("samples").and_then(JsonValue::as_i64), Some(4));
+    assert_eq!(body.get("passing").and_then(JsonValue::as_i64), Some(4));
+    assert_eq!(
+        body.get("failedMeasures").and_then(JsonValue::as_i64),
+        Some(0)
+    );
+
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted.len(), 4);
+    let run_ids: Vec<String> = persisted
+        .iter()
+        .map(|run| run.as_str().expect("persisted run id").to_string())
+        .collect();
+    // Four distinct draws store four distinct runs.
+    let mut distinct = run_ids.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 4, "run ids: {run_ids:?}");
+
+    // Every persisted run is an ordinary result-store run whose `out`
+    // equals its draw's analytic divider output, in draw order.
+    let direct = icstudio_experiment::MonteCarlo {
+        seed: 42,
+        samples: 4,
+        variations: vec![icstudio_experiment::Variation {
+            parameter: "rval".to_string(),
+            distribution: icstudio_experiment::Distribution::Uniform {
+                low: 1000.0,
+                high: 3000.0,
+            },
+        }],
+    };
+    for (run_id, draw) in run_ids.iter().zip(direct.samples()) {
+        let expected_value = 1000.0 / (draw["rval"] + 1000.0);
+        let stored = ResultStore::open(&root.join(".icstudio/results").join(run_id))
+            .expect("persisted yield run opens");
+        assert_eq!(stored.manifest().run_id, *run_id);
+        assert_eq!(stored.manifest().analysis, "op");
+        let signal = stored.signals().get("out").expect("out signal");
+        assert_eq!(signal.values.len(), 1);
+        assert!(
+            (signal.values[0] - expected_value).abs() < 1e-6,
+            "run {run_id} out {} vs analytic {expected_value}",
+            signal.values[0]
+        );
+    }
+    let mut listed = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed.sort();
+    assert_eq!(listed, distinct);
+
+    // The stored schematic itself is untouched by the persisted runs.
+    let stored_schematic = SchematicStore::open(&root, "divider").unwrap();
+    assert_eq!(stored_schematic.revision(), 1);
+    assert_eq!(
+        stored_schematic
+            .parameters()
+            .get("rval")
+            .map(String::as_str),
+        Some("1k")
+    );
+
+    // An explicit `persist:false` afterwards reports no `persistedRuns`
+    // key and stores nothing new (the legacy byte-identical shape).
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "experiment.yield",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":false}"#,
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRuns").is_none(), "{body:?}");
+    assert_eq!(body.get("passing").and_then(JsonValue::as_i64), Some(4));
+    let mut listed_after = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed_after.sort();
+    assert_eq!(listed_after, distinct);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn yield_persist_with_unknown_measure_node_returns_all_nulls_and_stores_nothing() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.yield",
+            r#"{"schematic":"divider","measure":"missing-node","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true}"#,
+        )],
+    );
+    // Structured partial results, as without persist: the tool
+    // succeeds, every measure fails on the unknown node, and no run
+    // is stored for a failed measure.
+    let body = structured(&responses[0]);
+    assert_eq!(body.get("passing").and_then(JsonValue::as_i64), Some(0));
+    assert_eq!(
+        body.get("failedMeasures").and_then(JsonValue::as_i64),
+        Some(4)
+    );
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted.len(), 4);
+    assert!(
+        persisted.iter().all(|run| *run == JsonValue::Null),
+        "persistedRuns: {persisted:?}"
+    );
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn yield_persist_wrong_type_is_invalid_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    // Wrong-typed `persist` is a `-32602` even with no active project,
+    // matching the precedence of `experiment.corners` and `simulate`.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            1,
+            "experiment.yield",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.3,"high":0.45},"persist":"yes"}"#,
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                2,
+                "experiment.yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.3,"high":0.45},"persist":1}"#,
+            ),
+            tool_call(
+                3,
+                "experiment.yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.3,"high":0.45},"persist":null}"#,
+            ),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn yield_tool_list_persist_schema_is_an_optional_boolean() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &[r#"{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{}}"#.to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let yield_tool = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.yield"))
+        .expect("experiment.yield tool");
+    let schema = yield_tool.get("inputSchema").expect("inputSchema");
+    // `persist` is optional: the required list is unchanged.
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(
+        required,
+        [
+            "schematic",
+            "measure",
+            "seed",
+            "samples",
+            "variations",
+            "spec"
+        ]
+    );
+    let persist = schema
+        .get("properties")
+        .and_then(|properties| properties.get("persist"))
+        .expect("persist property");
+    assert_eq!(
+        persist.get("type").and_then(JsonValue::as_str),
+        Some("boolean")
+    );
+    assert_eq!(persist.get("default"), Some(&JsonValue::Bool(false)));
+    let persist_description = persist
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("persist description");
+    assert!(
+        persist_description.contains("persistedRuns"),
+        "{persist_description}"
+    );
+    let description = yield_tool
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("description");
+    assert!(description.contains("persistedRuns"), "{description}");
     let _ = std::fs::remove_dir_all(root);
 }

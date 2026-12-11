@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
+use icstudio_results::ResultStore;
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -41,6 +42,15 @@ fn serve(server: &McpServer, requests: &[String]) -> Vec<JsonValue> {
         .lines()
         .map(|line| parse(line).expect("response is JSON"))
         .collect()
+}
+
+fn serve_raw(server: &McpServer, requests: &[String]) -> String {
+    let input = format!("{}\n", requests.join("\n"));
+    let mut output = Vec::new();
+    server
+        .serve(&mut Cursor::new(input.into_bytes()), &mut output)
+        .unwrap();
+    String::from_utf8(output).unwrap()
 }
 
 fn tool_call(id: u64, name: &str, arguments: &str) -> String {
@@ -587,5 +597,258 @@ fn sensitivity_tool_list_entry_mirrors_the_corners_annotations() {
         step_scale.get("default").and_then(JsonValue::as_f64),
         Some(1.0)
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensitivity_persist_stores_only_the_nominal_run() {
+    let root = parameterized_divider_project("1k");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let raw = serve_raw(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.sensitivity",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"parameters\":[\"rval\",\"r2val\"],\"persist\":true}",
+        )],
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let body = structured(&response);
+    assert!(body.get("persistError").is_none(), "{body:?}");
+    let run_id = body
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id")
+        .to_string();
+    assert!(!run_id.is_empty());
+    // `persistedRun` sits immediately after `sensitivities`, the last
+    // legacy key. JSON consumers do not depend on key order, but this
+    // pins the documented placement.
+    let sensitivities_at = raw.find("\"sensitivities\":").expect("sensitivities key");
+    let run_at = raw.find("\"persistedRun\":").expect("persistedRun key");
+    assert!(sensitivities_at < run_at, "persistedRun placement: {raw}");
+
+    // The persisted run is an ordinary result-store run whose `out`
+    // equals the nominal output: only the nominal operating point was
+    // re-run persisted, so exactly one run is stored even though two
+    // parameters were perturbed (the perturbations never persist).
+    let nominal = body
+        .get("nominal")
+        .and_then(JsonValue::as_f64)
+        .expect("nominal output");
+    let stored = ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+        .expect("persisted sensitivity run opens");
+    assert_eq!(stored.manifest().run_id, run_id);
+    assert_eq!(stored.manifest().analysis, "op");
+    let signal = stored.signals().get("out").expect("out signal");
+    assert_eq!(signal.values.len(), 1);
+    assert!(
+        (signal.values[0] - nominal).abs() < 1e-9,
+        "persisted out {} vs nominal {nominal}",
+        signal.values[0]
+    );
+    assert!(
+        (signal.values[0] - 0.5).abs() < 1e-6,
+        "persisted out {} vs analytic 0.5",
+        signal.values[0]
+    );
+    let mut listed = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed.sort();
+    assert_eq!(listed.as_slice(), [run_id.as_str()]);
+
+    // The stored schematic itself is untouched by the persisted run.
+    let stored_schematic = SchematicStore::open(&root, "divider").unwrap();
+    assert_eq!(stored_schematic.revision(), 1);
+    assert_eq!(
+        stored_schematic
+            .parameters()
+            .get("rval")
+            .map(String::as_str),
+        Some("1k")
+    );
+
+    // An explicit `persist:false` afterwards reports no `persistedRun`
+    // (and no `persistError`) key and stores nothing new.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "experiment.sensitivity",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"parameters\":[\"rval\",\"r2val\"],\"persist\":false}",
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRun").is_none(), "{body:?}");
+    assert!(body.get("persistError").is_none(), "{body:?}");
+    let mut listed_after = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed_after.sort();
+    assert_eq!(listed_after, [run_id]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensitivity_without_persist_reports_no_persisted_keys_and_stores_nothing() {
+    let root = parameterized_divider_project("1k");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.sensitivity",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"parameters\":[\"rval\"]}",
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRun").is_none(), "{body:?}");
+    assert!(body.get("persistError").is_none(), "{body:?}");
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensitivity_persist_wrong_type_is_invalid_before_the_active_project_check() {
+    let root = parameterized_divider_project("1k");
+    // Wrong-typed `persist` is a `-32602` even with no active project,
+    // matching the precedence of `experiment.corners` and `simulate`.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            1,
+            "experiment.sensitivity",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"parameters\":[\"rval\"],\"persist\":\"yes\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                2,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\
+                 \"parameters\":[\"rval\"],\"persist\":1}",
+            ),
+            tool_call(
+                3,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\
+                 \"parameters\":[\"rval\"],\"persist\":null}",
+            ),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensitivity_persist_failure_after_successful_gradients_reports_persist_error() {
+    let root = parameterized_divider_project("1k");
+    // Block the result store with a regular file where the results
+    // directory belongs, so the persisted nominal re-run's store write
+    // fails after every gradient succeeded.
+    std::fs::create_dir_all(root.join(".icstudio")).unwrap();
+    std::fs::write(root.join(".icstudio/results"), b"blocked").unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let raw = serve_raw(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.sensitivity",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"parameters\":[\"rval\"],\"persist\":true}",
+        )],
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let body = structured(&response);
+    // The call still succeeds: the sensitivities from the successful
+    // gradients are reported, with `persistedRun` null and a
+    // `persistError` naming the store failure (no run id is invented
+    // for a run that was never stored).
+    let entries = body
+        .get("sensitivities")
+        .and_then(JsonValue::as_array)
+        .expect("sensitivities array");
+    assert_eq!(entries.len(), 1, "{body:?}");
+    assert_eq!(body.get("persistedRun"), Some(&JsonValue::Null));
+    let persist_error = body
+        .get("persistError")
+        .and_then(JsonValue::as_str)
+        .expect("persistError string");
+    assert!(!persist_error.is_empty(), "{body:?}");
+    let run_at = raw
+        .find("\"persistedRun\":null")
+        .expect("persistedRun null");
+    let error_at = raw.find("\"persistError\":").expect("persistError key");
+    assert!(run_at < error_at, "persistError placement: {raw}");
+    assert!(root.join(".icstudio/results").is_file());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensitivity_tool_list_persist_schema_is_an_optional_boolean() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let sensitivity = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.sensitivity"))
+        .expect("experiment.sensitivity tool");
+    let schema = sensitivity.get("inputSchema").expect("inputSchema");
+    // `persist` is optional: the required list is unchanged.
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["schematic", "measure", "parameters"]);
+    let persist = schema
+        .get("properties")
+        .and_then(|properties| properties.get("persist"))
+        .expect("persist property");
+    assert_eq!(
+        persist.get("type").and_then(JsonValue::as_str),
+        Some("boolean")
+    );
+    assert_eq!(persist.get("default"), Some(&JsonValue::Bool(false)));
+    let persist_description = persist
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("persist description");
+    assert!(
+        persist_description.contains("persistedRun"),
+        "{persist_description}"
+    );
+    assert!(
+        persist_description.contains("persistError"),
+        "{persist_description}"
+    );
+    let description = sensitivity
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("description");
+    assert!(description.contains("persistedRun"), "{description}");
+    assert!(description.contains("persistError"), "{description}");
     let _ = std::fs::remove_dir_all(root);
 }
