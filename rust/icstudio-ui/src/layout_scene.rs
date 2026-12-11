@@ -6,13 +6,16 @@
 //! paints what the scene describes.
 //!
 //! [`LayoutScene::build`] walks the cell tree from a chosen top cell,
-//! composing the eight GDS `STRANS` transforms through a bounded depth. Every
+//! composing the eight GDS `STRANS` transforms through a bounded depth and
+//! a bounded total flattened-shape count ([`MAX_FLATTENED_SHAPES`]). Every
 //! drawn element becomes one [`ShapeRef`] carrying its full identity (cell
 //! path, instance path, shape index, layer/datatype) plus its screen-space
 //! geometry clipped to the viewport. The walk order is the layout's own
 //! deterministic order (shapes in source order, then instances in source
 //! order, depth first), so the same layout always produces the same scene and
-//! the last shape drawn is the topmost for [`LayoutScene::hit_test`].
+//! the last shape drawn is the topmost for [`LayoutScene::hit_test`]. When
+//! either cap cuts the walk, the scene is the deterministic walk-order
+//! prefix emitted before the cut (see [`MAX_FLATTENED_SHAPES`]).
 //!
 //! XL connectivity flight lines ([`LayoutScene::flight_lines`]) reuse the
 //! cross-probe association documented in `crate::cross_probe`: a GDSII shape
@@ -31,15 +34,58 @@ use icstudio_project::{Geometry, Instance, Layout, LayoutShape, Rect as LayoutRe
 /// The top cell is depth 0, so shapes from `MAX_DEPTH + 1` cell levels are
 /// drawn; instances below that are not followed and
 /// [`LayoutScene::truncated`] reports the cut. The bound is 16 (raised from
-/// 8 for deep XL hierarchies, issue #35) and it bounds depth only: there is
-/// deliberately no total-shape/occurrence cap in the walk, so the flattened
-/// count is exponential in depth in the worst case — with branching factor
-/// `b` (instances per cell) and `s` shapes per cell, cell visits are at most
-/// `s * (b^17 - 1) / (b - 1)` for `b > 1` (e.g. `b = 2` allows 131,071 visits
-/// versus 511 at the old depth 8). Real XL hierarchies sit far below that,
-/// but a hostile deep-and-wide hierarchy can still blow up work and memory;
-/// depth 16 is the only guard, not a total-work guarantee.
+/// 8 for deep XL hierarchies, issue #35).
+///
+/// Depth bounds nesting only: on its own, with branching factor `b`
+/// (instances per cell) and `s` shapes per cell, the flattened count would
+/// be exponential in depth — at most `s * (b^17 - 1) / (b - 1)` shape
+/// occurrences for `b > 1` (e.g. `b = 2`, `s = 1` allows 131,071 cell
+/// visits versus 511 at the old depth 8). Total work is therefore also
+/// bounded by [`MAX_FLATTENED_SHAPES`], which cuts the walk wherever its
+/// budget runs out; both caps report through the same
+/// [`LayoutScene::truncated`] flag.
 pub const MAX_DEPTH: usize = 16;
+
+/// Maximum total flattened-shape work walked by the scene builder.
+///
+/// The budget is counted in shape *occurrences considered* — every shape
+/// of every visited cell occurrence, in walk order, whether or not it
+/// survives viewport clipping — and cell *visits* (one [`InstanceRow`] per
+/// visit) are separately capped at the same value, so an all-empty
+/// hierarchy cannot expand without bound either. The builder checks the
+/// budget at visit entry, before each shape, and before descending into
+/// each instance; when it is exhausted it stops pushing shapes and stops
+/// descending, unwinding to the top in O(depth) further steps, and sets
+/// the existing [`LayoutScene::truncated`] flag — the same flag the depth
+/// cap sets, reused deliberately instead of a second flag.
+///
+/// The resulting scene is the deterministic walk-order prefix emitted
+/// before the cut (shapes in source order, then instances in source
+/// order, depth first): [`LayoutScene::shapes`], `visible_layers`, and
+/// `bounds` (computed from the emitted shapes only) all describe that
+/// prefix, and instance rows describe the visited prefix occurrences
+/// (a row emitted before a mid-cell cut still reports its source cell's
+/// full direct shape/layer counts). Reaching the budget exactly as the
+/// walk ends sets no flag, because nothing was omitted; the flag is set
+/// only when a shape occurrence or a descent is actually skipped.
+///
+/// Guarantee and residuals: emitted shapes, rows, and considered shape
+/// occurrences each stay at or below this value, so total cell visits and
+/// shape projections are O(cap) plus the depth-bounded unwind. What the
+/// cap does not bound is work proportional to an already-materialized
+/// source cell — scanning one visited cell's defined shapes for its row
+/// counts, or one shape's point list during projection/clipping — which
+/// is linear in input the caller has already loaded. [`layout_bounds`]
+/// applies the same counting and likewise returns bounds for the prefix
+/// it considered.
+///
+/// The value is a round order-of-magnitude budget, not tuned to any
+/// specific hardware timing: it sits orders of magnitude above the
+/// shapes this crate's fixtures flatten (single digits), above the
+/// 131,071 visits of a fully binary depth-16 tree with one shape per
+/// cell, and keeps the emitted scene to at most one million shapes and
+/// one million rows.
+pub const MAX_FLATTENED_SHAPES: usize = 1_000_000;
 
 /// Minimum clickable half-width of a zero-width polyline.
 const HIT_TOLERANCE: f32 = 2.0;
@@ -600,7 +646,10 @@ pub struct LayoutScene {
 
 impl LayoutScene {
     /// Flattens `layout` from `top_cell` through the eight transforms, bounded
-    /// by [`MAX_DEPTH`], and clips every element to `viewport`.
+    /// by [`MAX_DEPTH`] and [`MAX_FLATTENED_SHAPES`], and clips every element
+    /// to `viewport`. When either cap cuts the walk,
+    /// [`LayoutScene::truncated`] reports it and the scene holds the
+    /// deterministic prefix emitted before the cut.
     pub fn build(layout: &Layout, top_cell: &str, viewport: Viewport) -> Self {
         Self::build_from(
             layout,
@@ -608,6 +657,7 @@ impl LayoutScene {
             vec![top_cell.to_string()],
             Vec::new(),
             viewport,
+            MAX_FLATTENED_SHAPES,
         )
     }
 
@@ -619,8 +669,10 @@ impl LayoutScene {
     /// but every shape and instance row keeps its full identity from
     /// `top_cell` — [`ShapeKey`]s and row paths stay absolute, so the
     /// existing revision-checked edit operations resolve exactly as they
-    /// do from the flattened top view. An unresolvable path yields an
-    /// empty scene rooted at `top_cell`.
+    /// do from the flattened top view. The [`MAX_DEPTH`] and
+    /// [`MAX_FLATTENED_SHAPES`] caps apply within the subtree exactly as
+    /// in [`LayoutScene::build`]. An unresolvable path yields an empty
+    /// scene rooted at `top_cell`.
     pub fn build_in_cell(
         layout: &Layout,
         top_cell: &str,
@@ -661,6 +713,7 @@ impl LayoutScene {
             cell_path,
             instance_path.to_vec(),
             viewport,
+            MAX_FLATTENED_SHAPES,
         )
     }
 
@@ -670,6 +723,7 @@ impl LayoutScene {
         cell_path_seed: Vec<String>,
         instance_path_seed: Vec<String>,
         viewport: Viewport,
+        max_flattened_shapes: usize,
     ) -> Self {
         let mut builder = Builder {
             layout,
@@ -677,6 +731,8 @@ impl LayoutScene {
             shapes: Vec::new(),
             rows: Vec::new(),
             truncated: false,
+            max_flattened_shapes,
+            flattened_shapes: 0,
         };
         if layout.cells.contains_key(top_cell) {
             let mut path = cell_path_seed;
@@ -732,7 +788,8 @@ impl LayoutScene {
         self.shapes.is_empty()
     }
 
-    /// Union of every drawn shape's canvas bounding box.
+    /// Union of every drawn shape's canvas bounding box. Computed from the
+    /// emitted shapes only, so a truncated scene bounds just that prefix.
     pub fn bounds(&self) -> Rect {
         self.bounds
     }
@@ -752,7 +809,9 @@ impl LayoutScene {
         &self.layers
     }
 
-    /// Whether the depth cap cut off a cell subtree.
+    /// Whether the [`MAX_DEPTH`] cap cut off a cell subtree or the
+    /// [`MAX_FLATTENED_SHAPES`] cap stopped the walk early. Either way the
+    /// scene is the deterministic prefix emitted before the cut.
     pub fn truncated(&self) -> bool {
         self.truncated
     }
@@ -849,9 +908,22 @@ struct Builder<'a> {
     shapes: Vec<ShapeRef>,
     rows: Vec<InstanceRow>,
     truncated: bool,
+    /// Flattened-shape budget (see [`MAX_FLATTENED_SHAPES`]); production
+    /// builds pass the constant, tests pass a smaller override through
+    /// `build_from` so an over-cap fixture stays tiny and fast.
+    max_flattened_shapes: usize,
+    /// Shape occurrences considered so far, counted before clipping.
+    flattened_shapes: usize,
 }
 
 impl Builder<'_> {
+    /// Whether either flattened-shape budget (considered occurrences or
+    /// cell visits, i.e. rows) is exhausted.
+    fn flattened_cap_reached(&self) -> bool {
+        self.flattened_shapes >= self.max_flattened_shapes
+            || self.rows.len() >= self.max_flattened_shapes
+    }
+
     fn visit(
         &mut self,
         cell_name: &str,
@@ -864,6 +936,10 @@ impl Builder<'_> {
         let Some(cell) = self.layout.cells.get(cell_name) else {
             return;
         };
+        if self.flattened_cap_reached() {
+            self.truncated = true;
+            return;
+        }
 
         let mut layer_counts: BTreeMap<(u16, u16), usize> = BTreeMap::new();
         for shape in &cell.shapes {
@@ -885,6 +961,11 @@ impl Builder<'_> {
         });
 
         for (shape_index, shape) in cell.shapes.iter().enumerate() {
+            if self.flattened_shapes >= self.max_flattened_shapes {
+                self.truncated = true;
+                return;
+            }
+            self.flattened_shapes += 1;
             if let Some((geometry, layout_bbox)) = self.project(shape, &transform) {
                 let bbox = geometry.bbox();
                 self.shapes.push(ShapeRef {
@@ -906,6 +987,10 @@ impl Builder<'_> {
             return;
         }
         for instance in &cell.instances {
+            if self.flattened_cap_reached() {
+                self.truncated = true;
+                return;
+            }
             let child = transform.then(&Affine::from_instance(instance));
             cell_path.push(instance.cell.clone());
             instance_path.push(instance.name.clone());
@@ -1004,19 +1089,58 @@ impl Builder<'_> {
 
 /// Layout-space bounding box of every shape reachable from `top_cell`.
 ///
-/// Uses the same depth cap and transform composition as [`LayoutScene::build`],
-/// but no viewport, so callers can fit a viewport to the content.
+/// Uses the same depth cap, flattened-shape cap, and transform composition
+/// as [`LayoutScene::build`], but no viewport, so callers can fit a
+/// viewport to the content. When the flattened-shape cap cuts the walk
+/// the result bounds only the prefix considered before the cut, in the
+/// same walk order the scene builder emits; there is no flag on this
+/// return value, so callers that need completeness use the scene's
+/// [`LayoutScene::truncated`].
 pub fn layout_bounds(layout: &Layout, top_cell: &str) -> Option<LayoutRect> {
+    layout_bounds_with_cap(layout, top_cell, MAX_FLATTENED_SHAPES)
+}
+
+/// Flattened-shape budget counters for the `layout_bounds` walk, mirroring
+/// the scene builder's counting (considered occurrences and visits).
+struct FlattenedProgress {
+    max_flattened_shapes: usize,
+    flattened_shapes: usize,
+    visits: usize,
+    capped: bool,
+}
+
+impl FlattenedProgress {
+    fn reached(&self) -> bool {
+        self.capped
+            || self.flattened_shapes >= self.max_flattened_shapes
+            || self.visits >= self.max_flattened_shapes
+    }
+}
+
+fn layout_bounds_with_cap(
+    layout: &Layout,
+    top_cell: &str,
+    max_flattened_shapes: usize,
+) -> Option<LayoutRect> {
     fn walk(
         layout: &Layout,
         cell_name: &str,
         transform: Affine,
         depth: usize,
         bounds: &mut Option<(i128, i128, i128, i128)>,
+        progress: &mut FlattenedProgress,
     ) {
+        if progress.capped {
+            return;
+        }
         let Some(cell) = layout.cells.get(cell_name) else {
             return;
         };
+        if progress.reached() {
+            progress.capped = true;
+            return;
+        }
+        progress.visits += 1;
         let mut include = |min_x: i128, min_y: i128, max_x: i128, max_y: i128| {
             *bounds = Some(match *bounds {
                 Some((a, b, c, d)) => (a.min(min_x), b.min(min_y), c.max(max_x), d.max(max_y)),
@@ -1024,6 +1148,11 @@ pub fn layout_bounds(layout: &Layout, top_cell: &str) -> Option<LayoutRect> {
             });
         };
         for shape in &cell.shapes {
+            if progress.flattened_shapes >= progress.max_flattened_shapes {
+                progress.capped = true;
+                return;
+            }
+            progress.flattened_shapes += 1;
             match &shape.geometry {
                 Geometry::Rectangle(rect) => {
                     let corners = [
@@ -1057,18 +1186,36 @@ pub fn layout_bounds(layout: &Layout, top_cell: &str) -> Option<LayoutRect> {
             return;
         }
         for instance in &cell.instances {
+            if progress.reached() {
+                progress.capped = true;
+                return;
+            }
             walk(
                 layout,
                 &instance.cell,
                 transform.then(&Affine::from_instance(instance)),
                 depth + 1,
                 bounds,
+                progress,
             );
         }
     }
 
     let mut bounds = None;
-    walk(layout, top_cell, Affine::IDENTITY, 0, &mut bounds);
+    let mut progress = FlattenedProgress {
+        max_flattened_shapes,
+        flattened_shapes: 0,
+        visits: 0,
+        capped: false,
+    };
+    walk(
+        layout,
+        top_cell,
+        Affine::IDENTITY,
+        0,
+        &mut bounds,
+        &mut progress,
+    );
     bounds.map(|(min_x, min_y, max_x, max_y)| LayoutRect {
         min_x: saturate_i64(min_x),
         min_y: saturate_i64(min_y),
@@ -1552,6 +1699,134 @@ mod tests {
             "shape at depth 12 (past the old bound of 8) is drawn"
         );
         assert!(!scene.truncated());
+    }
+
+    /// Builds through the private `build_from` seam with a small
+    /// flattened-shape budget (the builder's `max_flattened_shapes`
+    /// field), so over-cap fixtures stay tiny instead of needing over a
+    /// million shapes to exercise the production cap.
+    fn build_with_cap(layout: &Layout, top: &str, viewport: Viewport, cap: usize) -> LayoutScene {
+        LayoutScene::build_from(
+            layout,
+            top,
+            vec![top.to_string()],
+            Vec::new(),
+            viewport,
+            cap,
+        )
+    }
+
+    /// Binary branching fixture: levels `L0..=levels`, `shapes_per_cell`
+    /// copies of a 5x5 rectangle per cell, instances `a` (x+0) and `b`
+    /// (x+100) to the next level. Uncapped it visits `2^(levels+1) - 1`
+    /// cells, all inside a 2000px identity viewport.
+    fn branching_layout(levels: usize, shapes_per_cell: usize) -> Layout {
+        let mut cells = Vec::new();
+        for level in 0..=levels {
+            let shapes = (0..shapes_per_cell)
+                .map(|_| rectangle(1, 0, 0, 0, 5, 5))
+                .collect();
+            let instances = if level < levels {
+                vec![
+                    instance("a", &format!("L{}", level + 1), (0, 0), Transform::R0),
+                    instance("b", &format!("L{}", level + 1), (100, 0), Transform::R0),
+                ]
+            } else {
+                Vec::new()
+            };
+            cells.push(cell(&format!("L{level}"), shapes, instances));
+        }
+        layout("L0", cells)
+    }
+
+    #[test]
+    fn flattened_cap_stops_branching_walk_at_deterministic_prefix() {
+        let source = branching_layout(6, 1);
+        let viewport = Viewport::identity(2000.0, 2000.0);
+        let uncapped = LayoutScene::build(&source, "L0", viewport);
+        assert_eq!(uncapped.shapes().len(), 127);
+        assert!(!uncapped.truncated());
+
+        // Depth-first prefix of 10: down the `a` spine to the leaf, its
+        // `b` sibling, then the `b` child of the depth-4 node and its `a`
+        // leaf. The cap cuts the walk there, mid-tree.
+        let scene = build_with_cap(&source, "L0", viewport, 10);
+        assert_eq!(scene.shapes().len(), 10);
+        assert!(scene.truncated());
+        assert_eq!(scene.instances().len(), 10);
+        assert_eq!(
+            scene.shapes()[9].instance_path(),
+            ["a", "a", "a", "a", "b", "a"]
+        );
+        // Bounds cover only the emitted prefix (at most one `b` offset),
+        // not the x=200..600 shapes the uncapped walk would reach.
+        assert_bbox(scene.bounds(), 0.0, 0.0, 105.0, 5.0);
+    }
+
+    #[test]
+    fn flattened_cap_bounds_visits_of_an_empty_hierarchy() {
+        // No shapes anywhere: the considered-shape count never moves, so
+        // the visit/row guard is what bounds the walk.
+        let source = branching_layout(6, 0);
+        let viewport = Viewport::identity(2000.0, 2000.0);
+        let uncapped = LayoutScene::build(&source, "L0", viewport);
+        assert_eq!(uncapped.instances().len(), 127);
+        assert!(!uncapped.truncated());
+
+        let scene = build_with_cap(&source, "L0", viewport, 10);
+        assert!(scene.shapes().is_empty());
+        assert_eq!(scene.instances().len(), 10);
+        assert!(scene.truncated());
+    }
+
+    #[test]
+    fn flattened_cap_exact_fit_does_not_truncate() {
+        let top = cell(
+            "TOP",
+            vec![
+                rectangle(1, 0, 0, 0, 5, 5),
+                rectangle(1, 0, 10, 0, 15, 5),
+                rectangle(1, 0, 20, 0, 25, 5),
+            ],
+            Vec::new(),
+        );
+        let scene = build_with_cap(
+            &layout("TOP", vec![top]),
+            "TOP",
+            Viewport::identity(100.0, 100.0),
+            3,
+        );
+        assert_eq!(scene.shapes().len(), 3);
+        assert!(!scene.truncated());
+    }
+
+    #[test]
+    fn layout_bounds_cap_returns_the_considered_prefix() {
+        let leaf_a = cell("LEAF_A", vec![rectangle(1, 0, 100, 0, 110, 10)], Vec::new());
+        let leaf_b = cell("LEAF_B", vec![rectangle(1, 0, 200, 0, 210, 10)], Vec::new());
+        let top = cell(
+            "TOP",
+            vec![rectangle(1, 0, 0, 0, 10, 10)],
+            vec![
+                instance("a", "LEAF_A", (0, 0), Transform::R0),
+                instance("b", "LEAF_B", (0, 0), Transform::R0),
+            ],
+        );
+        let source = layout("TOP", vec![leaf_a, leaf_b, top]);
+        let uncapped = layout_bounds(&source, "TOP").unwrap();
+        assert_eq!(uncapped.max_x, 210);
+        // Cap 2 considers TOP's shape and LEAF_A's shape, then stops
+        // before descending to LEAF_B.
+        let capped = layout_bounds_with_cap(&source, "TOP", 2).unwrap();
+        assert_eq!(
+            capped,
+            LayoutRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 110,
+                max_y: 10
+            }
+        );
     }
 
     #[test]
