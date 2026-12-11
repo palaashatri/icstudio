@@ -53,11 +53,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--temperature-celsius CELSIUS] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--temperature-celsius CELSIUS] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--temperature-celsius CELSIUS] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--temperature-celsius CELSIUS] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -795,7 +795,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--temperature-celsius CELSIUS] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -849,14 +849,37 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// both the measure run and the `--persist` re-run pass `Some(kelvin)`,
 /// so evaluators that consume a circuit temperature (BSIM4-subset cards,
 /// Verilog-A, noise thermal terms) evaluate at it and the temperature is
-/// folded into the run identity; the corners arm's fixed default model
-/// package is Level-1, whose card defines no temperature coefficient, so
-/// on that package measured values are unchanged while run ids (under
-/// `--persist`) and the history hash still record the corner. The
-/// history descriptor gains a trailing `"temperatureCelsius":NUMBER`
-/// member only when the flag is present (see
+/// folded into the run identity; on the default Level-1 package, whose
+/// card defines no temperature coefficient, measured values are
+/// unchanged while run ids (under `--persist`) and the history hash
+/// still record the corner -- with `--package open_demo_bsim4` (below)
+/// the temperature is electrically real in this arm. The history
+/// descriptor gains a trailing `"temperatureCelsius":NUMBER` member
+/// only when the flag is present (see
 /// `experiment_corners_history_descriptor`); absent, it is the legacy
 /// descriptor byte-for-byte, preserving existing history hashes.
+///
+/// `--package PACKAGE` (optional) selects the compact device-model
+/// package exactly as `simulate --package` does: the shared parser
+/// ([`optional_model_package`]) accepts only `open_demo_level1` (the
+/// default) or `open_demo_bsim4`, and every rejection is a named usage
+/// error echoing the input (`unknown model package '<name>'; expected
+/// 'open_demo_level1' or 'open_demo_bsim4'`, or `--package requires a
+/// value` for a missing value) before any simulation. The selected
+/// models are resolved once through
+/// [`icstudio_spice::device_model_package`] and threaded into every
+/// measure run and `--persist` re-run. Absent and an explicit
+/// `open_demo_level1` are indistinguishable everywhere -- outputs,
+/// history descriptors and hashes, and run ids alike -- because spice
+/// run identity always folds the model-package line (the documented
+/// asymmetry with `--temperature-celsius`, which is keyed on flag
+/// presence). A non-default package's history descriptor gains a
+/// trailing `"modelPackage":NAME` member, appended last (after
+/// `"temperatureCelsius"` when present; see
+/// [`append_model_package_to_history_descriptor`]); the printed output
+/// gains no package member. Composed with `--temperature-celsius`,
+/// BSIM4-subset cards evaluate at the requested temperature, so the
+/// temperature is electrically real in this arm on that package.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -941,6 +964,12 @@ fn experiment_corners_command(
     let temperature = optional_temperature(args)?;
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unknown package is a named usage error that
+    // never starts a run. Absent keeps the historical default package
+    // (`open_demo_level1`); the selected models are resolved once
+    // below and threaded through every measure and persisted re-run.
+    let package = optional_model_package(args)?;
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -985,13 +1014,11 @@ fn experiment_corners_command(
             model_overrides: std::collections::BTreeMap::new(),
         })
         .collect();
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            ))
-        })?;
+    let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
+        CliError::Failure(format!(
+            "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ))
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             CliError::Failure(format!(
@@ -1170,12 +1197,15 @@ fn experiment_corners_command(
     // the all-failed structured result above); a recording failure only
     // warns on stderr and never fails this command. See
     // `record_experiment_history`.
-    let descriptor = experiment_corners_history_descriptor(
-        &schematic_name,
-        &parameter,
-        &values,
-        &measure,
-        temperature_celsius,
+    let descriptor = append_model_package_to_history_descriptor(
+        experiment_corners_history_descriptor(
+            &schematic_name,
+            &parameter,
+            &values,
+            &measure,
+            temperature_celsius,
+        ),
+        &package,
     );
     record_experiment_history(
         &path,
@@ -1244,6 +1274,56 @@ fn append_temperature_celsius_to_history_descriptor(
                 .expect("experiment history descriptor is a JSON object");
             format!("{base},\"temperatureCelsius\":{}}}", json_number(celsius))
         }
+    }
+}
+
+/// The optional `--package` value of an `experiment` arm: the selected
+/// model-package name, defaulting to
+/// [`icstudio_spice::DEFAULT_MODEL_PACKAGE`] when the flag is absent.
+///
+/// This mirrors the `simulate --package` grammar in this file exactly
+/// (`take_option` parsing, so a missing value is the shared
+/// `--package requires a value` usage error) and validates the name
+/// through [`icstudio_spice::device_model_package`] -- the same
+/// authority `simulate` resolves through -- before any simulation, so
+/// an unknown name (including the empty string) is a named usage error
+/// echoing the spice wording
+/// `unknown model package '<name>'; expected 'open_demo_level1' or
+/// 'open_demo_bsim4'`. Absent and an explicit default name return the
+/// same value, so every downstream identity (spice run ids included,
+/// which always fold in the model-package line) is indistinguishable
+/// between the two spellings by construction.
+fn optional_model_package(args: &mut Vec<String>) -> Result<String, CliError> {
+    let package = take_option(args, "--package")?
+        .unwrap_or_else(|| icstudio_spice::DEFAULT_MODEL_PACKAGE.to_string());
+    if icstudio_spice::device_model_package(&package).is_none() {
+        return Err(usage(format!(
+            "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        )));
+    }
+    Ok(package)
+}
+
+/// Appends the non-default `--package` extension to an experiment
+/// history descriptor: byte-for-byte the incoming descriptor when
+/// `package` is the default (`open_demo_level1`, whether the flag was
+/// absent or explicit -- the documented asymmetry with
+/// `--temperature-celsius`, whose presence is keyed, because spice run
+/// identity always folds the model-package line while it folds the
+/// temperature only when present). For any other accepted package the
+/// descriptor gains one member, `"modelPackage":NAME` (the shared
+/// [`json_string`] spelling, appended LAST -- after
+/// `"temperatureCelsius"` when that extension is present), so a
+/// non-default run hashes differently from the same run on the default
+/// package on every surface that spells the extension this way.
+fn append_model_package_to_history_descriptor(descriptor: String, package: &str) -> String {
+    if package == icstudio_spice::DEFAULT_MODEL_PACKAGE {
+        descriptor
+    } else {
+        let base = descriptor
+            .strip_suffix('}')
+            .expect("experiment history descriptor is a JSON object");
+        format!("{base},\"modelPackage\":{}}}", json_string(package))
     }
 }
 
@@ -1381,7 +1461,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--temperature-celsius CELSIUS] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -1409,14 +1489,28 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// `None`, so measured values, output, and the legacy history descriptor
 /// are byte-identical. Present, both runs pass `Some(kelvin)`, so
 /// temperature-consuming evaluators evaluate at it and the temperature is
-/// folded into the run identity; the arm's fixed default model package is
-/// Level-1 (`open_demo_level1`), whose card defines no temperature
-/// coefficient, so on that package measured values are invariant and only
-/// run identity (under `--persist`) and the history hash record the corner.
-/// The history descriptor gains a trailing `"temperatureCelsius":NUMBER`
-/// member only when the flag is present (see
-/// [`append_temperature_celsius_to_history_descriptor`]); an explicit
-/// `--temperature-celsius 27` differs from absent.
+/// folded into the run identity; on the default Level-1 package
+/// (`open_demo_level1`), whose card defines no temperature coefficient,
+/// measured values are invariant and only run identity (under
+/// `--persist`) and the history hash record the corner -- with
+/// `--package open_demo_bsim4` (below) the temperature is electrically
+/// real in this arm. The history descriptor gains a trailing
+/// `"temperatureCelsius":NUMBER` member only when the flag is present
+/// (see [`append_temperature_celsius_to_history_descriptor`]); an
+/// explicit `--temperature-celsius 27` differs from absent.
+///
+/// `--package PACKAGE` (optional) selects the compact device-model
+/// package exactly as `experiment corners` does: only
+/// `open_demo_level1` (the default) or `open_demo_bsim4` are accepted,
+/// every rejection is a named usage error echoing the spice wording
+/// before any simulation, and the models resolved once through
+/// [`icstudio_spice::device_model_package`] are threaded into every
+/// measure and persisted re-run. Absent and an explicit default name
+/// are indistinguishable everywhere (outputs, history descriptors and
+/// hashes, run ids); a non-default package appends a trailing
+/// `"modelPackage":NAME` history member last (after
+/// `"temperatureCelsius"` when present) and gains no output member
+/// (see [`append_model_package_to_history_descriptor`]).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -1502,6 +1596,12 @@ fn experiment_montecarlo_command(
     let temperature = optional_temperature(args)?;
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unknown package is a named usage error that
+    // never starts a run. Absent keeps the historical default package
+    // (`open_demo_level1`); the selected models are resolved once
+    // below and threaded through every measure and persisted re-run.
+    let package = optional_model_package(args)?;
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -1552,15 +1652,18 @@ fn experiment_montecarlo_command(
             )));
         }
     }
-    let descriptor = append_temperature_celsius_to_history_descriptor(
-        experiment_history_montecarlo_descriptor(
-            &schematic_name,
-            &measure,
-            seed,
-            samples_count,
-            &experiment_history_variations(&variations),
+    let descriptor = append_model_package_to_history_descriptor(
+        append_temperature_celsius_to_history_descriptor(
+            experiment_history_montecarlo_descriptor(
+                &schematic_name,
+                &measure,
+                seed,
+                samples_count,
+                &experiment_history_variations(&variations),
+            ),
+            temperature_celsius,
         ),
-        temperature_celsius,
+        &package,
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -1568,13 +1671,11 @@ fn experiment_montecarlo_command(
         variations,
     };
     let draws = experiment.samples();
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            ))
-        })?;
+    let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
+        CliError::Failure(format!(
+            "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ))
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             CliError::Failure(format!(
@@ -1914,7 +2015,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--temperature-celsius CELSIUS] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -1946,14 +2047,28 @@ fn experiment_montecarlo_json(
 /// `None`, so measured values, output, and the legacy history descriptor
 /// are byte-identical. Present, both runs pass `Some(kelvin)`, so
 /// temperature-consuming evaluators evaluate at it and the temperature is
-/// folded into the run identity; the arm's fixed default model package is
-/// Level-1 (`open_demo_level1`), whose card defines no temperature
-/// coefficient, so on that package measured values (and the yield count)
-/// are invariant and only run identity (under `--persist`) and the history
-/// hash record the corner. The history descriptor gains a trailing
-/// `"temperatureCelsius":NUMBER` member only when the flag is present
-/// (see [`append_temperature_celsius_to_history_descriptor`]); an explicit
-/// `--temperature-celsius 27` differs from absent.
+/// folded into the run identity; on the default Level-1 package
+/// (`open_demo_level1`), whose card defines no temperature coefficient,
+/// measured values (and the yield count) are invariant and only run
+/// identity (under `--persist`) and the history hash record the corner
+/// -- with `--package open_demo_bsim4` (below) the temperature is
+/// electrically real in this arm. The history descriptor gains a
+/// trailing `"temperatureCelsius":NUMBER` member only when the flag is
+/// present (see [`append_temperature_celsius_to_history_descriptor`]);
+/// an explicit `--temperature-celsius 27` differs from absent.
+///
+/// `--package PACKAGE` (optional) selects the compact device-model
+/// package exactly as `experiment corners` does: only
+/// `open_demo_level1` (the default) or `open_demo_bsim4` are accepted,
+/// every rejection is a named usage error echoing the spice wording
+/// before any simulation, and the models resolved once through
+/// [`icstudio_spice::device_model_package`] are threaded into every
+/// measure and persisted re-run. Absent and an explicit default name
+/// are indistinguishable everywhere (outputs, history descriptors and
+/// hashes, run ids); a non-default package appends a trailing
+/// `"modelPackage":NAME` history member last (after
+/// `"temperatureCelsius"` when present) and gains no output member
+/// (see [`append_model_package_to_history_descriptor`]).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -2042,6 +2157,12 @@ fn experiment_yield_command(
     let temperature = optional_temperature(args)?;
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unknown package is a named usage error that
+    // never starts a run. Absent keeps the historical default package
+    // (`open_demo_level1`); the selected models are resolved once
+    // below and threaded through every measure and persisted re-run.
+    let package = optional_model_package(args)?;
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -2093,17 +2214,20 @@ fn experiment_yield_command(
             )));
         }
     }
-    let descriptor = append_temperature_celsius_to_history_descriptor(
-        experiment_history_yield_descriptor(
-            &schematic_name,
-            &measure,
-            seed,
-            samples_count,
-            &experiment_history_variations(&variations),
-            spec_low,
-            spec_high,
+    let descriptor = append_model_package_to_history_descriptor(
+        append_temperature_celsius_to_history_descriptor(
+            experiment_history_yield_descriptor(
+                &schematic_name,
+                &measure,
+                seed,
+                samples_count,
+                &experiment_history_variations(&variations),
+                spec_low,
+                spec_high,
+            ),
+            temperature_celsius,
         ),
-        temperature_celsius,
+        &package,
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -2111,13 +2235,11 @@ fn experiment_yield_command(
         variations,
     };
     let draws = experiment.samples();
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            ))
-        })?;
+    let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
+        CliError::Failure(format!(
+            "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ))
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             CliError::Failure(format!(
@@ -2438,7 +2560,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--temperature-celsius CELSIUS] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -2470,15 +2592,29 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// delegates to with `None`, so measured values, output, and the legacy
 /// history descriptor are byte-identical. Present, every evaluation passes
 /// `Some(kelvin)`, so temperature-consuming evaluators evaluate at it and
-/// the temperature is folded into the run identity; the arm's fixed
-/// default model package is Level-1 (`open_demo_level1`), whose card
-/// defines no temperature coefficient, so on that package the objective
-/// landscape and measured values are invariant and only run identity
-/// (under `--persist`) and the history hash record the corner. The
-/// history descriptor gains a trailing `"temperatureCelsius":NUMBER`
-/// member only when the flag is present (see
-/// [`append_temperature_celsius_to_history_descriptor`]); an explicit
-/// `--temperature-celsius 27` differs from absent.
+/// the temperature is folded into the run identity; on the default
+/// Level-1 package (`open_demo_level1`), whose card defines no
+/// temperature coefficient, the objective landscape and measured
+/// values are invariant and only run identity (under `--persist`) and
+/// the history hash record the corner -- with `--package
+/// open_demo_bsim4` (below) the temperature is electrically real in
+/// this arm. The history descriptor gains a trailing
+/// `"temperatureCelsius":NUMBER` member only when the flag is present
+/// (see [`append_temperature_celsius_to_history_descriptor`]); an
+/// explicit `--temperature-celsius 27` differs from absent.
+///
+/// `--package PACKAGE` (optional) selects the compact device-model
+/// package exactly as `experiment corners` does: only
+/// `open_demo_level1` (the default) or `open_demo_bsim4` are accepted,
+/// every rejection is a named usage error echoing the spice wording
+/// before any simulation, and the models resolved once through
+/// [`icstudio_spice::device_model_package`] are threaded into every
+/// objective evaluation and the persisted re-run. Absent and an
+/// explicit default name are indistinguishable everywhere (outputs,
+/// history descriptors and hashes, run ids); a non-default package
+/// appends a trailing `"modelPackage":NAME` history member last
+/// (after `"temperatureCelsius"` when present) and gains no output
+/// member (see [`append_model_package_to_history_descriptor`]).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -2594,6 +2730,13 @@ fn experiment_optimize_command(
     let temperature = optional_temperature(args)?;
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unknown package is a named usage error that
+    // never starts a run. Absent keeps the historical default package
+    // (`open_demo_level1`); the selected models are resolved once
+    // below and threaded through every objective evaluation and the
+    // persisted re-run.
+    let package = optional_model_package(args)?;
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -2679,24 +2822,25 @@ fn experiment_optimize_command(
     // Canonical descriptor for the history `inputHash`: the `--param`
     // specs in sorted order (the run itself is order-independent over the
     // bounded parameters), plus the target and tuning values actually run.
-    let descriptor = append_temperature_celsius_to_history_descriptor(
-        experiment_history_optimize_descriptor(
-            &schematic_name,
-            &measure,
-            target,
-            &param_specs,
-            max_iterations,
-            tolerance,
+    let descriptor = append_model_package_to_history_descriptor(
+        append_temperature_celsius_to_history_descriptor(
+            experiment_history_optimize_descriptor(
+                &schematic_name,
+                &measure,
+                target,
+                &param_specs,
+                max_iterations,
+                tolerance,
+            ),
+            temperature_celsius,
         ),
-        temperature_celsius,
+        &package,
     );
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            ))
-        })?;
+    let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
+        CliError::Failure(format!(
+            "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ))
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             CliError::Failure(format!(
@@ -3078,7 +3222,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--temperature-celsius CELSIUS] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -3112,14 +3256,29 @@ fn experiment_optimize_json(
 /// `None`, so measured values, output, and the legacy history descriptor
 /// are byte-identical. Present, every evaluation passes `Some(kelvin)`,
 /// so temperature-consuming evaluators evaluate at it and the temperature
-/// is folded into the run identity; the arm's fixed default model package
-/// is Level-1 (`open_demo_level1`), whose card defines no temperature
-/// coefficient, so on that package the nominal output, gradients, and
-/// sensitivities are invariant and only run identity (under `--persist`)
-/// and the history hash record the corner. The history descriptor gains a
-/// trailing `"temperatureCelsius":NUMBER` member only when the flag is
-/// present (see [`append_temperature_celsius_to_history_descriptor`]); an
-/// explicit `--temperature-celsius 27` differs from absent.
+/// is folded into the run identity; on the default Level-1 package
+/// (`open_demo_level1`), whose card defines no temperature coefficient,
+/// the nominal output, gradients, and sensitivities are invariant and
+/// only run identity (under `--persist`) and the history hash record
+/// the corner -- with `--package open_demo_bsim4` (below) the
+/// temperature is electrically real in this arm. The history
+/// descriptor gains a trailing `"temperatureCelsius":NUMBER` member
+/// only when the flag is present (see
+/// [`append_temperature_celsius_to_history_descriptor`]); an explicit
+/// `--temperature-celsius 27` differs from absent.
+///
+/// `--package PACKAGE` (optional) selects the compact device-model
+/// package exactly as `experiment corners` does: only
+/// `open_demo_level1` (the default) or `open_demo_bsim4` are accepted,
+/// every rejection is a named usage error echoing the spice wording
+/// before any simulation, and the models resolved once through
+/// [`icstudio_spice::device_model_package`] are threaded into the
+/// nominal, every perturbed, and the persisted evaluations. Absent
+/// and an explicit default name are indistinguishable everywhere
+/// (outputs, history descriptors and hashes, run ids); a non-default
+/// package appends a trailing `"modelPackage":NAME` history member
+/// last (after `"temperatureCelsius"` when present) and gains no
+/// output member (see [`append_model_package_to_history_descriptor`]).
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -3215,6 +3374,13 @@ fn experiment_sensitivity_command(
     let temperature = optional_temperature(args)?;
     let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
     let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unknown package is a named usage error that
+    // never starts a run. Absent keeps the historical default package
+    // (`open_demo_level1`); the selected models are resolved once
+    // below and threaded through every evaluation and the persisted
+    // re-run.
+    let package = optional_model_package(args)?;
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -3297,22 +3463,23 @@ fn experiment_sensitivity_command(
     // Canonical descriptor for the history `inputHash`: the measured
     // parameters (in the map's sorted order) at their nominal values,
     // plus the step scale actually run.
-    let descriptor = append_temperature_celsius_to_history_descriptor(
-        experiment_history_sensitivity_descriptor(
-            &schematic_name,
-            &measure,
-            &nominal_parameters,
-            step_scale,
+    let descriptor = append_model_package_to_history_descriptor(
+        append_temperature_celsius_to_history_descriptor(
+            experiment_history_sensitivity_descriptor(
+                &schematic_name,
+                &measure,
+                &nominal_parameters,
+                step_scale,
+            ),
+            temperature_celsius,
         ),
-        temperature_celsius,
+        &package,
     );
-    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
-                icstudio_spice::DEFAULT_MODEL_PACKAGE
-            ))
-        })?;
+    let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
+        CliError::Failure(format!(
+            "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ))
+    })?;
     let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
         .ok_or_else(|| {
             CliError::Failure(format!(
@@ -3809,7 +3976,18 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// absolute zero on every kind, so a wrong-typed or out-of-range value is
 /// refused by name there (at save and at open); synthesis refuses it by
 /// name too, instead of silently running at the default -- the CLI never
-/// drops the field. A spec of any kind with `"persist":true`
+/// drops the field. A spec of any kind with a string `"modelPackage"`
+/// synthesizes `--package` with the stored name text (any accepted
+/// name, including an explicit `open_demo_level1`, which the direct
+/// arm accepts identically to absent), in the same field ordering as
+/// the store validator (temperature, then `modelPackage`, then
+/// `persist`); absent synthesizes no flag and keeps the legacy
+/// default. The store validator checks an optional `modelPackage`
+/// naming a known package on every kind, so a wrong-typed or unknown
+/// value is refused by name there (at save and at open); synthesis
+/// refuses it by name too, instead of silently running at the default
+/// -- the CLI never drops the field. A spec of any kind with
+/// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
 /// run(s) and stores runs exactly as the direct `--persist` arm does);
 /// `false` or absent synthesizes no flag and the output is
@@ -3844,6 +4022,35 @@ fn experiment_setup_temperature_arg(spec: &JsonValue) -> Result<Option<String>, 
         ));
     }
     Ok(Some(text.to_string()))
+}
+
+/// The stored `--package` argv value of a saved spec, when present: the
+/// stored model-package name verbatim (any accepted name, including an
+/// explicit `open_demo_level1`, which the direct arm accepts
+/// identically to absent -- so a saved run measures, hashes, and
+/// identifies its runs exactly as the direct arm at the same package
+/// does). Absent is `None` (no flag synthesized, the legacy default).
+/// A wrong-typed value is refused by name
+/// ([`experiment_string_value`]'s `'modelPackage' must be a string`)
+/// and an unknown name by the spice wording
+/// `unknown model package '<name>'; expected 'open_demo_level1' or
+/// 'open_demo_bsim4'`, validated through
+/// [`icstudio_spice::device_model_package`] -- the same authority the
+/// direct `--package` parser enforces. The store validator applies
+/// the same named refusals at save and at open, so this is the same
+/// refusal if a spec ever reaches synthesis unvalidated; the CLI never
+/// drops the field.
+fn experiment_setup_package_arg(spec: &JsonValue) -> Result<Option<String>, String> {
+    let Some(value) = spec.get("modelPackage") else {
+        return Ok(None);
+    };
+    let name = experiment_string_value(value, "modelPackage")?;
+    if icstudio_spice::device_model_package(name).is_none() {
+        return Err(format!(
+            "unknown model package '{name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        ));
+    }
+    Ok(Some(name.to_string()))
 }
 
 fn experiment_setup_argv(
@@ -3913,6 +4120,9 @@ fn experiment_setup_argv(
                 }
                 experiment_push_arg(&mut argv, "--temperature-celsius", text.to_string());
             }
+            if let Some(name) = experiment_setup_package_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--package", name);
+            }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
             }
@@ -3934,6 +4144,9 @@ fn experiment_setup_argv(
             }
             if let Some(text) = experiment_setup_temperature_arg(spec).map_err(invalid)? {
                 experiment_push_arg(&mut argv, "--temperature-celsius", text);
+            }
+            if let Some(name) = experiment_setup_package_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--package", name);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -4005,6 +4218,9 @@ fn experiment_setup_argv(
             if let Some(text) = experiment_setup_temperature_arg(spec).map_err(invalid)? {
                 experiment_push_arg(&mut argv, "--temperature-celsius", text);
             }
+            if let Some(name) = experiment_setup_package_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--package", name);
+            }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
             }
@@ -4030,6 +4246,9 @@ fn experiment_setup_argv(
             }
             if let Some(text) = experiment_setup_temperature_arg(spec).map_err(invalid)? {
                 experiment_push_arg(&mut argv, "--temperature-celsius", text);
+            }
+            if let Some(name) = experiment_setup_package_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--package", name);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -9902,11 +10121,11 @@ mod tests {
             "--adaptive",
             "[--temperature-celsius CELSIUS]",
             "[--param NAME=VALUE]...",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--temperature-celsius CELSIUS] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--temperature-celsius CELSIUS]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--temperature-celsius CELSIUS]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--temperature-celsius CELSIUS]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--temperature-celsius CELSIUS]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -12002,6 +12221,94 @@ mod tests {
         )
     }
 
+    /// The expected package-extended history descriptor for a descriptor
+    /// (legacy, or temperature-extended) and a package name, built the
+    /// documented way (append last) rather than through the production
+    /// helper.
+    fn extended_package_descriptor(descriptor: &str, package: &str) -> String {
+        format!(
+            "{},\"modelPackage\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            json_string(package)
+        )
+    }
+
+    /// Asserts an experiment arm's printed output gained no package
+    /// member (the package is recorded only in run identity and the
+    /// history hash, never in the printed shape).
+    fn assert_no_package_output_keys(out: &str) {
+        let parsed = summary(out);
+        for key in ["modelPackage", "model_package", "package"] {
+            assert!(
+                parsed.get(key).is_none(),
+                "experiment output gained '{key}': {out}"
+            );
+        }
+    }
+
+    /// Runs `base` with each invalid `--package` value and with the flag
+    /// missing its value, asserting the named usage errors echo the spice
+    /// wording and that nothing was measured, persisted, or recorded in
+    /// `root` (whose only runs are these invalid ones).
+    fn assert_invalid_package_is_usage_error(root: &Path, base: &[&str]) {
+        for value in ["open_demo_bsim5", ""] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.extend(["--package", value]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(
+                err.contains(&format!(
+                    "unknown model package '{value}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                )),
+                "{value}: {err}"
+            );
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.push("--package");
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("--package requires a value"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(root).exists());
+    }
+
+    /// Saves a spec carrying a bad `modelPackage` and asserts it is never
+    /// silently run at the default package: either the store validator
+    /// refuses the save (naming `modelPackage` or the unknown-package
+    /// wording), or -- if the save succeeds -- `experiment run` refuses
+    /// at synthesis (naming it) and prints nothing. Robust to either
+    /// refusal surface, per the temperature precedent.
+    fn assert_saved_bad_model_package_refused(
+        root: &Path,
+        path: &str,
+        setup: &str,
+        file: &str,
+        kind: &str,
+        text: String,
+    ) {
+        let named =
+            |err: &str| err.contains("modelPackage") || err.contains("unknown model package");
+        let bad_spec = experiment_setup_spec_file(root, file, &text);
+        let (status, out, err) = run_capture(&experiment_save_args(path, setup, kind, &bad_spec));
+        if status == 1 {
+            assert!(out.is_empty(), "{setup}");
+            assert!(named(&err), "{setup}: {err}");
+        } else {
+            assert_eq!(status, 0, "{setup}: {err}");
+            let (status, out, err) =
+                run_capture(&["experiment", "run", "--path", path, "--name", setup]);
+            assert_eq!(status, 1, "{setup}");
+            assert!(out.is_empty(), "{setup}");
+            assert!(named(&err), "{setup}: {err}");
+        }
+    }
+
     /// Asserts an experiment arm's printed output gained no temperature
     /// member (the temperature is recorded only in run identity and the
     /// history hash, never in the printed shape).
@@ -12279,6 +12586,204 @@ mod tests {
     }
 
     #[test]
+    fn experiment_arms_reject_invalid_package_before_any_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let bases: Vec<Vec<&str>> = vec![
+            experiment_corners_args(&path, "divider", "rval", "1k,2k", "out"),
+            experiment_montecarlo_args(
+                &path,
+                "divider",
+                "out",
+                "42",
+                "2",
+                &["rval=uniform(1000,3000)"],
+            ),
+            experiment_yield_args(
+                &path,
+                "divider",
+                "out",
+                "42",
+                "2",
+                &["rval=uniform(1000,3000)"],
+                "0.4:0.6",
+            ),
+            experiment_optimize_args(&path, "divider", "out", "0.5", &["rval=500:3000:1000"], &[]),
+            experiment_sensitivity_args(&path, "divider", "out", &["rval"], &[]),
+        ];
+        for base in &bases {
+            assert_invalid_package_is_usage_error(&root, base);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_package_threads_to_spice_hashes_only_when_non_default_and_makes_temperature_real()
+     {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "bsimnmos", "rval", "10k,20k", "d");
+
+        // Absent flag: the historical Level-1 run, byte-identical on
+        // repeat. Direction derived from the cards before asserting:
+        // the Level-1 demo `nmos` card (VTO = 0.4 V, KP = 2e-3, lambda
+        // 0) in saturation at Vg = 0.6 V carries
+        // 0.5 * 2e-3 * (0.6 - 0.4)^2 = 40 uA independent of the drain
+        // resistor, so the drain sits at 1.8 - 40uA * R (1.4 V at 10k,
+        // 1.0 V at 20k). The BSIM4 demo card (VTH0 = 0.45 V,
+        // ETA0 = 0.05, U0 = 400 cm^2/(V s), TOXE = 2 nm, W/L = 2)
+        // has Vth ~0.38 V at that bias (overdrive ~0.22 V) and
+        // beta = mu0 * Cox * W/L ~ 1.4e-3, giving a saturation current
+        // of roughly 34 uA -- less than the Level-1 40 uA. Less drop
+        // across RD therefore means the BSIM drain sits HIGHER than
+        // the Level-1 drain at both corners.
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let (status, again_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, default_out);
+        let default_values = corners_values(&default_out);
+        assert_no_package_output_keys(&default_out);
+
+        // Explicit default package: byte-identical output (spice run
+        // identity always folds the model-package line, so explicit
+        // level1 is indistinguishable from absent here too).
+        let mut level1_args = base.clone();
+        level1_args.extend(["--package", "open_demo_level1"]);
+        let (status, level1_out, err) = run_capture(&level1_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(level1_out, default_out);
+        assert_no_package_output_keys(&level1_out);
+
+        // BSIM4: electrically different in the derived direction.
+        let mut bsim_args = base.clone();
+        bsim_args.extend(["--package", "open_demo_bsim4"]);
+        let (status, bsim_out, err) = run_capture(&bsim_args);
+        assert_eq!(status, 0, "{err}");
+        let bsim_values = corners_values(&bsim_out);
+        assert_no_package_output_keys(&bsim_out);
+        assert_eq!(bsim_values.len(), default_values.len());
+        for (bsim_value, level1_value) in bsim_values.iter().zip(&default_values) {
+            assert!(
+                *bsim_value > *level1_value,
+                "bsim drain {bsim_value} should sit above Level-1 drain {level1_value}"
+            );
+        }
+
+        // BSIM4 + 125 C: the temperature is now electrically real in
+        // experiments. Direction from the BSIM4 demo card (the
+        // `simulate --temperature-celsius` precedent at this same
+        // fixture): KT1 = -1e-3 V/K lowers Vth by 98 mV at +98 K while
+        // UTE = -1.5 scales mobility by (398.15/300.15)^-1.5 ~= 0.65;
+        // the ~0.22 V overdrive growing to ~0.32 V (factor ~1.45,
+        // squared ~2.1 in saturation) outweighs the mobility factor,
+        // so drain current rises and the drain node falls.
+        let mut hot_bsim_args = bsim_args.clone();
+        hot_bsim_args.extend(["--temperature-celsius", "125"]);
+        let (status, hot_bsim_out, err) = run_capture(&hot_bsim_args);
+        assert_eq!(status, 0, "{err}");
+        let hot_bsim_values = corners_values(&hot_bsim_out);
+        assert_no_package_output_keys(&hot_bsim_out);
+        for (hot_value, bsim_value) in hot_bsim_values.iter().zip(&bsim_values) {
+            assert!(
+                *hot_value < *bsim_value - 0.02,
+                "hot bsim drain {hot_value} should fall below nominal {bsim_value}"
+            );
+        }
+
+        // Persisted run ids: absent == explicit level1 byte-for-byte
+        // (ids included); bsim differs from level1, and hot bsim
+        // differs from nominal bsim (both package and temperature fold
+        // into the spice run identity through the threaded models).
+        let persisted_ids = |out: &str| -> Vec<String> {
+            summary(out)
+                .get("persistedRuns")
+                .and_then(|value| value.as_array())
+                .expect("persistedRuns array")
+                .iter()
+                .map(|run| run.as_str().expect("persisted run id").to_string())
+                .collect()
+        };
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, level1_persist_out, err) = {
+            let mut args = level1_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(level1_persist_out, default_persist_out);
+        let (status, bsim_persist_out, err) = {
+            let mut args = bsim_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&bsim_persist_out), bsim_values);
+        let (status, hot_bsim_persist_out, err) = {
+            let mut args = hot_bsim_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&hot_bsim_persist_out), hot_bsim_values);
+        let default_ids = persisted_ids(&default_persist_out);
+        let bsim_ids = persisted_ids(&bsim_persist_out);
+        let hot_bsim_ids = persisted_ids(&hot_bsim_persist_out);
+        for (level1_id, bsim_id) in default_ids.iter().zip(&bsim_ids) {
+            assert!(level1_id.starts_with("bsimnmos-op-"), "{level1_id}");
+            assert_ne!(level1_id, bsim_id, "package must fold into the run id");
+        }
+        for (bsim_id, hot_id) in bsim_ids.iter().zip(&hot_bsim_ids) {
+            assert_ne!(bsim_id, hot_id, "temperature must fold into the run id");
+        }
+
+        // Descriptors: absent/explicit level1 keep the legacy
+        // descriptor byte-for-byte; non-default appends
+        // `"modelPackage"` last, after `"temperatureCelsius"` when
+        // both extensions are present.
+        let values = vec!["10k".to_string(), "20k".to_string()];
+        let legacy = experiment_history_corners_descriptor("bsimnmos", "rval", &values, "d");
+        let package_only = extended_package_descriptor(&legacy, "open_demo_bsim4");
+        let temp_only = extended_temperature_descriptor(&legacy, "125");
+        let temp_package = extended_package_descriptor(&temp_only, "open_demo_bsim4");
+        assert_eq!(
+            append_model_package_to_history_descriptor(legacy.clone(), "open_demo_level1"),
+            legacy
+        );
+        assert_eq!(
+            append_model_package_to_history_descriptor(legacy.clone(), "open_demo_bsim4"),
+            package_only
+        );
+        assert_eq!(
+            append_model_package_to_history_descriptor(temp_only.clone(), "open_demo_bsim4"),
+            temp_package
+        );
+        // Nine runs: default twice (the repeat above), explicit
+        // level1, bsim, hot bsim, default persisted, explicit level1
+        // persisted, bsim persisted, hot bsim persisted.
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                legacy.clone(),
+                package_only.clone(),
+                temp_package.clone(),
+                legacy.clone(),
+                legacy.clone(),
+                package_only.clone(),
+                temp_package.clone(),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn saved_corners_setup_with_temperature_celsius_runs_like_direct() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -12396,6 +12901,121 @@ mod tests {
         }
         // Only the three successful runs recorded history.
         assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_model_package_runs_like_direct() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-package-spec.json",
+            r#"{"schematic":"bsimnmos","param":"rval","values":["10k","20k"],"measure":"d","modelPackage":"open_demo_bsim4"}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-package-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "show",
+            "--path",
+            &path,
+            "--name",
+            "corners-package-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("spec")
+                .and_then(|spec| spec.get("modelPackage"))
+                .and_then(|value| value.as_str()),
+            Some("open_demo_bsim4"),
+            "{out}"
+        );
+
+        // The saved run synthesizes `--package open_demo_bsim4`: its
+        // output is byte-identical to the direct bsim arm.
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-package-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_bsim = experiment_corners_args(&path, "bsimnmos", "rval", "10k,20k", "d");
+        direct_bsim.extend(["--package", "open_demo_bsim4"]);
+        let (status, direct_bsim_out, err) = run_capture(&direct_bsim);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_bsim_out);
+
+        // An explicit level1 in a saved spec synthesizes the flag too
+        // and is byte-identical to the direct absent-package arm.
+        let level1_spec = experiment_setup_spec_file(
+            &root,
+            "corners-package-level1-spec.json",
+            r#"{"schematic":"bsimnmos","param":"rval","values":["10k","20k"],"measure":"d","modelPackage":"open_demo_level1"}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-package-level1-setup",
+            "corners",
+            &level1_spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_level1_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-package-level1-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (status, direct_default_out, err) = run_capture(&experiment_corners_args(
+            &path, "bsimnmos", "rval", "10k,20k", "d",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_level1_out, direct_default_out);
+
+        // History: saved/direct bsim hash the package descriptor;
+        // saved level1 and direct absent hash the legacy descriptor.
+        let values = vec!["10k".to_string(), "20k".to_string()];
+        let legacy = experiment_history_corners_descriptor("bsimnmos", "rval", &values, "d");
+        let package_only = extended_package_descriptor(&legacy, "open_demo_bsim4");
+        assert_history_hashes(
+            &root,
+            &[package_only.clone(), package_only, legacy.clone(), legacy],
+        );
+
+        // Wrong-typed or unknown `modelPackage` is never silently
+        // dropped (robust to the validator refusing at save or the
+        // refusal happening at synthesis on `experiment run`).
+        assert_saved_bad_model_package_refused(
+            &root,
+            &path,
+            "corners-package-bad-setup",
+            "corners-package-bad-spec.json",
+            "corners",
+            r#"{"schematic":"bsimnmos","param":"rval","values":["10k"],"measure":"d","modelPackage":123}"#
+                .to_string(),
+        );
+        assert_saved_bad_model_package_refused(
+            &root,
+            &path,
+            "corners-package-unknown-setup",
+            "corners-package-unknown-spec.json",
+            "corners",
+            r#"{"schematic":"bsimnmos","param":"rval","values":["10k"],"measure":"d","modelPackage":"open_demo_bsim5"}"#
+                .to_string(),
+        );
+        assert_eq!(experiment_history_records(&root).len(), 4);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -12521,6 +13141,105 @@ mod tests {
                 legacy.clone(),
                 extended_125,
                 extended_27,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_package_threads_to_spice_and_hashes_only_when_non_default() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        // Degenerate variation: every draw is exactly 10k, so the
+        // Level-1 drain is the corners fixture's 1.4 V and the BSIM
+        // drain sits higher (less current; see the corners package
+        // test for the card derivation). The same seed and draws run
+        // under both packages, so the comparison is sample-by-sample.
+        let base = experiment_montecarlo_args(
+            &path,
+            "bsimnmos",
+            "d",
+            "42",
+            "3",
+            &["rval=uniform(10000,10000)"],
+        );
+        let sample_values = |out: &str| -> Vec<f64> {
+            summary(out)
+                .get("samples")
+                .and_then(|value| value.as_array())
+                .expect("samples array")
+                .iter()
+                .map(|sample| {
+                    sample
+                        .get("value")
+                        .and_then(|value| value.as_f64())
+                        .expect("sample value")
+                })
+                .collect()
+        };
+
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let default_values = sample_values(&default_out);
+        assert_no_package_output_keys(&default_out);
+
+        let mut level1_args = base.clone();
+        level1_args.extend(["--package", "open_demo_level1"]);
+        let (status, level1_out, err) = run_capture(&level1_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(level1_out, default_out);
+
+        let mut bsim_args = base.clone();
+        bsim_args.extend(["--package", "open_demo_bsim4"]);
+        let (status, bsim_out, err) = run_capture(&bsim_args);
+        assert_eq!(status, 0, "{err}");
+        let bsim_values = sample_values(&bsim_out);
+        assert_no_package_output_keys(&bsim_out);
+        assert_eq!(bsim_values.len(), default_values.len());
+        for (bsim_value, level1_value) in bsim_values.iter().zip(&default_values) {
+            assert!(
+                *bsim_value > *level1_value,
+                "bsim sample {bsim_value} should sit above Level-1 sample {level1_value}"
+            );
+        }
+
+        // Persisted re-runs thread the same selected models: ids fold
+        // the package, values stay the package's.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, bsim_persist_out, err) = {
+            let mut args = bsim_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(sample_values(&bsim_persist_out), bsim_values);
+        for (level1_id, bsim_id) in persisted_run_ids(&default_persist_out)
+            .iter()
+            .zip(persisted_run_ids(&bsim_persist_out).iter())
+        {
+            assert_ne!(level1_id, bsim_id, "package must fold into the run id");
+        }
+
+        let variations = vec![ExperimentHistoryVariation::Uniform {
+            parameter: "rval".to_string(),
+            low: 10000.0,
+            high: 10000.0,
+        }];
+        let legacy = experiment_history_montecarlo_descriptor("bsimnmos", "d", 42, 3, &variations);
+        let package_only = extended_package_descriptor(&legacy, "open_demo_bsim4");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                package_only.clone(),
+                legacy.clone(),
+                package_only,
             ],
         );
         let _ = std::fs::remove_dir_all(root);
@@ -13876,6 +14595,97 @@ mod tests {
     }
 
     #[test]
+    fn experiment_yield_package_threads_to_spice_and_hashes_only_when_non_default() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        // Degenerate variation at 10k: the Level-1 drain is 1.4 V and
+        // the BSIM drain sits higher (~1.45 V; card derivation in the
+        // corners package test). The spec [1.43, 1.6] therefore sits
+        // between the two packages' drains: Level-1 samples fail it
+        // and BSIM samples pass it, honestly, on every draw.
+        let base = experiment_yield_args(
+            &path,
+            "bsimnmos",
+            "d",
+            "42",
+            "3",
+            &["rval=uniform(10000,10000)"],
+            "1.43:1.6",
+        );
+        let passing = |out: &str| -> i64 {
+            summary(out)
+                .get("passing")
+                .and_then(|value| value.as_i64())
+                .expect("passing count")
+        };
+
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(passing(&default_out), 0, "{default_out}");
+        assert_no_package_output_keys(&default_out);
+
+        let mut level1_args = base.clone();
+        level1_args.extend(["--package", "open_demo_level1"]);
+        let (status, level1_out, err) = run_capture(&level1_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(level1_out, default_out);
+
+        let mut bsim_args = base.clone();
+        bsim_args.extend(["--package", "open_demo_bsim4"]);
+        let (status, bsim_out, err) = run_capture(&bsim_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(passing(&bsim_out), 3, "{bsim_out}");
+        assert_eq!(
+            summary(&bsim_out)
+                .get("yield")
+                .and_then(|value| value.as_f64()),
+            Some(1.0)
+        );
+        assert_no_package_output_keys(&bsim_out);
+
+        // Persisted re-runs thread the same selected models.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, bsim_persist_out, err) = {
+            let mut args = bsim_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(passing(&bsim_persist_out), 3, "{bsim_persist_out}");
+        for (level1_id, bsim_id) in persisted_run_ids(&default_persist_out)
+            .iter()
+            .zip(persisted_run_ids(&bsim_persist_out).iter())
+        {
+            assert_ne!(level1_id, bsim_id, "package must fold into the run id");
+        }
+
+        let variations = vec![ExperimentHistoryVariation::Uniform {
+            parameter: "rval".to_string(),
+            low: 10000.0,
+            high: 10000.0,
+        }];
+        let legacy =
+            experiment_history_yield_descriptor("bsimnmos", "d", 42, 3, &variations, 1.43, 1.6);
+        let package_only = extended_package_descriptor(&legacy, "open_demo_bsim4");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                package_only.clone(),
+                legacy.clone(),
+                package_only,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_yield_temperature_celsius_rejects_invalid_values_before_any_run() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -14770,6 +15580,111 @@ mod tests {
     }
 
     #[test]
+    fn experiment_optimize_package_threads_to_spice_and_hashes_only_when_non_default() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        // Target drain 1.4 V over rval. Direction derived from the
+        // cards (see the corners package test): the Level-1 drain
+        // current is 40 uA in saturation regardless of rval, so the
+        // Level-1 optimum sits at rval = (1.8 - 1.4) / 40uA = 10k.
+        // The BSIM drain current at a 1.4 V drain is only ~34 uA, so
+        // reaching the same 0.4 V drop needs a LARGER resistor
+        // (~11.9k): the BSIM optimum must sit above the Level-1 one.
+        let params = ["rval=500:30000:10000"];
+        let base = experiment_optimize_args(&path, "bsimnmos", "d", "1.4", &params, &[]);
+        let best_rval = |out: &str| -> f64 {
+            summary(out)
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("best rval")
+        };
+        let objective = |out: &str| -> f64 {
+            summary(out)
+                .get("objective")
+                .and_then(|value| value.as_f64())
+                .expect("objective")
+        };
+
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let level1_best = best_rval(&default_out);
+        assert!(
+            (level1_best - 10000.0).abs() < 50.0,
+            "Level-1 optimum {level1_best} should sit at the analytic 10000"
+        );
+        assert!(objective(&default_out) < 1e-6, "{default_out}");
+        assert_no_package_output_keys(&default_out);
+
+        let mut level1_args = base.clone();
+        level1_args.extend(["--package", "open_demo_level1"]);
+        let (status, level1_out, err) = run_capture(&level1_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(level1_out, default_out);
+
+        let mut bsim_args = base.clone();
+        bsim_args.extend(["--package", "open_demo_bsim4"]);
+        let (status, bsim_out, err) = run_capture(&bsim_args);
+        assert_eq!(status, 0, "{err}");
+        let bsim_best = best_rval(&bsim_out);
+        assert!(
+            bsim_best > level1_best + 500.0,
+            "bsim optimum {bsim_best} should sit well above Level-1 optimum {level1_best}"
+        );
+        assert!(objective(&bsim_out) < 1e-6, "{bsim_out}");
+        assert_no_package_output_keys(&bsim_out);
+
+        // The persisted re-runs thread the same selected models: the
+        // bsim re-run reports the bsim optimum and a different run id.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, bsim_persist_out, err) = {
+            let mut args = bsim_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        for field in ["parameters", "objective", "iterations", "converged"] {
+            assert_eq!(
+                summary(&bsim_persist_out).get(field),
+                summary(&bsim_out).get(field),
+                "{field}"
+            );
+        }
+        assert_ne!(
+            persisted_run_id(&default_persist_out),
+            persisted_run_id(&bsim_persist_out),
+            "package must fold into the run id"
+        );
+
+        let param_specs: Vec<String> = params.iter().map(|spec| spec.to_string()).collect();
+        let legacy = experiment_history_optimize_descriptor(
+            "bsimnmos",
+            "d",
+            1.4,
+            &param_specs,
+            icstudio_experiment::OptimizeOptions::default().max_iterations,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let package_only = extended_package_descriptor(&legacy, "open_demo_bsim4");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                package_only.clone(),
+                legacy.clone(),
+                package_only,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_optimize_temperature_celsius_rejects_invalid_values_before_any_run() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -15152,6 +16067,132 @@ mod tests {
                 extended.clone(),
                 legacy,
                 extended,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_package_threads_to_spice_and_hashes_only_when_non_default() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        // Direction derived from the cards at the nominal point
+        // (rval = 10k; see the corners package test): Level-1 carries
+        // 40 uA in saturation (lambda 0), so its nominal drain is
+        // exactly 1.4 V and the central-difference gradient is
+        // -40 uA (-Id, the saturation current per ohm), giving a
+        // relative sensitivity of -40uA * 10000 / 1.4 ~= -0.286. The
+        // BSIM card carries ~34 uA at that bias, so its nominal drain
+        // sits higher (~1.45 V); its gradient is -Id/(1 + R*gds) with
+        // gds from the card's DIBL/lambda (~14 uS), about -30 uA --
+        // less negative than Level-1's -- and its relative
+        // sensitivity is correspondingly less negative.
+        let base = experiment_sensitivity_args(&path, "bsimnmos", "d", &["rval"], &[]);
+        let nominal_of = |out: &str| -> f64 {
+            summary(out)
+                .get("nominal")
+                .and_then(|value| value.as_f64())
+                .expect("nominal output")
+        };
+        let entry_of = |out: &str| -> (f64, f64) {
+            let parsed = summary(out);
+            let entries = parsed
+                .get("sensitivities")
+                .and_then(|value| value.as_array())
+                .expect("sensitivities array");
+            assert_eq!(entries.len(), 1, "{out}");
+            (
+                entries[0]
+                    .get("gradient")
+                    .and_then(|value| value.as_f64())
+                    .expect("gradient"),
+                entries[0]
+                    .get("value")
+                    .and_then(|value| value.as_f64())
+                    .expect("sensitivity value"),
+            )
+        };
+
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let level1_nominal = nominal_of(&default_out);
+        assert!(
+            (level1_nominal - 1.4).abs() < 1e-6,
+            "Level-1 nominal {level1_nominal} should sit at the analytic 1.4"
+        );
+        let (level1_gradient, level1_value) = entry_of(&default_out);
+        assert!(
+            (level1_gradient + 4.0e-5).abs() < 1e-7,
+            "Level-1 gradient {level1_gradient} should sit at -40 uA"
+        );
+        assert_no_package_output_keys(&default_out);
+
+        let mut level1_args = base.clone();
+        level1_args.extend(["--package", "open_demo_level1"]);
+        let (status, level1_out, err) = run_capture(&level1_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(level1_out, default_out);
+
+        let mut bsim_args = base.clone();
+        bsim_args.extend(["--package", "open_demo_bsim4"]);
+        let (status, bsim_out, err) = run_capture(&bsim_args);
+        assert_eq!(status, 0, "{err}");
+        let bsim_nominal = nominal_of(&bsim_out);
+        let (bsim_gradient, bsim_value) = entry_of(&bsim_out);
+        assert!(
+            bsim_nominal > level1_nominal,
+            "bsim nominal {bsim_nominal} should sit above Level-1 nominal {level1_nominal}"
+        );
+        assert!(
+            bsim_gradient > level1_gradient,
+            "bsim gradient {bsim_gradient} should be less negative than Level-1 {level1_gradient}"
+        );
+        assert!(
+            bsim_value > level1_value,
+            "bsim sensitivity {bsim_value} should be less negative than Level-1 {level1_value}"
+        );
+        assert_no_package_output_keys(&bsim_out);
+
+        // The persisted nominal re-runs thread the same selected
+        // models: fields match the non-persisted runs, ids differ.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, bsim_persist_out, err) = {
+            let mut args = bsim_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        for field in ["nominal", "sensitivities"] {
+            assert_eq!(
+                summary(&bsim_persist_out).get(field),
+                summary(&bsim_out).get(field),
+                "{field}"
+            );
+        }
+        assert_ne!(
+            persisted_run_id(&default_persist_out),
+            persisted_run_id(&bsim_persist_out),
+            "package must fold into the run id"
+        );
+
+        let nominal_parameters: std::collections::BTreeMap<String, f64> =
+            std::collections::BTreeMap::from([("rval".to_string(), 10000.0)]);
+        let legacy =
+            experiment_history_sensitivity_descriptor("bsimnmos", "d", &nominal_parameters, 1.0);
+        let package_only = extended_package_descriptor(&legacy, "open_demo_bsim4");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                package_only.clone(),
+                legacy.clone(),
+                package_only,
             ],
         );
         let _ = std::fs::remove_dir_all(root);
@@ -16234,6 +17275,98 @@ mod tests {
         ));
         assert_eq!(status, 0, "{err}");
         assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_setups_with_model_package_run_like_direct_on_every_kind() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        // One bsim saved setup per remaining kind (corners has its own
+        // round-trip test above): each saved run synthesizes
+        // `--package open_demo_bsim4` on its kind and must be
+        // byte-identical to the direct bsim arm.
+        let cases: Vec<(&str, &str, &str, &str, Vec<&str>)> = vec![
+            (
+                "montecarlo-package-setup",
+                "montecarlo",
+                "montecarlo-package-spec.json",
+                r#"{"schematic":"bsimnmos","measure":"d","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":9000,"high":11000}}],"modelPackage":"open_demo_bsim4"}"#,
+                {
+                    let mut args = experiment_montecarlo_args(
+                        &path,
+                        "bsimnmos",
+                        "d",
+                        "42",
+                        "2",
+                        &["rval=uniform(9000,11000)"],
+                    );
+                    args.extend(["--package", "open_demo_bsim4"]);
+                    args
+                },
+            ),
+            (
+                "yield-package-setup",
+                "yield",
+                "yield-package-spec.json",
+                r#"{"schematic":"bsimnmos","measure":"d","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":9000,"high":11000}}],"spec":{"low":1.0,"high":1.6},"modelPackage":"open_demo_bsim4"}"#,
+                {
+                    let mut args = experiment_yield_args(
+                        &path,
+                        "bsimnmos",
+                        "d",
+                        "42",
+                        "2",
+                        &["rval=uniform(9000,11000)"],
+                        "1:1.6",
+                    );
+                    args.extend(["--package", "open_demo_bsim4"]);
+                    args
+                },
+            ),
+            (
+                "optimize-package-setup",
+                "optimize",
+                "optimize-package-spec.json",
+                r#"{"schematic":"bsimnmos","measure":"d","target":1.4,"parameters":[{"name":"rval","low":500,"high":30000,"start":10000}],"modelPackage":"open_demo_bsim4"}"#,
+                experiment_optimize_args(
+                    &path,
+                    "bsimnmos",
+                    "d",
+                    "1.4",
+                    &["rval=500:30000:10000"],
+                    &["--package", "open_demo_bsim4"],
+                ),
+            ),
+            (
+                "sensitivity-package-setup",
+                "sensitivity",
+                "sensitivity-package-spec.json",
+                r#"{"schematic":"bsimnmos","measure":"d","parameters":["rval"],"modelPackage":"open_demo_bsim4"}"#,
+                experiment_sensitivity_args(
+                    &path,
+                    "bsimnmos",
+                    "d",
+                    &["rval"],
+                    &["--package", "open_demo_bsim4"],
+                ),
+            ),
+        ];
+        for (setup, kind, file, text, direct_args) in &cases {
+            let spec = experiment_setup_spec_file(&root, file, text);
+            let (status, _out, err) = run_capture(&experiment_save_args(&path, setup, kind, &spec));
+            assert_eq!(status, 0, "{setup}: {err}");
+            let (status, saved_out, err) =
+                run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+            assert_eq!(status, 0, "{setup}: {err}");
+            let (status, direct_out, err) = run_capture(direct_args);
+            assert_eq!(status, 0, "{setup}: {err}");
+            assert_eq!(saved_out, direct_out, "{setup}");
+            assert_no_package_output_keys(&saved_out);
+        }
+        // Two history lines per kind (saved run, then direct arm),
+        // every one hashing its kind's package-extended descriptor.
+        assert_eq!(experiment_history_records(&root).len(), 8);
         let _ = std::fs::remove_dir_all(root);
     }
 
