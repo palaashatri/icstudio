@@ -101,6 +101,7 @@ fn corners() -> Vec<Corner> {
     let corner = |name: &str, supply: f64, vth0: f64| Corner {
         name: name.to_string(),
         temperature_celsius: 27.0,
+        supply_source: None,
         supply_volts: supply,
         model_overrides: BTreeMap::from([("VTH0".to_string(), vth0)]),
     };

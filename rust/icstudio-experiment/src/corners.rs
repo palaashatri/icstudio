@@ -14,11 +14,21 @@ use std::collections::BTreeMap;
 pub struct Corner {
     pub name: String,
     pub temperature_celsius: f64,
-    /// Supply voltage in volts: carried metadata with no consumer in the
-    /// spice engine (a supply enters a simulation as a voltage-source
-    /// element's own value, and no source is designated the supply), so a
-    /// real supply corner first needs a decision identifying which
-    /// source(s) it overrides.
+    /// Name of the voltage-source element whose DC value this corner
+    /// overrides (its bound circuit value, applied after binding), or
+    /// `None` for no supply override. The override is explicit and names
+    /// exactly one source: a supply enters a simulation only as a
+    /// voltage-source element's own value, and there is no rail concept
+    /// for the engine to guess at.
+    pub supply_source: Option<String>,
+    /// Supply voltage in volts, consumed only when [`Corner::supply_source`]
+    /// names a source: that source's DC becomes this value for the corner
+    /// run (any finite sign; an explicit `0.0` is a real 0 V rail). When
+    /// `supply_source` is `None` this is carried metadata (the historical
+    /// `0.0` default): it has no electrical effect and folds nothing into
+    /// the run identity. The named source's AC phasor is untouched, and a
+    /// named waveform source (pulse/sine/PWL) is a named refusal, never a
+    /// silent half-override.
     pub supply_volts: f64,
     pub model_overrides: BTreeMap<String, f64>,
 }
@@ -60,6 +70,7 @@ mod tests {
         Corner {
             name: name.to_string(),
             temperature_celsius: 27.0,
+            supply_source: None,
             supply_volts: supply,
             model_overrides: BTreeMap::from([("VTH0".to_string(), 0.5)]),
         }
@@ -114,6 +125,28 @@ mod tests {
             Ok(corner.temperature_celsius + corner.supply_volts + corner.model_overrides["VTH0"])
         });
         assert_eq!(27.0 + 3.3 + 0.5, measured[0].1);
+    }
+
+    #[test]
+    fn a_named_supply_source_is_carried_with_its_volts() {
+        // `None` (the helper above) is the no-override default; naming a
+        // source makes `supply_volts` the override for that source only.
+        let corner = Corner {
+            name: "low".to_string(),
+            temperature_celsius: 27.0,
+            supply_source: Some("VDD".to_string()),
+            supply_volts: 0.9,
+            model_overrides: BTreeMap::new(),
+        };
+        assert_eq!(corner.supply_source.as_deref(), Some("VDD"));
+        assert_eq!(corner.supply_volts, 0.9);
+        let measured = run_corners(&[corner], |corner| {
+            Ok(match &corner.supply_source {
+                Some(source) if source == "VDD" => corner.supply_volts,
+                _ => f64::NAN,
+            })
+        });
+        assert_eq!(vec![("low".to_string(), 0.9)], measured);
     }
 
     #[test]

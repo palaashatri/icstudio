@@ -77,8 +77,9 @@ pub use simulate::{
     SimulationSummary, SweepSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
     adaptive_options_for_accuracy, build_run_manifest, device_model_package, device_package,
     load_circuit, mosfet_model, results_root, run_identity, run_netlist_simulation,
-    run_netlist_simulation_with_solver, run_netlist_simulation_with_temperature, run_simulation,
-    run_simulation_with_accuracy, schematic_library, significant,
+    run_netlist_simulation_with_solver, run_netlist_simulation_with_supply,
+    run_netlist_simulation_with_temperature, run_simulation, run_simulation_with_accuracy,
+    schematic_library, significant,
 };
 pub use verilog::{VerilogError, parse_verilog};
 pub use veriloga::{
@@ -651,6 +652,80 @@ impl Circuit {
         }
         self.temperature_k = temperature_k;
         Ok(self)
+    }
+
+    /// Overrides the DC value of the named voltage source with `dc`
+    /// (volts), applied in place after the circuit has been bound.
+    ///
+    /// Precedence: this override is applied after binding, so it wins over
+    /// the netlist's own DC value for the source, including a value produced
+    /// by parameter substitution during binding. Only the DC component
+    /// changes: the source's AC phasor is untouched, so an AC/noise analysis
+    /// keeps the netlist phasor while its operating point moves. Any finite
+    /// value is legal, including negative rails and an explicit `0.0`.
+    ///
+    /// Supply enters a simulation only as a voltage-source element's own
+    /// value, so the caller names the source explicitly; there is no rail
+    /// concept to guess at. The named source must exist and be a voltage
+    /// source: an unknown name, or a name belonging to any other element
+    /// kind (resistor, current source, device, ...), is a named error
+    /// echoing the name. A source carrying a waveform (pulse, sine, or
+    /// PWL) is refused by name instead of being half-overridden: its DC
+    /// value seeds the operating point from the waveform at `t = 0` and a
+    /// transient stamps the waveform itself, so silently replacing the DC
+    /// would misstate both. A rejected override mutates nothing.
+    pub fn set_named_source_dc(&mut self, name: &str, dc: f64) -> Result<(), SimulationError> {
+        if !dc.is_finite() {
+            return Err(SimulationError::request(format!(
+                "supply voltage for source '{name}' must be finite, got {dc}"
+            )));
+        }
+        let Some(index) = self
+            .elements
+            .iter()
+            .position(|element| element.name() == name)
+        else {
+            return Err(SimulationError::runtime(format!(
+                "unknown voltage source '{name}': no element with that name exists to override"
+            )));
+        };
+        match &mut self.elements[index] {
+            Element::VoltageSource {
+                dc: slot, waveform, ..
+            } => {
+                if let Some(waveform) = waveform {
+                    let kind = match waveform {
+                        Waveform::Pulse { .. } => "pulse",
+                        Waveform::Sine { .. } => "sine",
+                        Waveform::Pwl { .. } => "pwl",
+                    };
+                    return Err(SimulationError::runtime(format!(
+                        "cannot override the DC value of voltage source '{name}': it carries a \
+                         {kind} waveform, so a supply override would be ambiguous; \
+                         overriding waveform sources is refused"
+                    )));
+                }
+                *slot = dc;
+                Ok(())
+            }
+            other => {
+                let kind = match other {
+                    Element::Resistor { .. } => "a resistor",
+                    Element::Capacitor { .. } => "a capacitor",
+                    Element::Inductor { .. } => "an inductor",
+                    Element::CurrentSource { .. } => "a current source",
+                    Element::Diode { .. } => "a diode",
+                    Element::Mosfet { .. } => "a MOSFET",
+                    Element::Bsim4Mosfet { .. } => "a BSIM4 MOSFET",
+                    Element::VerilogA { .. } => "a Verilog-A instance",
+                    Element::VoltageSource { .. } => unreachable!("matched above"),
+                };
+                Err(SimulationError::runtime(format!(
+                    "'{name}' is {kind}, not a voltage source: a supply override names a \
+                     voltage source whose DC value it replaces"
+                )))
+            }
+        }
     }
 
     /// Temperature for evaluators without a card temperature of their own

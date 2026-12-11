@@ -1081,6 +1081,9 @@ pub fn run_simulation_with_accuracy(
         request.solver,
         request.adaptive,
         request.temperature_k,
+        // The stored-schematic request path carries no supply override;
+        // corners thread one through the netlist entry points below.
+        None,
     )
 }
 
@@ -1107,16 +1110,46 @@ fn apply_temperature(circuit: &mut Circuit, temperature_k: Option<f64>) {
     }
 }
 
+/// Rejects a non-finite supply-override voltage for the named source: a
+/// malformed request (`SimulationErrorKind::Request`), never a solver run.
+/// `None` always passes (no override is requested, and the carried volts
+/// are then meaningless). Any finite value passes, including explicit
+/// `0.0` and negative rails.
+fn validate_supply(supply: Option<(&str, f64)>) -> Result<(), SimulationError> {
+    if let Some((source, volts)) = supply
+        && !volts.is_finite()
+    {
+        return Err(SimulationError::request(format!(
+            "supply voltage for source '{source}' must be finite, got {volts}"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies a supply override to the bound circuit after binding (see
+/// [`Circuit::set_named_source_dc`] for precedence and refusals). Absent is
+/// a no-op: the bound circuit, and therefore the run, is the legacy one.
+fn apply_supply(circuit: &mut Circuit, supply: Option<(&str, f64)>) -> Result<(), SimulationError> {
+    if let Some((source, volts)) = supply {
+        circuit.set_named_source_dc(source, volts)?;
+    }
+    Ok(())
+}
+
 /// The run-identity input text: canonical netlist, model package, accuracy,
-/// solver, the adaptive flag, an optional temperature line, and the analysis
-/// parameters (see [`Analysis::identity_text`]).
+/// solver, the adaptive flag, an optional temperature line, an optional
+/// supply line, and the analysis parameters (see [`Analysis::identity_text`]).
 ///
 /// With no temperature requested the text is byte-identical to the format
 /// used before temperature corners existed, so historical run ids are
 /// preserved. A requested temperature always adds its line, even at the
 /// nominal 300.15 K, because `Some(300.15)` is not the same request as
 /// absent: it also pins BSIM4 cards that carry a non-nominal card
-/// temperature to 300.15 K for the run.
+/// temperature to 300.15 K for the run. A supply override folds in the
+/// same `Some`-only way: absent adds nothing (byte-identical legacy text,
+/// even if a volts value is carried alongside), while a present override
+/// always adds its line -- an explicit `0.0` is a real 0 V rail and must
+/// not collide with the absent-override run.
 #[allow(clippy::too_many_arguments)]
 fn run_input_text(
     canonical: &str,
@@ -1125,14 +1158,19 @@ fn run_input_text(
     solver: SolverKind,
     adaptive: bool,
     temperature_k: Option<f64>,
+    supply: Option<(&str, f64)>,
     analysis: &Analysis,
 ) -> String {
     let temperature = match temperature_k {
         Some(temperature_k) => format!("temperature: {}\n", canonical_number(temperature_k)),
         None => String::new(),
     };
+    let supply = match supply {
+        Some((source, volts)) => format!("supply: {source}={}\n", canonical_number(volts)),
+        None => String::new(),
+    };
     format!(
-        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{}",
+        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{supply}{}",
         accuracy.name(),
         solver.name(),
         adaptive,
@@ -1216,13 +1254,14 @@ pub fn run_netlist_simulation_with_solver(
 }
 
 /// [`run_netlist_simulation_with_solver`] under an optional simulation
-/// temperature (`temperature_k`, kelvin).
+/// temperature (`temperature_k`, kelvin), with no supply override.
 ///
 /// `None` is the historical behaviour and run identity; `Some(t)` runs the
 /// temperature corner described on [`SimulationRequest::temperature_k`]
 /// and folds the temperature into the run identity. A non-positive or
 /// non-finite temperature is a malformed request
-/// ([`SimulationErrorKind::Request`]).
+/// ([`SimulationErrorKind::Request`]). For a supply-override corner use
+/// [`run_netlist_simulation_with_supply`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_netlist_simulation_with_temperature(
     root: &Path,
@@ -1236,12 +1275,63 @@ pub fn run_netlist_simulation_with_temperature(
     adaptive: bool,
     temperature_k: Option<f64>,
 ) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_supply(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        temperature_k,
+        None,
+        0.0,
+    )
+}
+
+/// [`run_netlist_simulation_with_temperature`] under an optional explicit
+/// named-supply-source DC override.
+///
+/// `supply_source` names the one voltage source whose DC value the corner
+/// overrides, and `supply_volts` is that value in volts; it is meaningful
+/// only when `supply_source` is `Some`. The absent pair (`None`, any
+/// carried volts) is the historical behaviour: same bound circuit, same
+/// run identity byte for byte. A present pair applies
+/// [`Circuit::set_named_source_dc`] after binding, so it wins over the
+/// netlist DC (including parameter-substituted values), and it folds into
+/// the run identity -- an explicit `0.0` is a real 0 V rail and gets its
+/// own identity. Refusals are named errors and never a solver run: a
+/// non-finite volts value is a malformed request
+/// ([`SimulationErrorKind::Request`]) rejected before binding, while an
+/// unknown source name, a name belonging to a non-voltage-source element,
+/// or a source carrying a waveform (pulse/sine/PWL) fails after binding
+/// with the source named. The source's AC phasor is untouched.
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_supply(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    supply_source: Option<&str>,
+    supply_volts: f64,
+) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
+    let supply = supply_source.map(|source| (source, supply_volts));
+    validate_supply(supply)?;
     let canonical = SpiceWriter::canonical_text(netlist)?;
     let mut circuit = crate::netlist::from_netlist_with_model_package(netlist, models)?;
     circuit.set_solver(solver);
     apply_temperature(&mut circuit, temperature_k);
+    apply_supply(&mut circuit, supply)?;
     let analysis = analysis.resolve(&circuit)?;
     run_bound(
         root,
@@ -1255,6 +1345,7 @@ pub fn run_netlist_simulation_with_temperature(
         solver,
         adaptive,
         temperature_k,
+        supply,
     )
 }
 
@@ -1273,9 +1364,11 @@ fn run_bound(
     solver: SolverKind,
     adaptive: bool,
     temperature_k: Option<f64>,
+    supply: Option<(&str, f64)>,
 ) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
     validate_temperature(temperature_k)?;
+    validate_supply(supply)?;
     // The model package and accuracy mode change the electrical result and
     // the analysis parameters change the sampled data, so all are part of the
     // identity. The solver kind and the adaptive flag change the numerical
@@ -1284,7 +1377,8 @@ fn run_bound(
     // A requested temperature changes the electrical result for the models
     // that consume it and is folded in the same way, but only when present:
     // absent adds nothing, preserving historical run ids byte-identically
-    // (see `run_input_text`).
+    // (see `run_input_text`). A supply override changes the result by
+    // construction and folds in the same `Some`-only way.
     let run_input = run_input_text(
         canonical,
         model_package_name,
@@ -1292,6 +1386,7 @@ fn run_bound(
         solver,
         adaptive,
         temperature_k,
+        supply,
         analysis,
     );
     let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
@@ -1955,6 +2050,7 @@ mod tests {
             SolverKind::Dense,
             false,
             None,
+            None,
             &analysis,
         );
         // The exact format in force before temperature corners existed.
@@ -1975,6 +2071,7 @@ mod tests {
                 SolverKind::Dense,
                 false,
                 Some(temperature_k),
+                None,
                 &analysis,
             );
             assert_ne!(corner, absent, "temperature {temperature_k} K");
@@ -2008,6 +2105,89 @@ mod tests {
             assert_eq!(error.kind(), SimulationErrorKind::Request, "{invalid:?}");
             assert!(
                 error.message().contains("temperature"),
+                "invalid {invalid:?}: {}",
+                error.message()
+            );
+        }
+    }
+
+    #[test]
+    fn absent_supply_keeps_the_legacy_run_input_byte_identically() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let analysis = Analysis::Dc {
+            source: "V_V1".to_string(),
+            start: 0.0,
+            stop: 1.0,
+            step: 0.1,
+        };
+        let absent = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            None,
+            &analysis,
+        );
+        // The exact format in force before supply corners existed (and
+        // still in force when no supply is requested).
+        let legacy = format!(
+            "{canonical}model-package: open_demo_level1\naccuracy: {}\nsolver: {}\nadaptive: false\n{}",
+            AccuracyMode::Moderate.name(),
+            SolverKind::Dense.name(),
+            analysis.identity_text()
+        );
+        assert_eq!(absent, legacy);
+        // A present override adds exactly one naming line and a new
+        // identity, including an explicit 0.0 (a real 0 V rail) and a
+        // negative rail; folding is `Some`-only.
+        for volts in [0.0, 0.9, -1.8] {
+            let corner = run_input_text(
+                canonical,
+                "open_demo_level1",
+                AccuracyMode::Moderate,
+                SolverKind::Dense,
+                false,
+                None,
+                Some(("VDD", volts)),
+                &analysis,
+            );
+            assert_ne!(corner, absent, "supply {volts} V");
+            assert!(
+                corner.contains(&format!("supply: VDD={}\n", canonical_number(volts))),
+                "corner identity must name its supply: {corner:?}"
+            );
+        }
+        // Temperature and supply lines compose: each present knob adds its
+        // own line, in temperature-then-supply order.
+        let both = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            Some(350.0),
+            Some(("VDD", 0.9)),
+            &analysis,
+        );
+        assert!(
+            both.contains("temperature: 350\nsupply: VDD=0.9\n"),
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn supply_volts_validate_as_a_request_only_when_a_source_is_named() {
+        validate_supply(None).unwrap();
+        for valid in [0.0, 0.9, -1.8] {
+            validate_supply(Some(("VDD", valid))).unwrap();
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = validate_supply(Some(("VDD", invalid))).unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Request, "{invalid:?}");
+            assert!(
+                error.message().contains("VDD") && error.message().contains("finite"),
                 "invalid {invalid:?}: {}",
                 error.message()
             );
