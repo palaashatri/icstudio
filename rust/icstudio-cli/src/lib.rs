@@ -53,7 +53,7 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
 \x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
 \x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]\n\
@@ -795,7 +795,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -817,14 +817,17 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// parameter the netlister would ignore.
 ///
 /// Each corner is an [`icstudio_experiment::Corner`] named
-/// `format!("{PARAM}={value}")`. Its `supply_volts` (0.0) is carried at
-/// that default because the swept variable is the named schematic
-/// parameter, not supply; `model_overrides` is empty. Its
+/// `format!("{PARAM}={value}")`. Its `supply_source`/`supply_volts` are
+/// `None`/0.0 by default (the swept variable is the named schematic
+/// parameter, not supply), or the paired explicit supply override when
+/// `--supply-source NAME --supply-volts VOLTS` is given (see below);
+/// `model_overrides` is empty. Its
 /// `temperature_celsius` is 27.0 by default, or the
 /// `--temperature-celsius CELSIUS` value when that flag is given (see
 /// below). The operating-point run uses the same netlist entry point as
-/// the `simulate --param` path, in its temperature form
-/// ([`icstudio_spice::run_netlist_simulation_with_temperature`]), at
+/// the `simulate --param` path, in its supply form
+/// ([`icstudio_spice::run_netlist_simulation_with_supply`], which the
+/// temperature entry point delegates to with the absent pair), at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
 /// solver. Without `--persist` there is no persistence (the default, and
 /// the legacy behaviour byte-for-byte), so no simulation result is stored;
@@ -880,6 +883,36 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// gains no package member. Composed with `--temperature-celsius`,
 /// BSIM4-subset cards evaluate at the requested temperature, so the
 /// temperature is electrically real in this arm on that package.
+///
+/// `--supply-source NAME --supply-volts VOLTS` (paired, corners-only --
+/// the other four experiment arms do not accept these flags) applies one
+/// explicit named-voltage-source DC override to the whole sweep: the
+/// shared parser ([`optional_supply`]) requires both flags together
+/// (exactly one present is a named usage error echoing the missing
+/// partner), a non-empty source name, and a finite volts value of any
+/// sign -- negative rails are legal and an explicit `0.0` is a real 0 V
+/// rail, distinct from absent -- with every rejection reported before
+/// any simulation. `NAME` may be the schematic instance name or the
+/// flattened netlisted name (mirroring `simulate --source`): it is
+/// resolved against each corner's flattened netlist
+/// ([`resolve_corners_supply_source`]) before the spice call, while the
+/// history descriptor records the name exactly as given. Present, each corner carries
+/// `supply_source: Some(NAME)`/`supply_volts: VOLTS` and both the measure
+/// run and the `--persist` re-run pass the pair to
+/// [`icstudio_spice::run_netlist_simulation_with_supply`], so the named
+/// bound source's DC is replaced after binding (its AC phasor is
+/// untouched) and the override folds into the persisted run identity,
+/// explicit `0.0` included. A spice refusal (unknown source name, a
+/// non-voltage-source element, or a waveform-carrying source) surfaces
+/// as that corner's named error before any persist re-run, so a failing
+/// corner stores no run. Absent is exactly the legacy behaviour:
+/// `Corner.supply_source` is `None`, `supply_volts` is carried at 0.0,
+/// and the supply entry point's absent pair delegates byte-identically,
+/// so outputs, run ids, and the history descriptor are unchanged. The
+/// history descriptor gains trailing `,"supplySource":NAME,"supplyVolts":VOLTS`
+/// members, appended LAST (after `"modelPackage"` when present; see
+/// [`append_supply_to_history_descriptor`]), only when the pair is
+/// present; the printed output gains no supply member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -970,6 +1003,12 @@ fn experiment_corners_command(
     // (`open_demo_level1`); the selected models are resolved once
     // below and threaded through every measure and persisted re-run.
     let package = optional_model_package(args)?;
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an unpaired, empty-source, or non-finite-volts
+    // supply override is a named usage error that never starts a run.
+    // Absent keeps the historical defaults exactly:
+    // `Corner.supply_source: None` and carried `supply_volts: 0.0`.
+    let supply = optional_supply(args)?;
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -1000,17 +1039,22 @@ fn experiment_corners_command(
         )));
     }
     // One corner per value, in input order. Supply is carried at its
-    // default (0.0 V); temperature is carried at 27.0 C absent the flag
-    // (exactly as before) or at the given Celsius value when present,
-    // in which case the measure closure below also runs every corner at
-    // that temperature (see `temperature_k`). The swept variable is the
-    // named schematic parameter, so there are no model overrides either.
+    // default (`None`/0.0) absent the pair (exactly as before) or at the
+    // paired named source/volts when present, in which case the measure
+    // closure below also applies that override to every corner run (see
+    // the corners below). Temperature is carried at 27.0 C absent the
+    // flag (exactly as before) or at the given Celsius value when
+    // present, in which case the measure closure below also runs every
+    // corner at that temperature (see `temperature_k`). The swept
+    // variable is the named schematic parameter, so there are no model
+    // overrides either.
     let corners: Vec<icstudio_experiment::Corner> = values
         .iter()
         .map(|value| icstudio_experiment::Corner {
             name: format!("{parameter}={value}"),
             temperature_celsius: temperature_celsius.unwrap_or(27.0),
-            supply_volts: 0.0,
+            supply_source: supply.as_ref().map(|(source, _volts)| source.clone()),
+            supply_volts: supply.as_ref().map_or(0.0, |(_source, volts)| *volts),
             model_overrides: std::collections::BTreeMap::new(),
         })
         .collect();
@@ -1074,19 +1118,35 @@ fn experiment_corners_command(
                     ));
                 }
             }
+            // Resolve the caller's supply name (schematic instance name
+            // or flattened netlisted name) to the bound element name the
+            // spice entry point expects (`VDD` flattens to `V_VDD`); an
+            // unmatched name passes through verbatim so spice's own
+            // named refusal surfaces unchanged.
+            let supply_source = match corner.supply_source.as_deref() {
+                Some(requested) => Some(resolve_corners_supply_source(top_circuit, requested)?),
+                None => None,
+            };
             // The same netlist entry point as `simulate --param`, in its
-            // temperature form, at Moderate accuracy with the dense
-            // solver. `temperature_k` is `None` absent
-            // `--temperature-celsius` -- the value the legacy
+            // supply form, at Moderate accuracy with the dense solver.
+            // `temperature_k` is `None` absent `--temperature-celsius` --
+            // the value the legacy
             // `run_netlist_simulation_with_solver` delegates with, so the
             // absent-flag measure (and run identity) is byte-identical --
             // and `Some(kelvin)` when present, so temperature-consuming
-            // evaluators run at the corner temperature. This first run
-            // never persists: it reproduces the legacy measure exactly,
-            // and only a successful measure is persisted below, so a
-            // failing corner stores no run.
+            // evaluators run at the corner temperature. The corner's
+            // supply pair is threaded the same way: absent is exactly the
+            // pair the temperature entry point delegates with (`None`,
+            // 0.0), so the absent-flag measure is byte-identical, while a
+            // present pair replaces the named source's DC for this run.
+            // A named-source refusal from spice (unknown, non-voltage-
+            // source, or waveform source) surfaces as-is in this corner's
+            // error slot, before any persist re-run. This first run never
+            // persists: it reproduces the legacy measure exactly, and only
+            // a successful measure is persisted below, so a failing
+            // corner stores no run.
             let measured = (|| {
-                let run_summary = icstudio_spice::run_netlist_simulation_with_temperature(
+                let run_summary = icstudio_spice::run_netlist_simulation_with_supply(
                     &path,
                     &flattened,
                     &schematic_name,
@@ -1097,6 +1157,8 @@ fn experiment_corners_command(
                     icstudio_spice::SolverKind::Dense,
                     false,
                     temperature_k,
+                    supply_source.as_deref(),
+                    corner.supply_volts,
                 )
                 .map_err(|error| error.message().to_string())?;
                 match run_summary
@@ -1133,8 +1195,13 @@ fn experiment_corners_command(
                     // corner rather than reporting an unstored value. The
                     // temperature is the measure run's `temperature_k`,
                     // so a persisted hot corner folds `Some(kelvin)`
-                    // into its run identity exactly as the measure did.
-                    let persisted = icstudio_spice::run_netlist_simulation_with_temperature(
+                    // into its run identity exactly as the measure did;
+                    // the corner's supply pair is likewise the measure
+                    // run's, so a persisted supply corner folds its
+                    // override into its run identity exactly as measured
+                    // (and a measure that failed on the override never
+                    // reaches this re-run, so nothing is stored for it).
+                    let persisted = icstudio_spice::run_netlist_simulation_with_supply(
                         &path,
                         &flattened,
                         &schematic_name,
@@ -1145,6 +1212,8 @@ fn experiment_corners_command(
                         icstudio_spice::SolverKind::Dense,
                         false,
                         temperature_k,
+                        supply_source.as_deref(),
+                        corner.supply_volts,
                     )
                     .map_err(|error| error.message().to_string())?;
                     let run_id = persisted
@@ -1197,15 +1266,18 @@ fn experiment_corners_command(
     // the all-failed structured result above); a recording failure only
     // warns on stderr and never fails this command. See
     // `record_experiment_history`.
-    let descriptor = append_model_package_to_history_descriptor(
-        experiment_corners_history_descriptor(
-            &schematic_name,
-            &parameter,
-            &values,
-            &measure,
-            temperature_celsius,
+    let descriptor = append_supply_to_history_descriptor(
+        append_model_package_to_history_descriptor(
+            experiment_corners_history_descriptor(
+                &schematic_name,
+                &parameter,
+                &values,
+                &measure,
+                temperature_celsius,
+            ),
+            &package,
         ),
-        &package,
+        supply.as_ref(),
     );
     record_experiment_history(
         &path,
@@ -1324,6 +1396,86 @@ fn append_model_package_to_history_descriptor(descriptor: String, package: &str)
             .strip_suffix('}')
             .expect("experiment history descriptor is a JSON object");
         format!("{base},\"modelPackage\":{}}}", json_string(package))
+    }
+}
+
+/// The paired `--supply-source NAME --supply-volts VOLTS` override of
+/// `experiment corners`: the named voltage source and its DC value in
+/// volts, or `None` when the pair is absent (the legacy corner).
+///
+/// Both flags are required together: presence is checked before either
+/// value is inspected (mirroring the saved-spec validator's pairing
+/// check), so exactly one present is a named usage error echoing the
+/// missing partner (`--supply-source requires --supply-volts; ...`, or
+/// the mirrored wording). A present pair must name a non-empty source
+/// and carry a finite volts value of any sign -- negative rails are
+/// legal and an explicit `0.0` is a real 0 V rail, distinct from absent
+/// (the spice validation behind
+/// [`icstudio_spice::run_netlist_simulation_with_supply`], enforced here
+/// before any simulation with the `take_option`/`optional_temperature`
+/// number disciplines: a missing value is the shared
+/// `--supply-volts requires a value` error, an unparseable or non-finite
+/// text names the flag and echoes the input).
+fn optional_supply(args: &mut Vec<String>) -> Result<Option<(String, f64)>, CliError> {
+    let source = take_option(args, "--supply-source")?;
+    let volts_text = take_option(args, "--supply-volts")?;
+    match (&source, &volts_text) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(usage(
+            "experiment corners --supply-source requires --supply-volts; \
+             --supply-source and --supply-volts must be given together",
+        )),
+        (None, Some(_)) => Err(usage(
+            "experiment corners --supply-volts requires --supply-source; \
+             --supply-source and --supply-volts must be given together",
+        )),
+        (Some(source), Some(volts_text)) => {
+            if source.is_empty() {
+                return Err(usage(
+                    "experiment corners requires a non-empty --supply-source value",
+                ));
+            }
+            let volts = volts_text.parse::<f64>().map_err(|_| {
+                usage(format!(
+                    "--supply-volts requires a number, found '{volts_text}'"
+                ))
+            })?;
+            if !volts.is_finite() {
+                return Err(usage(format!(
+                    "--supply-volts requires a finite number, found '{volts_text}'"
+                )));
+            }
+            Ok(Some((source.clone(), volts)))
+        }
+    }
+}
+
+/// Appends the paired supply-override extension to a corners history
+/// descriptor: byte-for-byte the incoming descriptor when no override
+/// was given, so existing history hashes keep their continuity. When
+/// the pair was present the descriptor gains
+/// `,"supplySource":NAME,"supplyVolts":VOLTS` (the shared
+/// [`json_string`]/[`json_number`] spellings), appended LAST -- after
+/// `"modelPackage"` when present, and after `"temperatureCelsius"`
+/// otherwise -- keyed on flag presence, not value: an explicit
+/// `--supply-volts 0` differs from absent, exactly as its folded run
+/// identity does.
+fn append_supply_to_history_descriptor(
+    descriptor: String,
+    supply: Option<&(String, f64)>,
+) -> String {
+    match supply {
+        None => descriptor,
+        Some((source, volts)) => {
+            let base = descriptor
+                .strip_suffix('}')
+                .expect("experiment history descriptor is a JSON object");
+            format!(
+                "{base},\"supplySource\":{},\"supplyVolts\":{}}}",
+                json_string(source),
+                json_number(*volts)
+            )
+        }
     }
 }
 
@@ -4053,6 +4205,48 @@ fn experiment_setup_package_arg(spec: &JsonValue) -> Result<Option<String>, Stri
     Ok(Some(name.to_string()))
 }
 
+/// The stored paired supply override of a saved `corners` spec, when
+/// present: the stored source name verbatim and the stored volts number
+/// text verbatim (so a saved run measures and hashes exactly as the
+/// direct arm at the same override does). Both absent is `None` (no
+/// flags synthesized, the legacy default). Exactly one present is
+/// refused by name before either value is inspected, mirroring the
+/// saved-spec validator's pairing wording
+/// (`'supplySource' requires 'supplyVolts'; supplySource and
+/// supplyVolts must be given together`, or the mirrored form naming
+/// `supplyVolts` first); a wrong-typed source is
+/// [`experiment_string_value`]'s `'supplySource' must be a string`, an
+/// empty one `'supplySource' must be a non-empty string`, and a
+/// wrong-typed/non-finite volts [`experiment_number_value`]'s
+/// `'supplyVolts' must be a finite number`, any sign (including zero
+/// and negatives) being legal. The store validator applies the same
+/// named refusals at save and at open (and refuses these keys on every
+/// non-corners kind), so this is the same refusal if a spec ever
+/// reaches synthesis unvalidated; the CLI never drops either key.
+fn experiment_setup_supply_arg(spec: &JsonValue) -> Result<Option<(String, String)>, String> {
+    match (spec.get("supplySource"), spec.get("supplyVolts")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(source), Some(volts)) => {
+            let name = experiment_string_value(source, "supplySource")?;
+            if name.is_empty() {
+                return Err("'supplySource' must be a non-empty string".to_string());
+            }
+            let text = experiment_number_value(volts, "supplyVolts")?;
+            Ok(Some((name.to_string(), text.to_string())))
+        }
+    }
+}
+
 fn experiment_setup_argv(
     project: &Path,
     name: &str,
@@ -4122,6 +4316,14 @@ fn experiment_setup_argv(
             }
             if let Some(name) = experiment_setup_package_arg(spec).map_err(invalid)? {
                 experiment_push_arg(&mut argv, "--package", name);
+            }
+            // Corners-only paired supply override: both flags are
+            // synthesized (exact stored texts) only when the spec
+            // carries the pair -- the validator already refused a
+            // present key on every other kind.
+            if let Some((source, volts)) = experiment_setup_supply_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--supply-source", source);
+                experiment_push_arg(&mut argv, "--supply-volts", volts);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -5326,6 +5528,42 @@ fn resolve_independent_source(
                 .collect::<Vec<_>>()
                 .join(", ")
         ))),
+    }
+}
+
+/// Resolves a corners supply name against one flattened netlist to the
+/// bound element name the spice supply entry point expects.
+///
+/// Mirrors [`resolve_independent_source`]'s acceptance for
+/// `simulate --source`: an exact flattened (netlisted) name wins, else
+/// the schematic instance path -- the flattened
+/// `{designator}_{path}` name minus its designator prefix, so `VDD`
+/// resolves to `V_VDD` and a hierarchical `X1/VDD` to `V_X1/VDD` --
+/// resolves when it matches exactly one flattened instance. An
+/// ambiguous instance-path match is a named per-corner error; no match
+/// passes the requested name through verbatim, so spice's own named
+/// refusal (unknown source, or a non-voltage-source element under its
+/// flattened name) surfaces unchanged in the corner's error slot.
+fn resolve_corners_supply_source(
+    top_circuit: &icstudio_netlist::Circuit,
+    requested: &str,
+) -> Result<String, String> {
+    if top_circuit.instances().contains_key(requested) {
+        return Ok(requested.to_string());
+    }
+    let matches: Vec<String> = top_circuit
+        .instances()
+        .keys()
+        .filter(|name| name.split_once('_').map_or(name.as_str(), |(_, rest)| rest) == requested)
+        .cloned()
+        .collect();
+    match matches.as_slice() {
+        [] => Ok(requested.to_string()),
+        [only] => Ok(only.clone()),
+        many => Err(format!(
+            "ambiguous supply source '{requested}'; matches: {}",
+            bounded_names(many)
+        )),
     }
 }
 
@@ -10121,7 +10359,7 @@ mod tests {
             "--adaptive",
             "[--temperature-celsius CELSIUS]",
             "[--param NAME=VALUE]...",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--persist]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--persist]",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS]",
             "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS]",
             "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS]",
@@ -11465,6 +11703,57 @@ mod tests {
         directory
     }
 
+    /// A project root holding a 1.8 V divider whose named supply source
+    /// is `VDD`: `VDD` drives `in`; R1 (`rval`) and R2 (`r2val`) divide
+    /// it onto `out`. With both resistors at their declared 1k the
+    /// output is exactly half the voltage on `in`, so a supply override
+    /// of `VDD` to `VOLTS` measures `VOLTS / 2` analytically.
+    fn supply_divider_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-supply-divider-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "supply-divider-demo",
+            icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let divider = Schematic::new("divider")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("rval", "1k")
+            .unwrap()
+            .with_parameter("r2val", "1k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["in", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &divider).expect("save schematic");
+        directory
+    }
+
     #[test]
     fn simulate_param_override_changes_the_run_without_touching_the_stored_schematic() {
         let root = simulate_param_project();
@@ -12233,6 +12522,19 @@ mod tests {
         )
     }
 
+    /// The expected supply-extended history descriptor for a descriptor
+    /// (legacy, temperature-, or package-extended) and a supply pair,
+    /// built the documented way (append last) rather than through the
+    /// production helper. `volts` is the shared `json_number` spelling.
+    fn extended_supply_descriptor(descriptor: &str, source: &str, volts: &str) -> String {
+        format!(
+            "{},\"supplySource\":{},\"supplyVolts\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            json_string(source),
+            volts
+        )
+    }
+
     /// Asserts an experiment arm's printed output gained no package
     /// member (the package is recorded only in run identity and the
     /// history hash, never in the printed shape).
@@ -12780,6 +13082,470 @@ mod tests {
                 temp_package.clone(),
             ],
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_supply_override_threads_to_spice_and_hashes_only_when_present() {
+        let root = supply_divider_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "divider", "rval", "1k", "out");
+
+        // Absent pair: the historical run (1.8 V halved by the equal
+        // 1k/1k divider), byte-identical on repeat, with no supply
+        // member in the printed output.
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let (status, again_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, default_out);
+        assert_eq!(corners_values(&default_out).len(), 1);
+        assert!(
+            (corners_values(&default_out)[0] - 0.9).abs() < 1e-6,
+            "{}",
+            corners_values(&default_out)[0]
+        );
+        let default_parsed = summary(&default_out);
+        for key in ["supplySource", "supply_source", "supplyVolts"] {
+            assert!(
+                default_parsed.get(key).is_none(),
+                "corners output gained '{key}': {default_out}"
+            );
+        }
+
+        // Present pair 0.9 on the 1.8 V `VDD` source: the equal divider
+        // delivers exactly half the overridden rail, 0.9 * 1k/(1k+1k).
+        let mut supply_args = base.clone();
+        supply_args.extend(["--supply-source", "VDD", "--supply-volts", "0.9"]);
+        let (status, supply_out, err) = run_capture(&supply_args);
+        assert_eq!(status, 0, "{err}");
+        let expected = 0.9 * 1000.0 / (1000.0 + 1000.0);
+        assert!(
+            (corners_values(&supply_out)[0] - expected).abs() < 1e-6,
+            "supply corner {} vs analytic {expected}",
+            corners_values(&supply_out)[0]
+        );
+        let supply_parsed = summary(&supply_out);
+        for key in ["supplySource", "supply_source", "supplyVolts"] {
+            assert!(
+                supply_parsed.get(key).is_none(),
+                "corners output gained '{key}': {supply_out}"
+            );
+        }
+
+        // An explicit 0.0 is a real 0 V rail: the node sits at 0, not at
+        // the absent-pair value.
+        let mut zero_args = base.clone();
+        zero_args.extend(["--supply-source", "VDD", "--supply-volts", "0.0"]);
+        let (status, zero_out, err) = run_capture(&zero_args);
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            corners_values(&zero_out)[0].abs() < 1e-9,
+            "{}",
+            corners_values(&zero_out)[0]
+        );
+
+        // Negative rails are legal: -0.9 halves to -0.45.
+        let mut negative_args = base.clone();
+        negative_args.extend(["--supply-source", "VDD", "--supply-volts", "-0.9"]);
+        let (status, negative_out, err) = run_capture(&negative_args);
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            (corners_values(&negative_out)[0] + 0.45).abs() < 1e-6,
+            "{}",
+            corners_values(&negative_out)[0]
+        );
+
+        // Persisted run identity: absent, 0.9, and explicit 0.0 are
+        // three distinct runs (the override -- 0.0 included -- folds
+        // into the spice run identity through both the measure and the
+        // persisted re-run).
+        let persisted_id = |args: &[&str]| -> String {
+            let (status, out, err) = run_capture(args);
+            assert_eq!(status, 0, "{err}");
+            summary(&out)
+                .get("persistedRuns")
+                .and_then(|value| value.as_array())
+                .expect("persistedRuns array")[0]
+                .as_str()
+                .expect("persisted run id")
+                .to_string()
+        };
+        let mut default_persist = base.clone();
+        default_persist.push("--persist");
+        let mut supply_persist = supply_args.clone();
+        supply_persist.push("--persist");
+        let mut zero_persist = zero_args.clone();
+        zero_persist.push("--persist");
+        let default_id = persisted_id(&default_persist);
+        let supply_id = persisted_id(&supply_persist);
+        let zero_id = persisted_id(&zero_persist);
+        assert_ne!(default_id, supply_id, "supply must fold into the run id");
+        assert_ne!(
+            default_id, zero_id,
+            "explicit 0.0 must fold into the run id"
+        );
+        assert_ne!(supply_id, zero_id);
+
+        // Descriptors: absent is the legacy descriptor byte-for-byte;
+        // present appends supply last, after modelPackage (which itself
+        // follows temperatureCelsius) when those extensions are present.
+        let values = vec!["1k".to_string()];
+        let legacy = experiment_history_corners_descriptor("divider", "rval", &values, "out");
+        let supply_desc = extended_supply_descriptor(&legacy, "VDD", "0.9");
+        let zero_desc = extended_supply_descriptor(&legacy, "VDD", "0");
+        let negative_desc = extended_supply_descriptor(&legacy, "VDD", "-0.9");
+        assert_eq!(
+            append_supply_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_supply_to_history_descriptor(legacy.clone(), Some(&("VDD".to_string(), 0.9))),
+            supply_desc
+        );
+        let temp_package = extended_package_descriptor(
+            &extended_temperature_descriptor(&legacy, "125"),
+            "open_demo_bsim4",
+        );
+        assert_eq!(
+            append_supply_to_history_descriptor(
+                temp_package.clone(),
+                Some(&("VDD".to_string(), 0.9))
+            ),
+            extended_supply_descriptor(&temp_package, "VDD", "0.9")
+        );
+
+        // Eight runs: absent twice, 0.9, explicit 0.0, negative, then
+        // absent/0.9/0.0 persisted -- each hashing its own descriptor.
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                supply_desc.clone(),
+                zero_desc.clone(),
+                negative_desc,
+                legacy,
+                supply_desc,
+                zero_desc,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_supply_rejects_unpaired_empty_and_nonfinite_before_any_run() {
+        let root = supply_divider_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "divider", "rval", "1k,2k", "out");
+
+        // Exactly one of the pair: a named usage error echoing the
+        // missing partner, before any simulation.
+        for (extra, needle) in [
+            (
+                vec!["--supply-source", "VDD"],
+                "--supply-source requires --supply-volts",
+            ),
+            (
+                vec!["--supply-volts", "0.9"],
+                "--supply-volts requires --supply-source",
+            ),
+        ] {
+            let mut arguments = base.clone();
+            arguments.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}");
+            assert!(err.contains(needle), "{needle}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{needle}: {err}");
+        }
+
+        // Empty source name.
+        let mut arguments = base.clone();
+        arguments.extend(["--supply-source", "", "--supply-volts", "0.9"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("non-empty --supply-source"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // Non-finite or unparseable volts (any sign would be legal, but
+        // the value must be a finite number), echoed by name.
+        for value in ["inf", "-inf", "nan", "abc", "1e999"] {
+            let mut arguments = base.clone();
+            arguments.extend(["--supply-source", "VDD", "--supply-volts", value]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--supply-volts"), "{value}: {err}");
+            assert!(err.contains(&format!("'{value}'")), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        // A missing value never consumes the next option.
+        for (extra, needle) in [
+            (vec!["--supply-source"], "--supply-source requires a value"),
+            (
+                vec!["--supply-source", "VDD", "--supply-volts"],
+                "--supply-volts requires a value",
+            ),
+        ] {
+            let mut arguments = base.clone();
+            arguments.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{needle}");
+            assert!(out.is_empty(), "{needle}");
+            assert!(err.contains(needle), "{needle}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{needle}: {err}");
+        }
+
+        // No run was started: nothing was measured, persisted, or
+        // recorded (this root's only runs are the invalid ones above).
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_unknown_supply_source_is_named_per_corner_and_stores_no_run() {
+        let root = supply_divider_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Unknown source name: spice's named refusal surfaces in every
+        // corner's error slot (the structured all-failed contract,
+        // exactly like an unknown measure node), and -- with
+        // `--persist` -- the measure failure aborts before the persist
+        // re-run, so no partial run is stored for any corner.
+        let mut arguments = experiment_corners_args(&path, "divider", "rval", "1k,2k", "out");
+        arguments.extend([
+            "--supply-source",
+            "NOPE",
+            "--supply-volts",
+            "0.9",
+            "--persist",
+        ]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let corners = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array");
+        assert_eq!(corners.len(), 2);
+        for corner in corners {
+            assert_eq!(
+                corner.get("value"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("unknown voltage source 'NOPE'"), "{error}");
+        }
+        assert_eq!(
+            parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2);
+        for entry in persisted {
+            assert_eq!(entry, &icstudio_platform::json::JsonValue::Null);
+        }
+        assert!(!root.join(".icstudio/results").exists());
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("runIds")
+                .and_then(|value| value.as_array())
+                .expect("runIds array")
+                .len(),
+            0
+        );
+
+        // A name belonging to a non-voltage-source element is refused
+        // just as explicitly by name (`R1` is a resistor).
+        let mut arguments = experiment_corners_args(&path, "divider", "rval", "1k", "out");
+        arguments.extend(["--supply-source", "R1", "--supply-volts", "0.9"]);
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let error = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")[0]
+            .get("error")
+            .and_then(|value| value.as_str())
+            .expect("corner error")
+            .to_string();
+        // `R1` resolves to its flattened name `R_R1`, which spice
+        // refuses by name as a non-voltage-source element.
+        assert!(error.contains("'R_R1' is a resistor"), "{error}");
+        assert!(!root.join(".icstudio/results").exists());
+
+        // The two structured all-failed runs each recorded exactly one
+        // history line, hashing their supply-extended descriptors --
+        // the existing all-failed corners contract; no result run was
+        // ever stored.
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("divider", "rval", &values, "out");
+        let nope_desc = extended_supply_descriptor(&legacy, "NOPE", "0.9");
+        let single = vec!["1k".to_string()];
+        let resistor_desc = extended_supply_descriptor(
+            &experiment_history_corners_descriptor("divider", "rval", &single, "out"),
+            "R1",
+            "0.9",
+        );
+        assert_history_hashes(&root, &[nope_desc, resistor_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_supply_runs_like_direct() {
+        let root = supply_divider_project();
+        let path = root.to_string_lossy().to_string();
+        // `0.90`'s stored number text is preserved verbatim by the
+        // canonical store; synthesis passes it to `--supply-volts`
+        // unchanged, so the saved run is the direct 0.9 arm's twin.
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-supply-spec.json",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","supplySource":"VDD","supplyVolts":0.90}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-supply-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-supply-setup"))
+                .expect("stored setup text");
+        assert!(
+            stored_text.contains("\"supplyVolts\":0.90"),
+            "stored text lost the exact volts spelling: {stored_text}"
+        );
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "show",
+            "--path",
+            &path,
+            "--name",
+            "corners-supply-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let shown_spec = summary(&out).get("spec").cloned().expect("shown spec");
+        assert_eq!(
+            shown_spec
+                .get("supplySource")
+                .and_then(|value| value.as_str()),
+            Some("VDD"),
+            "{out}"
+        );
+        assert_eq!(
+            shown_spec
+                .get("supplyVolts")
+                .and_then(|value| value.as_f64()),
+            Some(0.9),
+            "{out}"
+        );
+
+        // The saved run synthesizes both supply flags: byte-identical
+        // output to the direct paired arm (0.9 halved: 0.45 at 1k,
+        // 0.9 * 1k/(2k+1k) = 0.3 at 2k), and its history hashes the
+        // supply-extended descriptor, not the legacy one.
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-supply-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "divider", "rval", "1k,2k", "out");
+        direct_args.extend(["--supply-source", "VDD", "--supply-volts", "0.9"]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_values = corners_values(&saved_out);
+        assert!((saved_values[0] - 0.45).abs() < 1e-6, "{saved_values:?}");
+        assert!((saved_values[1] - 0.3).abs() < 1e-6, "{saved_values:?}");
+
+        let (status, default_out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, default_out);
+
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("divider", "rval", &values, "out");
+        let supply_desc = extended_supply_descriptor(&legacy, "VDD", "0.9");
+        assert_history_hashes(&root, &[supply_desc.clone(), supply_desc, legacy]);
+
+        // Unpaired, empty, or wrong-typed supply keys are never
+        // silently dropped: either the store validator refuses the
+        // save (naming the key) or -- if the save succeeds --
+        // `experiment run` refuses at synthesis (naming the key) and
+        // prints nothing. Robust to either refusal surface.
+        for (setup, file, text, needle) in [
+            (
+                "corners-supply-source-only",
+                "corners-supply-source-only.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"VDD"}"#,
+                "supplySource",
+            ),
+            (
+                "corners-supply-volts-only",
+                "corners-supply-volts-only.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplyVolts":0.9}"#,
+                "supplyVolts",
+            ),
+            (
+                "corners-supply-empty",
+                "corners-supply-empty.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"","supplyVolts":0.9}"#,
+                "supplySource",
+            ),
+            (
+                "corners-supply-bad-volts",
+                "corners-supply-bad-volts.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"VDD","supplyVolts":"0.9"}"#,
+                "supplyVolts",
+            ),
+            (
+                "corners-supply-bad-source",
+                "corners-supply-bad-source.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":42,"supplyVolts":0.9}"#,
+                "supplySource",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the three successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 3);
         let _ = std::fs::remove_dir_all(root);
     }
 
