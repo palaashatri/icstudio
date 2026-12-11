@@ -1285,14 +1285,102 @@ impl SimulationAnalysisChoice {
     }
 }
 
-/// Solver and adaptive choices of the Simulation section.
+/// Compact device-model package chosen in the inspector Simulation
+/// section, for the Simulate button only.
+///
+/// The closed list is exactly the two names `icstudio_spice`'s
+/// `device_model_package` accepts (`open_demo_level1` and
+/// `open_demo_bsim4`; any other name is its `unknown model package`
+/// request error there) -- no other package can be selected here, so
+/// that error surface is unreachable from the UI and needs no GUI
+/// wording. The default is Level1: [`SimulationRequest::new`] already
+/// defaults `model_package` to `open_demo_level1`
+/// ([`icstudio_spice::DEFAULT_MODEL_PACKAGE`]), so with Level1 selected
+/// the request [`SimulationControls::request`] builds is byte-identical
+/// to the pre-selector request and every historical run id is preserved.
+///
+/// Bound: the selector affects the Simulate button only (both its plain
+/// and its `--param` override branch; see [`SimulationControls`]). The
+/// experiment arms (corners, Monte Carlo, optimize, sensitivity, and
+/// yield measure closures) still pin `open_demo_level1` in this slice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SimulationModelPackageChoice {
+    /// `open_demo_level1` (the default, byte-identical legacy behaviour).
+    #[default]
+    Level1,
+    /// `open_demo_bsim4`.
+    Bsim4,
+}
+
+impl SimulationModelPackageChoice {
+    /// Packages in chip order.
+    const ALL: [SimulationModelPackageChoice; 2] = [
+        SimulationModelPackageChoice::Level1,
+        SimulationModelPackageChoice::Bsim4,
+    ];
+
+    /// The `model_package` name the shared runner accepts, exactly as
+    /// named by `icstudio_spice::device_model_package`. Level1 is the
+    /// spice default constant itself, so the default cannot drift from
+    /// the shared request default.
+    fn name(self) -> &'static str {
+        match self {
+            SimulationModelPackageChoice::Level1 => icstudio_spice::DEFAULT_MODEL_PACKAGE,
+            SimulationModelPackageChoice::Bsim4 => "open_demo_bsim4",
+        }
+    }
+
+    /// Short visible chip text (the full package name rides on
+    /// [`Self::name`]): the short tokens are what lets the two chips
+    /// join the solver row inside the 288 px inspector (see the
+    /// render-site note).
+    fn label(self) -> &'static str {
+        match self {
+            SimulationModelPackageChoice::Level1 => "Level1",
+            SimulationModelPackageChoice::Bsim4 => "BSIM4",
+        }
+    }
+
+    /// Stable element id of the chip.
+    fn id(self) -> &'static str {
+        match self {
+            SimulationModelPackageChoice::Level1 => "inspector-simulate-package-level1",
+            SimulationModelPackageChoice::Bsim4 => "inspector-simulate-package-bsim4",
+        }
+    }
+}
+
+/// Analysis, solver, adaptive, and model-package choices of the
+/// Simulation section.
 ///
 /// The default is the historical workbench behaviour: operating point,
-/// dense solver, fixed step. Adaptive step control is only ever effective
-/// for a transient analysis: selecting Op clears it, toggling it under Op
-/// is a no-op, and [`Self::request`] never builds an adaptive Op request,
-/// so an adaptive flag can never be silently applied to (or rejected by)
-/// the shared runner from this state.
+/// dense solver, fixed step, `open_demo_level1` model package. Adaptive
+/// step control is only ever effective for a transient analysis:
+/// selecting Op clears it, toggling it under Op is a no-op, and
+/// [`Self::request`] never builds an adaptive Op request, so an adaptive
+/// flag can never be silently applied to (or rejected by) the shared
+/// runner from this state.
+///
+/// The model package ([`SimulationModelPackageChoice`]) is a closed
+/// two-chip list (`open_demo_level1` default, `open_demo_bsim4`): at the
+/// default the request is byte-identical to the pre-selector request
+/// (same `model_package` string the shared default already used, so run
+/// ids are unchanged), and because the list is closed an unknown package
+/// cannot be selected from the UI -- the shared runner's
+/// `unknown model package` error needs no new GUI surface. The selection
+/// is threaded by [`Self::request`] into BOTH Simulate paths: the plain
+/// `run_simulation` request and the `--param` override branch, whose
+/// runner (`run_simulation_with_parameter_overrides`) derives its model
+/// package from that same passed request, so measurement and any
+/// persisted re-run use the selected package. It affects the Simulate
+/// button only: the experiment arms (corners/MC/optimize/sensitivity/
+/// yield measure closures) still pin `open_demo_level1` in this slice.
+/// Like the solver/adaptive choices it rides alongside, the selection is
+/// session-only canvas form state: it persists across re-renders within
+/// the session but is NOT part of workspace session persistence (no
+/// workspace-file member; a freshly opened schematic canvas starts back
+/// at Level1), following the solver/adaptive precedent rather than the
+/// Workbench-level persisted router options.
 ///
 /// Temperature is not state on this struct: the Simulation section's
 /// temperature field (`inspector-simulate-temperature-input`, degrees
@@ -1312,9 +1400,12 @@ impl SimulationAnalysisChoice {
 /// before). Electrically a set temperature reaches only the
 /// evaluators that consume one -- BSIM4-subset cards, Verilog-A
 /// `$temperature`/`$vt`, and noise thermal terms; the Level-1 card
-/// (the GUI Simulate default package), the diode's explicit
+/// (the default selected package), the diode's explicit
 /// `thermal_voltage`, and linear elements are unaffected by
-/// construction (see the parser's docs).
+/// construction (see the parser's docs). With `open_demo_bsim4`
+/// selected the typed temperature has an electrical effect through
+/// the Simulate button itself; with Level1 selected it remains
+/// identity-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SimulationControls {
     /// Chosen analysis.
@@ -1323,6 +1414,9 @@ struct SimulationControls {
     solver: SolverKind,
     /// Adaptive LTE step control (transient only; see the type docs).
     adaptive: bool,
+    /// Compact device-model package for the Simulate button (see the
+    /// type docs; session-only, defaults to Level1).
+    model_package: SimulationModelPackageChoice,
 }
 
 impl Default for SimulationControls {
@@ -1331,6 +1425,7 @@ impl Default for SimulationControls {
             analysis: SimulationAnalysisChoice::Op,
             solver: SolverKind::Dense,
             adaptive: false,
+            model_package: SimulationModelPackageChoice::Level1,
         }
     }
 }
@@ -1354,6 +1449,13 @@ impl SimulationControls {
         self.solver = solver;
     }
 
+    /// Selects the compact model package for the Simulate button. The
+    /// choice list is closed (see [`SimulationModelPackageChoice`]), so
+    /// an unknown package can never be selected through the UI.
+    fn set_model_package(&mut self, model_package: SimulationModelPackageChoice) {
+        self.model_package = model_package;
+    }
+
     /// Toggles adaptive step control. A no-op unless the analysis is Tran,
     /// matching the disabled toggle shown for Op.
     fn toggle_adaptive(&mut self) {
@@ -1373,7 +1475,14 @@ impl SimulationControls {
     }
 
     /// The shared [`SimulationRequest`] for a stored schematic, through the
-    /// same defaults every surface uses plus the chosen solver/adaptive.
+    /// same defaults every surface uses plus the chosen solver/adaptive
+    /// and model package. At the Level1 default the package applied here
+    /// is the shared default itself, so the request (run identity
+    /// included) is byte-identical to the pre-selector request. This one
+    /// request feeds both Simulate paths -- plain `run_simulation` and
+    /// the `--param` override runner, which derives its model package
+    /// from the passed request -- so the selected package governs the
+    /// measurement and any persisted re-run alike.
     fn request(&self, schematic_name: &str) -> SimulationRequest {
         let request = match self.analysis {
             SimulationAnalysisChoice::Op => SimulationRequest::op(schematic_name),
@@ -1382,6 +1491,7 @@ impl SimulationControls {
             }
         };
         request
+            .with_model_package(self.model_package.name())
             .with_solver(self.solver)
             .with_adaptive(self.adaptive_enabled())
     }
@@ -1469,12 +1579,15 @@ fn parse_simulate_parameter_overrides(text: &str) -> Result<BTreeMap<String, Str
 /// elements (resistors, capacitors, sources) define no temperature
 /// dependence and are unaffected by construction, so on those models
 /// a corner changes only the run identity, never a voltage. The GUI
-/// Simulate request uses the default `open_demo_level1` package (the
-/// GUI exposes no model-package choice), so through the Simulate
-/// button a typed temperature is observable as a changed run id; the
-/// electrical BSIM4 effect is exercised through the request's
-/// temperature hook in the spice-level tests and in this crate's
-/// direct override-runner test.
+/// Simulate selector defaults to the `open_demo_level1` package, so at
+/// that selection through the Simulate button a typed temperature is
+/// observable only as a changed run id; with `open_demo_bsim4`
+/// selected the typed temperature now has an electrical effect
+/// through the button itself (the BSIM4 card consumes it -- see the
+/// through-button test), in both the plain and `--param` override
+/// branches. The electrical BSIM4 effect is also exercised through
+/// the request's temperature hook in the spice-level tests and in
+/// this crate's direct override-runner test.
 ///
 /// The corners sweep consumes the same field
 /// ([`parse_simulate_corners_temperature`], [`run_simulate_corners`]):
@@ -3432,8 +3545,12 @@ fn record_simulate_history(
 /// schematic, with the named one replaced by its overridden copy), and the
 /// flattened netlist runs through
 /// [`icstudio_spice::run_netlist_simulation_with_temperature`] honouring
-/// the request's analysis, solver, adaptive, and temperature selections
-/// from the GUI chips and temperature field. An absent temperature
+/// the request's analysis, solver, adaptive, model-package, and
+/// temperature selections from the GUI chips and temperature field: the
+/// model package is derived from the passed request
+/// (`device_model_package(&request.model_package)` below, passed as the
+/// runner's `models`), so the Simulate selector's package governs this
+/// branch's measurement exactly as it governs the plain path. An absent temperature
 /// (`None`) is the historical behaviour and run identity
 /// byte-identically (the solver entry point delegates with `None`); a
 /// set temperature folds into the run identity exactly as on the
@@ -12064,6 +12181,15 @@ impl Workbench {
         }
     }
 
+    /// Selects the compact model package of the Simulation section
+    /// (Simulate button only; session-only canvas state, like the
+    /// solver/adaptive choices -- see [`SimulationControls`]).
+    fn set_simulation_model_package(&mut self, model_package: SimulationModelPackageChoice) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_controls.set_model_package(model_package);
+        }
+    }
+
     /// Toggles adaptive step control; a no-op unless Tran is selected.
     fn toggle_simulation_adaptive(&mut self) {
         if let Some(canvas) = self.schematic.as_mut() {
@@ -12134,16 +12260,21 @@ impl Workbench {
         }
     }
 
-    /// Runs the opened schematic with the analysis, solver, and adaptive
-    /// choices of the Simulation section.
+    /// Runs the opened schematic with the analysis, solver, adaptive,
+    /// and model-package choices of the Simulation section.
     ///
-    /// The workbench uses the shared defaults (structural `sky130_style`,
-    /// compact `open_demo_level1`) and does not persist the result set: the
+    /// The workbench uses the shared structural default (`sky130_style`)
+    /// and the selected compact package (`open_demo_level1` by default
+    /// -- byte-identical to the pre-selector behaviour and run ids --
+    /// or `open_demo_bsim4` when that chip is selected; the closed list
+    /// is [`SimulationModelPackageChoice`]) and does not persist the
+    /// result set: the
     /// summary lives in the canvas for the inspector and pin annotations. The
     /// run goes through the shared [`icstudio_spice::run_simulation`] path
     /// (no parallel simulator), so the run id is still the deterministic
     /// shared identity and matches what the CLI and MCP gateway would report
-    /// for the same request. The defaults (Op, Dense, adaptive off) keep
+    /// for the same request. The defaults (Op, Dense, adaptive off,
+    /// Level1) keep
     /// exactly the historical operating-point behaviour, pin annotations
     /// included; a transient summary carries no operating-point node
     /// voltages, so it leaves existing annotations untouched.
@@ -12158,7 +12289,9 @@ impl Workbench {
     /// annotations stay untouched -- and then applied to the current
     /// session copy by
     /// [`run_simulation_with_parameter_overrides`], honouring the chips'
-    /// analysis/solver/adaptive selections. The stored schematic
+    /// analysis/solver/adaptive/model-package selections (the override
+    /// runner derives its package from the same request, so the package
+    /// selection governs that branch too). The stored schematic
     /// file/revision are never modified and no result set is persisted.
     ///
     /// Run-only temperature (the Simulation section's
@@ -12177,9 +12310,11 @@ impl Workbench {
     /// byte-identically. A set temperature folds into the spice run
     /// identity (the run id changes; the summary shape and the
     /// inspector solver/adaptive rows do not) and reaches only
-    /// BSIM4-subset/Verilog-A/noise evaluators -- the Level-1 default
-    /// package, diodes, and linear elements are unaffected by
-    /// construction (see the parser's docs).
+    /// BSIM4-subset/Verilog-A/noise evaluators -- the Level-1 package,
+    /// diodes, and linear elements are unaffected by construction (see
+    /// the parser's docs). So with `open_demo_bsim4` selected a typed
+    /// temperature moves voltages through the button; with Level1
+    /// selected it is identity-only.
     ///
     /// Ephemeral schematics are unchanged: the GUI Simulate action never
     /// supported them (there is no Simulate button or Simulation section
@@ -32720,6 +32855,30 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                 move |workbench| workbench.set_simulation_solver(solver),
             ));
         }
+        // Model-package chips (`open_demo_level1` default / BSIM4; short
+        // labels for the full package names in
+        // `SimulationModelPackageChoice::name`) join the solver row: it
+        // carries only the two short Dense/Sparse selection chips, so
+        // the two short package chips fit beside them inside the 288 px
+        // inspector with NO added height -- no fold-sensitive test above
+        // the Simulate button moves, and no tall-window helper is needed
+        // for this control (the tall windows already used by the
+        // simulate tests are for the experiment rows below). Joining
+        // this selection-chip row (rather than the Adaptive toggle row)
+        // keeps `aria-selected` chips together. Simulate only: the
+        // experiment arms below still pin Level1 (see
+        // `SimulationControls`).
+        for package in SimulationModelPackageChoice::ALL {
+            solver_row = solver_row.child(simulation_chip(
+                package.id(),
+                package.label(),
+                controls.model_package == package,
+                false,
+                false,
+                cx,
+                move |workbench| workbench.set_simulation_model_package(package),
+            ));
+        }
         simulation = simulation.child(solver_row);
         // Adaptive step control is Tran-only: the toggle is disabled with a
         // hint under Op (and the controls state clears it there), enabled
@@ -40072,18 +40231,19 @@ mod tests {
     /// field row and adds no height; the helper grows, assertions
     /// unchanged.
     ///
-    /// What a typed temperature can show through the button: the GUI
-    /// request builder has no model-package choice and always uses
-    /// the default `open_demo_level1` package, whose card defines no
-    /// temperature dependence -- so electrically the corner voltage
-    /// is unchanged by construction, and the observable change is
-    /// the spice run identity folding the temperature in (a new run
-    /// id, summary shape unchanged). The electrical BSIM4 direction
-    /// itself is asserted in
+    /// What a typed temperature can show through the button at the
+    /// default Level1 package selection (this test never touches the
+    /// package chips): that card defines no temperature dependence --
+    /// so electrically the corner voltage is unchanged by construction,
+    /// and the observable change is the spice run identity folding the
+    /// temperature in (a new run id, summary shape unchanged). The
+    /// electrical BSIM4 direction is asserted in
     /// `simulate_temperature_moves_bsim4_node_voltage_via_override_runner`
-    /// below, through this crate's own override runner with an
-    /// explicit BSIM4 request -- the same runner the button reaches
-    /// when the params field is non-blank.
+    /// below (explicit BSIM4 request through this crate's own override
+    /// runner -- the same runner the button reaches when the params
+    /// field is non-blank) and, through the button itself with BSIM4
+    /// selected, in
+    /// `simulate_model_package_selector_bsim4_temperature_and_override_through_button`.
     #[gpui_kit::test]
     fn simulate_temperature_field_blank_absent_invalid_and_override_combined(
         cx: &mut TestAppContext,
@@ -40313,8 +40473,9 @@ mod tests {
 
     /// The electrical BSIM4 direction, through this crate's own
     /// parameter-override runner with an explicit
-    /// `open_demo_bsim4` request (the GUI Simulate button has no
-    /// model-package surface -- see the click test above).
+    /// `open_demo_bsim4` request (the direct-runner form of the
+    /// through-button BSIM4 selection asserted in the click test
+    /// above).
     ///
     /// Direction derived from the card equations in `icstudio-models`
     /// before asserting: the demo BSIM4 card has `KT1 = -1e-3` V/K
@@ -40387,6 +40548,278 @@ mod tests {
         let (again_run, again_out) = run_at(None);
         assert_eq!(again_run, nominal_run);
         assert_eq!(again_out, nominal_out);
+    }
+
+    #[test]
+    fn simulation_controls_model_package_defaults_to_level1_and_threads_bsim4() {
+        // The closed list is exactly the two names the shared runner
+        // accepts (`device_model_package`), Level1 first (the default).
+        let names: Vec<&str> = SimulationModelPackageChoice::ALL
+            .iter()
+            .map(|package| package.name())
+            .collect();
+        assert_eq!(names, ["open_demo_level1", "open_demo_bsim4"]);
+        for name in &names {
+            assert!(
+                icstudio_spice::device_model_package(name).is_some(),
+                "spice must accept '{name}'"
+            );
+        }
+        assert_eq!(
+            SimulationModelPackageChoice::Level1.name(),
+            icstudio_spice::DEFAULT_MODEL_PACKAGE
+        );
+        // Chip labels/ids are the short solver-chip-style tokens, all
+        // distinct, and Level1 is the enum default.
+        assert_eq!(
+            SimulationModelPackageChoice::ALL
+                .iter()
+                .map(|package| package.label())
+                .collect::<Vec<_>>(),
+            ["Level1", "BSIM4"]
+        );
+        assert_eq!(
+            SimulationModelPackageChoice::ALL
+                .iter()
+                .map(|package| package.id())
+                .collect::<Vec<_>>(),
+            [
+                "inspector-simulate-package-level1",
+                "inspector-simulate-package-bsim4"
+            ]
+        );
+        assert_eq!(
+            SimulationModelPackageChoice::default(),
+            SimulationModelPackageChoice::Level1
+        );
+
+        // Default: the built request is exactly the pre-selector shared
+        // request (byte-identical run identity at the default).
+        let mut controls = SimulationControls::default();
+        assert_eq!(controls.model_package, SimulationModelPackageChoice::Level1);
+        assert_eq!(
+            controls.request("bsimamp"),
+            SimulationRequest::op("bsimamp"),
+            "Level1 default must preserve the historical request exactly"
+        );
+        assert_eq!(
+            controls.request("bsimamp").model_package,
+            "open_demo_level1"
+        );
+
+        // BSIM4 selected: only the package changes, in the one request
+        // both Simulate paths consume (plain and `--param` override).
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        assert_eq!(controls.request("bsimamp").model_package, "open_demo_bsim4");
+        assert_eq!(
+            controls.request("bsimamp"),
+            SimulationRequest::op("bsimamp").with_model_package("open_demo_bsim4")
+        );
+        // And back.
+        controls.set_model_package(SimulationModelPackageChoice::Level1);
+        assert_eq!(
+            controls.request("bsimamp"),
+            SimulationRequest::op("bsimamp")
+        );
+    }
+
+    /// Through-button model-package selection on the NMOS-load fixture
+    /// ([`bsim_amp_fixture`]): default Level1 (plain path), BSIM4 plain,
+    /// BSIM4 + 125 C electrical temperature effect in the KT1-predicted
+    /// direction, and the `--param` override branch under both packages.
+    ///
+    /// Tall-window rationale: the same one as the simulate-temperature
+    /// click test -- the Simulation section's experiment rows push the
+    /// Simulate button below the default window's visible fold, so the
+    /// clicks need the taller window. The package chips join the solver
+    /// row and add no height; the helper grows, assertions unchanged.
+    ///
+    /// Direction derived from the card equations in-test (the
+    /// `simulate_temperature_moves_bsim4_node_voltage_via_override_runner`
+    /// premise): at the fixture's 0.6 V bias the hot BSIM4 card conducts
+    /// more (`KT1 = -1e-3` dominates), so through RD the hot `out`
+    /// voltage must fall below the nominal BSIM4 `out` voltage. Level1
+    /// defines no temperature dependence, so Level1 + 125 annotated
+    /// unchanged with a different run id.
+    #[gpui_kit::test]
+    fn simulate_model_package_selector_bsim4_temperature_and_override_through_button(
+        cx: &mut TestAppContext,
+    ) {
+        // The card premise, from the demo BSIM4 card itself.
+        let package = icstudio_models::DeviceModelPackage::open_demo_bsim4();
+        let Some(icstudio_models::DeviceModel::Bsim4(card)) = package.device("nmos") else {
+            panic!("open_demo_bsim4 nmos must be a BSIM4 card");
+        };
+        let hot_card = icstudio_models::Bsim4Subset {
+            temperature_k: 398.15,
+            ..*card
+        };
+        assert!(
+            hot_card.drain_current(0.6, 1.0, 0.0) > card.drain_current(0.6, 1.0, 0.0),
+            "KT1 must dominate at this bias: hot conducts more"
+        );
+
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-package-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &bsim_amp_fixture()).expect("save amp");
+        let workbench = Workbench::open_schematic(root.path(), "bsimamp").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (params_state, temperature_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_params.clone(),
+                form.simulate_temperature.clone(),
+            )
+        });
+
+        // Parses the inspector `out = <v>` annotation.
+        let out_value = |window: &Window| -> f64 {
+            let text = window
+                .find("inspector-net-out")
+                .value()
+                .expect("out annotation")
+                .to_string();
+            text.strip_prefix("out = ")
+                .unwrap_or_else(|| panic!("out annotation shape: {text}"))
+                .parse()
+                .unwrap_or_else(|_| panic!("out annotation parses: {text}"))
+        };
+        let run_label = |window: &Window| -> String {
+            window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("run label")
+                .to_string()
+        };
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Default selection: Level1 chip selected, BSIM4 not.
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(false)
+            );
+
+            // Level1, blank temperature (plain path): the historical run.
+            window.click("simulate-schematic", cx);
+            let level1_run = run_label(window);
+            assert!(level1_run.starts_with("run: bsimamp-op-"), "{level1_run}");
+            let level1_out = out_value(window);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Level1 + 125 C: run id changes (temperature folds in),
+            // annotation unchanged (Level1 has no temperature dependence).
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("simulate-schematic", cx);
+            let level1_hot_run = run_label(window);
+            assert_ne!(level1_hot_run, level1_run, "temperature folds into run id");
+            assert_eq!(
+                out_value(window),
+                level1_out,
+                "Level1 annotation must be temperature-unaffected"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Select BSIM4 (blank temperature): selection swaps and
+            // persists across re-renders within the session.
+            set_input_value(window, cx, &temperature_state, "");
+            window.click("inspector-simulate-package-bsim4", cx);
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(false)
+            );
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-simulate-package-bsim4").selected(),
+                Some(true),
+                "selection persists across re-renders (session form state)"
+            );
+
+            // BSIM4, blank temperature (plain path): new run identity.
+            window.click("simulate-schematic", cx);
+            let bsim4_run = run_label(window);
+            assert_ne!(bsim4_run, level1_run);
+            assert_ne!(bsim4_run, level1_hot_run);
+            let bsim4_out = out_value(window);
+            assert!(window.try_find("inspector-error").is_none());
+
+            // BSIM4 + 125 C through the button: electrical effect now --
+            // the annotation moves DOWN (hot card conducts more through
+            // RD, the KT1 direction derived above).
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("simulate-schematic", cx);
+            let bsim4_hot_run = run_label(window);
+            assert_ne!(bsim4_hot_run, bsim4_run);
+            let bsim4_hot_out = out_value(window);
+            assert!(
+                bsim4_hot_out < bsim4_out,
+                "hot BSIM4 must pull out down: hot {bsim4_hot_out} vs nominal {bsim4_out}"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // `--param` override branch with BSIM4 selected runs...
+            set_input_value(window, cx, &temperature_state, "");
+            set_input_value(window, cx, &params_state, "rval=20k");
+            window.click("simulate-schematic", cx);
+            let bsim4_override_run = run_label(window);
+            assert_ne!(bsim4_override_run, bsim4_run);
+            let bsim4_override_out = out_value(window);
+            assert_ne!(bsim4_override_out, bsim4_out, "override must move out");
+            assert!(window.try_find("inspector-error").is_none());
+
+            // ...and differs from the Level1 override with the same spec.
+            window.click("inspector-simulate-package-level1", cx);
+            window.click("simulate-schematic", cx);
+            let level1_override_run = run_label(window);
+            assert_ne!(level1_override_run, bsim4_override_run);
+            assert_ne!(
+                out_value(window),
+                bsim4_override_out,
+                "BSIM4 override must differ electrically from Level1 override"
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Selection still reflects the last chip click after renders.
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("inspector-simulate-package-level1").selected(),
+                Some(true)
+            );
+        })
+        .unwrap();
     }
 
     #[test]
