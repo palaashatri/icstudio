@@ -34,11 +34,15 @@ use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
-    DefDesign, ExperimentStore, Geometry, Layout, LayoutCell, LayoutError, LayoutShape,
-    LayoutStore, LayoutStoreError, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
-    RoutingLayer, StoredExperiment, TechnologyStore, Transform as LayoutTransform, ViaSpec,
-    ViewLink, ViewLinks, experiment_integer_value, experiment_number_value, experiment_required,
-    experiment_spec_array, experiment_spec_integer, experiment_spec_number, experiment_spec_string,
+    DefDesign, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore, Geometry,
+    Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore, LayoutStoreError, LinkKind,
+    PreferredDirection, Rect as LayoutRect, RouterOptions, RoutingLayer, StoredExperiment,
+    TechnologyStore, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks,
+    experiment_history_corners_descriptor, experiment_history_input_hash,
+    experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
+    experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
+    experiment_integer_value, experiment_number_value, experiment_required, experiment_spec_array,
+    experiment_spec_integer, experiment_spec_number, experiment_spec_string,
     experiment_string_value, parse_def, parse_lef, read_gds, read_oasis,
     route_nets as route_layout_nets, write_def, write_gds, write_lef, write_oasis,
 };
@@ -1869,6 +1873,13 @@ struct SimulateOptimizeParameters {
     normalized: Parameters,
     actual_bounds: BTreeMap<String, (f64, f64)>,
     specs: Vec<SimulateOptimizeSpec>,
+    /// Each entry's typed text (trimmed of the semicolon separator's
+    /// surrounding whitespace, inner spelling kept), for the shared
+    /// history descriptor: the GUI analogue of the CLI's `--param`
+    /// texts and MCP's reconstructed `name=low:high[:start]` spec
+    /// texts, so identical inputs hash identically on every surface
+    /// (see `record_simulate_history`).
+    descriptor_specs: Vec<String>,
 }
 
 /// Parses the Simulation section's optimize specs field.
@@ -1905,6 +1916,7 @@ fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizePara
     let mut bounds: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let mut actual_bounds: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let mut specs: Vec<SimulateOptimizeSpec> = Vec::new();
+    let mut descriptor_specs: Vec<String> = Vec::new();
     for raw_entry in text.split(';') {
         let spec = raw_entry.trim();
         let invalid = |reason: String| {
@@ -1961,6 +1973,7 @@ fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizePara
             high,
             start: typed_start,
         });
+        descriptor_specs.push(spec.to_string());
         // Normalize the start into the unit box; `minimize` clamps it back
         // into [0, 1] before evaluating, as it clamped the absolute start
         // into its bounds in the CLI's pre-normalization behaviour.
@@ -1975,6 +1988,7 @@ fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizePara
         normalized,
         actual_bounds,
         specs,
+        descriptor_specs,
     })
 }
 
@@ -2264,6 +2278,332 @@ impl SimulateSensitivityReadout {
             metric(nominal)
         )
     }
+}
+
+/// Maximum matching run-history entries shown by one History readout:
+/// a GUI-only display bound (16, the same cap as the waveform
+/// statistics and Monte Carlo readouts). Every matching record is
+/// still counted; only the rendered lines are capped to the most
+/// recent 16, with an exact `showing last 16 of N entries` note
+/// naming the omitted head (see [`Workbench::show_experiment_history`]).
+const MAX_SIMULATE_HISTORY_ENTRIES: usize = 16;
+
+/// Last Simulation-section run-history readout
+/// (`Workbench::show_experiment_history`): the most recent matching
+/// history lines (see [`MAX_SIMULATE_HISTORY_ENTRIES`]) plus the exact
+/// number of records matching the open schematic.
+///
+/// Session-only UI state on the schematic canvas: never persisted, and
+/// the corners/Monte Carlo/optimize/sensitivity/yield readouts are
+/// never touched by a History click. A failed History read (a corrupt
+/// log line) keeps the previous readout untouched, mirroring the
+/// corners keep-on-failure choice; only a successful read replaces it.
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateHistoryReadout {
+    /// `(seq, rendered line)` in log order for the shown entries:
+    /// `seq` is the record's sequence rendered for the element id
+    /// (`inspector-simulate-history-<seq>`) and `line` is
+    /// `#<seq> <kind> <measure> setup <name|-> · <summary token>`
+    /// (see [`simulate_history_line`]).
+    lines: Vec<(String, String)>,
+    /// Exact number of log records whose `schematic` matched the open
+    /// schematic, including any entries beyond the display cap.
+    total: usize,
+}
+
+/// Builds the History readout for `schematic` from every parsed log
+/// record in `records` (the [`ExperimentStore::read_history`] output,
+/// in log order): filters to records naming `schematic` exactly and
+/// keeps the most recent [`MAX_SIMULATE_HISTORY_ENTRIES`] of them
+/// (the last matching entries, in log order).
+///
+/// Filtering is the caller's per the store contract; the exact
+/// matching `total` rides along so the renderer can state
+/// `showing last 16 of N entries` when the cap cuts entries away.
+fn simulate_history_readout(records: &[JsonValue], schematic: &str) -> SimulateHistoryReadout {
+    let matching: Vec<&JsonValue> = records
+        .iter()
+        .filter(|record| record.get("schematic").and_then(JsonValue::as_str) == Some(schematic))
+        .collect();
+    let total = matching.len();
+    let start = total.saturating_sub(MAX_SIMULATE_HISTORY_ENTRIES);
+    let lines = matching[start..]
+        .iter()
+        .map(|record| (simulate_history_seq(record), simulate_history_line(record)))
+        .collect();
+    SimulateHistoryReadout { lines, total }
+}
+
+/// The `seq` of one parsed history record, rendered for the History
+/// readout's element id and `#<seq>` line prefix: its canonical
+/// integer text. [`ExperimentStore::read_history`] has already
+/// validated a positive-integer `seq` on every record it returns, so
+/// the `"0"` fallback is unreachable through that reader (it only
+/// keeps hand-built values from panicking here).
+fn simulate_history_seq(record: &JsonValue) -> String {
+    match record.get("seq") {
+        Some(JsonValue::Number(raw)) => {
+            if let Ok(seq) = raw.parse::<u64>() {
+                seq.to_string()
+            } else if let Ok(number) = raw.parse::<f64>()
+                && number.is_finite()
+                && number.fract() == 0.0
+                && number >= 1.0
+                && number <= u64::MAX as f64
+            {
+                (number as u64).to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        _ => "0".to_string(),
+    }
+}
+
+/// One integer member of a history summary in plain text, when it is
+/// an integer-valued JSON number (`as_i64` first, then an integral
+/// `f64` spelling such as `3.0` from a hand-edited log).
+fn simulate_history_int(value: Option<&JsonValue>) -> Option<String> {
+    let value = value?;
+    if let Some(integer) = value.as_i64() {
+        return Some(integer.to_string());
+    }
+    let number = value.as_f64()?;
+    if number.is_finite() && number.fract() == 0.0 && number.abs() <= i64::MAX as f64 {
+        return Some((number as i64).to_string());
+    }
+    None
+}
+
+/// One compact summary token for a history record, per its `kind`,
+/// over the shared summary shapes CLI/MCP record (see
+/// `record_simulate_history`): corners/montecarlo render
+/// `failed N · mean <mean>` (or `summary none` for the all-failed
+/// `null` summary), optimize renders
+/// `objective <value|none> · iterations N · converged <bool>`,
+/// sensitivity renders `nominal <value>`, and yield renders
+/// `passing P/S · failedMeasures F · yield <fraction|none>`. Every
+/// number goes through the GUI's [`metric`] formatting, like the
+/// other experiment readouts.
+///
+/// The store's read validation guarantees only `seq`/`kind`/
+/// `schematic`, so a hand-edited log line whose kind-specific summary
+/// fields are missing or mistyped renders the single token `-`
+/// rather than failing the whole readout (documented rendering
+/// choice); an unknown `kind` likewise renders `-`.
+fn simulate_history_summary_token(record: &JsonValue) -> String {
+    let kind = record.get("kind").and_then(JsonValue::as_str);
+    let summary = record.get("summary");
+    match kind {
+        Some("corners" | "montecarlo") => {
+            let failed = summary.and_then(|summary| simulate_history_int(summary.get("failed")));
+            match (failed, summary.and_then(|summary| summary.get("summary"))) {
+                (Some(failed), Some(JsonValue::Null)) => {
+                    format!("failed {failed} \u{00b7} summary none")
+                }
+                (Some(failed), Some(inner)) => {
+                    match inner.get("mean").and_then(JsonValue::as_f64) {
+                        Some(mean) => format!("failed {failed} \u{00b7} mean {}", metric(mean)),
+                        None => "-".to_string(),
+                    }
+                }
+                _ => "-".to_string(),
+            }
+        }
+        Some("optimize") => {
+            let objective = match summary.and_then(|summary| summary.get("objective")) {
+                Some(JsonValue::Null) => Some("objective none".to_string()),
+                Some(value) => value
+                    .as_f64()
+                    .map(|number| format!("objective {}", metric(number))),
+                None => None,
+            };
+            let iterations =
+                summary.and_then(|summary| simulate_history_int(summary.get("iterations")));
+            let converged = match summary.and_then(|summary| summary.get("converged")) {
+                Some(JsonValue::Bool(flag)) => Some(flag.to_string()),
+                _ => None,
+            };
+            match (objective, iterations, converged) {
+                (Some(objective), Some(iterations), Some(converged)) => {
+                    format!(
+                        "{objective} \u{00b7} iterations {iterations} \u{00b7} converged {converged}"
+                    )
+                }
+                _ => "-".to_string(),
+            }
+        }
+        Some("sensitivity") => match summary
+            .and_then(|summary| summary.get("nominal"))
+            .and_then(JsonValue::as_f64)
+        {
+            Some(nominal) => format!("nominal {}", metric(nominal)),
+            None => "-".to_string(),
+        },
+        Some("yield") => {
+            let passing = summary.and_then(|summary| simulate_history_int(summary.get("passing")));
+            let samples = summary.and_then(|summary| simulate_history_int(summary.get("samples")));
+            let failed_measures =
+                summary.and_then(|summary| simulate_history_int(summary.get("failedMeasures")));
+            let yield_value = match summary.and_then(|summary| summary.get("yield")) {
+                Some(JsonValue::Null) => Some("none".to_string()),
+                Some(value) => value.as_f64().map(metric),
+                None => None,
+            };
+            match (passing, samples, failed_measures, yield_value) {
+                (Some(passing), Some(samples), Some(failed), Some(yield_value)) => format!(
+                    "passing {passing}/{samples} \u{00b7} failedMeasures {failed} \
+                     \u{00b7} yield {yield_value}"
+                ),
+                _ => "-".to_string(),
+            }
+        }
+        _ => "-".to_string(),
+    }
+}
+
+/// One rendered History line for a parsed history record:
+/// `#<seq> <kind> <measure> setup <name|-> · <summary token>`
+/// (see [`simulate_history_summary_token`] for the token). A missing
+/// or non-string `measure` renders `-`, as does a missing/non-string
+/// `setup` (the `null` every panel/direct record carries).
+fn simulate_history_line(record: &JsonValue) -> String {
+    let kind = record
+        .get("kind")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("-");
+    let measure = record
+        .get("measure")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("-");
+    let setup = record
+        .get("setup")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("-");
+    format!(
+        "#{} {kind} {measure} setup {setup} \u{00b7} {}",
+        simulate_history_seq(record),
+        simulate_history_summary_token(record)
+    )
+}
+
+/// The montecarlo/yield variations of one GUI run in the primitive
+/// form the shared history descriptor builders in `icstudio-project`
+/// consume, mirroring CLI/MCP `experiment_history_variations`:
+/// distribution numbers keep their parsed values, so the descriptor
+/// (and thus its `inputHash`) depends on the parsed values rather
+/// than on field text.
+fn simulate_history_variations(variations: &[Variation]) -> Vec<ExperimentHistoryVariation> {
+    variations
+        .iter()
+        .map(|variation| match variation.distribution {
+            Distribution::Normal { mean, stddev } => ExperimentHistoryVariation::Normal {
+                parameter: variation.parameter.clone(),
+                mean,
+                stddev,
+            },
+            Distribution::Uniform { low, high } => ExperimentHistoryVariation::Uniform {
+                parameter: variation.parameter.clone(),
+                low,
+                high,
+            },
+        })
+        .collect()
+}
+
+/// The `summary` member shared by the corners/montecarlo history
+/// summaries: the [`Summary`] fields in CLI `json_number` spelling
+/// (through [`experiment_json_number`]), or `null` when there are no
+/// successful measurements -- exactly CLI/MCP
+/// `experiment_summary_json`.
+fn simulate_experiment_summary_json(summary: Option<&Summary>) -> String {
+    match summary {
+        Some(summary) => format!(
+            "{{\"count\":{},\"mean\":{},\"stddev\":{},\"min\":{},\"max\":{},\"p05\":{},\"p50\":{},\"p95\":{}}}",
+            summary.count,
+            experiment_json_number(summary.mean),
+            experiment_json_number(summary.stddev),
+            experiment_json_number(summary.min),
+            experiment_json_number(summary.max),
+            experiment_json_number(summary.p05),
+            experiment_json_number(summary.p50),
+            experiment_json_number(summary.p95)
+        ),
+        None => "null".to_string(),
+    }
+}
+
+/// Appends exactly one run-history line for a completed GUI
+/// experiment run through the shared [`ExperimentStore`]; never
+/// fails the run itself.
+///
+/// # Recording semantics (shared with CLI/MCP)
+///
+/// This mirrors CLI `record_experiment_history` / MCP
+/// `record_experiment_history` over the one shared store
+/// (`.icstudio/experiments/history.jsonl`): the caller builds the
+/// kind-specific `summary` JSON text exactly as the CLI/MCP arms do
+/// (corners/montecarlo: `{"failed":N,"summary":{...}|null}`; optimize:
+/// `{"objective":number|null,"iterations":N,"converged":bool}`;
+/// sensitivity: `{"nominal":NUMBER}`; yield:
+/// `{"passing":N,"samples":N,"yield":FRACTION,"failedMeasures":N}`)
+/// and the canonical input descriptor through the SHARED builders in
+/// `icstudio-project` (`experiment_history_*_descriptor`), so a GUI
+/// run and a CLI/MCP run with identical inputs record identical
+/// `inputHash` values. Every GUI runner calls this exactly once,
+/// only on its structured completion -- including total-failure
+/// partials (corners/montecarlo all-failed, optimize null-objective,
+/// yield zero-passing) -- and sensitivity only on success (its
+/// failures are whole-action errors that record nothing), exactly
+/// as in CLI/MCP. Whole-action input failures record nothing.
+///
+/// `setup` is always `None` (`null`) for a panel run: GUI runs are
+/// field-driven, not saved-run dispatch. Provenance bound
+/// (documented honestly): a saved setup loaded into the panel fields
+/// and then run through a panel button also records `setup: null` --
+/// the panel does not thread load provenance into the runners, only
+/// `experiment run` / `experiment.run` record the setup's name.
+///
+/// Recording is best-effort like MCP/CLI -- a failure (creating the
+/// directory, reading the log to allocate `seq`, or appending) never
+/// fails the experiment, whose readout has already been produced --
+/// but unlike MCP's silent best-effort the GUI surfaces it: the
+/// returned `Err` is `history recording failed: <store error>` (or
+/// the summary-parse error, an internal bug surfaced the same way),
+/// which the caller records in `last_error` (the inspector error
+/// slot, this GUI's analogue of the CLI's stderr warning) while
+/// still replacing the readout and succeeding. There is no
+/// confirmation slot on the GUI experiment actions to append to
+/// (success is the readout plus a cleared `last_error`), so the
+/// error slot is the neighbouring surfacing pattern; a successful
+/// recording clears `last_error` exactly as before.
+fn record_simulate_history(
+    root: &Path,
+    kind: &str,
+    schematic: &str,
+    measure: &str,
+    summary_json: &str,
+    descriptor: &str,
+) -> Result<(), String> {
+    // The summary JSON is built by the callers from finite numbers
+    // (or an explicit `null`), so it always parses; a parse failure
+    // here would be an internal bug, surfaced on the same
+    // recording-failed path rather than failing the completed run.
+    let summary = icstudio_platform::json::parse(summary_json)
+        .map_err(|error| format!("history recording failed: {error}"))?;
+    let record = ExperimentHistoryRecord {
+        kind: kind.to_string(),
+        schematic: schematic.to_string(),
+        measure: measure.to_string(),
+        // Panel runs are field-driven, never saved-run dispatch:
+        // `setup` is always `null` here (see the docs above).
+        setup: None,
+        summary,
+        input_hash: experiment_history_input_hash(descriptor),
+    };
+    ExperimentStore::append_history(root, &record)
+        .map_err(|error| format!("history recording failed: {error}"))?;
+    Ok(())
 }
 
 /// Runs one simulation with run-only parameter `overrides` applied to the
@@ -3199,6 +3539,11 @@ struct SchematicCanvas {
     /// nominal/perturbed evaluation failure), and replaced only by the
     /// next completed run -- see [`Workbench::run_sensitivity`].
     simulation_sensitivity: Option<SimulateSensitivityReadout>,
+    /// Last History readout of the Simulation section; `None` until a
+    /// History click succeeds. Kept (not cleared) by a later failed
+    /// History read (a corrupt log line), and replaced only by the
+    /// next successful read -- see [`Workbench::show_experiment_history`].
+    simulation_history: Option<SimulateHistoryReadout>,
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
@@ -6131,6 +6476,7 @@ impl Workbench {
             simulation_yield: None,
             simulation_optimize: None,
             simulation_sensitivity: None,
+            simulation_history: None,
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
@@ -6203,6 +6549,7 @@ impl Workbench {
                 simulation_yield: None,
                 simulation_optimize: None,
                 simulation_sensitivity: None,
+                simulation_history: None,
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
@@ -10382,8 +10729,12 @@ impl Workbench {
     /// untouched. A completed sweep -- including one where every corner
     /// failed individually (unknown measure node, solver failure) --
     /// replaces the readout, ends with its summary line (`summary: none`
-    /// when no corner succeeded), and clears `last_error`, matching the
-    /// CLI's structured-partial contract. The single-run summary and pin
+    /// when no corner succeeded), clears `last_error`, and appends
+    /// exactly one run-history line (best-effort: a recording failure
+    /// instead leaves `history recording failed: ...` in `last_error`
+    /// while the readout still replaces -- see
+    /// [`record_simulate_history`]), matching the CLI's
+    /// structured-partial contract. The single-run summary and pin
     /// annotations are never touched by a sweep.
     fn run_corners(&mut self, cx: &mut Context<Self>) {
         let Some((root, name, session_schematic, parameter_text, values_text, measure_text)) =
@@ -10434,10 +10785,34 @@ impl Workbench {
             measure,
         ) {
             Ok(readout) => {
+                // Exactly one history line on structured completion
+                // (including the all-failed partial above), through
+                // the shared descriptor builder so the `inputHash`
+                // matches CLI/MCP for identical inputs; `setup` is
+                // `null` for a panel run. Recording is best-effort:
+                // a failure is surfaced in `last_error` below while
+                // the readout still replaces (see
+                // `record_simulate_history`).
+                let failed = readout
+                    .corners
+                    .iter()
+                    .filter(|(_, result)| result.is_err())
+                    .count();
+                let recording = record_simulate_history(
+                    &root,
+                    "corners",
+                    &name,
+                    measure,
+                    &format!(
+                        "{{\"failed\":{failed},\"summary\":{}}}",
+                        simulate_experiment_summary_json(readout.summary.as_ref())
+                    ),
+                    &experiment_history_corners_descriptor(&name, parameter, &values, measure),
+                );
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_corners = Some(readout);
                 }
-                self.last_error = None;
+                self.last_error = recording.err();
             }
             Err(error) => {
                 self.last_error = Some(error);
@@ -10485,8 +10860,11 @@ impl Workbench {
     /// one where every sample failed individually (unknown measure
     /// node, solver failure) -- replaces the readout, ends with its
     /// summary line (`summary: none` when no sample succeeded) and its
-    /// algorithm line, and clears `last_error`, matching the CLI's
-    /// structured-partial contract. The single-run summary, pin
+    /// algorithm line, clears `last_error`, and appends exactly one
+    /// run-history line (best-effort: a recording failure instead
+    /// leaves `history recording failed: ...` in `last_error` while
+    /// the readout still replaces -- see [`record_simulate_history`]),
+    /// matching the CLI's structured-partial contract. The single-run summary, pin
     /// annotations, and corners readout are never touched by a run.
     /// Drawn values are absolute base units (see
     /// [`run_simulate_montecarlo`]), and the rendered rows are capped
@@ -10562,10 +10940,40 @@ impl Workbench {
             measure,
         ) {
             Ok(readout) => {
+                // Exactly one history line on structured completion
+                // (including the all-failed partial above), through
+                // the shared descriptor builder so the `inputHash`
+                // matches CLI/MCP for identical inputs; `setup` is
+                // `null` for a panel run. Recording is best-effort:
+                // a failure is surfaced in `last_error` below while
+                // the readout still replaces (see
+                // `record_simulate_history`).
+                let failed = readout
+                    .samples
+                    .iter()
+                    .filter(|(_, result)| result.is_err())
+                    .count();
+                let recording = record_simulate_history(
+                    &root,
+                    "montecarlo",
+                    &name,
+                    measure,
+                    &format!(
+                        "{{\"failed\":{failed},\"summary\":{}}}",
+                        simulate_experiment_summary_json(readout.summary.as_ref())
+                    ),
+                    &experiment_history_montecarlo_descriptor(
+                        &name,
+                        measure,
+                        seed,
+                        samples_count,
+                        &simulate_history_variations(&variations),
+                    ),
+                );
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_monte_carlo = Some(readout);
                 }
-                self.last_error = None;
+                self.last_error = recording.err();
             }
             Err(error) => {
                 self.last_error = Some(error);
@@ -10615,7 +11023,11 @@ impl Workbench {
     /// its readout on input failure. A completed run -- including one
     /// where no sample passes (yield 0) or every measure failed --
     /// replaces the readout with its one summary line, clears
-    /// `last_error`, and counts every failed measure as not passing
+    /// `last_error`, appends exactly one run-history line
+    /// (best-effort: a recording failure instead leaves
+    /// `history recording failed: ...` in `last_error` while the
+    /// readout still replaces -- see [`record_simulate_history`]),
+    /// and counts every failed measure as not passing
     /// with `samples` as the denominator, matching the CLI's
     /// structured-partial contract. There are deliberately no
     /// per-sample rows: the counts-only summary mirrors the CLI/MCP
@@ -10702,10 +11114,42 @@ impl Workbench {
             measure,
         ) {
             Ok(readout) => {
+                // Exactly one history line on structured completion
+                // (including the zero-passing partial above), through
+                // the shared descriptor builder so the `inputHash`
+                // matches CLI/MCP for identical inputs; `setup` is
+                // `null` for a panel run. Recording is best-effort:
+                // a failure is surfaced in `last_error` below while
+                // the readout still replaces (see
+                // `record_simulate_history`).
+                let yield_json = if readout.outcome.yield_fraction.is_finite() {
+                    experiment_json_number(readout.outcome.yield_fraction)
+                } else {
+                    "null".to_string()
+                };
+                let recording = record_simulate_history(
+                    &root,
+                    "yield",
+                    &name,
+                    measure,
+                    &format!(
+                        "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
+                        readout.outcome.passing, readout.outcome.samples, readout.failed_measures
+                    ),
+                    &experiment_history_yield_descriptor(
+                        &name,
+                        measure,
+                        seed,
+                        samples_count,
+                        &simulate_history_variations(&variations),
+                        spec.0,
+                        spec.1,
+                    ),
+                );
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_yield = Some(readout);
                 }
-                self.last_error = None;
+                self.last_error = recording.err();
             }
             Err(error) => {
                 self.last_error = Some(error);
@@ -10762,9 +11206,12 @@ impl Workbench {
     /// completed run -- including one where the objective failed (an
     /// unknown or non-finite measure node, so the readout carries
     /// `objective: none` and `converged false`) or one that merely did
-    /// not converge -- replaces the readout with its one summary line
-    /// and clears `last_error`, matching the CLI's structured-partial
-    /// contract. The single-run summary, pin annotations, corners
+    /// not converge -- replaces the readout with its one summary line,
+    /// clears `last_error`, and appends exactly one run-history line
+    /// (best-effort: a recording failure instead leaves
+    /// `history recording failed: ...` in `last_error` while the
+    /// readout still replaces -- see [`record_simulate_history`]),
+    /// matching the CLI's structured-partial contract. The single-run summary, pin annotations, corners
     /// readout, and Monte Carlo readout are never touched by a run, and
     /// the stored schematic is never modified.
     fn run_optimize(&mut self, cx: &mut Context<Self>) {
@@ -10853,10 +11300,42 @@ impl Workbench {
             options,
         ) {
             Ok(readout) => {
+                // Exactly one history line on structured completion
+                // (including the null-objective partial above),
+                // through the shared descriptor builder (over the
+                // parser's typed spec texts) so the `inputHash`
+                // matches CLI/MCP for identical inputs; `setup` is
+                // `null` for a panel run. Recording is best-effort:
+                // a failure is surfaced in `last_error` below while
+                // the readout still replaces (see
+                // `record_simulate_history`).
+                let objective_json = if readout.objective.is_finite() {
+                    experiment_json_number(readout.objective)
+                } else {
+                    "null".to_string()
+                };
+                let recording = record_simulate_history(
+                    &root,
+                    "optimize",
+                    &name,
+                    measure,
+                    &format!(
+                        "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
+                        readout.iterations, readout.converged
+                    ),
+                    &experiment_history_optimize_descriptor(
+                        &name,
+                        measure,
+                        target,
+                        &specs.descriptor_specs,
+                        max_iterations,
+                        tolerance,
+                    ),
+                );
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_optimize = Some(readout);
                 }
-                self.last_error = None;
+                self.last_error = recording.err();
             }
             Err(error) => {
                 self.last_error = Some(error);
@@ -10908,8 +11387,12 @@ impl Workbench {
     /// also the CLI's whole-command contract: no partial sensitivities
     /// are ever shown. A completed run replaces the readout (nominal
     /// line plus one sorted row per parameter, with the literal
-    /// `non-finite` marker when a sensitivity is non-finite) and clears
-    /// `last_error`. The single-run summary, pin annotations, and the
+    /// `non-finite` marker when a sensitivity is non-finite), clears
+    /// `last_error`, and appends exactly one run-history line (only
+    /// on success, like CLI/MCP; best-effort: a recording failure
+    /// instead leaves `history recording failed: ...` in `last_error`
+    /// while the readout still replaces -- see
+    /// [`record_simulate_history`]). The single-run summary, pin annotations, and the
     /// corners, Monte Carlo, and optimize readouts are never touched,
     /// and the stored schematic is never modified.
     fn run_sensitivity(&mut self, cx: &mut Context<Self>) {
@@ -10966,13 +11449,102 @@ impl Workbench {
             step_scale,
         ) {
             Ok(readout) => {
+                // Exactly one history line, only on success (unlike
+                // the other four arms, sensitivity has no
+                // structured-partial completion: every failure above
+                // is a whole-action error that records nothing),
+                // through the shared descriptor builder over the
+                // readout's sorted nominal map so the `inputHash`
+                // matches CLI/MCP for identical inputs; `setup` is
+                // `null` for a panel run. Recording is best-effort:
+                // a failure is surfaced in `last_error` below while
+                // the readout still replaces (see
+                // `record_simulate_history`).
+                let recording = record_simulate_history(
+                    &root,
+                    "sensitivity",
+                    &name,
+                    measure,
+                    &format!(
+                        "{{\"nominal\":{}}}",
+                        experiment_json_number(readout.nominal_output)
+                    ),
+                    &experiment_history_sensitivity_descriptor(
+                        &name,
+                        measure,
+                        &readout.nominal_parameters,
+                        step_scale,
+                    ),
+                );
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_sensitivity = Some(readout);
+                }
+                self.last_error = recording.err();
+            }
+            Err(error) => {
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    /// Shows the run history of the open schematic from its History
+    /// button (`inspector-simulate-history-button`, in the Simulation
+    /// section's experiment area), reading the shared log through
+    /// [`ExperimentStore::read_history`] and filtering to the OPEN
+    /// schematic's name.
+    ///
+    /// On a successful read the readout (see
+    /// [`SimulateHistoryReadout`]) replaces any previous History
+    /// readout with the most recent
+    /// [`MAX_SIMULATE_HISTORY_ENTRIES`] matching lines
+    /// (`inspector-simulate-history-<seq>` each, plus the exact
+    /// `showing last 16 of N entries` note when truncated) and clears
+    /// `last_error`. The encoding choice for an empty result: a
+    /// missing history file is an empty history in the store (not an
+    /// error), and a log with no record naming the open schematic is
+    /// indistinguishable from it after filtering, so both render the
+    /// one `no experiment history` line in the (still present)
+    /// `inspector-simulate-history-readout` container.
+    ///
+    /// Failures keep any previous History readout untouched, exactly
+    /// as a whole-action input failure keeps a corners readout:
+    ///
+    /// - no editable schematic session is open: the named error
+    ///   `no schematic is open` in `last_error` (the inspector error
+    ///   slot shared with the other experiment actions). The History
+    ///   button itself is rendered only with an editable session,
+    ///   like every other experiment control, so this branch is the
+    ///   runners' defensive named error for a direct/programmatic
+    ///   invocation with no session (ephemeral or no canvas).
+    /// - the log cannot be read or a line is corrupt: the store
+    ///   error verbatim in `last_error` (for a corrupt line it names
+    ///   the 1-based physical line, e.g. `invalid experiment history
+    ///   line 2 in '.../history.jsonl': ...`).
+    ///
+    /// The other experiment readouts and the single-run summary/pin
+    /// annotations are never touched by a History click.
+    fn show_experiment_history(&mut self) {
+        let Some((root, name)) = self.schematic.as_ref().and_then(|canvas| {
+            canvas
+                .session
+                .as_ref()
+                .map(|session| (session.root.clone(), session.name.clone()))
+        }) else {
+            self.last_error = Some("no schematic is open".to_string());
+            return;
+        };
+        match ExperimentStore::read_history(&root) {
+            Ok(records) => {
+                let readout = simulate_history_readout(&records, &name);
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.simulation_history = Some(readout);
                 }
                 self.last_error = None;
             }
             Err(error) => {
-                self.last_error = Some(error);
+                // The store error verbatim (it names the corrupt
+                // line); the previous readout is kept (see above).
+                self.last_error = Some(error.to_string());
             }
         }
     }
@@ -30026,6 +30598,16 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             // takes a dedicated micro-row directly below its action
             // row. Every other Save button joins its row (verified
             // clickable beside its run button in the save tests).
+            // The History button joins this micro-row beside that
+            // Save button: it is the one experiment-area row with
+            // spare width (a single compact button), so joining it
+            // keeps the Simulation section's height byte-identical
+            // and no fold-sensitive test moves; every other row is
+            // already full at the inspector's min-content widths
+            // (see the measured joining failures above). The history
+            // readout itself renders only after a History click,
+            // below the yield readout, so the untouched panel does
+            // not grow either.
             simulation = simulation.child(
                 div()
                     .flex()
@@ -30049,6 +30631,25 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  window: &mut Window,
                                  cx: &mut Context<Workbench>| {
                                     this.apply_experiment_save("sensitivity", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-history-button")
+                            .label("History")
+                            .compact()
+                            .tooltip(
+                                "Show the most recent experiment history for the open \
+                                 schematic (last 16 entries; every panel run above \
+                                 records one history line, best-effort)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.show_experiment_history();
                                     cx.notify();
                                 },
                             )),
@@ -30248,6 +30849,50 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                     "inspector-simulate-yield-summary",
                     yield_readout.line(),
                 ));
+            simulation = simulation.child(readout);
+        }
+        // History readout: one line per shown entry
+        // (`inspector-simulate-history-<seq>`: seq, kind, measure,
+        // setup name or `-`, and the compact per-kind summary token
+        // -- see `simulate_history_line`), display-capped at the most
+        // recent [`MAX_SIMULATE_HISTORY_ENTRIES`] matching entries
+        // with the exact `showing last 16 of N entries` note when
+        // truncated, or the one `no experiment history` line when no
+        // record matches (a missing log file encodes as that same
+        // empty readout -- see `Workbench::show_experiment_history`).
+        // Rendered only after a successful History click; a failed
+        // read keeps it untouched. It renders last, after every run
+        // readout, so appending it moves nothing above it.
+        if let Some(history) = canvas.simulation_history.as_ref() {
+            let mut readout = div()
+                .id("inspector-simulate-history-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline));
+            if history.lines.is_empty() {
+                readout = readout.child(info_row(
+                    "inspector-simulate-history-empty",
+                    "no experiment history",
+                ));
+            } else {
+                for (seq, line) in &history.lines {
+                    readout = readout.child(info_row(
+                        format!("inspector-simulate-history-{seq}"),
+                        line.clone(),
+                    ));
+                }
+                if history.total > history.lines.len() {
+                    readout = readout.child(info_row(
+                        "inspector-simulate-history-truncation-note",
+                        format!(
+                            "showing last {} of {} entries",
+                            history.lines.len(),
+                            history.total
+                        ),
+                    ));
+                }
+            }
             simulation = simulation.child(readout);
         }
     }
@@ -39645,6 +40290,480 @@ mod tests {
                     .try_find("inspector-simulate-sensitivity-params-input")
                     .is_none()
             );
+        })
+        .unwrap();
+    }
+
+    /// Temp project holding the parameterized divider, opened in the
+    /// taller window with its session form created (two frames), for
+    /// the experiment-history tests.
+    ///
+    /// The taller window rationale: the History button joins the
+    /// sensitivity Save micro-row below the corners/Monte Carlo/
+    /// optimize/sensitivity rows, and the history readout renders
+    /// below every experiment readout, so at the default height the
+    /// button and the readout lines fall below the visible fold the
+    /// headless harness clicks and reads in (the same reason
+    /// `montecarlo_workbench` is tall). Assertions are unchanged.
+    fn history_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    #[test]
+    fn simulate_history_readout_filters_caps_and_formats_tokens_per_kind() {
+        let parse = |text: &str| icstudio_platform::json::parse(text).expect("history record JSON");
+        let records = vec![
+            parse(
+                r#"{"seq":1,"kind":"corners","schematic":"divider","measure":"out","setup":null,"summary":{"failed":0,"summary":{"count":2,"mean":0.416667}},"inputHash":"00"}"#,
+            ),
+            parse(
+                r#"{"seq":2,"kind":"optimize","schematic":"divider","measure":"out","setup":"mysave","summary":{"objective":null,"iterations":0,"converged":false},"inputHash":"00"}"#,
+            ),
+            parse(
+                r#"{"seq":3,"kind":"sensitivity","schematic":"divider","measure":"out","setup":null,"summary":{"nominal":0.5},"inputHash":"00"}"#,
+            ),
+            parse(
+                r#"{"seq":4,"kind":"yield","schematic":"divider","measure":"out","setup":null,"summary":{"passing":3,"samples":4,"yield":0.75,"failedMeasures":1},"inputHash":"00"}"#,
+            ),
+            parse(
+                r#"{"seq":5,"kind":"corners","schematic":"other","measure":"out","setup":null,"summary":{"failed":3,"summary":null},"inputHash":"00"}"#,
+            ),
+            parse(
+                r#"{"seq":6,"kind":"mystery","schematic":"divider","measure":"out","setup":null,"summary":{},"inputHash":"00"}"#,
+            ),
+            parse(
+                r#"{"seq":7,"kind":"montecarlo","schematic":"divider","measure":"out","setup":null,"summary":{"failed":0},"inputHash":"00"}"#,
+            ),
+        ];
+        let readout = simulate_history_readout(&records, "divider");
+        // The `other` record is filtered out; every divider record
+        // counts, including the unknown-kind and summary-incomplete
+        // ones, which render the documented `-` token.
+        assert_eq!(readout.total, 6);
+        let lines: Vec<&str> = readout
+            .lines
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                "#1 corners out setup - \u{00b7} failed 0 \u{00b7} mean 0.416667",
+                "#2 optimize out setup mysave \u{00b7} objective none \u{00b7} iterations 0 \u{00b7} converged false",
+                "#3 sensitivity out setup - \u{00b7} nominal 0.5",
+                "#4 yield out setup - \u{00b7} passing 3/4 \u{00b7} failedMeasures 1 \u{00b7} yield 0.75",
+                "#6 mystery out setup - \u{00b7} -",
+                "#7 montecarlo out setup - \u{00b7} -",
+            ]
+        );
+        assert_eq!(readout.lines[0].0, "1");
+
+        // The cap keeps the most recent 16 matching entries, in log
+        // order, while `total` still counts every match.
+        let many: Vec<JsonValue> = (1..=20)
+            .map(|seq| {
+                parse(&format!(
+                    r#"{{"seq":{seq},"kind":"corners","schematic":"divider","measure":"out","setup":null,"summary":{{"failed":0,"summary":null}},"inputHash":"00"}}"#
+                ))
+            })
+            .collect();
+        let capped = simulate_history_readout(&many, "divider");
+        assert_eq!(capped.total, 20);
+        assert_eq!(capped.lines.len(), MAX_SIMULATE_HISTORY_ENTRIES);
+        assert_eq!(capped.lines.first().expect("first shown").0, "5");
+        assert_eq!(capped.lines.last().expect("last shown").0, "20");
+        assert_eq!(
+            capped.lines.last().expect("last shown").1,
+            "#20 corners out setup - \u{00b7} failed 0 \u{00b7} summary none"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_records_corners_then_montecarlo_and_reads_back(cx: &mut TestAppContext) {
+        let (root, window, content) = history_workbench(cx, "simulate-history-records");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (seed_state, samples_state, variations_state, mc_measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-history-button")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-history-readout")
+                    .is_none(),
+                "no history readout until History is clicked"
+            );
+
+            // A panel corners run records exactly one history line
+            // (seq 1, setup null) through the shared descriptor.
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            let records = ExperimentStore::read_history(root.path()).expect("read corners history");
+            assert_eq!(records.len(), 1);
+            let record = &records[0];
+            assert_eq!(record.get("seq").and_then(JsonValue::as_i64), Some(1));
+            assert_eq!(
+                record.get("kind").and_then(JsonValue::as_str),
+                Some("corners")
+            );
+            assert_eq!(
+                record.get("schematic").and_then(JsonValue::as_str),
+                Some("divider")
+            );
+            assert_eq!(
+                record.get("measure").and_then(JsonValue::as_str),
+                Some("out")
+            );
+            assert!(
+                matches!(record.get("setup"), Some(JsonValue::Null)),
+                "a panel run records setup null: {:?}",
+                record.get("setup")
+            );
+            let summary = record.get("summary").expect("history summary");
+            assert_eq!(summary.get("failed").and_then(JsonValue::as_i64), Some(0));
+            let inner = summary.get("summary").expect("corners summary object");
+            assert_eq!(inner.get("count").and_then(JsonValue::as_i64), Some(2));
+            let mean = inner
+                .get("mean")
+                .and_then(JsonValue::as_f64)
+                .expect("summary mean");
+            assert!(
+                (mean - (0.5 + 1.0 / 3.0) / 2.0).abs() < 1e-9,
+                "summary mean {mean}"
+            );
+            // The recorded hash is exactly the direct shared-descriptor
+            // computation for these inputs (the CLI/MCP identity).
+            let expected_hash =
+                experiment_history_input_hash(&experiment_history_corners_descriptor(
+                    "divider",
+                    "rval",
+                    &["1k".to_string(), "2k".to_string()],
+                    "out",
+                ));
+            assert_eq!(
+                record.get("inputHash").and_then(JsonValue::as_str),
+                Some(expected_hash.as_str())
+            );
+
+            // Clicking History shows the recorded entry.
+            window.click("inspector-simulate-history-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-history-1")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some("#1 corners out setup - \u{00b7} failed 0 \u{00b7} mean 0.416667".to_string())
+            );
+
+            // A panel Monte Carlo run appends seq 2, likewise with the
+            // shared montecarlo descriptor hash and setup null.
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &mc_measure_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            let records = ExperimentStore::read_history(root.path()).expect("read MC history");
+            assert_eq!(records.len(), 2);
+            let record = &records[1];
+            assert_eq!(record.get("seq").and_then(JsonValue::as_i64), Some(2));
+            assert_eq!(
+                record.get("kind").and_then(JsonValue::as_str),
+                Some("montecarlo")
+            );
+            assert!(
+                matches!(record.get("setup"), Some(JsonValue::Null)),
+                "a panel run records setup null: {:?}",
+                record.get("setup")
+            );
+            let expected_hash =
+                experiment_history_input_hash(&experiment_history_montecarlo_descriptor(
+                    "divider",
+                    "out",
+                    42,
+                    4,
+                    &[ExperimentHistoryVariation::Uniform {
+                        parameter: "rval".to_string(),
+                        low: 1000.0,
+                        high: 3000.0,
+                    }],
+                ));
+            assert_eq!(
+                record.get("inputHash").and_then(JsonValue::as_str),
+                Some(expected_hash.as_str())
+            );
+
+            // History now shows both entries, seq 1 kept above seq 2.
+            window.click("inspector-simulate-history-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let second = window
+                .find("inspector-simulate-history-2")
+                .value()
+                .expect("seq 2 history line")
+                .to_string();
+            assert!(
+                second.starts_with("#2 montecarlo out setup - \u{00b7} failed 0 \u{00b7} mean "),
+                "{second}"
+            );
+            assert!(window.try_find("inspector-simulate-history-1").is_some());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_corrupt_line_is_named_error_and_keeps_readout(cx: &mut TestAppContext) {
+        let (root, window, content) = history_workbench(cx, "simulate-history-corrupt");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            window.click("inspector-simulate-history-button", cx);
+            let good_line = window
+                .find("inspector-simulate-history-1")
+                .value()
+                .expect("seq 1 history line")
+                .to_string();
+
+            // Corrupt the log's second line by hand, then read again:
+            // the store error (naming line 2) lands verbatim in the
+            // inspector error slot and the previous readout is kept,
+            // mirroring the corners keep-on-failure choice.
+            let history_path = ExperimentStore::history_path(root.path());
+            let mut text = std::fs::read_to_string(&history_path).expect("history log text");
+            text.push_str("not json\n");
+            std::fs::write(&history_path, text).expect("corrupt history log");
+            window.click("inspector-simulate-history-button", cx);
+
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("corrupt-history error")
+                .to_string();
+            assert!(
+                error.contains("invalid experiment history line 2"),
+                "{error}"
+            );
+            assert!(error.contains("history.jsonl"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-history-1")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some(good_line),
+                "the previous history readout is kept on a corrupt read"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_empty_and_truncated_readouts(cx: &mut TestAppContext) {
+        let (root, window, _content) = history_workbench(cx, "simulate-history-truncated");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No history file at all: the empty readout with the one
+            // documented `no experiment history` line, no error.
+            window.click("inspector-simulate-history-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-history-readout")
+                    .is_some()
+            );
+            assert_eq!(
+                window.find("inspector-simulate-history-empty").value(),
+                Some("no experiment history")
+            );
+
+            // Seed 17 matching entries directly through the store,
+            // then one entry for another schematic (filtered out):
+            // the readout shows only the last 16 matching entries
+            // with the exact truncation note.
+            let summary = icstudio_platform::json::parse(r#"{"failed":0,"summary":null}"#)
+                .expect("seed summary");
+            for _ in 0..17 {
+                ExperimentStore::append_history(
+                    root.path(),
+                    &ExperimentHistoryRecord {
+                        kind: "corners".to_string(),
+                        schematic: "divider".to_string(),
+                        measure: "out".to_string(),
+                        setup: None,
+                        summary: summary.clone(),
+                        input_hash: "00".to_string(),
+                    },
+                )
+                .expect("seed divider history");
+            }
+            ExperimentStore::append_history(
+                root.path(),
+                &ExperimentHistoryRecord {
+                    kind: "corners".to_string(),
+                    schematic: "other".to_string(),
+                    measure: "out".to_string(),
+                    setup: None,
+                    summary: summary.clone(),
+                    input_hash: "00".to_string(),
+                },
+            )
+            .expect("seed other history");
+            window.click("inspector-simulate-history-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-history-truncation-note")
+                    .value(),
+                Some("showing last 16 of 17 entries")
+            );
+            assert!(
+                window.try_find("inspector-simulate-history-1").is_none(),
+                "the oldest matching entry is beyond the cap"
+            );
+            assert!(window.try_find("inspector-simulate-history-2").is_some());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-history-17")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some("#17 corners out setup - \u{00b7} failed 0 \u{00b7} summary none".to_string())
+            );
+            assert!(
+                window.try_find("inspector-simulate-history-18").is_none(),
+                "another schematic's entry is filtered out"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_recording_failure_as_directory_still_succeeds_with_warning(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = history_workbench(cx, "simulate-history-recording-failure");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        // The history log path as a directory: recording must fail
+        // (best-effort) without failing the run.
+        let history_path = ExperimentStore::history_path(root.path());
+        std::fs::create_dir_all(history_path.parent().expect("experiments directory"))
+            .expect("create experiments directory");
+        std::fs::create_dir(&history_path).expect("history path as directory");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+
+            // The run itself still succeeded: its readout replaced,
+            // and the documented warning behaviour is the recording
+            // failure surfaced in the inspector error slot (the GUI
+            // analogue of the CLI stderr warning), with the store
+            // error after the prefix.
+            let line = window
+                .find("inspector-simulate-corners-0")
+                .value()
+                .expect("corners readout kept")
+                .to_string();
+            assert!(line.starts_with("rval=1k = 0.5"), "{line}");
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("recording-failure warning")
+                .to_string();
+            assert!(error.contains("history recording failed:"), "{error}");
+            assert!(error.contains("cannot read experiment history"), "{error}");
+            assert!(error.contains("history.jsonl"), "{error}");
+        })
+        .unwrap();
+        assert!(history_path.is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_without_a_schematic_is_a_named_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // No schematic (and no project) open. The taller window is
+        // used like the other history tests so the helper choice is
+        // uniform; the assertions do not depend on the height.
+        let workbench = Workbench::new(None, None);
+        let (window, content) = open_tall_workbench(cx, workbench);
+        // The History button is rendered only with an editable
+        // session (like every other experiment control), so the
+        // no-schematic branch is exercised by invoking the action
+        // directly, as documented on `show_experiment_history`.
+        content.update(cx, |workbench, _cx| {
+            workbench.show_experiment_history();
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-history-button")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-history-readout")
+                    .is_none()
+            );
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("no-schematic history error")
+                .to_string();
+            assert!(error.contains("no schematic is open"), "{error}");
         })
         .unwrap();
     }
