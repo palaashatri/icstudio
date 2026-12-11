@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
+use icstudio_results::ResultStore;
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -39,6 +40,15 @@ fn serve(server: &McpServer, requests: &[String]) -> Vec<JsonValue> {
         .lines()
         .map(|line| parse(line).expect("response is JSON"))
         .collect()
+}
+
+fn serve_raw(server: &McpServer, requests: &[String]) -> String {
+    let input = format!("{}\n", requests.join("\n"));
+    let mut output = Vec::new();
+    server
+        .serve(&mut Cursor::new(input.into_bytes()), &mut output)
+        .unwrap();
+    String::from_utf8(output).unwrap()
 }
 
 fn tool_call(id: u64, name: &str, arguments: &str) -> String {
@@ -644,5 +654,304 @@ fn optimize_tool_list_entry_mirrors_the_simulate_annotations() {
         tolerance.get("type").and_then(JsonValue::as_str),
         Some("number")
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_persist_true_converges_and_stores_the_best_run() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let raw = serve_raw(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.3333333333333333,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"persist":true}"#,
+        )],
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let body = structured(&response);
+    // The same measured convergence margins as the non-persisted divider
+    // test above (best within 0.01 ohm of 2000, objective <= 1e-9):
+    // objective evaluations never persist, so minimization is unchanged.
+    let best = body
+        .get("parameters")
+        .and_then(|parameters| parameters.get("rval"))
+        .and_then(JsonValue::as_f64)
+        .expect("best rval");
+    assert!(
+        (best - 2000.0).abs() < 0.01,
+        "best rval {best} vs the 2000 optimum"
+    );
+    let objective = body
+        .get("objective")
+        .and_then(JsonValue::as_f64)
+        .expect("objective");
+    assert!((0.0..=1e-9).contains(&objective), "objective {objective}");
+    assert_eq!(body.get("converged"), Some(&JsonValue::Bool(true)));
+    assert!(body.get("persistError").is_none(), "{body:?}");
+    let run_id = body
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id")
+        .to_string();
+    assert!(!run_id.is_empty());
+    // `persistedRun` sits immediately after `historyLength` (the corners
+    // analogue: after the last legacy key). JSON consumers do not depend
+    // on key order, but this pins our documented placement.
+    let history_length = body
+        .get("historyLength")
+        .and_then(JsonValue::as_i64)
+        .expect("historyLength");
+    assert!(
+        raw.contains(&format!(
+            "\"historyLength\":{history_length},\"persistedRun\":\"{run_id}\""
+        )),
+        "persistedRun placement: {raw}"
+    );
+
+    // The persisted run is an ordinary result-store run whose `out`
+    // matches the target within the objective's own tolerance:
+    // |out - target| equals sqrt(objective) for the best parameters.
+    let stored = ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+        .expect("persisted optimize run opens");
+    assert_eq!(stored.manifest().run_id, run_id);
+    assert_eq!(stored.manifest().analysis, "op");
+    let signal = stored.signals().get("out").expect("out signal");
+    assert_eq!(signal.values.len(), 1);
+    let target = 1.0 / 3.0;
+    assert!(
+        (signal.values[0] - target).abs() < 1e-6,
+        "persisted out {} vs target {target}",
+        signal.values[0]
+    );
+    assert!(
+        ((signal.values[0] - target).abs() - objective.sqrt()).abs() < 1e-6,
+        "persisted out {} vs sqrt(objective) {}",
+        signal.values[0],
+        objective.sqrt()
+    );
+    let mut listed = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed.sort();
+    assert_eq!(listed.as_slice(), [run_id.as_str()]);
+
+    // The stored schematic itself is untouched by the persisted run.
+    let stored_schematic = SchematicStore::open(&root, "divider").unwrap();
+    assert_eq!(stored_schematic.revision(), 1);
+    assert_eq!(
+        stored_schematic
+            .parameters()
+            .get("rval")
+            .map(String::as_str),
+        Some("1k")
+    );
+
+    // An explicit `persist:false` afterwards reports no `persistedRun`
+    // (and no `persistError`) key and stores nothing new.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "experiment.optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.3333333333333333,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"persist":false}"#,
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRun").is_none(), "{body:?}");
+    assert!(body.get("persistError").is_none(), "{body:?}");
+    let mut listed_after = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed_after.sort();
+    assert_eq!(listed_after, [run_id]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_without_persist_reports_no_persisted_keys_and_stores_nothing() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.optimize",
+            // Already-optimal start (as in the dedicated test above), so
+            // this pins only the output shape: absent `persist`, the
+            // legacy keys are unchanged and no result is stored.
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":2000,"start":1000}]}"#,
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRun").is_none(), "{body:?}");
+    assert!(body.get("persistError").is_none(), "{body:?}");
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_persist_with_unknown_measure_node_reports_null_and_stores_nothing() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.optimize",
+            r#"{"schematic":"divider","measure":"missing-node","target":0.3333333333333333,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"persist":true}"#,
+        )],
+    );
+    // Structured partial result, as without persist: the objective is
+    // null, nothing is stored, and `persistedRun` is present only as
+    // null (no re-run was attempted, so no `persistError` either).
+    let body = structured(&responses[0]);
+    assert_eq!(body.get("objective"), Some(&JsonValue::Null));
+    assert_eq!(body.get("converged"), Some(&JsonValue::Bool(false)));
+    assert_eq!(body.get("persistedRun"), Some(&JsonValue::Null));
+    assert!(body.get("persistError").is_none(), "{body:?}");
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_persist_wrong_type_is_invalid_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    // Wrong-typed `persist` is a `-32602` even with no active project,
+    // matching the precedence of `experiment.corners` and `simulate`.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            1,
+            "experiment.optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"persist":"yes"}"#,
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                2,
+                "experiment.optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"persist":1}"#,
+            ),
+            tool_call(
+                3,
+                "experiment.optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"persist":null}"#,
+            ),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_tool_list_persist_schema_is_an_optional_boolean() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &[r#"{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}"#.to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let optimize = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.optimize"))
+        .expect("experiment.optimize tool");
+    let schema = optimize.get("inputSchema").expect("inputSchema");
+    // `persist` is optional: the required list is unchanged.
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["schematic", "measure", "target", "parameters"]);
+    let persist = schema
+        .get("properties")
+        .and_then(|properties| properties.get("persist"))
+        .expect("persist property");
+    assert_eq!(
+        persist.get("type").and_then(JsonValue::as_str),
+        Some("boolean")
+    );
+    assert_eq!(persist.get("default"), Some(&JsonValue::Bool(false)));
+    let persist_description = persist
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("persist description");
+    assert!(
+        persist_description.contains("persistedRun"),
+        "{persist_description}"
+    );
+    assert!(
+        persist_description.contains("persistError"),
+        "{persist_description}"
+    );
+    let description = optimize
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("description");
+    assert!(description.contains("persistedRun"), "{description}");
+    assert!(description.contains("persistError"), "{description}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_persist_failure_after_finite_objective_reports_persist_error() {
+    let root = parameterized_divider_project();
+    // Block the result store with a regular file where the results
+    // directory belongs, so the persisted re-run's store write fails
+    // after minimization succeeded with a finite objective.
+    std::fs::create_dir_all(root.join(".icstudio")).unwrap();
+    std::fs::write(root.join(".icstudio/results"), b"blocked").unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let raw = serve_raw(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.optimize",
+            // Already-optimal start (output 0.5 at rval=1000): the
+            // objective is finite (0), so the persisted re-run is
+            // attempted and fails in the store.
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":2000,"start":1000}],"persist":true}"#,
+        )],
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let body = structured(&response);
+    // The call still succeeds: the objective and best parameters from
+    // the successful minimization are reported, with `persistedRun`
+    // null and a `persistError` naming the store failure (no run id is
+    // invented for a run that was never stored).
+    let objective = body
+        .get("objective")
+        .and_then(JsonValue::as_f64)
+        .expect("objective");
+    assert!(objective.abs() < 1e-12, "objective {objective}");
+    assert_eq!(body.get("converged"), Some(&JsonValue::Bool(true)));
+    assert_eq!(body.get("persistedRun"), Some(&JsonValue::Null));
+    let persist_error = body
+        .get("persistError")
+        .and_then(JsonValue::as_str)
+        .expect("persistError string");
+    assert!(!persist_error.is_empty(), "{body:?}");
+    let run_at = raw
+        .find("\"persistedRun\":null")
+        .expect("persistedRun null");
+    let error_at = raw.find("\"persistError\":").expect("persistError key");
+    assert!(run_at < error_at, "persistError placement: {raw}");
+    assert!(root.join(".icstudio/results").is_file());
     let _ = std::fs::remove_dir_all(root);
 }

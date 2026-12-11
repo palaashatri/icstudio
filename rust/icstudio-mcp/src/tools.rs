@@ -2000,8 +2000,10 @@ impl McpServer {
     /// strings, `target` is a required finite number, `parameters` is a
     /// required non-empty array of `{name, low, high, start?}` objects
     /// (see [`experiment_optimize_parameters`]), `maxIterations` is an
-    /// optional positive integer, and `tolerance` is an optional positive
-    /// finite number. With no active project the tool reports `-32003`.
+    /// optional positive integer, `tolerance` is an optional positive
+    /// finite number, and `persist` is an optional boolean (default
+    /// `false`; a wrong-typed value is a `-32602`). With no active project
+    /// the tool reports `-32003`.
     /// An unknown schematic is a named `-32001`
     /// (`unknown schematic '<name>'; available: ...`, the CLI
     /// `open_stored_schematic` wording) before any simulation, and an
@@ -2040,14 +2042,33 @@ impl McpServer {
     /// overridden copy, MOSFET model checks against the default device
     /// and model packages, operating point via
     /// `run_netlist_simulation_with_solver` at [`AccuracyMode::Moderate`]
-    /// with the dense solver and no persistence (the CLI consistency
-    /// choice; this slice has no `accuracy`/`solver`/`persist`
-    /// arguments, so nothing is stored and the stored schematic is
-    /// never modified), and node-voltage extraction. The objective is
-    /// `(voltage - target)^2`. A missing or non-finite measure node is
+    /// with the dense solver, and node-voltage extraction. The objective
+    /// is `(voltage - target)^2`. A missing or non-finite measure node is
     /// an `Err` naming the node and the available nodes, so `minimize`
     /// stops the run keeping the accepted state, exactly as the library
     /// documents.
+    ///
+    /// # Persistence (`persist`)
+    ///
+    /// Objective evaluations never persist, exactly as in
+    /// `experiment.corners`/`experiment.montecarlo` (the CLI measure-first
+    /// pattern): the measure is taken from non-persisted runs only. Only
+    /// when `persist` is true and minimization completed with a finite
+    /// objective is the identical operating point re-run exactly once
+    /// with the best (denormalized) parameters through the same entry
+    /// point with `persist=true` (the `simulate --persist` path, no
+    /// separate store writer here), capturing its persisted run id. The
+    /// stored schematic is never modified. Run identity is the
+    /// `icstudio-spice` one (the canonical text of the flattened netlist
+    /// with the best overrides is hashed), so the persisted run is an
+    /// ordinary result-store run under `.icstudio/results`, readable
+    /// like any other run. A null objective (total objective failure)
+    /// stores nothing. A persistence failure on the re-run after a finite
+    /// objective does NOT fail the whole call: the minimization already
+    /// succeeded and its objective/best parameters remain valid, so
+    /// discarding them for a storage failure would lose a good result;
+    /// instead the call succeeds with `persistedRun` null and a
+    /// `persistError` naming the store error (see below).
     ///
     /// On success (including total objective failure, the CLI's exit-0
     /// structured-partial choice) the structured result has the
@@ -2059,7 +2080,21 @@ impl McpServer {
     /// `converged` false), `history` shows at most the first
     /// [`MAX_EXPERIMENT_OPTIMIZE_HISTORY`] accepted objective values
     /// (the initial value, then one per accepted step), and
-    /// `historyLength` is the exact history length.
+    /// `historyLength` is the exact history length. Only when `persist`
+    /// is true the result gains `persistedRun` (the stored run id, or
+    /// `null`) immediately after `historyLength` — mirroring
+    /// `experiment.corners`, where `persistedRuns` follows `failed`, the
+    /// last legacy key; JSON consumers do not depend on key order, but
+    /// this gateway's tests pin this placement. `persistError` (a string
+    /// naming the persistence error) appears after `persistedRun`, and
+    /// only in the one case where the objective was finite but the
+    /// persisted re-run failed; a null objective reports
+    /// `persistedRun` null with no `persistError` and nothing stored.
+    /// Absent or false, both keys are absent and the output is
+    /// byte-identical to the legacy shape. History recording is
+    /// unchanged by `persist` (it still records only the experiment
+    /// summary, never the persisted run id — mirroring the documented
+    /// `experiment.corners` choice).
     pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_optimize_tool_with_setup(id, arguments, None)
     }
@@ -2094,6 +2129,10 @@ impl McpServer {
             };
         let tolerance = match optional_number(arguments, "tolerance", defaults.tolerance) {
             Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let persist = match optional_bool(arguments, "persist") {
+            Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
@@ -2212,15 +2251,22 @@ impl McpServer {
             Ok(library) => library,
             Err(error) => return error_response(id, -32001, &error.0),
         };
-        // The objective: override every optimized parameter on an
+        // The measure: override every optimized parameter on an
         // in-memory copy, flatten over the project library with the
         // named schematic replaced by its overridden copy, run one
-        // operating point (Moderate accuracy, dense solver, no
-        // persistence), read the measure node's voltage, and square its
-        // error against the target. A missing or non-finite node is an
-        // `Err`, so `minimize` stops the run keeping the accepted state,
-        // exactly as the library documents.
-        let objective = |candidate: &icstudio_experiment::Parameters| -> Result<f64, String> {
+        // operating point (Moderate accuracy, dense solver), read the
+        // measure node's voltage, and square its error against the
+        // target. It returns the objective beside the persisted run id
+        // when this call persisted (`None` without persistence, exactly
+        // the flag the caller passes). Minimization only ever calls it
+        // with `persist_run=false` (evaluations never persist, see the
+        // method docs); the single persisted re-run of the best
+        // parameters after minimization calls it with `true`. A missing
+        // or non-finite node is an `Err`, so `minimize` stops the run
+        // keeping the accepted state, exactly as the library documents.
+        let measure_candidate = |candidate: &icstudio_experiment::Parameters,
+                                 persist_run: bool|
+         -> Result<(f64, Option<String>), String> {
             // The minimizer works in normalized unit-box coordinates
             // (see the method docs): denormalize each coordinate
             // back to the parameter's absolute base units, whose `{}`
@@ -2269,7 +2315,7 @@ impl McpServer {
                 &models,
                 &Analysis::Op,
                 AccuracyMode::Moderate,
-                false,
+                persist_run,
                 SolverKind::Dense,
                 false,
             )
@@ -2301,7 +2347,26 @@ impl McpServer {
                 }
             };
             let error = voltage - target;
-            Ok(error * error)
+            // Only the post-minimization re-run passes `persist_run=true`;
+            // minimization evaluations return no run id here. A persisted
+            // run that produced no id is a persistence failure, exactly as
+            // in `experiment_corners_tool`.
+            let persisted_run_id = if persist_run {
+                Some(
+                    run_summary
+                        .persisted_run()
+                        .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            Ok((error * error, persisted_run_id))
+        };
+        // The objective seen by the minimizer: the identical measure with
+        // persistence always off, so no evaluation ever stores a run.
+        let objective = |candidate: &icstudio_experiment::Parameters| {
+            measure_candidate(candidate, false).map(|(value, _)| value)
         };
         // `initial` is the normalized unit-box vector built by the
         // parser; the library minimizes over it unchanged.
@@ -2319,11 +2384,56 @@ impl McpServer {
         // A failed run reports a `NaN` objective and still succeeds as a
         // structured result (see the method docs): the JSON carries the
         // outcome.
-        let body =
-            experiment_optimize_json(&schematic_name, &measure, target, &result, &actual_bounds);
+        //
+        // With `persist=true`, re-run the identical operating point once
+        // with the best (already normalized, so denormalizing inside the
+        // measure reproduces the best absolute parameters) vector and
+        // persistence on — the corners/montecarlo measure-first pattern:
+        // evaluations above never persisted, and only this successful
+        // finite-objective re-run stores a run. A null objective stores
+        // nothing and reports `persistedRun` null with no `persistError`.
+        // A re-run failure after a finite objective still succeeds (see
+        // the method docs for why): `persistedRun` null plus a
+        // `persistError` naming the store error, with the objective and
+        // best parameters still reported.
+        let persisted = if persist {
+            if result.objective.is_finite() {
+                match measure_candidate(&result.parameters, true) {
+                    Ok((_, Some(run_id))) => Some(ExperimentOptimizePersisted {
+                        run_id: Some(run_id),
+                        persist_error: None,
+                    }),
+                    Ok((_, None)) => Some(ExperimentOptimizePersisted {
+                        run_id: None,
+                        persist_error: Some("simulation produced no persisted run".to_string()),
+                    }),
+                    Err(error) => Some(ExperimentOptimizePersisted {
+                        run_id: None,
+                        persist_error: Some(error),
+                    }),
+                }
+            } else {
+                Some(ExperimentOptimizePersisted {
+                    run_id: None,
+                    persist_error: None,
+                })
+            }
+        } else {
+            None
+        };
+        let body = experiment_optimize_json(
+            &schematic_name,
+            &measure,
+            target,
+            &result,
+            &actual_bounds,
+            persisted.as_ref(),
+        );
         // Record exactly one history line after the structured result
         // (including the null-objective one), mirroring the CLI; silent
-        // best-effort on failure (see `record_experiment_history`).
+        // best-effort on failure (see `record_experiment_history`). The
+        // payload is unchanged by `persist` (never the persisted run id,
+        // mirroring `experiment_corners_tool`).
         let objective_json = if result.objective.is_finite() {
             experiment_corner_number(result.objective)
         } else {
@@ -4420,10 +4530,28 @@ fn experiment_yield_json(
     )
 }
 
+/// The persisted re-run outcome of `experiment.optimize` with
+/// `persist=true`: the stored run id, or `None` when no run was stored
+/// (a null objective stores nothing; a failed re-run stores nothing
+/// either). `persist_error` names the persistence failure and is set
+/// only when the objective was finite but the persisted re-run failed.
+/// Passed to [`experiment_optimize_json`] as an `Option`: the outer
+/// `None` means `persist` was absent or false (no output keys at all).
+struct ExperimentOptimizePersisted {
+    run_id: Option<String>,
+    persist_error: Option<String>,
+}
+
 /// The bounded JSON body of `experiment.optimize`, with the
 /// CLI-identical keys
 /// `{schematic,measure,target,parameters,objective,iterations,converged,history,historyLength}`
-/// (see the CLI `experiment optimize` output). The result's parameters
+/// (see the CLI `experiment optimize` output), plus — only with
+/// `persist=true` — `persistedRun` immediately after `historyLength`
+/// (mirroring `experiment.corners`, where `persistedRuns` follows
+/// `failed`, the last legacy key; JSON consumers do not depend on key
+/// order, but the tests pin this placement), and a `persistError`
+/// string after it only when a finite objective's persisted re-run
+/// failed. The result's parameters
 /// are the minimizer's normalized unit-box coordinates;
 /// `actual_bounds` denormalizes them back to absolute base units for
 /// the output. Numbers are rendered exactly as `experiment.corners`
@@ -4440,6 +4568,7 @@ fn experiment_optimize_json(
     target: f64,
     result: &icstudio_experiment::OptimizeResult,
     actual_bounds: &BTreeMap<String, (f64, f64)>,
+    persisted: Option<&ExperimentOptimizePersisted>,
 ) -> String {
     let parameters = result
         .parameters
@@ -4464,8 +4593,24 @@ fn experiment_optimize_json(
         .map(|value| experiment_corner_number(*value))
         .collect::<Vec<_>>()
         .join(",");
+    // Absent entirely (empty string) when `persist` was not given,
+    // keeping the legacy output byte-identical.
+    let persisted = match persisted {
+        Some(outcome) => {
+            let run_id = match &outcome.run_id {
+                Some(run_id) => json_string(run_id),
+                None => "null".to_string(),
+            };
+            let persist_error = match &outcome.persist_error {
+                Some(error) => format!(",\"persistError\":{}", json_string(error)),
+                None => String::new(),
+            };
+            format!(",\"persistedRun\":{run_id}{persist_error}")
+        }
+        None => String::new(),
+    };
     format!(
-        "{{\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":{{{parameters}}},\"objective\":{objective},\"iterations\":{},\"converged\":{},\"history\":[{history}],\"historyLength\":{}}}",
+        "{{\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":{{{parameters}}},\"objective\":{objective},\"iterations\":{},\"converged\":{},\"history\":[{history}],\"historyLength\":{}{persisted}}}",
         json_string(schematic_name),
         json_string(measure),
         experiment_corner_number(target),
