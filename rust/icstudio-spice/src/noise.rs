@@ -178,7 +178,11 @@ impl Circuit {
     ///
     /// The output is the small-signal voltage at `output_node`; `points`
     /// frequencies are spaced logarithmically (SPICE `dec` semantics), as in
-    /// [`Circuit::ac_results`].
+    /// [`Circuit::ac_results`]. The default parameters take their
+    /// temperature from the circuit temperature when one is set
+    /// ([`Circuit::set_temperature_k`]), so the `4 k T` thermal terms follow
+    /// the same corner as the operating point; with no circuit temperature
+    /// they use the nominal 300.15 K, as before.
     pub fn noise(
         &self,
         output_node: &str,
@@ -187,13 +191,17 @@ impl Circuit {
         stop_frequency: f64,
         points: usize,
     ) -> Result<NoiseResult, SimError> {
+        let parameters = NoiseParameters {
+            temperature_k: self.effective_temperature_k(),
+            ..NoiseParameters::default()
+        };
         self.noise_with_parameters(
             output_node,
             input_source,
             start_frequency,
             stop_frequency,
             points,
-            &NoiseParameters::default(),
+            &parameters,
         )
     }
 
@@ -309,12 +317,13 @@ impl Circuit {
                     card,
                     ..
                 } => {
+                    let card = self.bsim4_card_at_temperature(card);
                     let device = bsim4_operating_point(
                         point.voltage_at(*drain),
                         point.voltage_at(*gate),
                         point.voltage_at(*source),
                         point.voltage_at(*bulk),
-                        card,
+                        &card,
                     );
                     sources.push(NoiseSource {
                         from: *drain,

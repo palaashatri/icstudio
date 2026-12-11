@@ -15,6 +15,22 @@
 //! subset is provided by [`veriloga`] ([`Circuit::verilog_a`]); full compact
 //! models and the complete Verilog-A language arrive in later milestones.
 //!
+//! # Temperature
+//!
+//! A circuit temperature ([`Circuit::set_temperature_k`]) is threaded only to
+//! the evaluators that consume one: the BSIM4-subset card (its `KT1`/`UTE`
+//! threshold and mobility shifts and its thermal voltage, evaluated at the
+//! circuit temperature instead of the card's own `temperature_k` for the
+//! run), Verilog-A `$temperature`/`$vt`, and the default noise thermal terms
+//! (`4 k T`). With no circuit temperature set, BSIM cards keep their own
+//! card temperature and the other evaluators use the nominal 300.15 K
+//! (`NOMINAL_TEMPERATURE_K` in `icstudio-models`), exactly as before. The
+//! Level-1 MOSFET card has no temperature coefficient, the Shockley diode
+//! carries an explicit `thermal_voltage` card field, and linear elements
+//! have no temperature coefficients, so those models are unaffected by a
+//! circuit temperature by construction: no temperature effect is applied
+//! where a model does not define one.
+//!
 //! External ngspice/Xyce engines are available through [`oracle`] as optional,
 //! process-isolated corroboration only: the native engine here is authoritative
 //! (constitution §15.3 and §26), and an oracle is skipped when its binary is
@@ -61,8 +77,8 @@ pub use simulate::{
     SimulationSummary, SweepSummary, UNVERSIONED_PROJECT_ID, VOLTAGE_DIGITS,
     adaptive_options_for_accuracy, build_run_manifest, device_model_package, device_package,
     load_circuit, mosfet_model, results_root, run_identity, run_netlist_simulation,
-    run_netlist_simulation_with_solver, run_simulation, run_simulation_with_accuracy,
-    schematic_library, significant,
+    run_netlist_simulation_with_solver, run_netlist_simulation_with_temperature, run_simulation,
+    run_simulation_with_accuracy, schematic_library, significant,
 };
 pub use verilog::{VerilogError, parse_verilog};
 pub use veriloga::{
@@ -556,6 +572,9 @@ pub struct Circuit {
     node_index: HashMap<String, usize>,
     elements: Vec<Element>,
     solver: SolverKind,
+    /// Optional simulation temperature in kelvin; `None` is the historical
+    /// behaviour (see [`Circuit::set_temperature_k`]).
+    temperature_k: Option<f64>,
 }
 
 impl Default for Circuit {
@@ -574,6 +593,7 @@ impl Circuit {
             node_index,
             elements: Vec::new(),
             solver: SolverKind::default(),
+            temperature_k: None,
         }
     }
 
@@ -596,6 +616,62 @@ impl Circuit {
     pub fn with_solver(mut self, solver: SolverKind) -> Self {
         self.solver = solver;
         self
+    }
+
+    /// Simulation (device) temperature in kelvin, when one has been set
+    /// with [`Circuit::set_temperature_k`]. `None` (the default) is the
+    /// historical behaviour: BSIM4-subset cards evaluate at their own card
+    /// `temperature_k`, and Verilog-A and the default noise terms evaluate
+    /// at the nominal 300.15 K.
+    pub fn temperature_k(&self) -> Option<f64> {
+        self.temperature_k
+    }
+
+    /// Sets (or clears, with `None`) the simulation temperature in kelvin
+    /// for subsequent analyses.
+    ///
+    /// The temperature is threaded only to evaluators that consume one:
+    /// BSIM4-subset cards (evaluated at this temperature instead of their
+    /// card `temperature_k`; the stored cards are not mutated), Verilog-A
+    /// `$temperature`/`$vt`, and the default [`Circuit::noise`] thermal
+    /// terms. The Level-1 card has no temperature coefficient, the diode's
+    /// `thermal_voltage` is an explicit card field, and linear elements
+    /// have no temperature coefficients, so those evaluations are unchanged
+    /// at any circuit temperature. Clearing with `None` restores the
+    /// historical behaviour exactly.
+    ///
+    /// A set temperature must be finite and positive.
+    pub fn set_temperature_k(&mut self, temperature_k: Option<f64>) -> Result<&mut Self, SimError> {
+        if let Some(temperature_k) = temperature_k
+            && (!temperature_k.is_finite() || temperature_k <= 0.0)
+        {
+            return Err(invalid(format!(
+                "temperature must be finite and positive (kelvin), got {temperature_k}"
+            )));
+        }
+        self.temperature_k = temperature_k;
+        Ok(self)
+    }
+
+    /// Temperature for evaluators without a card temperature of their own
+    /// (Verilog-A, default noise): the circuit temperature when set, else
+    /// the nominal 300.15 K the engine has always used.
+    fn effective_temperature_k(&self) -> f64 {
+        self.temperature_k
+            .unwrap_or(icstudio_models::NOMINAL_TEMPERATURE_K)
+    }
+
+    /// A BSIM4-subset card as evaluated under this circuit's temperature:
+    /// at the circuit temperature when one is set, otherwise the card
+    /// unchanged (including its own `temperature_k`).
+    fn bsim4_card_at_temperature(&self, card: &Bsim4Subset) -> Bsim4Subset {
+        match self.temperature_k {
+            Some(temperature_k) => Bsim4Subset {
+                temperature_k,
+                ..*card
+            },
+            None => *card,
+        }
     }
 
     /// Registers (or looks up) a node by name. `"0"` is always ground.
@@ -1398,8 +1474,10 @@ impl Circuit {
                         operating_point.voltage_at(*source),
                         operating_point.voltage_at(*bulk),
                     );
-                    let point =
-                        bsim4_operating_point(voltages.0, voltages.1, voltages.2, voltages.3, card);
+                    let card = self.bsim4_card_at_temperature(card);
+                    let point = bsim4_operating_point(
+                        voltages.0, voltages.1, voltages.2, voltages.3, &card,
+                    );
                     complex_mosfet(
                         &mut matrix,
                         nodes,
@@ -1426,6 +1504,7 @@ impl Circuit {
                     // AC linearizes at the operating point: dynamic branches
                     // are open (the subset has no j omega companion stamp).
                     let options = veriloga::EvalOptions {
+                        temperature_k: self.effective_temperature_k(),
                         dynamics: veriloga::DynamicsMode::OperatingPoint,
                         ..veriloga::EvalOptions::default()
                     };
@@ -2209,8 +2288,10 @@ impl Circuit {
                         terminal_voltages(x, *drain, *gate, *source, *bulk),
                         previous.map(|old| terminal_voltages(old, *drain, *gate, *source, *bulk)),
                     );
-                    let point =
-                        bsim4_operating_point(voltages.0, voltages.1, voltages.2, voltages.3, card);
+                    let card = self.bsim4_card_at_temperature(card);
+                    let point = bsim4_operating_point(
+                        voltages.0, voltages.1, voltages.2, voltages.3, &card,
+                    );
                     // The subset already handles reverse mode internally
                     // (drain/source swap for Vds < 0), so its derivatives are
                     // stamped directly; Level-1 instead transforms them in
@@ -2231,7 +2312,7 @@ impl Circuit {
                             [*drain, *gate, *source, *bulk],
                             voltages,
                             previous,
-                            card,
+                            &card,
                             state.time_step,
                         );
                     }
@@ -2260,7 +2341,12 @@ impl Circuit {
                         *slot = Some(values.clone());
                     }
                     let empty = BTreeMap::new();
-                    let options = verilog_a_options(transient, element_index, &empty);
+                    let options = verilog_a_options(
+                        transient,
+                        element_index,
+                        &empty,
+                        self.effective_temperature_k(),
+                    );
                     let evaluation = verilog_a_evaluation(module, parameters, &values, &options)?;
                     for ((positive, negative), current) in &evaluation.currents {
                         let a = terminals[*positive];
@@ -2339,7 +2425,7 @@ impl Circuit {
                 None => veriloga::DynamicsMode::OperatingPoint,
             };
             let options = veriloga::EvalOptions {
-                temperature_k: icstudio_models::NOMINAL_TEMPERATURE_K,
+                temperature_k: self.effective_temperature_k(),
                 initial_step: time_step.is_none(),
                 dynamics,
             };
@@ -2383,15 +2469,17 @@ struct TransientState<'a> {
     previous: &'a [f64],
 }
 
-/// Evaluation options for one Verilog-A element of a circuit.
+/// Evaluation options for one Verilog-A element of a circuit, at the
+/// circuit's effective temperature (`temperature_k`, kelvin).
 fn verilog_a_options<'a>(
     transient: Option<&'a TransientState<'_>>,
     element_index: usize,
     empty: &'a BTreeMap<veriloga::Position, f64>,
+    temperature_k: f64,
 ) -> veriloga::EvalOptions<'a> {
     match transient {
         Some(state) => veriloga::EvalOptions {
-            temperature_k: icstudio_models::NOMINAL_TEMPERATURE_K,
+            temperature_k,
             initial_step: false,
             dynamics: veriloga::DynamicsMode::Transient {
                 time_step: state.time_step,
@@ -2399,7 +2487,7 @@ fn verilog_a_options<'a>(
             },
         },
         None => veriloga::EvalOptions {
-            temperature_k: icstudio_models::NOMINAL_TEMPERATURE_K,
+            temperature_k,
             initial_step: true,
             dynamics: veriloga::DynamicsMode::OperatingPoint,
         },

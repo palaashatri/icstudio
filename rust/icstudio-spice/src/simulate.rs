@@ -249,6 +249,20 @@ pub struct SimulationRequest {
     /// request. Tolerances are derived from the run's accuracy mode (see
     /// [`adaptive_options_for_accuracy`]).
     pub adaptive: bool,
+    /// Simulation (device) temperature in kelvin, when a temperature corner
+    /// is requested. `None` (the default) reproduces the historical
+    /// behaviour and run ids exactly: BSIM4-subset cards evaluate at their
+    /// own card temperature, and Verilog-A `$temperature`/`$vt` and the
+    /// noise thermal terms evaluate at the nominal 300.15 K.
+    ///
+    /// When set, the temperature is threaded only to evaluators that
+    /// consume one (BSIM4-subset cards, Verilog-A, noise); the Level-1
+    /// card, the diode's explicit `thermal_voltage`, and linear elements
+    /// are unaffected (see [`Circuit::set_temperature_k`]). A set
+    /// temperature is folded into the run identity, so a corner run never
+    /// collides with the nominal run; absent (`None`) adds nothing to the
+    /// identity text.
+    pub temperature_k: Option<f64>,
 }
 
 impl SimulationRequest {
@@ -263,6 +277,7 @@ impl SimulationRequest {
             persist: false,
             solver: SolverKind::Dense,
             adaptive: false,
+            temperature_k: None,
         }
     }
 
@@ -366,6 +381,16 @@ impl SimulationRequest {
     /// non-transient analysis is rejected by the shared runner.
     pub fn with_adaptive(mut self, adaptive: bool) -> Self {
         self.adaptive = adaptive;
+        self
+    }
+
+    /// Selects the simulation (device) temperature in kelvin for the run
+    /// (the default is `None`: historical behaviour, nominal 300.15 K where
+    /// a model has no card temperature of its own). A non-positive or
+    /// non-finite temperature is rejected by the shared runner as a
+    /// malformed request.
+    pub fn with_temperature_k(mut self, temperature_k: Option<f64>) -> Self {
+        self.temperature_k = temperature_k;
         self
     }
 }
@@ -1032,6 +1057,7 @@ pub fn run_simulation_with_accuracy(
     accuracy: AccuracyMode,
 ) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(request.adaptive, &request.analysis)?;
+    validate_temperature(request.temperature_k)?;
     let (mut circuit, canonical) = load_bound(
         root,
         &request.schematic_name,
@@ -1039,6 +1065,7 @@ pub fn run_simulation_with_accuracy(
         &request.model_package,
     )?;
     circuit.set_solver(request.solver);
+    apply_temperature(&mut circuit, request.temperature_k);
     // Node and source defaults are filled in before hashing, so an omitted
     // default and its explicit value are the same run.
     let analysis = request.analysis.resolve(&circuit)?;
@@ -1053,6 +1080,63 @@ pub fn run_simulation_with_accuracy(
         request.persist,
         request.solver,
         request.adaptive,
+        request.temperature_k,
+    )
+}
+
+/// Rejects a non-positive or non-finite simulation temperature: a malformed
+/// request (`SimulationErrorKind::Request`), never a solver run. `None`
+/// always passes (historical behaviour).
+fn validate_temperature(temperature_k: Option<f64>) -> Result<(), SimulationError> {
+    if let Some(temperature_k) = temperature_k
+        && (!temperature_k.is_finite() || temperature_k <= 0.0)
+    {
+        return Err(SimulationError::request(format!(
+            "temperature must be finite and positive (kelvin), got {temperature_k}"
+        )));
+    }
+    Ok(())
+}
+
+/// Applies a validated request temperature to the bound circuit. The caller
+/// validated it with [`validate_temperature`], so the setter cannot reject
+/// it here.
+fn apply_temperature(circuit: &mut Circuit, temperature_k: Option<f64>) {
+    if temperature_k.is_some() {
+        let _ = circuit.set_temperature_k(temperature_k);
+    }
+}
+
+/// The run-identity input text: canonical netlist, model package, accuracy,
+/// solver, the adaptive flag, an optional temperature line, and the analysis
+/// parameters (see [`Analysis::identity_text`]).
+///
+/// With no temperature requested the text is byte-identical to the format
+/// used before temperature corners existed, so historical run ids are
+/// preserved. A requested temperature always adds its line, even at the
+/// nominal 300.15 K, because `Some(300.15)` is not the same request as
+/// absent: it also pins BSIM4 cards that carry a non-nominal card
+/// temperature to 300.15 K for the run.
+#[allow(clippy::too_many_arguments)]
+fn run_input_text(
+    canonical: &str,
+    model_package_name: &str,
+    accuracy: AccuracyMode,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+    analysis: &Analysis,
+) -> String {
+    let temperature = match temperature_k {
+        Some(temperature_k) => format!("temperature: {}\n", canonical_number(temperature_k)),
+        None => String::new(),
+    };
+    format!(
+        "{canonical}model-package: {model_package_name}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{temperature}{}",
+        accuracy.name(),
+        solver.name(),
+        adaptive,
+        analysis.identity_text()
     )
 }
 
@@ -1102,7 +1186,9 @@ pub fn run_netlist_simulation(
 ///
 /// The solver and adaptive flag are part of the run identity exactly as in
 /// [`run_simulation_with_accuracy`], so a netlist run and a stored-schematic
-/// run of the same circuit and configuration share one run id.
+/// run of the same circuit and configuration share one run id. No
+/// temperature corner is requested (the historical behaviour); use
+/// [`run_netlist_simulation_with_temperature`] for one.
 #[allow(clippy::too_many_arguments)]
 pub fn run_netlist_simulation_with_solver(
     root: &Path,
@@ -1115,10 +1201,47 @@ pub fn run_netlist_simulation_with_solver(
     solver: SolverKind,
     adaptive: bool,
 ) -> Result<SimulationSummary, SimulationError> {
+    run_netlist_simulation_with_temperature(
+        root,
+        netlist,
+        schematic_name,
+        models,
+        analysis,
+        accuracy,
+        persist,
+        solver,
+        adaptive,
+        None,
+    )
+}
+
+/// [`run_netlist_simulation_with_solver`] under an optional simulation
+/// temperature (`temperature_k`, kelvin).
+///
+/// `None` is the historical behaviour and run identity; `Some(t)` runs the
+/// temperature corner described on [`SimulationRequest::temperature_k`]
+/// and folds the temperature into the run identity. A non-positive or
+/// non-finite temperature is a malformed request
+/// ([`SimulationErrorKind::Request`]).
+#[allow(clippy::too_many_arguments)]
+pub fn run_netlist_simulation_with_temperature(
+    root: &Path,
+    netlist: &Netlist,
+    schematic_name: &str,
+    models: &DeviceModelPackage,
+    analysis: &Analysis,
+    accuracy: AccuracyMode,
+    persist: bool,
+    solver: SolverKind,
+    adaptive: bool,
+    temperature_k: Option<f64>,
+) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
+    validate_temperature(temperature_k)?;
     let canonical = SpiceWriter::canonical_text(netlist)?;
     let mut circuit = crate::netlist::from_netlist_with_model_package(netlist, models)?;
     circuit.set_solver(solver);
+    apply_temperature(&mut circuit, temperature_k);
     let analysis = analysis.resolve(&circuit)?;
     run_bound(
         root,
@@ -1131,6 +1254,7 @@ pub fn run_netlist_simulation_with_solver(
         persist,
         solver,
         adaptive,
+        temperature_k,
     )
 }
 
@@ -1148,20 +1272,27 @@ fn run_bound(
     persist: bool,
     solver: SolverKind,
     adaptive: bool,
+    temperature_k: Option<f64>,
 ) -> Result<SimulationSummary, SimulationError> {
     validate_adaptive(adaptive, analysis)?;
+    validate_temperature(temperature_k)?;
     // The model package and accuracy mode change the electrical result and
     // the analysis parameters change the sampled data, so all are part of the
     // identity. The solver kind and the adaptive flag change the numerical
     // path (and therefore the sampled data), so they are folded in too:
     // different configurations never collide, identical ones keep one id.
-    let run_input = format!(
-        "{canonical}model-package: {}\naccuracy: {}\nsolver: {}\nadaptive: {}\n{}",
+    // A requested temperature changes the electrical result for the models
+    // that consume it and is folded in the same way, but only when present:
+    // absent adds nothing, preserving historical run ids byte-identically
+    // (see `run_input_text`).
+    let run_input = run_input_text(
+        canonical,
         model_package_name,
-        accuracy.name(),
-        solver.name(),
+        accuracy,
+        solver,
         adaptive,
-        analysis.identity_text()
+        temperature_k,
+        analysis,
     );
     let (run_id, input_hash) = run_identity(schematic_name, analysis.name(), &run_input);
     let (project_id, project_revision) = project_identity(root, persist)?;
@@ -1806,6 +1937,81 @@ mod tests {
         assert_eq!(summary.maximum, 198.0);
         assert_eq!(summary.first, 0.0);
         assert_eq!(summary.last, 198.0);
+    }
+
+    #[test]
+    fn absent_temperature_keeps_the_legacy_run_input_byte_identically() {
+        let canonical = ".subckt divider\n.ends divider\n";
+        let analysis = Analysis::Dc {
+            source: "V_V1".to_string(),
+            start: 0.0,
+            stop: 1.0,
+            step: 0.1,
+        };
+        let absent = run_input_text(
+            canonical,
+            "open_demo_level1",
+            AccuracyMode::Moderate,
+            SolverKind::Dense,
+            false,
+            None,
+            &analysis,
+        );
+        // The exact format in force before temperature corners existed.
+        let legacy = format!(
+            "{canonical}model-package: open_demo_level1\naccuracy: {}\nsolver: {}\nadaptive: false\n{}",
+            AccuracyMode::Moderate.name(),
+            SolverKind::Dense.name(),
+            analysis.identity_text()
+        );
+        assert_eq!(absent, legacy);
+        // A requested temperature adds exactly one line and a new identity,
+        // including at the nominal temperature (see `run_input_text`).
+        for temperature_k in [350.0, icstudio_models::NOMINAL_TEMPERATURE_K] {
+            let corner = run_input_text(
+                canonical,
+                "open_demo_level1",
+                AccuracyMode::Moderate,
+                SolverKind::Dense,
+                false,
+                Some(temperature_k),
+                &analysis,
+            );
+            assert_ne!(corner, absent, "temperature {temperature_k} K");
+            assert!(
+                corner.contains(&format!(
+                    "temperature: {}\n",
+                    canonical_number(temperature_k)
+                )),
+                "corner identity must name its temperature: {corner:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn temperature_defaults_to_absent_and_validates_as_a_request() {
+        let request = SimulationRequest::op("divider");
+        assert_eq!(request.temperature_k, None);
+        let request = request.with_temperature_k(Some(350.0));
+        assert_eq!(request.temperature_k, Some(350.0));
+        assert_eq!(request.with_temperature_k(None).temperature_k, None);
+
+        for valid in [
+            None,
+            Some(350.0),
+            Some(icstudio_models::NOMINAL_TEMPERATURE_K),
+        ] {
+            validate_temperature(valid).unwrap();
+        }
+        for invalid in [Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            let error = validate_temperature(invalid).unwrap_err();
+            assert_eq!(error.kind(), SimulationErrorKind::Request, "{invalid:?}");
+            assert!(
+                error.message().contains("temperature"),
+                "invalid {invalid:?}: {}",
+                error.message()
+            );
+        }
     }
 
     #[test]
