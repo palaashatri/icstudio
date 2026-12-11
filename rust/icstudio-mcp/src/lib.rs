@@ -282,6 +282,10 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"experiment.run\",\"title\":\"Run saved experiment\",\
 \"description\":\"Load the saved experiment setup name under the active project, shallow-validate it exactly as a save, and execute it through the corresponding experiment tool (corners, montecarlo, optimize, sensitivity, or yield) with its stored per-kind arguments, returning that tool's structured result unchanged. Nothing is persisted and the stored setup is unchanged (the annotations mirror the experiment tools); an unknown name is a named error and a corrupt stored file fails the call naming the setup.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Saved experiment setup name\"}},\"required\":[\"name\"],\"additionalProperties\":false},\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+{\"name\":\"experiment.history\",\"title\":\"Read experiment run history\",\
+\"description\":\"Return the experiment run-history records stored under the active project (.icstudio/experiments/history.jsonl) as {entries,total,shown}, in log order, mirroring the CLI experiment history command: entries are the stored records, total is the exact number matching the filters, and shown is the number actually returned. Optional exact-match filters schematic and kind (an unknown kind lists the kinds) and an optional positive-integer limit showing only the last N matching records. A missing history file is an empty history; a corrupt line fails the call naming the line. The one-shot experiment tools and experiment.run append one history line per completed run.\",\
+\"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Exact-match filter on the record schematic name\"},\"kind\":{\"type\":\"string\",\"enum\":[\"corners\",\"montecarlo\",\"optimize\",\"sensitivity\",\"yield\"],\"description\":\"Exact-match filter on the record kind\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Positive integer; show only the last N matching records\"}},\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
@@ -656,6 +660,7 @@ impl McpServer {
             | "experiment.save"
             | "experiment.delete"
             | "experiment.run"
+            | "experiment.history"
             | "drc.run"
             | "lvs.run"
             | "pex.run"
@@ -711,6 +716,7 @@ impl McpServer {
                     "experiment.save" => self.experiment_save_tool(id, &arguments),
                     "experiment.delete" => self.experiment_delete_tool(id, &arguments),
                     "experiment.run" => self.experiment_run_tool(id, &arguments),
+                    "experiment.history" => self.experiment_history_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
                     "pex.run" => self.pex_run_tool(id, &arguments),

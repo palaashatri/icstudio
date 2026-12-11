@@ -56,7 +56,23 @@
 //! or a spec that fails the same shallow validation as a save). `list`
 //! therefore returns nothing when any stored file is corrupt. `delete`,
 //! by contrast, does not validate the document: it removes the named file.
+//!
+//! The same store owns the append-only run-history log
+//! (`.icstudio/experiments/history.jsonl`, deliberately not `.json` so a
+//! listing never mistakes it for a setup): one compact JSON object per
+//! completed experiment arm, `{"seq":N,"kind":..,"schematic":..,
+//! "measure":..,"setup":..|null,"summary":{..},"inputHash":".."}` with no
+//! wall-clock timestamps. [`ExperimentStore::append_history`] allocates
+//! `seq` as `max(non-empty line count, last line's seq) + 1` and
+//! [`ExperimentStore::read_history`] validates every line the CLI history
+//! listing has always validated (parseable object with a positive-integer
+//! `seq` and string `kind`/`schematic`), failing with a named line error.
+//! The per-kind `summary` value and the canonical input descriptor behind
+//! `inputHash` are built by the callers (CLI and MCP share the descriptor
+//! builders below, so both surfaces hash identical inputs identically);
+//! the store only appends and reads raw records.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +86,10 @@ use crate::store::STATE_DIRECTORY;
 pub const EXPERIMENTS_DIRECTORY: &str = "experiments";
 /// File extension of a stored experiment setup.
 pub const EXPERIMENT_EXTENSION: &str = "json";
+/// File name of the experiment run-history log inside the saved-setups
+/// directory. The `.jsonl` extension is deliberately not `.json`, so
+/// [`ExperimentStore::list`] never mistakes the log for a saved setup.
+pub const EXPERIMENT_HISTORY_FILE: &str = "history.jsonl";
 
 /// Maximum bytes of a saved experiment setup: the canonical stored
 /// document at save time and the stored file at read time. Specs are small
@@ -127,6 +147,21 @@ pub enum ExperimentStoreError {
     Store { name: String, source: io::Error },
     /// Removing the stored experiment failed.
     Delete { name: String, source: io::Error },
+    /// Creating the experiment-history directory failed.
+    CreateHistoryDirectory { path: PathBuf, source: io::Error },
+    /// Reading the experiment-history log failed for a non-missing reason.
+    ReadHistory { path: PathBuf, source: io::Error },
+    /// Opening the experiment-history log for appending failed.
+    OpenHistory { path: PathBuf, source: io::Error },
+    /// Writing (or flushing/syncing) the experiment-history log failed.
+    WriteHistory { path: PathBuf, source: io::Error },
+    /// One history line is corrupt; `line` is the 1-based physical line
+    /// number in the log at `path`.
+    InvalidHistoryLine {
+        line: usize,
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl std::fmt::Display for ExperimentStoreError {
@@ -174,6 +209,31 @@ impl std::fmt::Display for ExperimentStoreError {
             ExperimentStoreError::Delete { name, source } => {
                 write!(f, "cannot delete experiment '{name}': {source}")
             }
+            ExperimentStoreError::CreateHistoryDirectory { path, source } => write!(
+                f,
+                "cannot create experiment history directory '{}': {source}",
+                path.display()
+            ),
+            ExperimentStoreError::ReadHistory { path, source } => write!(
+                f,
+                "cannot read experiment history '{}': {source}",
+                path.display()
+            ),
+            ExperimentStoreError::OpenHistory { path, source } => write!(
+                f,
+                "cannot open experiment history '{}' for appending: {source}",
+                path.display()
+            ),
+            ExperimentStoreError::WriteHistory { path, source } => write!(
+                f,
+                "cannot write experiment history '{}': {source}",
+                path.display()
+            ),
+            ExperimentStoreError::InvalidHistoryLine { line, path, reason } => write!(
+                f,
+                "invalid experiment history line {line} in '{}': {reason}",
+                path.display()
+            ),
         }
     }
 }
@@ -195,6 +255,27 @@ pub struct StoredExperiment {
     pub kind: String,
     pub spec: JsonValue,
     pub document: JsonValue,
+}
+
+/// One run-history record without its allocated `seq`: everything
+/// [`ExperimentStore::append_history`] writes besides `seq`. `summary` is
+/// the kind-specific outcome object copied from the arm's printed output
+/// (corners/montecarlo: `{"failed":N,"summary":{...}|null}`; optimize:
+/// `{"objective":number|null,"iterations":N,"converged":bool}`;
+/// sensitivity: `{"nominal":NUMBER}`; yield:
+/// `{"passing":N,"samples":N,"yield":FRACTION,"failedMeasures":N}`), and
+/// `input_hash` is [`experiment_history_input_hash`] of the arm's
+/// canonical input descriptor (see the descriptor builders below).
+/// `setup` is the saved setup's name for a run through `experiment run`
+/// and `None` (recorded as `null`) for a direct one-shot arm.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExperimentHistoryRecord {
+    pub kind: String,
+    pub schematic: String,
+    pub measure: String,
+    pub setup: Option<String>,
+    pub summary: JsonValue,
+    pub input_hash: String,
 }
 
 /// Durable store of saved experiment setups under a project root.
@@ -438,6 +519,165 @@ impl ExperimentStore {
         })?;
         Ok(checked)
     }
+
+    /// Path of the run-history log under `project`:
+    /// `<project>/.icstudio/experiments/history.jsonl`.
+    pub fn history_path(project: &Path) -> PathBuf {
+        Self::root(project).join(EXPERIMENT_HISTORY_FILE)
+    }
+
+    /// Appends exactly one run-history line for `record`, allocating its
+    /// `seq` from the existing log, and returns the allocated `seq`.
+    ///
+    /// `seq` allocation reads the existing log and takes
+    /// `max(non-empty line count, the last non-empty line's seq when it
+    /// parses) + 1` (1 for a missing or empty log). Under the append-only
+    /// writer invariant the lines are numbered 1, 2, ... contiguously, so
+    /// the line count and the last seq agree and the next seq is exactly
+    /// last + 1; taking the max of the two also stays ahead of a log whose
+    /// lines were renumbered by hand, and a corrupt last line falls back
+    /// to the line count. A pre-existing log without a trailing newline
+    /// (never produced by this writer, but possible by hand) gets a
+    /// separator newline first, or the new record would merge into the
+    /// last line. The appended line is flushed and synced.
+    ///
+    /// Honest race bound: the count/read and the append are not atomic
+    /// and no locking is taken — the surfaces are single-writer by
+    /// convention, and two writers appending concurrently may read the
+    /// same count and duplicate a `seq` (the lines themselves still land
+    /// intact via one append-mode write each). Building locking for that
+    /// case is deliberately out of scope.
+    pub fn append_history(
+        project: &Path,
+        record: &ExperimentHistoryRecord,
+    ) -> Result<u64, ExperimentStoreError> {
+        let directory = Self::root(project);
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            ExperimentStoreError::CreateHistoryDirectory {
+                path: directory.clone(),
+                source: error,
+            }
+        })?;
+        let path = Self::history_path(project);
+        let mut line_count: u64 = 0;
+        let mut last_seq: u64 = 0;
+        // A pre-existing log without a trailing newline (never produced
+        // by this writer, but possible by hand) needs one before the
+        // append, or the new record would merge into the last line.
+        let mut needs_separator_newline = false;
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                needs_separator_newline = !content.is_empty() && !content.ends_with('\n');
+                let mut last_nonempty: Option<&str> = None;
+                for line in content.lines() {
+                    if !line.trim().is_empty() {
+                        line_count += 1;
+                        last_nonempty = Some(line);
+                    }
+                }
+                if let Some(line) = last_nonempty
+                    && let Ok(value) = parse(line.trim())
+                    && let Some(seq) = experiment_history_seq(&value)
+                {
+                    last_seq = seq;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(ExperimentStoreError::ReadHistory {
+                    path: path.clone(),
+                    source: error,
+                });
+            }
+        }
+        let seq = line_count.max(last_seq) + 1;
+        let setup_json = match &record.setup {
+            Some(name) => json_string(name),
+            None => "null".to_string(),
+        };
+        let line = format!(
+            "{{\"seq\":{seq},\"kind\":{},\"schematic\":{},\"measure\":{},\"setup\":{setup_json},\"summary\":{},\"inputHash\":{}}}",
+            json_string(&record.kind),
+            json_string(&record.schematic),
+            json_string(&record.measure),
+            experiment_ordered_json(&record.summary),
+            json_string(&record.input_hash)
+        );
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| ExperimentStoreError::OpenHistory {
+                path: path.clone(),
+                source: error,
+            })?;
+        let write_failed = |error: io::Error| ExperimentStoreError::WriteHistory {
+            path: path.clone(),
+            source: error,
+        };
+        if needs_separator_newline {
+            file.write_all(b"\n").map_err(write_failed)?;
+        }
+        file.write_all(line.as_bytes()).map_err(write_failed)?;
+        file.write_all(b"\n").map_err(write_failed)?;
+        file.flush().map_err(write_failed)?;
+        file.sync_all().map_err(write_failed)?;
+        Ok(seq)
+    }
+
+    /// Every record of the run-history log under `project`, in log order;
+    /// a missing log is an empty history, not an error. Blank lines are
+    /// ignored. Any other line that is not a valid history record
+    /// (unparseable JSON, a non-object, a missing/invalid `seq`, or a
+    /// missing/non-string `kind`/`schematic`) is corrupt: the whole read
+    /// fails with `invalid experiment history line <n> in '<path>': ...`
+    /// naming the physical line number. A log path that exists but
+    /// cannot be read (for example it is a directory) is likewise a
+    /// named failure. Filtering (schematic/kind/limit) is the caller's.
+    pub fn read_history(project: &Path) -> Result<Vec<JsonValue>, ExperimentStoreError> {
+        let path = Self::history_path(project);
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(ExperimentStoreError::ReadHistory {
+                    path,
+                    source: error,
+                });
+            }
+        };
+        let mut records = Vec::new();
+        for (index, line) in content.lines().enumerate() {
+            let line_number = index + 1;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let corrupt = |reason: String| ExperimentStoreError::InvalidHistoryLine {
+                line: line_number,
+                path: path.clone(),
+                reason,
+            };
+            let record = parse(line).map_err(|error| corrupt(error.to_string()))?;
+            if !matches!(record, JsonValue::Object(_)) {
+                return Err(corrupt("expected a JSON object".to_string()));
+            }
+            if experiment_history_seq(&record).is_none() {
+                return Err(corrupt("'seq' must be a positive integer".to_string()));
+            }
+            if record.get("kind").and_then(JsonValue::as_str).is_none() {
+                return Err(corrupt("'kind' must be a string".to_string()));
+            }
+            if record
+                .get("schematic")
+                .and_then(JsonValue::as_str)
+                .is_none()
+            {
+                return Err(corrupt("'schematic' must be a string".to_string()));
+            }
+            records.push(record);
+        }
+        Ok(records)
+    }
 }
 
 /// JSON string literal for `value` (the canonical writer's string form).
@@ -478,6 +718,248 @@ pub fn experiment_canonical_json(value: &JsonValue) -> String {
             )
         }
     }
+}
+
+/// Compact JSON in stored member order, number source text preserved
+/// exactly as parsed. Unlike [`experiment_canonical_json`] (which sorts
+/// keys for stored setups), this is the run-history fidelity form: a
+/// history record read back with [`ExperimentStore::read_history`]
+/// re-emits to its log line, and a caller-built summary object keeps the
+/// member order it was built in.
+pub fn experiment_ordered_json(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(flag) => flag.to_string(),
+        JsonValue::Number(raw) => raw.clone(),
+        JsonValue::String(text) => json_string(text),
+        JsonValue::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(experiment_ordered_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        JsonValue::Object(object) => format!(
+            "{{{}}}",
+            object
+                .iter()
+                .map(|(key, member)| format!(
+                    "{}:{}",
+                    json_string(key),
+                    experiment_ordered_json(member)
+                ))
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
+/// The positive integer `seq` of a parsed history record, if it carries a
+/// valid one (`seq` must be a positive integer number).
+fn experiment_history_seq(value: &JsonValue) -> Option<u64> {
+    match value.get("seq") {
+        Some(JsonValue::Number(raw)) => {
+            raw.parse::<u64>().ok().filter(|seq| *seq > 0).or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|number| {
+                        number.is_finite()
+                            && number.fract() == 0.0
+                            && *number >= 1.0
+                            && *number <= u64::MAX as f64
+                    })
+                    .map(|number| number as u64)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A finite `f64` in the shared history-descriptor number spelling: `0`
+/// for zero, otherwise the full `Display` text — exactly the spelling
+/// the CLI and MCP experiment outputs use for their numbers, so a
+/// descriptor depends on the parsed values rather than on input text.
+pub fn experiment_history_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// The `inputHash` of a history record: the platform FNV-1a 64-bit hash
+/// (16 lowercase hex digits, as
+/// [`icstudio_platform::evidence::fnv1a64`]) of the arm's canonical input
+/// descriptor (see the `experiment_history_*_descriptor` builders).
+pub fn experiment_history_input_hash(descriptor: &str) -> String {
+    icstudio_platform::evidence::fnv1a64(descriptor.as_bytes())
+}
+
+/// One montecarlo/yield variation in the primitive form the history
+/// descriptor builders consume, so the CLI and MCP surfaces (which parse
+/// their inputs into `icstudio_experiment::Variation`) share one
+/// descriptor spelling without this store depending on that crate.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExperimentHistoryVariation {
+    /// `{parameter, normal:{mean,stddev}}` in absolute base units.
+    Normal {
+        parameter: String,
+        mean: f64,
+        stddev: f64,
+    },
+    /// `{parameter, uniform:{low,high}}` in absolute base units.
+    Uniform {
+        parameter: String,
+        low: f64,
+        high: f64,
+    },
+}
+
+/// The variations array of a montecarlo/yield history descriptor as
+/// comma-joined JSON entries: each variation in input order, its
+/// distribution numbers in [`experiment_history_number`] spelling.
+pub fn experiment_history_variations_json(variations: &[ExperimentHistoryVariation]) -> String {
+    variations
+        .iter()
+        .map(|variation| match variation {
+            ExperimentHistoryVariation::Normal {
+                parameter,
+                mean,
+                stddev,
+            } => format!(
+                "{{\"parameter\":{},\"normal\":{{\"mean\":{},\"stddev\":{}}}}}",
+                json_string(parameter),
+                experiment_history_number(*mean),
+                experiment_history_number(*stddev)
+            ),
+            ExperimentHistoryVariation::Uniform {
+                parameter,
+                low,
+                high,
+            } => format!(
+                "{{\"parameter\":{},\"uniform\":{{\"low\":{},\"high\":{}}}}}",
+                json_string(parameter),
+                experiment_history_number(*low),
+                experiment_history_number(*high)
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Canonical input descriptor of an `experiment corners` run, for
+/// [`experiment_history_input_hash`]: a compact JSON object in fixed
+/// field order naming every input the arm ran with.
+pub fn experiment_history_corners_descriptor(
+    schematic: &str,
+    param: &str,
+    values: &[String],
+    measure: &str,
+) -> String {
+    let values_json = values
+        .iter()
+        .map(|value| json_string(value))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"kind\":\"corners\",\"schematic\":{},\"param\":{},\"values\":[{values_json}],\"measure\":{}}}",
+        json_string(schematic),
+        json_string(param),
+        json_string(measure)
+    )
+}
+
+/// Canonical input descriptor of an `experiment montecarlo` run.
+pub fn experiment_history_montecarlo_descriptor(
+    schematic: &str,
+    measure: &str,
+    seed: u64,
+    samples: usize,
+    variations: &[ExperimentHistoryVariation],
+) -> String {
+    format!(
+        "{{\"kind\":\"montecarlo\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples},\"variations\":[{}]}}",
+        json_string(schematic),
+        json_string(measure),
+        experiment_history_variations_json(variations)
+    )
+}
+
+/// Canonical input descriptor of an `experiment yield` run.
+pub fn experiment_history_yield_descriptor(
+    schematic: &str,
+    measure: &str,
+    seed: u64,
+    samples: usize,
+    variations: &[ExperimentHistoryVariation],
+    spec_low: f64,
+    spec_high: f64,
+) -> String {
+    format!(
+        "{{\"kind\":\"yield\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples},\"variations\":[{}],\"spec\":{{\"low\":{},\"high\":{}}}}}",
+        json_string(schematic),
+        json_string(measure),
+        experiment_history_variations_json(variations),
+        experiment_history_number(spec_low),
+        experiment_history_number(spec_high)
+    )
+}
+
+/// Canonical input descriptor of an `experiment optimize` run: the
+/// parameter specs in sorted order (the run itself is order-independent
+/// over the bounded parameters), plus the target and tuning values
+/// actually run. The specs are the caller's own spellings — the CLI's
+/// `--param` texts, the MCP parameters' number texts — exactly as the
+/// CLI has always hashed them.
+pub fn experiment_history_optimize_descriptor(
+    schematic: &str,
+    measure: &str,
+    target: f64,
+    parameter_specs: &[String],
+    max_iterations: usize,
+    tolerance: f64,
+) -> String {
+    let mut sorted = parameter_specs.to_vec();
+    sorted.sort();
+    format!(
+        "{{\"kind\":\"optimize\",\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":[{}],\"maxIterations\":{max_iterations},\"tolerance\":{}}}",
+        json_string(schematic),
+        json_string(measure),
+        experiment_history_number(target),
+        sorted
+            .iter()
+            .map(|spec| json_string(spec))
+            .collect::<Vec<_>>()
+            .join(","),
+        experiment_history_number(tolerance)
+    )
+}
+
+/// Canonical input descriptor of an `experiment sensitivity` run: the
+/// measured parameters (in sorted order) at their nominal values, plus
+/// the step scale actually run.
+pub fn experiment_history_sensitivity_descriptor(
+    schematic: &str,
+    measure: &str,
+    nominal_parameters: &BTreeMap<String, f64>,
+    step_scale: f64,
+) -> String {
+    format!(
+        "{{\"kind\":\"sensitivity\",\"schematic\":{},\"measure\":{},\"parameters\":[{}],\"stepScale\":{}}}",
+        json_string(schematic),
+        json_string(measure),
+        nominal_parameters
+            .iter()
+            .map(|(name, value)| format!(
+                "{{\"parameter\":{},\"nominal\":{}}}",
+                json_string(name),
+                experiment_history_number(*value)
+            ))
+            .collect::<Vec<_>>()
+            .join(","),
+        experiment_history_number(step_scale)
+    )
 }
 
 /// Required object field, in saved-spec shallow-validation messages.
@@ -1117,6 +1599,258 @@ mod tests {
         assert_eq!(
             experiment_spec_integer(&parse(r#"{"seed":42.0}"#).unwrap(), "seed").unwrap(),
             42
+        );
+    }
+
+    fn history_record(kind: &str) -> ExperimentHistoryRecord {
+        ExperimentHistoryRecord {
+            kind: kind.to_string(),
+            schematic: "divider".to_string(),
+            measure: "out".to_string(),
+            setup: None,
+            summary: parse(r#"{"failed":0,"summary":null}"#).unwrap(),
+            input_hash: "0123456789abcdef".to_string(),
+        }
+    }
+
+    #[test]
+    fn history_append_allocates_seq_and_read_round_trips() {
+        let root = temporary("history-append");
+        assert_eq!(
+            ExperimentStore::history_path(&root),
+            ExperimentStore::root(&root).join("history.jsonl")
+        );
+        // A missing log reads empty and is not created by reading.
+        assert_eq!(ExperimentStore::read_history(&root).unwrap(), Vec::new());
+        assert!(!ExperimentStore::history_path(&root).exists());
+
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            1
+        );
+        let mut second = history_record("yield");
+        second.setup = Some("saved-setup".to_string());
+        assert_eq!(ExperimentStore::append_history(&root, &second).unwrap(), 2);
+
+        // The log bytes: one compact line per record, in the documented
+        // field order, summary member order preserved.
+        assert_eq!(
+            std::fs::read_to_string(ExperimentStore::history_path(&root)).unwrap(),
+            concat!(
+                "{\"seq\":1,\"kind\":\"corners\",\"schematic\":\"divider\",\"measure\":\"out\",",
+                "\"setup\":null,\"summary\":{\"failed\":0,\"summary\":null},",
+                "\"inputHash\":\"0123456789abcdef\"}\n",
+                "{\"seq\":2,\"kind\":\"yield\",\"schematic\":\"divider\",\"measure\":\"out\",",
+                "\"setup\":\"saved-setup\",\"summary\":{\"failed\":0,\"summary\":null},",
+                "\"inputHash\":\"0123456789abcdef\"}\n",
+            )
+        );
+        let records = ExperimentStore::read_history(&root).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[1].get("setup").and_then(JsonValue::as_str),
+            Some("saved-setup")
+        );
+        // Ordered re-emission reproduces a writer-produced line exactly.
+        assert_eq!(
+            experiment_ordered_json(&records[0]),
+            "{\"seq\":1,\"kind\":\"corners\",\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"setup\":null,\"summary\":{\"failed\":0,\"summary\":null},\
+             \"inputHash\":\"0123456789abcdef\"}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_seq_allocation_stays_ahead_of_hand_renumbered_and_corrupt_logs() {
+        let root = temporary("history-seq");
+        let path = ExperimentStore::history_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let seed_record = |seq: u64| {
+            format!(
+                "{{\"seq\":{seq},\"kind\":\"corners\",\"schematic\":\"divider\",\
+                 \"measure\":\"out\",\"setup\":null,\"summary\":{{}},\"inputHash\":\"00\"}}"
+            )
+        };
+
+        // One hand-renumbered line at seq 7: next is max(1 line, 7) + 1.
+        std::fs::write(&path, format!("{}\n", seed_record(7))).unwrap();
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            8
+        );
+
+        // A corrupt last line falls back to the non-empty line count:
+        // two lines (one valid, one garbage) -> next seq 3.
+        std::fs::write(&path, format!("{}\ngarbage\n", seed_record(5))).unwrap();
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            3
+        );
+
+        // A log without a trailing newline gains a separator newline, so
+        // the new record does not merge into the last line.
+        std::fs::write(&path, seed_record(1)).unwrap();
+        assert_eq!(
+            ExperimentStore::append_history(&root, &history_record("corners")).unwrap(),
+            2
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], seed_record(1));
+        assert!(lines[1].contains("\"seq\":2"), "{}", lines[1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_read_names_corrupt_lines_with_the_physical_line_number() {
+        let root = temporary("history-corrupt");
+        let path = ExperimentStore::history_path(&root);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let valid = "{\"seq\":1,\"kind\":\"corners\",\"schematic\":\"divider\",\"measure\":\"out\",\
+                     \"setup\":null,\"summary\":{},\"inputHash\":\"00\"}";
+
+        // Blank lines are ignored, not corrupt.
+        std::fs::write(&path, format!("\n{valid}\n\n")).unwrap();
+        assert_eq!(ExperimentStore::read_history(&root).unwrap().len(), 1);
+
+        for (body, needle) in [
+            (
+                format!("{valid}\nnot json\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n[1,2]\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n{{\"seq\":0,\"kind\":\"corners\",\"schematic\":\"divider\"}}\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n{{\"seq\":2,\"schematic\":\"divider\"}}\n"),
+                "invalid experiment history line 2",
+            ),
+            (
+                format!("{valid}\n{{\"seq\":2,\"kind\":\"corners\"}}\n"),
+                "invalid experiment history line 2",
+            ),
+        ] {
+            std::fs::write(&path, &body).unwrap();
+            let error = ExperimentStore::read_history(&root).unwrap_err();
+            assert!(error.to_string().contains(needle), "{error}");
+            assert!(
+                error.to_string().contains(&path.display().to_string()),
+                "{error}"
+            );
+        }
+
+        // The specific reasons ride along after the named prefix.
+        std::fs::write(&path, format!("{valid}\n[1,2]\n")).unwrap();
+        assert!(
+            ExperimentStore::read_history(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("expected a JSON object")
+        );
+        std::fs::write(
+            &path,
+            format!("{valid}\n{{\"seq\":0,\"kind\":\"corners\",\"schematic\":\"divider\"}}\n"),
+        )
+        .unwrap();
+        assert!(
+            ExperimentStore::read_history(&root)
+                .unwrap_err()
+                .to_string()
+                .contains("'seq' must be a positive integer")
+        );
+
+        // A history path that is a directory is a named read failure, and
+        // appending onto it fails the same way (never silently).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let error = ExperimentStore::read_history(&root).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot read experiment history '"),
+            "{error}"
+        );
+        let error = ExperimentStore::append_history(&root, &history_record("corners")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("cannot read experiment history '"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn history_descriptors_match_the_cli_spellings() {
+        // Corners: values verbatim in input order.
+        assert_eq!(
+            experiment_history_corners_descriptor(
+                "divider",
+                "rval",
+                &["1k".to_string(), "2k".to_string()],
+                "out"
+            ),
+            r#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#
+        );
+        // Variations: input order, shared number spelling (0, not 0.0).
+        let variations = vec![
+            ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            },
+            ExperimentHistoryVariation::Normal {
+                parameter: "r2val".to_string(),
+                mean: 2000.0,
+                stddev: 0.0,
+            },
+        ];
+        assert_eq!(
+            experiment_history_variations_json(&variations),
+            r#"{"parameter":"rval","uniform":{"low":1000,"high":3000}},{"parameter":"r2val","normal":{"mean":2000,"stddev":0}}"#
+        );
+        assert_eq!(
+            experiment_history_montecarlo_descriptor("divider", "out", 42, 4, &variations),
+            r#"{"kind":"montecarlo","schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}},{"parameter":"r2val","normal":{"mean":2000,"stddev":0}}]}"#
+        );
+        assert_eq!(
+            experiment_history_yield_descriptor("divider", "out", 42, 4, &variations, 0.4, 0.6),
+            r#"{"kind":"yield","schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}},{"parameter":"r2val","normal":{"mean":2000,"stddev":0}}],"spec":{"low":0.4,"high":0.6}}"#
+        );
+        // Optimize specs are sorted before hashing.
+        assert_eq!(
+            experiment_history_optimize_descriptor(
+                "divider",
+                "out",
+                0.5,
+                &[
+                    "r2val=500:2000:1000".to_string(),
+                    "rval=500:2000:1000".to_string()
+                ],
+                1000,
+                1e-8,
+            ),
+            r#"{"kind":"optimize","schematic":"divider","measure":"out","target":0.5,"parameters":["r2val=500:2000:1000","rval=500:2000:1000"],"maxIterations":1000,"tolerance":0.00000001}"#
+        );
+        // Sensitivity parameters come from the sorted nominal map.
+        let nominal: BTreeMap<String, f64> = BTreeMap::from([("rval".to_string(), 1000.0)]);
+        assert_eq!(
+            experiment_history_sensitivity_descriptor("divider", "out", &nominal, 1.0),
+            r#"{"kind":"sensitivity","schematic":"divider","measure":"out","parameters":[{"parameter":"rval","nominal":1000}],"stepScale":1}"#
+        );
+        assert_eq!(experiment_history_number(0.0), "0");
+        assert_eq!(experiment_history_number(2.5), "2.5");
+        // The hash is the platform FNV-1a-64 of the descriptor bytes.
+        assert_eq!(
+            experiment_history_input_hash(""),
+            icstudio_platform::evidence::fnv1a64(b"")
         );
     }
 }

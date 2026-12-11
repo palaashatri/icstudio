@@ -224,7 +224,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "experiment.show",
             "experiment.save",
             "experiment.delete",
-            "experiment.run"
+            "experiment.run",
+            "experiment.history"
         ]
     );
     for tool in &tools[2..] {

@@ -8,7 +8,13 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
 use icstudio_netlist::{DeviceKind, Netlist, SpiceParser};
-use icstudio_platform::json::{JsonValue, Members, escape};
+use icstudio_platform::json::{JsonValue, Members, escape, parse};
+use icstudio_project::{
+    ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore,
+    experiment_history_corners_descriptor, experiment_history_input_hash,
+    experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
+    experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
+};
 use icstudio_results::{
     DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst,
     read_vcd, write_csv, write_fst, write_png, write_vcd,
@@ -921,8 +927,22 @@ impl McpServer {
     /// is `{name,value,error}` with exactly one of `value`/`error` null,
     /// `summary` is the [`icstudio_experiment::Summary`] over the
     /// successful values only and `null` when none succeed, and `failed`
-    /// counts the failed corners.
+    /// counts the failed corners. Exactly one run-history line is then
+    /// appended through the shared store (including the all-failed
+    /// result), with `setup` null for a direct call; a recording failure
+    /// is silent best-effort and never fails the call (this gateway has
+    /// no stderr-warning convention, so — unlike the CLI — nothing is
+    /// surfaced and the output shape is unchanged).
     pub(crate) fn experiment_corners_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_corners_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_corners_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
         let schematic_name = match required_string(arguments, "schematic") {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
@@ -1146,17 +1166,37 @@ impl McpServer {
                 Err(error) => return error_response(id, -32001, &error),
             }
         };
-        tool_result(
-            id,
-            &experiment_corners_json(
-                &schematic_name,
-                &parameter,
-                &measure,
-                &results,
-                summary.as_ref(),
-                failed,
-            ),
-        )
+        let body = experiment_corners_json(
+            &schematic_name,
+            &parameter,
+            &measure,
+            &results,
+            summary.as_ref(),
+            failed,
+        );
+        // Record exactly one history line after the structured result
+        // (including the all-failed one), mirroring the CLI; recording
+        // is silent best-effort here (see `record_experiment_history`).
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "corners".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"failed\":{failed},\"summary\":{}}}",
+                    experiment_summary_json(summary.as_ref())
+                )),
+                input_hash: experiment_history_input_hash(&experiment_history_corners_descriptor(
+                    &schematic_name,
+                    &parameter,
+                    &values,
+                    &measure,
+                )),
+            },
+        );
+        tool_result(id, &body)
     }
 
     /// `experiment.montecarlo`: draw deterministic Monte Carlo samples for
@@ -1211,6 +1251,15 @@ impl McpServer {
     /// only and `null` when none succeed, and `failed` counts the failed
     /// samples.
     pub(crate) fn experiment_montecarlo_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_montecarlo_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_montecarlo_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
         let schematic_name = match required_string(arguments, "schematic") {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
@@ -1293,6 +1342,15 @@ impl McpServer {
                 );
             }
         }
+        // Canonical descriptor for the history `inputHash`, built
+        // before the variations move into the Monte Carlo run.
+        let descriptor = experiment_history_montecarlo_descriptor(
+            &schematic_name,
+            &measure,
+            seed,
+            samples_count,
+            &experiment_history_variations(&variations),
+        );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
             samples: samples_count,
@@ -1426,17 +1484,32 @@ impl McpServer {
                 Err(error) => return error_response(id, -32001, &error),
             }
         };
-        tool_result(
-            id,
-            &experiment_montecarlo_json(
-                &schematic_name,
-                &measure,
-                seed,
-                &results,
-                summary.as_ref(),
-                failed,
-            ),
-        )
+        let body = experiment_montecarlo_json(
+            &schematic_name,
+            &measure,
+            seed,
+            &results,
+            summary.as_ref(),
+            failed,
+        );
+        // Record exactly one history line after the structured result
+        // (including the all-failed one), mirroring the CLI; silent
+        // best-effort on failure (see `record_experiment_history`).
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "montecarlo".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"failed\":{failed},\"summary\":{}}}",
+                    experiment_summary_json(summary.as_ref())
+                )),
+                input_hash: experiment_history_input_hash(&descriptor),
+            },
+        );
+        tool_result(id, &body)
     }
 
     /// `experiment.yield`: estimate the yield of one stored schematic
@@ -1517,6 +1590,15 @@ impl McpServer {
     /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
     /// `Display` text; a non-finite value becomes `null`).
     pub(crate) fn experiment_yield_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_yield_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_yield_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
         let schematic_name = match required_string(arguments, "schematic") {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
@@ -1603,6 +1685,17 @@ impl McpServer {
                 );
             }
         }
+        // Canonical descriptor for the history `inputHash`, built
+        // before the variations move into the Monte Carlo run.
+        let descriptor = experiment_history_yield_descriptor(
+            &schematic_name,
+            &measure,
+            seed,
+            samples_count,
+            &experiment_history_variations(&variations),
+            spec_low,
+            spec_high,
+        );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
             samples: samples_count,
@@ -1726,17 +1819,34 @@ impl McpServer {
             }
         }
         let outcome = experiment_yield_outcome(passing, draws.len());
-        tool_result(
-            id,
-            &experiment_yield_json(
-                &schematic_name,
-                &measure,
-                (spec_low, spec_high),
-                seed,
-                &outcome,
-                failed_measures,
-            ),
-        )
+        let body = experiment_yield_json(
+            &schematic_name,
+            &measure,
+            (spec_low, spec_high),
+            seed,
+            &outcome,
+            failed_measures,
+        );
+        // Record exactly one history line after the structured result
+        // (including zero passing), mirroring the CLI; silent
+        // best-effort on failure (see `record_experiment_history`).
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "yield".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"passing\":{},\"samples\":{},\"yield\":{},\"failedMeasures\":{failed_measures}}}",
+                    outcome.passing,
+                    outcome.samples,
+                    experiment_corner_number(outcome.yield_fraction)
+                )),
+                input_hash: experiment_history_input_hash(&descriptor),
+            },
+        );
+        tool_result(id, &body)
     }
 
     /// `experiment.optimize`: minimize the squared error between the
@@ -1811,6 +1921,15 @@ impl McpServer {
     /// (the initial value, then one per accepted step), and
     /// `historyLength` is the exact history length.
     pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_optimize_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_optimize_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
         let schematic_name = match required_string(arguments, "schematic") {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
@@ -1904,7 +2023,19 @@ impl McpServer {
         let ExperimentOptimizeParameters {
             normalized: initial,
             actual_bounds,
+            descriptor_specs,
         } = parameters;
+        // Canonical descriptor for the history `inputHash`: the
+        // parameter specs (sorted by the shared builder) plus the
+        // target and tuning values actually run.
+        let descriptor = experiment_history_optimize_descriptor(
+            &schematic_name,
+            &measure,
+            target,
+            &descriptor_specs,
+            max_iterations,
+            tolerance,
+        );
         let declared: Vec<String> = stored.parameters().keys().cloned().collect();
         for name in actual_bounds.keys() {
             if !stored.parameters().contains_key(name) {
@@ -2048,10 +2179,31 @@ impl McpServer {
         // A failed run reports a `NaN` objective and still succeeds as a
         // structured result (see the method docs): the JSON carries the
         // outcome.
-        tool_result(
-            id,
-            &experiment_optimize_json(&schematic_name, &measure, target, &result, &actual_bounds),
-        )
+        let body =
+            experiment_optimize_json(&schematic_name, &measure, target, &result, &actual_bounds);
+        // Record exactly one history line after the structured result
+        // (including the null-objective one), mirroring the CLI; silent
+        // best-effort on failure (see `record_experiment_history`).
+        let objective_json = if result.objective.is_finite() {
+            experiment_corner_number(result.objective)
+        } else {
+            "null".to_string()
+        };
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "optimize".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
+                    result.iterations, result.converged
+                )),
+                input_hash: experiment_history_input_hash(&descriptor),
+            },
+        );
+        tool_result(id, &body)
     }
 
     /// `experiment.sensitivity`: relative sensitivities of the
@@ -2106,6 +2258,15 @@ impl McpServer {
     /// produced. Numbers are rendered exactly as `experiment.corners`
     /// renders them ([`experiment_corner_number`]).
     pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        self.experiment_sensitivity_tool_with_setup(id, arguments, None)
+    }
+
+    pub(crate) fn experiment_sensitivity_tool_with_setup(
+        &self,
+        id: &str,
+        arguments: &JsonValue,
+        setup: Option<&str>,
+    ) -> String {
         let schematic_name = match required_string(arguments, "schematic") {
             Ok(name) => name,
             Err(message) => return error_response(id, -32602, &message),
@@ -2420,18 +2581,42 @@ impl McpServer {
             &nominal_parameters,
             nominal_output,
         );
-        tool_result(
-            id,
-            &experiment_sensitivity_json(
-                &schematic_name,
-                &measure,
-                nominal_output,
-                step_scale,
-                &nominal_parameters,
-                &gradient,
-                &sensitivities,
-            ),
-        )
+        let body = experiment_sensitivity_json(
+            &schematic_name,
+            &measure,
+            nominal_output,
+            step_scale,
+            &nominal_parameters,
+            &gradient,
+            &sensitivities,
+        );
+        // Record exactly one history line after the structured result.
+        // Unlike the other arms there is no structured-partial success:
+        // every failure above returned before this point and records
+        // nothing, exactly as in the CLI. Silent best-effort on failure
+        // (see `record_experiment_history`).
+        record_experiment_history(
+            active,
+            ExperimentHistoryRecord {
+                kind: "sensitivity".to_string(),
+                schematic: schematic_name.clone(),
+                measure: measure.clone(),
+                setup: setup.map(str::to_string),
+                summary: history_summary(&format!(
+                    "{{\"nominal\":{}}}",
+                    experiment_corner_number(nominal_output)
+                )),
+                input_hash: experiment_history_input_hash(
+                    &experiment_history_sensitivity_descriptor(
+                        &schematic_name,
+                        &measure,
+                        &nominal_parameters,
+                        step_scale,
+                    ),
+                ),
+            },
+        );
+        tool_result(id, &body)
     }
 
     /// `rf.sparams`: bounded two-port S-parameter summary of a stored
@@ -4128,6 +4313,57 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
+/// Appends one experiment run-history line through the shared store,
+/// best-effort: a recording failure (creating the directory, reading
+/// the log to allocate `seq`, opening or writing the append) is
+/// silently ignored and the tool call still succeeds with its normal
+/// result and unchanged output shape.
+///
+/// This is the documented MCP analogue of the CLI's warn-and-succeed
+/// (`warning: cannot record experiment history: ...` on stderr, exit
+/// 0): this gateway has no stderr-warning or warnings-field convention
+/// in any neighbour tool, so the deterministic choice here is silent
+/// best-effort — the experiment outcome is never lost or re-coded
+/// because the history log could not be written.
+fn record_experiment_history(project: &Path, record: ExperimentHistoryRecord) {
+    let _ = ExperimentStore::append_history(project, &record);
+}
+
+/// Parses a summary JSON text built by these handlers (finite numbers
+/// or an explicit `null` throughout, so it always parses) into the
+/// store record's summary value, preserving member order.
+fn history_summary(summary_json: &str) -> JsonValue {
+    parse(summary_json).expect("handler-built summary JSON is valid")
+}
+
+/// The montecarlo/yield variations of one call in the primitive form
+/// the shared history descriptor builders in `icstudio-project`
+/// consume, so MCP and CLI descriptors (and thus `inputHash`es) agree
+/// byte-for-byte on the same parsed inputs.
+fn experiment_history_variations(
+    variations: &[icstudio_experiment::Variation],
+) -> Vec<ExperimentHistoryVariation> {
+    variations
+        .iter()
+        .map(|variation| match variation.distribution {
+            icstudio_experiment::Distribution::Normal { mean, stddev } => {
+                ExperimentHistoryVariation::Normal {
+                    parameter: variation.parameter.clone(),
+                    mean,
+                    stddev,
+                }
+            }
+            icstudio_experiment::Distribution::Uniform { low, high } => {
+                ExperimentHistoryVariation::Uniform {
+                    parameter: variation.parameter.clone(),
+                    low,
+                    high,
+                }
+            }
+        })
+        .collect()
+}
+
 /// Reads a required unsigned 64-bit integer member (the
 /// `experiment.montecarlo` `seed`).
 ///
@@ -4280,6 +4516,11 @@ fn experiment_yield_spec(arguments: &JsonValue) -> Result<(f64, f64), String> {
 struct ExperimentOptimizeParameters {
     normalized: icstudio_experiment::Parameters,
     actual_bounds: BTreeMap<String, (f64, f64)>,
+    /// The `PARAM=LOW:HIGH[:START]` spec of each parameter in argument
+    /// number text, for the history `inputHash` descriptor — the same
+    /// spellings the CLI hashes from its `--param` texts (and, through
+    /// a saved setup, from the stored number texts).
+    descriptor_specs: Vec<String>,
 }
 
 /// Parses the `experiment.optimize` `parameters` array.
@@ -4319,6 +4560,7 @@ fn experiment_optimize_parameters(
     let mut values = BTreeMap::new();
     let mut bounds = BTreeMap::new();
     let mut actual_bounds = BTreeMap::new();
+    let mut descriptor_specs = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let context = format!("parameter {index}");
         reject_unknown_fields(item, &["name", "low", "high", "start"], &context)?;
@@ -4353,6 +4595,18 @@ fn experiment_optimize_parameters(
         let normalized_start = (start - low) / (high - low);
         values.insert(parameter.clone(), normalized_start);
         bounds.insert(parameter.clone(), (0.0, 1.0));
+        // The descriptor spec in the argument's own number text (the
+        // finite checks above have already validated these numbers);
+        // an absent `start` stays absent, exactly as in the CLI grammar.
+        let raw_number = |key: &str| match item.get(key) {
+            Some(JsonValue::Number(raw)) => raw.clone(),
+            _ => unreachable!("finite_parameter_number validated '{key}' above"),
+        };
+        let mut spec_text = format!("{parameter}={}:{}", raw_number("low"), raw_number("high"));
+        if item.get("start").is_some() {
+            spec_text.push_str(&format!(":{}", raw_number("start")));
+        }
+        descriptor_specs.push(spec_text);
         actual_bounds.insert(parameter, (low, high));
     }
     let normalized = icstudio_experiment::Parameters::new(values, bounds)
@@ -4360,6 +4614,7 @@ fn experiment_optimize_parameters(
     Ok(ExperimentOptimizeParameters {
         normalized,
         actual_bounds,
+        descriptor_specs,
     })
 }
 
@@ -4614,7 +4869,7 @@ mod experiment_yield_tests {
     /// empty run — the same cross-check as the CLI `experiment yield`
     /// tests.
     #[test]
-    fn experiment_yield_outcome_matches_library_yield_estimate() {
+    pub(crate) fn experiment_yield_outcome_matches_library_yield_estimate() {
         let experiment = icstudio_experiment::MonteCarlo {
             seed: 42,
             samples: 16,

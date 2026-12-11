@@ -166,7 +166,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "experiment.show",
             "experiment.save",
             "experiment.delete",
-            "experiment.run"
+            "experiment.run",
+            "experiment.history"
         ]
     );
 }

@@ -1,5 +1,6 @@
 //! Saved-experiment tools: `experiment.save`, `experiment.list`,
-//! `experiment.show`, `experiment.delete`, and `experiment.run` over the
+//! `experiment.show`, `experiment.delete`, `experiment.run`, and
+//! `experiment.history` over the
 //! shared [`icstudio_project::ExperimentStore`] of the active project,
 //! mirroring the CLI `experiment save|list|show|delete|run` semantics and
 //! shapes (the CLI's argv synthesis has its MCP twin here: the stored
@@ -18,12 +19,12 @@
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
     EXPERIMENT_SETUP_KINDS, ExperimentStore, StoredExperiment, experiment_canonical_json,
-    experiment_integer_value, experiment_number_value, experiment_required, experiment_spec_array,
-    experiment_spec_integer, experiment_spec_number, experiment_spec_string,
-    experiment_string_value, experiment_validate_spec,
+    experiment_integer_value, experiment_number_value, experiment_ordered_json,
+    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
+    experiment_spec_string, experiment_string_value, experiment_validate_spec,
 };
 
-use crate::tools::{json_string, required_string, tool_result};
+use crate::tools::{json_string, optional_string, optional_usize, required_string, tool_result};
 use crate::{McpServer, error_response};
 
 impl McpServer {
@@ -180,6 +181,97 @@ impl McpServer {
         }
     }
 
+    /// `experiment.history`: the run-history records of the active
+    /// project in log order, mirroring the CLI `experiment history`
+    /// command and its output shape
+    /// `{"entries":[...],"total":N,"shown":N}`.
+    ///
+    /// Argument discipline (all `-32602`, checked before the
+    /// active-project check, as in the neighbouring experiment tools):
+    /// `schematic` and `kind` are optional strings filtering by exact
+    /// match on the record's fields (an unknown `kind` lists the kinds),
+    /// and `limit` is an optional positive integer showing only the
+    /// last N matching records. With no active project the tool reports
+    /// `-32003`. A missing history file is an empty history
+    /// (`{"entries":[],"total":0,"shown":0}`), not an error; a corrupt
+    /// line fails the whole call with the store's named
+    /// `invalid experiment history line <n> in '<path>': ...` execution
+    /// failure (`-32001`). Entries are the stored records re-emitted in
+    /// their log member order and number text, so a writer-produced log
+    /// round-trips byte-for-byte. Nothing is written.
+    pub(crate) fn experiment_history_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_filter = match optional_string(arguments, "schematic") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let kind_filter = match optional_string(arguments, "kind") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Some(kind) = &kind_filter
+            && !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str())
+        {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
+                     'optimize', 'sensitivity', or 'yield'"
+                ),
+            );
+        }
+        let limit_value = match optional_usize(arguments, "limit", 0) {
+            Ok(value) => value,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let limit = if arguments.get("limit").is_some() {
+            if limit_value == 0 {
+                return error_response(
+                    id,
+                    -32602,
+                    "experiment.history 'limit' must be a positive integer; got 0",
+                );
+            }
+            Some(limit_value)
+        } else {
+            None
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let records = match ExperimentStore::read_history(active) {
+            Ok(records) => records,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        let mut matching: Vec<String> = Vec::new();
+        for record in &records {
+            if let Some(schematic) = &schematic_filter
+                && record.get("schematic").and_then(JsonValue::as_str) != Some(schematic.as_str())
+            {
+                continue;
+            }
+            if let Some(kind) = &kind_filter
+                && record.get("kind").and_then(JsonValue::as_str) != Some(kind.as_str())
+            {
+                continue;
+            }
+            matching.push(experiment_ordered_json(record));
+        }
+        let total = matching.len();
+        let shown_entries: &[String] = match limit {
+            Some(limit) if matching.len() > limit => &matching[matching.len() - limit..],
+            _ => &matching,
+        };
+        tool_result(
+            id,
+            &format!(
+                "{{\"entries\":[{}],\"total\":{total},\"shown\":{}}}",
+                shown_entries.join(","),
+                shown_entries.len()
+            ),
+        )
+    }
+
     /// `experiment.run`: load the stored setup `name` and execute it
     /// through the corresponding one-shot experiment tool
     /// (`experiment.corners`, `experiment.montecarlo`,
@@ -197,8 +289,11 @@ impl McpServer {
     /// canonicalized through `u64` so spellings like `42.0` run as `42`)
     /// and dispatched to that tool's handler, inheriting its semantic
     /// validation, error codes, and CLI-identical output JSON per kind.
-    /// Like those tools it persists nothing and never modifies the stored
-    /// setup or schematic (hence the mirrored read-only annotations).
+    /// The dispatched handler appends its one run-history line with
+    /// `setup` set to this setup's name (a direct one-shot call records
+    /// `setup: null`); like those tools it persists no result and never
+    /// modifies the stored setup or schematic (hence the mirrored
+    /// read-only annotations).
     pub(crate) fn experiment_run_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -225,11 +320,21 @@ impl McpServer {
             }
         };
         match stored.kind.as_str() {
-            "corners" => self.experiment_corners_tool(id, &run_arguments),
-            "montecarlo" => self.experiment_montecarlo_tool(id, &run_arguments),
-            "optimize" => self.experiment_optimize_tool(id, &run_arguments),
-            "sensitivity" => self.experiment_sensitivity_tool(id, &run_arguments),
-            "yield" => self.experiment_yield_tool(id, &run_arguments),
+            "corners" => {
+                self.experiment_corners_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "montecarlo" => {
+                self.experiment_montecarlo_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "optimize" => {
+                self.experiment_optimize_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "sensitivity" => {
+                self.experiment_sensitivity_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
+            "yield" => {
+                self.experiment_yield_tool_with_setup(id, &run_arguments, Some(&stored.name))
+            }
             _ => error_response(
                 id,
                 -32001,

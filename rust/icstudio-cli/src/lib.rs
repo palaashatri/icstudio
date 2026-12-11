@@ -18,11 +18,14 @@ use icstudio_platform::{
     parse_cargo_lock,
 };
 use icstudio_project::{
-    EXPERIMENT_SETUP_KINDS, ExperimentStore, LinkKind, ObjectId, Revision, StoredExperiment,
-    ViewLink, ViewLinks, experiment_canonical_json, experiment_integer_value,
-    experiment_number_value, experiment_required, experiment_spec_array, experiment_spec_integer,
-    experiment_spec_number, experiment_spec_string, experiment_string_value,
-    experiment_validate_spec,
+    EXPERIMENT_SETUP_KINDS, ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore,
+    LinkKind, ObjectId, Revision, StoredExperiment, ViewLink, ViewLinks, experiment_canonical_json,
+    experiment_history_corners_descriptor, experiment_history_input_hash,
+    experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
+    experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
+    experiment_integer_value, experiment_number_value, experiment_ordered_json,
+    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
+    experiment_spec_string, experiment_string_value, experiment_validate_spec,
 };
 
 pub mod tapeout;
@@ -1010,17 +1013,8 @@ fn experiment_corners_command(
     // the all-failed structured result above); a recording failure only
     // warns on stderr and never fails this command. See
     // `record_experiment_history`.
-    let values_json = values
-        .iter()
-        .map(|value| json_string(value))
-        .collect::<Vec<_>>()
-        .join(",");
-    let descriptor = format!(
-        "{{\"kind\":\"corners\",\"schematic\":{},\"param\":{},\"values\":[{values_json}],\"measure\":{}}}",
-        json_string(&schematic_name),
-        json_string(&parameter),
-        json_string(&measure)
-    );
+    let descriptor =
+        experiment_history_corners_descriptor(&schematic_name, &parameter, &values, &measure);
     record_experiment_history(
         &path,
         "corners",
@@ -1245,11 +1239,12 @@ fn experiment_montecarlo_command(
             )));
         }
     }
-    let descriptor = format!(
-        "{{\"kind\":\"montecarlo\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples_count},\"variations\":[{}]}}",
-        json_string(&schematic_name),
-        json_string(&measure),
-        experiment_variations_descriptor(&variations)
+    let descriptor = experiment_history_montecarlo_descriptor(
+        &schematic_name,
+        &measure,
+        seed,
+        samples_count,
+        &experiment_history_variations(&variations),
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -1679,13 +1674,14 @@ fn experiment_yield_command(
             )));
         }
     }
-    let descriptor = format!(
-        "{{\"kind\":\"yield\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples_count},\"variations\":[{}],\"spec\":{{\"low\":{},\"high\":{}}}}}",
-        json_string(&schematic_name),
-        json_string(&measure),
-        experiment_variations_descriptor(&variations),
-        json_number(spec_low),
-        json_number(spec_high)
+    let descriptor = experiment_history_yield_descriptor(
+        &schematic_name,
+        &measure,
+        seed,
+        samples_count,
+        &experiment_history_variations(&variations),
+        spec_low,
+        spec_high,
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -2147,19 +2143,13 @@ fn experiment_optimize_command(
     // Canonical descriptor for the history `inputHash`: the `--param`
     // specs in sorted order (the run itself is order-independent over the
     // bounded parameters), plus the target and tuning values actually run.
-    let mut sorted_param_specs = param_specs.clone();
-    sorted_param_specs.sort();
-    let descriptor = format!(
-        "{{\"kind\":\"optimize\",\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":[{}],\"maxIterations\":{max_iterations},\"tolerance\":{}}}",
-        json_string(&schematic_name),
-        json_string(&measure),
-        json_number(target),
-        sorted_param_specs
-            .iter()
-            .map(|spec| json_string(spec))
-            .collect::<Vec<_>>()
-            .join(","),
-        json_number(tolerance)
+    let descriptor = experiment_history_optimize_descriptor(
+        &schematic_name,
+        &measure,
+        target,
+        &param_specs,
+        max_iterations,
+        tolerance,
     );
     let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
         .ok_or_else(|| {
@@ -2633,20 +2623,11 @@ fn experiment_sensitivity_command(
     // Canonical descriptor for the history `inputHash`: the measured
     // parameters (in the map's sorted order) at their nominal values,
     // plus the step scale actually run.
-    let descriptor = format!(
-        "{{\"kind\":\"sensitivity\",\"schematic\":{},\"measure\":{},\"parameters\":[{}],\"stepScale\":{}}}",
-        json_string(&schematic_name),
-        json_string(&measure),
-        nominal_parameters
-            .iter()
-            .map(|(name, value)| format!(
-                "{{\"parameter\":{},\"nominal\":{}}}",
-                json_string(name),
-                json_number(*value)
-            ))
-            .collect::<Vec<_>>()
-            .join(","),
-        json_number(step_scale)
+    let descriptor = experiment_history_sensitivity_descriptor(
+        &schematic_name,
+        &measure,
+        &nominal_parameters,
+        step_scale,
     );
     let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
         .ok_or_else(|| {
@@ -3272,62 +3253,32 @@ fn experiment_run_command(
     }
 }
 
-/// File name of the experiment run-history log inside the saved-setups
-/// directory (`<project>/.icstudio/experiments/history.jsonl`, the same
-/// directory [`ExperimentStore::root`] names). The `.jsonl` extension is
-/// deliberately not `.json`, so `experiment list` never mistakes the log
-/// for a saved setup.
-const EXPERIMENT_HISTORY_FILE: &str = "history.jsonl";
-
-/// Path of the experiment run-history log under `project`.
-fn experiment_history_path(project: &Path) -> PathBuf {
-    ExperimentStore::root(project).join(EXPERIMENT_HISTORY_FILE)
-}
-
-/// The positive integer `seq` of a parsed history record, if it carries a
-/// valid one (`seq` must be a positive integer number).
-fn experiment_history_seq(value: &JsonValue) -> Option<u64> {
-    match value.get("seq") {
-        Some(JsonValue::Number(raw)) => {
-            raw.parse::<u64>().ok().filter(|seq| *seq > 0).or_else(|| {
-                raw.parse::<f64>()
-                    .ok()
-                    .filter(|number| {
-                        number.is_finite()
-                            && number.fract() == 0.0
-                            && *number >= 1.0
-                            && *number <= u64::MAX as f64
-                    })
-                    .map(|number| number as u64)
-            })
-        }
-        _ => None,
-    }
-}
-
-/// One montecarlo/yield `variations` array as canonical descriptor JSON
-/// for a history `inputHash`: each variation in input order, its
-/// distribution numbers in the shared [`json_number`] spelling, so the
-/// descriptor depends on the parsed values rather than the argv text.
-fn experiment_variations_descriptor(variations: &[icstudio_experiment::Variation]) -> String {
+/// The montecarlo/yield variations of one arm in the primitive form the
+/// shared history descriptor builders in `icstudio-project` consume;
+/// distribution numbers keep their parsed values, so the descriptor
+/// depends on the parsed values rather than the argv text.
+fn experiment_history_variations(
+    variations: &[icstudio_experiment::Variation],
+) -> Vec<ExperimentHistoryVariation> {
     variations
         .iter()
         .map(|variation| match variation.distribution {
-            icstudio_experiment::Distribution::Normal { mean, stddev } => format!(
-                "{{\"parameter\":{},\"normal\":{{\"mean\":{},\"stddev\":{}}}}}",
-                json_string(&variation.parameter),
-                json_number(mean),
-                json_number(stddev)
-            ),
-            icstudio_experiment::Distribution::Uniform { low, high } => format!(
-                "{{\"parameter\":{},\"uniform\":{{\"low\":{},\"high\":{}}}}}",
-                json_string(&variation.parameter),
-                json_number(low),
-                json_number(high)
-            ),
+            icstudio_experiment::Distribution::Normal { mean, stddev } => {
+                ExperimentHistoryVariation::Normal {
+                    parameter: variation.parameter.clone(),
+                    mean,
+                    stddev,
+                }
+            }
+            icstudio_experiment::Distribution::Uniform { low, high } => {
+                ExperimentHistoryVariation::Uniform {
+                    parameter: variation.parameter.clone(),
+                    low,
+                    high,
+                }
+            }
         })
-        .collect::<Vec<_>>()
-        .join(",")
+        .collect()
 }
 
 /// Appends exactly one run-history line for a completed experiment arm;
@@ -3354,7 +3305,10 @@ fn experiment_variations_descriptor(variations: &[icstudio_experiment::Variation
 /// kind and every input the arm ran with (numbers in the shared
 /// [`json_number`] spelling; variations in input order; optimize
 /// `--param` specs sorted; sensitivity parameters in sorted order at
-/// their nominal values).
+/// their nominal values). The log itself, its `seq` allocation, and the
+/// descriptor builders live in `icstudio-project`'s
+/// [`ExperimentStore`], shared with the MCP experiment tools; this
+/// function only adapts one arm's summary/descriptor strings onto it.
 ///
 /// Every arm calls this only after its normal output has been printed,
 /// so every successful structured-partial completion appends exactly one
@@ -3382,150 +3336,39 @@ fn record_experiment_history(
     descriptor: &str,
     err: &mut dyn Write,
 ) {
-    if let Err(error) = append_experiment_history(
-        project,
-        kind,
-        schematic,
-        measure,
-        setup,
-        summary_json,
-        descriptor,
-    ) {
+    // The summary JSON is built by this module from finite numbers (or
+    // an explicit `null`), so it always parses; a parse failure here
+    // would be an internal bug, surfaced on the same warning path
+    // rather than failing the already-printed command.
+    let summary = match icstudio_platform::json::parse(summary_json) {
+        Ok(summary) => summary,
+        Err(error) => {
+            let _ = writeln!(err, "warning: cannot record experiment history: {error}");
+            return;
+        }
+    };
+    let record = ExperimentHistoryRecord {
+        kind: kind.to_string(),
+        schematic: schematic.to_string(),
+        measure: measure.to_string(),
+        setup: setup.map(str::to_string),
+        summary,
+        input_hash: experiment_history_input_hash(descriptor),
+    };
+    if let Err(error) = ExperimentStore::append_history(project, &record) {
         let _ = writeln!(err, "warning: cannot record experiment history: {error}");
     }
-}
-
-/// Appends one history line, allocating its `seq` from the existing log.
-///
-/// `seq` allocation reads the existing log and takes
-/// `max(non-empty line count, the last non-empty line's seq when it
-/// parses) + 1` (1 for a missing or empty log). Under the append-only
-/// writer invariant the lines are numbered 1, 2, ... contiguously, so
-/// the line count and the last seq agree and the next seq is exactly
-/// last + 1; taking the max of the two also stays ahead of a log whose
-/// lines were renumbered by hand, and a corrupt last line falls back to
-/// the line count.
-///
-/// Honest race bound: the count/read and the append are not atomic and
-/// no locking is taken — the CLI is single-writer by convention, and two
-/// writers appending concurrently may read the same count and duplicate
-/// a `seq` (the lines themselves still land intact via one append-mode
-/// write each). Building locking for that case is deliberately out of
-/// scope.
-#[allow(clippy::too_many_arguments)]
-fn append_experiment_history(
-    project: &Path,
-    kind: &str,
-    schematic: &str,
-    measure: &str,
-    setup: Option<&str>,
-    summary_json: &str,
-    descriptor: &str,
-) -> Result<(), String> {
-    let directory = ExperimentStore::root(project);
-    std::fs::create_dir_all(&directory).map_err(|error| {
-        format!(
-            "cannot create experiment history directory '{}': {error}",
-            directory.display()
-        )
-    })?;
-    let path = experiment_history_path(project);
-    let mut line_count: u64 = 0;
-    let mut last_seq: u64 = 0;
-    // A pre-existing log without a trailing newline (never produced by
-    // this writer, but possible by hand) needs one before the append, or
-    // the new record would merge into the last line.
-    let mut needs_separator_newline = false;
-    match std::fs::read_to_string(&path) {
-        Ok(content) => {
-            needs_separator_newline = !content.is_empty() && !content.ends_with('\n');
-            let mut last_nonempty: Option<&str> = None;
-            for line in content.lines() {
-                if !line.trim().is_empty() {
-                    line_count += 1;
-                    last_nonempty = Some(line);
-                }
-            }
-            if let Some(line) = last_nonempty
-                && let Ok(value) = icstudio_platform::json::parse(line.trim())
-                && let Some(seq) = experiment_history_seq(&value)
-            {
-                last_seq = seq;
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(format!(
-                "cannot read experiment history '{}': {error}",
-                path.display()
-            ));
-        }
-    }
-    let seq = line_count.max(last_seq) + 1;
-    let setup_json = match setup {
-        Some(name) => json_string(name),
-        None => "null".to_string(),
-    };
-    let input_hash = icstudio_platform::evidence::fnv1a64(descriptor.as_bytes());
-    let line = format!(
-        "{{\"seq\":{seq},\"kind\":{},\"schematic\":{},\"measure\":{},\"setup\":{setup_json},\"summary\":{summary_json},\"inputHash\":{}}}",
-        json_string(kind),
-        json_string(schematic),
-        json_string(measure),
-        json_string(&input_hash)
-    );
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .map_err(|error| {
-            format!(
-                "cannot open experiment history '{}' for appending: {error}",
-                path.display()
-            )
-        })?;
-    if needs_separator_newline {
-        file.write_all(b"\n").map_err(|error| {
-            format!(
-                "cannot write experiment history '{}': {error}",
-                path.display()
-            )
-        })?;
-    }
-    file.write_all(line.as_bytes()).map_err(|error| {
-        format!(
-            "cannot write experiment history '{}': {error}",
-            path.display()
-        )
-    })?;
-    file.write_all(b"\n").map_err(|error| {
-        format!(
-            "cannot write experiment history '{}': {error}",
-            path.display()
-        )
-    })?;
-    file.flush().map_err(|error| {
-        format!(
-            "cannot write experiment history '{}': {error}",
-            path.display()
-        )
-    })?;
-    file.sync_all().map_err(|error| {
-        format!(
-            "cannot write experiment history '{}': {error}",
-            path.display()
-        )
-    })?;
-    Ok(())
 }
 
 /// `experiment history --path PATH [--schematic NAME] [--kind KIND] [--limit N]`.
 ///
 /// Prints one bounded JSON line
 /// `{"entries":[...],"total":N,"shown":N}`: `entries` are the stored
-/// history records verbatim (the raw log lines, without their newline),
-/// in log order; `total` is the exact number of records matching the
-/// filters; `shown` is the number of entries actually printed.
+/// history records verbatim (re-emitted from the parsed log lines in
+/// their stored member order and number text, so a writer-produced log
+/// round-trips byte-for-byte), in log order; `total` is the exact number
+/// of records matching the filters; `shown` is the number of entries
+/// actually printed.
 /// `--schematic` and `--kind` filter by exact match on the record's
 /// fields; an unknown `--kind` is a usage error listing the kinds.
 /// `--limit N` shows only the last N matching records; N must be a
@@ -3572,47 +3415,12 @@ fn experiment_history_command(
         }
         None => None,
     };
-    let history_path = experiment_history_path(&path);
-    let content = match std::fs::read_to_string(&history_path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(error) => {
-            return Err(CliError::Failure(format!(
-                "cannot read experiment history '{}': {error}",
-                history_path.display()
-            )));
-        }
-    };
+    // The store owns the log path, the missing-file rule, and every
+    // corrupt-line validation (with the same named errors); this
+    // command only filters and bounds what the store read.
+    let records = ExperimentStore::read_history(&path)?;
     let mut matching: Vec<String> = Vec::new();
-    for (index, line) in content.lines().enumerate() {
-        let line_number = index + 1;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let corrupt = |reason: String| {
-            CliError::Failure(format!(
-                "invalid experiment history line {line_number} in '{}': {reason}",
-                history_path.display()
-            ))
-        };
-        let record =
-            icstudio_platform::json::parse(line).map_err(|error| corrupt(error.to_string()))?;
-        if !matches!(record, JsonValue::Object(_)) {
-            return Err(corrupt("expected a JSON object".to_string()));
-        }
-        if experiment_history_seq(&record).is_none() {
-            return Err(corrupt("'seq' must be a positive integer".to_string()));
-        }
-        if record.get("kind").and_then(JsonValue::as_str).is_none() {
-            return Err(corrupt("'kind' must be a string".to_string()));
-        }
-        if record
-            .get("schematic")
-            .and_then(JsonValue::as_str)
-            .is_none()
-        {
-            return Err(corrupt("'schematic' must be a string".to_string()));
-        }
+    for record in &records {
         if let Some(schematic) = &schematic_filter
             && record.get("schematic").and_then(JsonValue::as_str) != Some(schematic.as_str())
         {
@@ -3623,7 +3431,7 @@ fn experiment_history_command(
         {
             continue;
         }
-        matching.push(line.to_string());
+        matching.push(experiment_ordered_json(record));
     }
     let total = matching.len();
     let shown_entries: &[String] = match limit {
