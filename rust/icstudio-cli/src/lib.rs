@@ -48,6 +48,11 @@ Commands:\n\
 \x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH\n\
 \x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]\n\
 \x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]\n\
+\x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
+\x20 experiment list --path PATH\n\
+\x20 experiment show --path PATH --name NAME\n\
+\x20 experiment delete --path PATH --name NAME\n\
+\x20 experiment run --path PATH --name NAME\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n\
@@ -799,6 +804,11 @@ fn experiment_command(
         "yield" => experiment_yield_command(root, args, out),
         "optimize" => experiment_optimize_command(root, args, out),
         "sensitivity" => experiment_sensitivity_command(root, args, out),
+        "save" => experiment_save_command(root, args, out),
+        "list" => experiment_list_command(root, args, out),
+        "show" => experiment_show_command(root, args, out),
+        "delete" => experiment_delete_command(root, args, out),
+        "run" => experiment_run_command(root, args, out),
         other => Err(usage(format!("unknown experiment command '{other}'"))),
     }
 }
@@ -2671,6 +2681,935 @@ fn experiment_sensitivity_json(
         json_number(step_scale),
         entries.join(",")
     )
+}
+
+/// Directory under `.icstudio` holding saved experiment setups (CLI-local
+/// storage; see the saved-setup commands below).
+const EXPERIMENT_SETUPS_DIRECTORY: &str = "experiments";
+
+/// Maximum bytes of a saved experiment setup: the `--spec` file at save
+/// time, the canonical stored document, and the stored file at read time.
+/// Specs are small by construction (the one-shot experiment commands are
+/// themselves bounded), so 64 KiB is generous headroom, not a tight bound.
+const MAX_EXPERIMENT_SETUP_BYTES: usize = 64 * 1024;
+
+/// The experiment kinds a saved setup may name: exactly the one-shot
+/// `experiment` subcommands it can be re-run as.
+const EXPERIMENT_SETUP_KINDS: [&str; 5] =
+    ["corners", "montecarlo", "optimize", "sensitivity", "yield"];
+
+static EXPERIMENT_SETUP_TEMPORARY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Saved experiment setups: `experiment save|list|show|delete|run`.
+///
+/// Storage is CLI-local (no project-crate store yet): each setup lives at
+/// `<project>/.icstudio/experiments/<name>.json`, mirroring the technology
+/// store's conventions (`icstudio_project::TechnologyStore`): names are
+/// validated with `ProjectNames::component("experiment", ..)` (1..=128
+/// bytes of `[A-Za-z0-9_.-]`, never `.` or `..`), saves are create-only and
+/// refuse a clobber with `experiment '<name>' already exists` (the stored
+/// file left unchanged), a missing setup is the named error
+/// `unknown experiment '<name>'`, and publishing writes and syncs a
+/// temporary sibling file and renames it onto the destination (re-checking
+/// for an existing destination immediately before the rename).
+///
+/// The stored document is `{"kind":KIND,"spec":{...}}` where `spec` uses
+/// the MCP tool argument names per kind:
+///
+/// - corners: `{schematic, param, values:[strings], measure}`
+/// - montecarlo: `{schematic, measure, seed, samples,
+///   variations:[{parameter, uniform:{low,high}} |
+///   {parameter, normal:{mean,stddev}}]}`
+/// - optimize: `{schematic, measure, target,
+///   parameters:[{name,low,high,start?}], maxIterations?, tolerance?}`
+/// - sensitivity: `{schematic, measure, parameters:[names], stepScale?}`
+/// - yield: `{schematic, measure, seed, samples, variations:[...],
+///   spec:{low,high}}` (variations in the montecarlo shape)
+///
+/// Save-time validation is shallow by design: the spec file must parse as
+/// JSON, the kind must be known, and the required keys must be present
+/// with the right JSON types (strings where strings belong, finite numbers
+/// where numbers belong, unsigned integers for `seed`/`samples`/
+/// `maxIterations`, arrays of the right element type, and exactly one of
+/// `uniform`/`normal` per variation). Full semantic validation (declared
+/// parameters, bounds ordering, sample ranges, duplicates, finite
+/// targets) happens at run time through the one-shot arms, exactly as a
+/// direct invocation would. One encoding constraint is checked at save
+/// (and again at run conversion): a corners `values` entry must not
+/// contain `,`, because the `--values` grammar is comma-joined.
+///
+/// The stored bytes are a canonical re-emission of the parsed spec: the
+/// platform JSON reader preserves number source text and member order, and
+/// the writer here (`experiment_canonical_json`) re-emits compact JSON
+/// with object keys sorted recursively and number text preserved exactly
+/// (full precision, no rounding). Extra keys in the spec are preserved in
+/// the stored document and ignored at run time.
+///
+/// Both the `--spec` input file and the stored file are capped at
+/// [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized file is a named error
+/// naming it and its size.
+///
+/// Corrupt stored files are never silently skipped: `list`, `show`, and
+/// `run` all validate every file they read and fail the whole command
+/// with `invalid experiment '<name>': ...` naming the offending setup
+/// (a malformed JSON document, an unknown kind, a missing/non-object
+/// `spec`, or a spec that fails the same shallow validation as a save).
+/// `list` therefore prints nothing when any stored file is corrupt.
+struct StoredExperiment {
+    kind: String,
+    spec: JsonValue,
+    document: JsonValue,
+}
+
+/// `<project>/.icstudio/experiments`.
+fn experiment_setup_directory(project: &Path) -> PathBuf {
+    project
+        .join(icstudio_project::STATE_DIRECTORY)
+        .join(EXPERIMENT_SETUPS_DIRECTORY)
+}
+
+/// Validated saved-experiment name, mirroring the technology store's
+/// `checked_name`: `ProjectNames` component rules plus the `.`/`..`
+/// file-name refusal, with the same message wordings.
+fn experiment_checked_name(name: &str) -> Result<String, CliError> {
+    let checked = icstudio_project::ProjectNames::component("experiment", name.to_string())
+        .map_err(|error| CliError::Failure(error.to_string()))?;
+    if checked == "." || checked == ".." {
+        return Err(CliError::Failure(format!(
+            "experiment name '{checked}' is not a file name"
+        )));
+    }
+    Ok(checked)
+}
+
+/// Path of the stored setup `checked_name` (already validated).
+fn experiment_setup_file(project: &Path, checked_name: &str) -> PathBuf {
+    experiment_setup_directory(project).join(format!("{checked_name}.json"))
+}
+
+fn experiment_unknown_kind(kind: &str) -> CliError {
+    usage(format!(
+        "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
+         'optimize', 'sensitivity', or 'yield'"
+    ))
+}
+
+/// Compact canonical JSON: object keys sorted recursively, number source
+/// text preserved exactly as parsed (see the saved-setup docs above).
+fn experiment_canonical_json(value: &JsonValue) -> String {
+    match value {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(flag) => flag.to_string(),
+        JsonValue::Number(raw) => raw.clone(),
+        JsonValue::String(text) => json_string(text),
+        JsonValue::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(experiment_canonical_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        JsonValue::Object(object) => {
+            let mut members: Vec<(&str, &JsonValue)> = object.iter().collect();
+            members.sort_by(|left, right| left.0.cmp(right.0));
+            format!(
+                "{{{}}}",
+                members
+                    .iter()
+                    .map(|(key, member)| format!(
+                        "{}:{}",
+                        json_string(key),
+                        experiment_canonical_json(member)
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        }
+    }
+}
+
+/// Required object field, in saved-spec shallow-validation messages.
+fn experiment_required<'a>(
+    object: &'a JsonValue,
+    field: &str,
+    label: &str,
+) -> Result<&'a JsonValue, String> {
+    object
+        .get(field)
+        .ok_or_else(|| format!("missing required field '{label}'"))
+}
+
+fn experiment_string_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .ok_or_else(|| format!("'{label}' must be a string"))
+}
+
+/// Finite JSON number, returned as its exact source text (full precision).
+fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
+    match value {
+        JsonValue::Number(raw) if raw.parse::<f64>().is_ok_and(|number| number.is_finite()) => {
+            Ok(raw)
+        }
+        _ => Err(format!("'{label}' must be a finite number")),
+    }
+}
+
+fn experiment_array_value<'a>(
+    value: &'a JsonValue,
+    label: &str,
+) -> Result<&'a [JsonValue], String> {
+    value
+        .as_array()
+        .ok_or_else(|| format!("'{label}' must be an array"))
+}
+
+/// Unsigned-integer JSON number (`seed`, `samples`, `maxIterations`): an
+/// integer-valued number, canonicalized to its `u64` value so spellings
+/// like `42.0` run identically to `42`.
+fn experiment_integer_value(value: &JsonValue, label: &str) -> Result<u64, String> {
+    let invalid = || format!("'{label}' must be an unsigned 64-bit integer");
+    let JsonValue::Number(raw) = value else {
+        return Err(invalid());
+    };
+    if let Ok(integer) = raw.parse::<u64>() {
+        return Ok(integer);
+    }
+    match raw.parse::<f64>() {
+        Ok(number)
+            if number.is_finite()
+                && number.fract() == 0.0
+                && (0.0..=u64::MAX as f64).contains(&number) =>
+        {
+            Ok(number as u64)
+        }
+        _ => Err(invalid()),
+    }
+}
+
+fn experiment_spec_string<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a str, String> {
+    experiment_string_value(experiment_required(spec, field, field)?, field)
+}
+
+fn experiment_spec_number<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a str, String> {
+    experiment_number_value(experiment_required(spec, field, field)?, field)
+}
+
+fn experiment_spec_integer(spec: &JsonValue, field: &str) -> Result<u64, String> {
+    experiment_integer_value(experiment_required(spec, field, field)?, field)
+}
+
+fn experiment_spec_array<'a>(spec: &'a JsonValue, field: &str) -> Result<&'a [JsonValue], String> {
+    experiment_array_value(experiment_required(spec, field, field)?, field)
+}
+
+/// Shallow validation of one montecarlo/yield `variations` array (see the
+/// saved-setup docs): each entry is an object with a string `parameter`
+/// and exactly one distribution object holding its two finite numbers.
+fn experiment_validate_variations(spec: &JsonValue) -> Result<(), String> {
+    let variations = experiment_spec_array(spec, "variations")?;
+    for (index, entry) in variations.iter().enumerate() {
+        let label = format!("variations[{index}]");
+        if !matches!(entry, JsonValue::Object(_)) {
+            return Err(format!("'{label}' must be an object"));
+        }
+        let parameter_label = format!("{label}.parameter");
+        experiment_string_value(
+            experiment_required(entry, "parameter", &parameter_label)?,
+            &parameter_label,
+        )?;
+        let distribution_fields =
+            |distribution: &JsonValue, fields: [&str; 2], kind_label: &str| -> Result<(), String> {
+                if !matches!(distribution, JsonValue::Object(_)) {
+                    return Err(format!("'{kind_label}' must be an object"));
+                }
+                for field in fields {
+                    let field_label = format!("{kind_label}.{field}");
+                    experiment_number_value(
+                        experiment_required(distribution, field, &field_label)?,
+                        &field_label,
+                    )?;
+                }
+                Ok(())
+            };
+        match (entry.get("uniform"), entry.get("normal")) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "'{label}' must contain exactly one of 'uniform' or 'normal', found both"
+                ));
+            }
+            (None, None) => {
+                return Err(format!(
+                    "'{label}' must contain exactly one of 'uniform' or 'normal', found neither"
+                ));
+            }
+            (Some(distribution), None) => {
+                distribution_fields(distribution, ["low", "high"], &format!("{label}.uniform"))?;
+            }
+            (None, Some(distribution)) => {
+                distribution_fields(distribution, ["mean", "stddev"], &format!("{label}.normal"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Shallow validation of a saved spec for `kind` (see the saved-setup
+/// docs): required keys present with the right JSON types. Returns the
+/// bare reason; callers add the file/experiment context.
+fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), String> {
+    if !matches!(spec, JsonValue::Object(_)) {
+        return Err("'spec' must be a JSON object".to_string());
+    }
+    match kind {
+        "corners" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "param")?;
+            let values = experiment_spec_array(spec, "values")?;
+            for (index, value) in values.iter().enumerate() {
+                let label = format!("values[{index}]");
+                let text = experiment_string_value(value, &label)?;
+                if text.contains(',') {
+                    return Err(format!(
+                        "'{label}' must not contain ','; corner values are joined with ',' for --values"
+                    ));
+                }
+            }
+            experiment_spec_string(spec, "measure")?;
+            Ok(())
+        }
+        "montecarlo" | "yield" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "measure")?;
+            experiment_spec_integer(spec, "seed")?;
+            experiment_spec_integer(spec, "samples")?;
+            experiment_validate_variations(spec)?;
+            if kind == "yield" {
+                let yield_spec = experiment_required(spec, "spec", "spec")?;
+                if !matches!(yield_spec, JsonValue::Object(_)) {
+                    return Err("'spec' must be an object".to_string());
+                }
+                experiment_number_value(
+                    experiment_required(yield_spec, "low", "spec.low")?,
+                    "spec.low",
+                )?;
+                experiment_number_value(
+                    experiment_required(yield_spec, "high", "spec.high")?,
+                    "spec.high",
+                )?;
+            }
+            Ok(())
+        }
+        "optimize" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "measure")?;
+            experiment_spec_number(spec, "target")?;
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            for (index, entry) in parameters.iter().enumerate() {
+                let label = format!("parameters[{index}]");
+                if !matches!(entry, JsonValue::Object(_)) {
+                    return Err(format!("'{label}' must be an object"));
+                }
+                let field_label = format!("{label}.name");
+                experiment_string_value(
+                    experiment_required(entry, "name", &field_label)?,
+                    &field_label,
+                )?;
+                for field in ["low", "high"] {
+                    let field_label = format!("{label}.{field}");
+                    experiment_number_value(
+                        experiment_required(entry, field, &field_label)?,
+                        &field_label,
+                    )?;
+                }
+                if let Some(start) = entry.get("start") {
+                    let field_label = format!("{label}.start");
+                    experiment_number_value(start, &field_label)?;
+                }
+            }
+            if let Some(max_iterations) = spec.get("maxIterations") {
+                experiment_integer_value(max_iterations, "maxIterations")?;
+            }
+            if let Some(tolerance) = spec.get("tolerance") {
+                experiment_number_value(tolerance, "tolerance")?;
+            }
+            Ok(())
+        }
+        "sensitivity" => {
+            experiment_spec_string(spec, "schematic")?;
+            experiment_spec_string(spec, "measure")?;
+            let parameters = experiment_spec_array(spec, "parameters")?;
+            for (index, value) in parameters.iter().enumerate() {
+                experiment_string_value(value, &format!("parameters[{index}]"))?;
+            }
+            if let Some(step_scale) = spec.get("stepScale") {
+                experiment_number_value(step_scale, "stepScale")?;
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown kind '{other}'; expected 'corners', 'montecarlo', \
+             'optimize', 'sensitivity', or 'yield'"
+        )),
+    }
+}
+
+/// Reads, caps, parses, and shallow-validates the stored setup `name`
+/// (see the saved-setup docs for the named errors: missing, oversized,
+/// and corrupt files).
+fn read_experiment_setup(project: &Path, name: &str) -> Result<StoredExperiment, CliError> {
+    let checked = experiment_checked_name(name)?;
+    let destination = experiment_setup_file(project, &checked);
+    let bytes = match std::fs::read(&destination) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CliError::Failure(format!("unknown experiment '{checked}'")));
+        }
+        Err(error) => {
+            return Err(CliError::Failure(format!(
+                "cannot read experiment '{checked}': {error}"
+            )));
+        }
+    };
+    if bytes.len() > MAX_EXPERIMENT_SETUP_BYTES {
+        return Err(CliError::Failure(format!(
+            "stored experiment '{checked}' exceeds {MAX_EXPERIMENT_SETUP_BYTES} bytes (got {} bytes)",
+            bytes.len()
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| {
+        CliError::Failure(format!(
+            "invalid experiment '{checked}': stored file is not valid UTF-8: {error}"
+        ))
+    })?;
+    let document = icstudio_platform::json::parse(&text)
+        .map_err(|error| CliError::Failure(format!("invalid experiment '{checked}': {error}")))?;
+    if !matches!(document, JsonValue::Object(_)) {
+        return Err(CliError::Failure(format!(
+            "invalid experiment '{checked}': expected a JSON object with 'kind' and 'spec'"
+        )));
+    }
+    let kind_value = document.get("kind").ok_or_else(|| {
+        CliError::Failure(format!(
+            "invalid experiment '{checked}': missing required field 'kind'"
+        ))
+    })?;
+    let kind = kind_value.as_str().ok_or_else(|| {
+        CliError::Failure(format!(
+            "invalid experiment '{checked}': 'kind' must be a string"
+        ))
+    })?;
+    if !EXPERIMENT_SETUP_KINDS.contains(&kind) {
+        return Err(CliError::Failure(format!(
+            "invalid experiment '{checked}': unknown kind '{kind}'; expected 'corners', \
+             'montecarlo', 'optimize', 'sensitivity', or 'yield'"
+        )));
+    }
+    let spec = document.get("spec").ok_or_else(|| {
+        CliError::Failure(format!(
+            "invalid experiment '{checked}': missing required field 'spec'"
+        ))
+    })?;
+    experiment_validate_spec(kind, spec).map_err(|reason| {
+        CliError::Failure(format!(
+            "invalid experiment '{checked}': invalid spec for kind '{kind}': {reason}"
+        ))
+    })?;
+    Ok(StoredExperiment {
+        kind: kind.to_string(),
+        spec: spec.clone(),
+        document,
+    })
+}
+
+/// Unique sibling temporary path for a saved-setup atomic publish.
+fn experiment_temporary_sibling(destination: &Path) -> PathBuf {
+    let sequence = EXPERIMENT_SETUP_TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("experiment");
+    destination.with_file_name(format!(
+        ".{file_name}.tmp.{}.{}",
+        std::process::id(),
+        sequence
+    ))
+}
+
+/// Writes and fsyncs one staged saved-setup file.
+fn experiment_write_synced(path: &Path, bytes: &[u8], name: &str) -> Result<(), CliError> {
+    let mut file = std::fs::File::create(path)
+        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
+    file.write_all(bytes)
+        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
+    file.flush()
+        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
+    file.sync_all()
+        .map_err(|error| CliError::Failure(format!("cannot write experiment '{name}': {error}")))?;
+    Ok(())
+}
+
+/// Create-only publish of `document` as setup `name` (see the saved-setup
+/// docs): a clobber is refused with `experiment '<name>' already exists`
+/// and the stored file left unchanged, checked again immediately before
+/// the rename.
+fn store_experiment_setup(project: &Path, name: &str, document: &str) -> Result<(), CliError> {
+    let checked = experiment_checked_name(name)?;
+    let destination = experiment_setup_file(project, &checked);
+    if destination.exists() {
+        return Err(CliError::Failure(format!(
+            "experiment '{checked}' already exists"
+        )));
+    }
+    let directory = experiment_setup_directory(project);
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        CliError::Failure(format!(
+            "cannot create experiment directory '{}': {error}",
+            directory.display()
+        ))
+    })?;
+    let temporary = experiment_temporary_sibling(&destination);
+    let staged = (|| -> Result<(), CliError> {
+        experiment_write_synced(&temporary, document.as_bytes(), &checked)?;
+        if destination.exists() {
+            return Err(CliError::Failure(format!(
+                "experiment '{checked}' already exists"
+            )));
+        }
+        std::fs::rename(&temporary, &destination).map_err(|error| {
+            CliError::Failure(format!("cannot store experiment '{checked}': {error}"))
+        })?;
+        Ok(())
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    staged
+}
+
+/// `experiment save --path PATH --name NAME --kind KIND --spec FILE`:
+/// reads the spec JSON file, shallow-validates it for `KIND` (see the
+/// saved-setup docs), stores the canonical document create-only, and
+/// prints `{"name":NAME,"kind":KIND}`. Nothing is stored on any error
+/// path (an unreadable or oversized spec file, malformed JSON, an
+/// unknown kind, a shallow-validation failure, or a refused clobber).
+fn experiment_save_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment save requires --path"))?;
+    let name =
+        take_option(args, "--name")?.ok_or_else(|| usage("experiment save requires --name"))?;
+    let kind =
+        take_option(args, "--kind")?.ok_or_else(|| usage("experiment save requires --kind"))?;
+    let spec_display =
+        take_option(args, "--spec")?.ok_or_else(|| usage("experiment save requires --spec"))?;
+    require_empty(args)?;
+    let checked = experiment_checked_name(&name)?;
+    if !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str()) {
+        return Err(experiment_unknown_kind(&kind));
+    }
+    let spec_file = resolve_input_path(root, &path, &spec_display);
+    let bytes = std::fs::read(&spec_file).map_err(|error| {
+        CliError::Failure(format!(
+            "cannot read experiment spec '{spec_display}': {error}"
+        ))
+    })?;
+    if bytes.len() > MAX_EXPERIMENT_SETUP_BYTES {
+        return Err(CliError::Failure(format!(
+            "experiment spec '{spec_display}' exceeds {MAX_EXPERIMENT_SETUP_BYTES} bytes (got {} bytes)",
+            bytes.len()
+        )));
+    }
+    let text = String::from_utf8(bytes).map_err(|error| {
+        CliError::Failure(format!(
+            "invalid experiment spec '{spec_display}': not valid UTF-8: {error}"
+        ))
+    })?;
+    let spec = icstudio_platform::json::parse(&text).map_err(|error| {
+        CliError::Failure(format!("invalid experiment spec '{spec_display}': {error}"))
+    })?;
+    experiment_validate_spec(&kind, &spec).map_err(|reason| {
+        CliError::Failure(format!(
+            "invalid experiment spec '{spec_display}' for kind '{kind}': {reason}"
+        ))
+    })?;
+    // Canonical re-emission: `kind` sorts before `spec`, and the spec is
+    // re-emitted by `experiment_canonical_json` (sorted keys, exact
+    // number text).
+    let document = format!(
+        "{{\"kind\":{},\"spec\":{}}}",
+        json_string(&kind),
+        experiment_canonical_json(&spec)
+    );
+    store_experiment_setup(&path, &checked, &document)?;
+    writeln!(
+        out,
+        "{{\"name\":{},\"kind\":{}}}",
+        json_string(&checked),
+        json_string(&kind)
+    )?;
+    Ok(())
+}
+
+/// `experiment list --path PATH`: `{"experiments":[{"name":..,"kind":..}...]}`
+/// sorted by name (kind read from each stored file). A corrupt stored file
+/// fails the whole command with a named error (see the saved-setup docs);
+/// a missing experiments directory lists empty.
+fn experiment_list_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment list requires --path"))?;
+    require_empty(args)?;
+    let directory = experiment_setup_directory(&path);
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            writeln!(out, "{{\"experiments\":[]}}")?;
+            return Ok(());
+        }
+        Err(error) => {
+            return Err(CliError::Failure(format!(
+                "cannot read experiment directory '{}': {error}",
+                directory.display()
+            )));
+        }
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            CliError::Failure(format!(
+                "cannot read experiment directory '{}': {error}",
+                directory.display()
+            ))
+        })?;
+        if !entry.file_type().map_err(CliError::from)?.is_file() {
+            continue;
+        }
+        let entry_path = entry.path();
+        if entry_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            != Some("json")
+        {
+            continue;
+        }
+        if let Some(stem) = entry_path.file_stem().and_then(|stem| stem.to_str()) {
+            names.push(stem.to_string());
+        }
+    }
+    names.sort();
+    let mut listed = Vec::new();
+    for name in &names {
+        let stored = read_experiment_setup(&path, name)?;
+        listed.push(format!(
+            "{{\"name\":{},\"kind\":{}}}",
+            json_string(name),
+            json_string(&stored.kind)
+        ));
+    }
+    writeln!(out, "{{\"experiments\":[{}]}}", listed.join(","))?;
+    Ok(())
+}
+
+/// `experiment show --path PATH --name NAME`: prints the stored document
+/// JSON (the canonical re-emission). The stored file is size-capped and
+/// shallow-validated exactly as for `run` (see the saved-setup docs).
+fn experiment_show_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment show requires --path"))?;
+    let name =
+        take_option(args, "--name")?.ok_or_else(|| usage("experiment show requires --name"))?;
+    require_empty(args)?;
+    let checked = experiment_checked_name(&name)?;
+    let stored = read_experiment_setup(&path, &checked)?;
+    writeln!(out, "{}", experiment_canonical_json(&stored.document))?;
+    Ok(())
+}
+
+/// `experiment delete --path PATH --name NAME`: removes the stored setup
+/// and prints `{"name":NAME,"deleted":true}`; a missing setup is the named
+/// error `unknown experiment '<name>'`.
+fn experiment_delete_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment delete requires --path"))?;
+    let name =
+        take_option(args, "--name")?.ok_or_else(|| usage("experiment delete requires --name"))?;
+    require_empty(args)?;
+    let checked = experiment_checked_name(&name)?;
+    let destination = experiment_setup_file(&path, &checked);
+    if !destination.exists() {
+        return Err(CliError::Failure(format!("unknown experiment '{checked}'")));
+    }
+    std::fs::remove_file(&destination).map_err(|error| {
+        CliError::Failure(format!("cannot delete experiment '{checked}': {error}"))
+    })?;
+    writeln!(
+        out,
+        "{{\"name\":{},\"deleted\":true}}",
+        json_string(&checked)
+    )?;
+    Ok(())
+}
+
+fn experiment_push_arg(argv: &mut Vec<String>, flag: &str, value: String) {
+    argv.push(flag.to_string());
+    argv.push(value);
+}
+
+/// One montecarlo/yield variation entry as a `--variation` argv value:
+/// `PARAM=uniform(LOW,HIGH)` or `PARAM=normal(MEAN,STDDEV)`, numbers in
+/// their exact stored source text (full precision, no rounding).
+fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
+    let parameter = experiment_string_value(
+        experiment_required(entry, "parameter", "variations[].parameter")?,
+        "variations[].parameter",
+    )?;
+    if let Some(uniform) = entry.get("uniform") {
+        let low = experiment_number_value(
+            experiment_required(uniform, "low", "uniform.low")?,
+            "uniform.low",
+        )?;
+        let high = experiment_number_value(
+            experiment_required(uniform, "high", "uniform.high")?,
+            "uniform.high",
+        )?;
+        Ok(format!("{parameter}=uniform({low},{high})"))
+    } else if let Some(normal) = entry.get("normal") {
+        let mean = experiment_number_value(
+            experiment_required(normal, "mean", "normal.mean")?,
+            "normal.mean",
+        )?;
+        let stddev = experiment_number_value(
+            experiment_required(normal, "stddev", "normal.stddev")?,
+            "normal.stddev",
+        )?;
+        Ok(format!("{parameter}=normal({mean},{stddev})"))
+    } else {
+        Err("'variations[]' must contain exactly one of 'uniform' or 'normal'".to_string())
+    }
+}
+
+/// Converts a validated stored spec into the argv of the corresponding
+/// one-shot `experiment` arm (without the subcommand; the arm consumes
+/// `--path` and the rest), preserving semantics exactly: numbers keep
+/// their stored source text (full precision), integer fields are
+/// canonicalized through `u64`, variations are rebuilt in the
+/// `--variation PARAM=normal(MU,SIGMA)|uniform(LO,HI)` grammar, optimize
+/// parameters become `--param NAME=LOW:HIGH[:START]`, sensitivity
+/// parameters become repeated `--param`, and a yield spec becomes
+/// `--spec LOW:HIGH`.
+fn experiment_setup_argv(
+    project: &Path,
+    name: &str,
+    stored: &StoredExperiment,
+) -> Result<Vec<String>, CliError> {
+    let invalid = |reason: String| {
+        CliError::Failure(format!(
+            "invalid experiment '{name}': invalid spec for kind '{}': {reason}",
+            stored.kind
+        ))
+    };
+    let spec = &stored.spec;
+    // Canonicalize so the synthesized `--path` stays absolute when the
+    // one-shot arm resolves it under `--project-root` again (a relative
+    // resolved path would otherwise be prefixed twice). The setup was
+    // just read from this directory, so canonicalization succeeds; the
+    // unresolved path is the fallback.
+    let project_text = std::fs::canonicalize(project)
+        .unwrap_or_else(|_| project.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let mut argv = vec!["--path".to_string(), project_text];
+    let schematic = || {
+        experiment_spec_string(spec, "schematic")
+            .map(str::to_string)
+            .map_err(invalid)
+    };
+    let measure = || {
+        experiment_spec_string(spec, "measure")
+            .map(str::to_string)
+            .map_err(invalid)
+    };
+    match stored.kind.as_str() {
+        "corners" => {
+            let parameter = experiment_spec_string(spec, "param")
+                .map(str::to_string)
+                .map_err(invalid)?;
+            let values = experiment_spec_array(spec, "values").map_err(invalid)?;
+            let mut texts = Vec::with_capacity(values.len());
+            for (index, value) in values.iter().enumerate() {
+                let text =
+                    experiment_string_value(value, &format!("values[{index}]")).map_err(invalid)?;
+                if text.contains(',') {
+                    return Err(invalid(format!(
+                        "'values[{index}]' must not contain ','; corner values are joined with ',' for --values"
+                    )));
+                }
+                texts.push(text.to_string());
+            }
+            experiment_push_arg(&mut argv, "--schematic", schematic()?);
+            experiment_push_arg(&mut argv, "--param", parameter);
+            experiment_push_arg(&mut argv, "--values", texts.join(","));
+            experiment_push_arg(&mut argv, "--measure", measure()?);
+        }
+        "montecarlo" | "yield" => {
+            let seed = experiment_spec_integer(spec, "seed").map_err(invalid)?;
+            let samples = experiment_spec_integer(spec, "samples").map_err(invalid)?;
+            let variations = experiment_spec_array(spec, "variations").map_err(invalid)?;
+            let mut variation_args = Vec::with_capacity(variations.len());
+            for entry in variations {
+                variation_args.push(experiment_variation_arg(entry).map_err(invalid)?);
+            }
+            experiment_push_arg(&mut argv, "--schematic", schematic()?);
+            experiment_push_arg(&mut argv, "--measure", measure()?);
+            experiment_push_arg(&mut argv, "--seed", seed.to_string());
+            experiment_push_arg(&mut argv, "--samples", samples.to_string());
+            for variation in variation_args {
+                experiment_push_arg(&mut argv, "--variation", variation);
+            }
+            if stored.kind == "yield" {
+                let yield_spec = experiment_required(spec, "spec", "spec").map_err(invalid)?;
+                let low = experiment_number_value(
+                    experiment_required(yield_spec, "low", "spec.low").map_err(invalid)?,
+                    "spec.low",
+                )
+                .map_err(invalid)?;
+                let high = experiment_number_value(
+                    experiment_required(yield_spec, "high", "spec.high").map_err(invalid)?,
+                    "spec.high",
+                )
+                .map_err(invalid)?;
+                experiment_push_arg(&mut argv, "--spec", format!("{low}:{high}"));
+            }
+        }
+        "optimize" => {
+            let target = experiment_spec_number(spec, "target")
+                .map(str::to_string)
+                .map_err(invalid)?;
+            let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
+            let mut parameter_args = Vec::with_capacity(parameters.len());
+            for (index, entry) in parameters.iter().enumerate() {
+                let label = format!("parameters[{index}]");
+                let parameter_name = experiment_string_value(
+                    experiment_required(entry, "name", &format!("{label}.name"))
+                        .map_err(invalid)?,
+                    &format!("{label}.name"),
+                )
+                .map_err(invalid)?;
+                let low = experiment_number_value(
+                    experiment_required(entry, "low", &format!("{label}.low")).map_err(invalid)?,
+                    &format!("{label}.low"),
+                )
+                .map_err(invalid)?;
+                let high = experiment_number_value(
+                    experiment_required(entry, "high", &format!("{label}.high"))
+                        .map_err(invalid)?,
+                    &format!("{label}.high"),
+                )
+                .map_err(invalid)?;
+                let mut text = format!("{parameter_name}={low}:{high}");
+                if let Some(start) = entry.get("start") {
+                    let start = experiment_number_value(start, &format!("{label}.start"))
+                        .map_err(invalid)?;
+                    text.push_str(&format!(":{start}"));
+                }
+                parameter_args.push(text);
+            }
+            experiment_push_arg(&mut argv, "--schematic", schematic()?);
+            experiment_push_arg(&mut argv, "--measure", measure()?);
+            experiment_push_arg(&mut argv, "--target", target);
+            for parameter in parameter_args {
+                experiment_push_arg(&mut argv, "--param", parameter);
+            }
+            if let Some(max_iterations) = spec.get("maxIterations") {
+                let value =
+                    experiment_integer_value(max_iterations, "maxIterations").map_err(invalid)?;
+                experiment_push_arg(&mut argv, "--max-iterations", value.to_string());
+            }
+            if let Some(tolerance) = spec.get("tolerance") {
+                let value = experiment_number_value(tolerance, "tolerance").map_err(invalid)?;
+                experiment_push_arg(&mut argv, "--tolerance", value.to_string());
+            }
+        }
+        "sensitivity" => {
+            let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
+            let mut parameter_args = Vec::with_capacity(parameters.len());
+            for (index, value) in parameters.iter().enumerate() {
+                parameter_args.push(
+                    experiment_string_value(value, &format!("parameters[{index}]"))
+                        .map(str::to_string)
+                        .map_err(invalid)?,
+                );
+            }
+            experiment_push_arg(&mut argv, "--schematic", schematic()?);
+            experiment_push_arg(&mut argv, "--measure", measure()?);
+            for parameter in parameter_args {
+                experiment_push_arg(&mut argv, "--param", parameter);
+            }
+            if let Some(step_scale) = spec.get("stepScale") {
+                let value = experiment_number_value(step_scale, "stepScale").map_err(invalid)?;
+                experiment_push_arg(&mut argv, "--step-scale", value.to_string());
+            }
+        }
+        _ => {
+            return Err(CliError::Failure(format!(
+                "invalid experiment '{name}': unknown kind '{}'",
+                stored.kind
+            )));
+        }
+    }
+    Ok(argv)
+}
+
+/// `experiment run --path PATH --name NAME`: loads the stored setup,
+/// synthesizes the corresponding one-shot subcommand argv (see
+/// `experiment_setup_argv`), and executes that arm unchanged, printing
+/// its normal output.
+fn experiment_run_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment run requires --path"))?;
+    let name =
+        take_option(args, "--name")?.ok_or_else(|| usage("experiment run requires --name"))?;
+    require_empty(args)?;
+    let checked = experiment_checked_name(&name)?;
+    let stored = read_experiment_setup(&path, &checked)?;
+    let mut argv = experiment_setup_argv(&path, &checked, &stored)?;
+    match stored.kind.as_str() {
+        "corners" => experiment_corners_command(root, &mut argv, out),
+        "montecarlo" => experiment_montecarlo_command(root, &mut argv, out),
+        "yield" => experiment_yield_command(root, &mut argv, out),
+        "optimize" => experiment_optimize_command(root, &mut argv, out),
+        "sensitivity" => experiment_sensitivity_command(root, &mut argv, out),
+        _ => Err(CliError::Failure(format!(
+            "invalid experiment '{checked}': unknown kind '{}'",
+            stored.kind
+        ))),
+    }
 }
 
 /// The circuit and sweep parameters of a DC analysis, kept so the CLI can name
@@ -7353,6 +8292,11 @@ mod tests {
             "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH",
             "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]",
             "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]",
+            "experiment save --path PATH --name NAME --kind KIND --spec FILE",
+            "experiment list --path PATH",
+            "experiment show --path PATH --name NAME",
+            "experiment delete --path PATH --name NAME",
+            "experiment run --path PATH --name NAME",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -10889,6 +11833,537 @@ mod tests {
         assert!(out.is_empty(), "{out}");
         assert!(err.contains("declared parameter 'rval'"), "{err}");
         assert!(err.contains("'nope'"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Writes a saved-experiment spec file under `root` and returns its path.
+    fn experiment_setup_spec_file(root: &Path, file_name: &str, text: &str) -> String {
+        let file = root.join(file_name);
+        std::fs::write(&file, text).expect("write experiment spec");
+        file.to_string_lossy().into_owned()
+    }
+
+    /// `experiment save` arguments for `path`, `name`, `kind`, and `spec`.
+    fn experiment_save_args<'a>(
+        path: &'a str,
+        name: &'a str,
+        kind: &'a str,
+        spec: &'a str,
+    ) -> Vec<&'a str> {
+        vec![
+            "experiment",
+            "save",
+            "--path",
+            path,
+            "--name",
+            name,
+            "--kind",
+            kind,
+            "--spec",
+            spec,
+        ]
+    }
+
+    /// Path of the stored setup `name` in project `root`.
+    fn experiment_setup_stored_file(root: &Path, name: &str) -> PathBuf {
+        root.join(".icstudio/experiments")
+            .join(format!("{name}.json"))
+    }
+
+    #[test]
+    fn saved_corners_setup_lifecycle_runs_and_deletes() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-spec.json",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k","3k"],"measure":"out"}"#,
+        );
+
+        let (status, out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let saved = summary(&out);
+        assert_eq!(
+            saved.get("name").and_then(|value| value.as_str()),
+            Some("corners-setup"),
+            "{out}"
+        );
+        assert_eq!(
+            saved.get("kind").and_then(|value| value.as_str()),
+            Some("corners"),
+            "{out}"
+        );
+        let stored_file = experiment_setup_stored_file(&root, "corners-setup");
+        let stored_before = std::fs::read(&stored_file).expect("stored setup bytes");
+
+        // A duplicate save is refused create-only and leaves the file alone.
+        let other_spec = experiment_setup_spec_file(
+            &root,
+            "corners-spec-other.json",
+            r#"{"schematic":"divider","param":"rval","values":["7k"],"measure":"out"}"#,
+        );
+        let (status, out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-setup",
+            "corners",
+            &other_spec,
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("experiment 'corners-setup' already exists"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&stored_file).unwrap(), stored_before);
+
+        // List shows the one setup, kind read from its file.
+        let (status, out, err) = run_capture(&["experiment", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let experiments = listed
+            .get("experiments")
+            .and_then(|value| value.as_array())
+            .expect("experiments array");
+        assert_eq!(experiments.len(), 1, "{out}");
+        assert_eq!(
+            experiments[0].get("name").and_then(|value| value.as_str()),
+            Some("corners-setup"),
+            "{out}"
+        );
+        assert_eq!(
+            experiments[0].get("kind").and_then(|value| value.as_str()),
+            Some("corners"),
+            "{out}"
+        );
+
+        // Show round-trips the stored document (kind + spec values).
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "show",
+            "--path",
+            &path,
+            "--name",
+            "corners-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let shown = summary(&out);
+        assert_eq!(
+            shown.get("kind").and_then(|value| value.as_str()),
+            Some("corners"),
+            "{out}"
+        );
+        let shown_spec = shown.get("spec").expect("shown spec");
+        assert_eq!(
+            shown_spec.get("param").and_then(|value| value.as_str()),
+            Some("rval"),
+            "{out}"
+        );
+        assert_eq!(
+            shown_spec.get("schematic").and_then(|value| value.as_str()),
+            Some("divider"),
+            "{out}"
+        );
+        assert_eq!(
+            shown_spec.get("measure").and_then(|value| value.as_str()),
+            Some("out"),
+            "{out}"
+        );
+        let shown_values = shown_spec
+            .get("values")
+            .and_then(|value| value.as_array())
+            .expect("shown values")
+            .iter()
+            .map(|value| value.as_str().expect("shown value").to_string())
+            .collect::<Vec<_>>();
+        assert_eq!(shown_values, ["1k", "2k", "3k"], "{out}");
+
+        // Run executes the corners arm: analytic divider values.
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let corners = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array");
+        let values: Vec<f64> = corners
+            .iter()
+            .map(|corner| {
+                corner
+                    .get("value")
+                    .and_then(|value| value.as_f64())
+                    .expect("corner value")
+            })
+            .collect();
+        assert_eq!(values.len(), 3, "{out}");
+        for (actual, expected) in values.iter().zip([0.5, 1.0 / 3.0, 0.25]) {
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "corner value {actual}, expected {expected}"
+            );
+        }
+
+        // Deleting a missing setup is a named error; deleting the saved
+        // one works, then list is empty and run reports it missing.
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "delete",
+            "--path",
+            &path,
+            "--name",
+            "missing-setup",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown experiment 'missing-setup'"), "{err}");
+
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "delete",
+            "--path",
+            &path,
+            "--name",
+            "corners-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(out.contains("\"deleted\":true"), "{out}");
+        assert!(!stored_file.exists());
+
+        let (status, out, err) = run_capture(&["experiment", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"experiments\":[]}", "{out}");
+
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-setup",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown experiment 'corners-setup'"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_montecarlo_setup_run_matches_direct_invocation_byte_for_byte() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "montecarlo-spec.json",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "mc-setup",
+            "montecarlo",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+
+        let (status, saved_out, err) =
+            run_capture(&["experiment", "run", "--path", &path, "--name", "mc-setup"]);
+        assert_eq!(status, 0, "{err}");
+        // Deterministic: a second saved run is byte-identical.
+        let (status, again_out, err) =
+            run_capture(&["experiment", "run", "--path", &path, "--name", "mc-setup"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, again_out);
+
+        // And identical to the equivalent direct one-shot invocation.
+        let (status, direct_out, err) = run_capture(&experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_yield_optimize_and_sensitivity_runs_match_direct_invocations() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Yield: nested spec object -> `--spec LOW:HIGH`.
+        let yield_spec = experiment_setup_spec_file(
+            &root,
+            "yield-spec.json",
+            r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "yield-setup",
+            "yield",
+            &yield_spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "yield-setup",
+        ]);
+        assert_eq!(status, 0, "{err} (out: {saved_out})");
+        let (status, direct_out, err) = run_capture(&experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "7",
+            "3",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+
+        // Sensitivity: parameters[] -> repeated --param, stepScale -> --step-scale.
+        let sensitivity_spec = experiment_setup_spec_file(
+            &root,
+            "sensitivity-spec.json",
+            r#"{"schematic":"divider","measure":"out","parameters":["rval","r2val"],"stepScale":2}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "sensitivity-setup",
+            "sensitivity",
+            &sensitivity_spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "sensitivity-setup",
+        ]);
+        assert_eq!(status, 0, "{err} (out: {saved_out})");
+        let (status, direct_out, err) = run_capture(&experiment_sensitivity_args(
+            &path,
+            "divider",
+            "out",
+            &["rval", "r2val"],
+            &["--step-scale", "2"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+
+        // Optimize: parameters[] -> --param NAME=LOW:HIGH:START, plus the
+        // optional maxIterations/tolerance scalars.
+        let optimize_spec = experiment_setup_spec_file(
+            &root,
+            "optimize-spec.json",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"maxIterations":5,"tolerance":1e-8}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "optimize-setup",
+            "optimize",
+            &optimize_spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "optimize-setup",
+        ]);
+        assert_eq!(status, 0, "{err} (out: {saved_out})");
+        let (status, direct_out, err) = run_capture(&experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.5",
+            &["rval=500:3000:1000"],
+            &["--max-iterations", "5", "--tolerance", "1e-8"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn malformed_saved_setup_specs_are_named_errors_and_store_nothing() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let corners_spec =
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#;
+        // (name, kind, spec text, expected stderr fragment)
+        let cases: [(&str, &str, &str, &str); 9] = [
+            (
+                "bad-kind",
+                "bogus",
+                corners_spec,
+                "unknown experiment kind 'bogus'",
+            ),
+            (
+                "bad-json",
+                "corners",
+                "{not json",
+                "invalid experiment spec '",
+            ),
+            (
+                "missing-keys",
+                "corners",
+                r#"{"schematic":"divider"}"#,
+                "missing required field 'param'",
+            ),
+            (
+                "wrong-type",
+                "corners",
+                r#"{"schematic":"divider","param":3,"values":["1k"],"measure":"out"}"#,
+                "'param' must be a string",
+            ),
+            (
+                "wrong-array",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":"1k","measure":"out"}"#,
+                "'values' must be an array",
+            ),
+            (
+                "bad-seed",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":"42","samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "'seed' must be an unsigned 64-bit integer",
+            ),
+            (
+                "bad-variation",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","normal":{"mean":1000}}]}"#,
+                "missing required field 'variations[0].normal.stddev'",
+            ),
+            (
+                "both-distributions",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000},"normal":{"mean":2000,"stddev":100}}]}"#,
+                "must contain exactly one of 'uniform' or 'normal'",
+            ),
+            (
+                "missing-yield-spec",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "missing required field 'spec'",
+            ),
+        ];
+        for (name, kind, text, needle) in cases {
+            let spec = experiment_setup_spec_file(&root, "bad-spec.json", text);
+            let (status, out, err) = run_capture(&experiment_save_args(&path, name, kind, &spec));
+            assert_eq!(status, 1, "{name}");
+            assert!(out.is_empty(), "{name}: {out}");
+            assert!(err.contains(needle), "{name}: {err}");
+            assert!(
+                !experiment_setup_stored_file(&root, name).exists(),
+                "{name} must store nothing"
+            );
+        }
+
+        // A missing spec file is a named read error.
+        let missing = root
+            .join("no-such-spec.json")
+            .to_string_lossy()
+            .into_owned();
+        let (status, out, err) = run_capture(&experiment_save_args(
+            &path,
+            "missing-file",
+            "corners",
+            &missing,
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("cannot read experiment spec '"), "{err}");
+        assert!(err.contains("no-such-spec.json"), "{err}");
+
+        // A path-like name is refused by the technology-style validation.
+        let spec = experiment_setup_spec_file(&root, "ok-spec.json", corners_spec);
+        let (status, out, err) =
+            run_capture(&experiment_save_args(&path, "../evil", "corners", &spec));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("experiment name '../evil'"), "{err}");
+        assert!(err.contains("unsupported characters"), "{err}");
+
+        // An oversized spec file is refused with its size named.
+        let oversized = format!("{{}} {}", " ".repeat(MAX_EXPERIMENT_SETUP_BYTES));
+        let spec = experiment_setup_spec_file(&root, "oversized-spec.json", &oversized);
+        let (status, out, err) =
+            run_capture(&experiment_save_args(&path, "oversize", "corners", &spec));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(&format!("exceeds {MAX_EXPERIMENT_SETUP_BYTES} bytes")),
+            "{err}"
+        );
+        assert!(!experiment_setup_stored_file(&root, "oversize").exists());
+
+        // Nothing from any case above was stored.
+        let (status, out, err) = run_capture(&["experiment", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"experiments\":[]}", "{out}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn corrupt_saved_setup_files_fail_list_show_and_run_with_named_errors() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let directory = root.join(".icstudio/experiments");
+        std::fs::create_dir_all(&directory).expect("experiments directory");
+        std::fs::write(directory.join("corrupt.json"), "not json").expect("corrupt setup");
+
+        // The documented choice: a corrupt stored file fails the whole
+        // command with `invalid experiment '<name>': ...` (never skipped).
+        for args in [
+            vec!["experiment", "list", "--path", &path],
+            vec!["experiment", "show", "--path", &path, "--name", "corrupt"],
+            vec!["experiment", "run", "--path", &path, "--name", "corrupt"],
+        ] {
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{args:?}");
+            assert!(out.is_empty(), "{args:?}: {out}");
+            assert!(err.contains("invalid experiment 'corrupt'"), "{err}");
+        }
+
+        // An unknown stored kind is likewise a named corrupt-file error.
+        std::fs::remove_file(directory.join("corrupt.json")).expect("remove corrupt setup");
+        std::fs::write(
+            directory.join("bogus.json"),
+            r#"{"kind":"bogus","spec":{}}"#,
+        )
+        .expect("bogus-kind setup");
+        let (status, out, err) =
+            run_capture(&["experiment", "run", "--path", &path, "--name", "bogus"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("invalid experiment 'bogus'"), "{err}");
+        assert!(err.contains("unknown kind 'bogus'"), "{err}");
+        let (status, out, err) = run_capture(&["experiment", "list", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("invalid experiment 'bogus'"), "{err}");
+        assert!(err.contains("unknown kind 'bogus'"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 
