@@ -1374,7 +1374,9 @@ impl SimulationModelPackageChoice {
 /// package from that same passed request, so measurement and any
 /// persisted re-run use the selected package. It affects the Simulate
 /// button only: the experiment arms (corners/MC/optimize/sensitivity/
-/// yield measure closures) still pin `open_demo_level1` in this slice.
+/// yield measure closures) still pin `open_demo_level1` in this slice
+/// (the selected package does not extend to the experiment arms; the
+/// temperature below now does).
 /// Like the solver/adaptive choices it rides alongside, the selection is
 /// session-only canvas form state: it persists across re-renders within
 /// the session but is NOT part of workspace session persistence (no
@@ -1385,13 +1387,12 @@ impl SimulationModelPackageChoice {
 /// Temperature is not state on this struct: the Simulation section's
 /// temperature field (`inspector-simulate-temperature-input`, degrees
 /// Celsius) is form text parsed on every Simulate click and every
-/// Corners sweep by [`parse_simulate_temperature_celsius`] (the
-/// corners sweep through [`parse_simulate_corners_temperature`]) and
+/// experiment-arm run by [`parse_simulate_temperature_celsius`] (the
+/// experiment arms through [`parse_simulate_corners_temperature`]) and
 /// applied to the request [`Self::request`] builds via
-/// [`SimulationRequest::with_temperature_k`] (kelvin, `+ 273.15`) --
-/// corners only among the experiment arms: Monte Carlo, optimize,
-/// sensitivity, and yield never consume the field in this slice
-/// (documented bound). A
+/// [`SimulationRequest::with_temperature_k`] (kelvin, `+ 273.15`); the
+/// experiment arms measure at that kelvin through the shared measure
+/// helpers (see [`measure_op_with_overrides_persisted`]). A
 /// blank field is absent (`temperature_k: None`): the historical
 /// behaviour and run ids byte-identically. A set temperature folds
 /// into the spice run identity, so the run id changes and never
@@ -1602,7 +1603,11 @@ fn parse_simulate_parameter_overrides(text: &str) -> Result<BTreeMap<String, Str
 /// the corners temperature test asserts exactly that, deriving the
 /// BSIM4 card's hot direction in-test to show the card itself is
 /// temperature-sensitive while the GUI route is not. Monte Carlo,
-/// optimize, sensitivity, and yield do not consume the field.
+/// optimize, sensitivity, and yield consume the same field the same
+/// way (parsed kelvin threaded through the shared measure helpers,
+/// Celsius appended to their history descriptors; through their
+/// Level-1 routes a typed temperature likewise changes only metadata,
+/// descriptor, and persisted run identity, never a voltage).
 fn parse_simulate_temperature_celsius(text: &str) -> Result<Option<f64>, String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1647,16 +1652,49 @@ fn parse_simulate_temperature_celsius(text: &str) -> Result<Option<f64>, String>
 /// the same typed temperature. The fallback (unreachable after the
 /// parser accepted the text) is that subtraction.
 ///
-/// Corners are the only experiment arm consuming the field in this
-/// slice: `run_corners` passes the pair to [`run_simulate_corners`],
-/// while Monte Carlo, optimize, sensitivity, and yield pass no
-/// temperature at all (documented bound, mirroring the shared spec).
+/// Every experiment arm consumes the field through this pair:
+/// `run_corners` passes it to [`run_simulate_corners`] (which also
+/// carries the Celsius on each `Corner`), while Monte Carlo, optimize,
+/// sensitivity, and yield measure at the kelvin half through the
+/// shared measure helpers and append the Celsius half to their
+/// history descriptors (see
+/// [`append_temperature_celsius_to_descriptor`]).
 fn parse_simulate_corners_temperature(text: &str) -> Result<Option<(f64, f64)>, String> {
     let kelvin = parse_simulate_temperature_celsius(text)?;
     Ok(kelvin.map(|kelvin| {
         let celsius = text.trim().parse::<f64>().unwrap_or(kelvin - 273.15);
         (celsius, kelvin)
     }))
+}
+
+/// Appends the presence-keyed `"temperatureCelsius"` member to one
+/// experiment arm's legacy history descriptor: `legacy` returned
+/// byte-identically when `temperature_celsius` is `None` (blank
+/// temperature field), and otherwise the member is appended LAST,
+/// after the legacy descriptor's final member and before its closing
+/// brace, numbered by [`experiment_history_number`] exactly like the
+/// other descriptor numbers -- the spelling the CLI/MCP corners arm
+/// uses (`experiment_corners_history_descriptor` in `icstudio-cli`),
+/// applied identically to the Monte Carlo, optimize, sensitivity,
+/// and yield descriptors. Keyed on field presence, not value: an
+/// explicitly typed `27` differs from blank on every arm.
+fn append_temperature_celsius_to_descriptor(
+    legacy: String,
+    temperature_celsius: Option<f64>,
+) -> String {
+    match temperature_celsius {
+        None => legacy,
+        Some(celsius) => {
+            // The shared builders always end with the closing brace
+            // of their one compact object; append the temperature
+            // member after the last legacy member, before that brace.
+            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
+            format!(
+                "{body},\"temperatureCelsius\":{}}}",
+                experiment_history_number(celsius)
+            )
+        }
+    }
 }
 
 /// The history input descriptor of a Simulation-section corners run:
@@ -1680,20 +1718,10 @@ fn simulate_corners_descriptor(
     measure: &str,
     temperature_celsius: Option<f64>,
 ) -> String {
-    let legacy = experiment_history_corners_descriptor(schematic, param, values, measure);
-    match temperature_celsius {
-        None => legacy,
-        Some(celsius) => {
-            // The shared builder always ends with the closing brace
-            // of its one compact object; append the temperature
-            // member after `measure`, before that brace.
-            let body = legacy.strip_suffix('}').unwrap_or(&legacy);
-            format!(
-                "{body},\"temperatureCelsius\":{}}}",
-                experiment_history_number(celsius)
-            )
-        }
-    }
+    append_temperature_celsius_to_descriptor(
+        experiment_history_corners_descriptor(schematic, param, values, measure),
+        temperature_celsius,
+    )
 }
 
 /// Maximum values swept by one Simulation-section corners run: the same
@@ -3684,8 +3712,9 @@ fn run_simulation_with_parameter_overrides(
 /// temperature dependence, so a typed temperature changes the
 /// carried corner metadata, the history descriptor, and any
 /// persisted run identity -- never a Level-1 voltage (see the parser
-/// docs). Monte Carlo, optimize, sensitivity, and yield never
-/// consume the field; they pass no temperature. The stored schematic
+/// docs). Monte Carlo, optimize, sensitivity, and yield consume the
+/// same field through this helper's `temperature_k` threading (see
+/// [`measure_op_with_overrides_persisted`]). The stored schematic
 /// file/revision are never modified; with `persist` on, only result
 /// runs are stored.
 #[allow(clippy::too_many_arguments)]
@@ -3825,11 +3854,12 @@ fn run_simulate_corners(
 /// successful computation -- call [`measure_op_with_overrides_persisted`]
 /// instead (with `persist=false` it is this probe alone).
 ///
-/// `temperature_k` is the corners sweep's typed temperature in
-/// kelvin when the temperature field is non-blank (see
-/// [`measure_op_with_overrides_persisted`]); every other caller --
-/// Monte Carlo, optimize, sensitivity (and yield, through the
-/// persisted form) -- passes `None` and never consumes the field.
+/// `temperature_k` is the typed temperature in kelvin when the
+/// Simulation section's temperature field is non-blank (see
+/// [`measure_op_with_overrides_persisted`]); every experiment-arm
+/// caller -- corners, Monte Carlo, optimize, sensitivity, and yield
+/// -- passes the field-derived `Option` identically (`Some(kelvin)`
+/// typed, `None` blank).
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides(
     root: &Path,
@@ -3877,13 +3907,12 @@ fn measure_op_with_overrides(
 ///
 /// `temperature_k` (kelvin, from the Simulation section's
 /// temperature field via [`parse_simulate_corners_temperature`]) is
-/// honoured by the corners sweep only: `Some` runs probe and
+/// honoured by every experiment arm: `Some` runs probe and
 /// persisted re-run through
 /// [`icstudio_spice::run_netlist_simulation_with_temperature`] --
 /// the entry point the Simulate parameter-override branch uses --
 /// so the temperature folds into any persisted run's identity;
-/// `None` (a blank field, and every Monte Carlo / optimize /
-/// sensitivity / yield call) keeps the historical
+/// `None` (a blank field) keeps the historical
 /// [`icstudio_spice::run_netlist_simulation_with_solver`] entry
 /// byte-identically. Through the default `open_demo_level1` package
 /// this helper's callers use, a set temperature cannot move a
@@ -3932,8 +3961,8 @@ fn measure_op_with_overrides_persisted(
         }
     }
     // One operating-point run of the flattened netlist, at Moderate
-    // accuracy with the dense solver. A set temperature (corners
-    // only) goes through the temperature entry point, mirroring the
+    // accuracy with the dense solver. A set temperature (any
+    // experiment arm) goes through the temperature entry point, mirroring the
     // Simulate parameter-override branch; `None` keeps the existing
     // solver entry point exactly (see the function docs).
     let run_op = |persist_run: bool| -> Result<SimulationSummary, String> {
@@ -4054,6 +4083,20 @@ fn measure_op_with_overrides_persisted(
 /// project-library load failure -- return `Err`, and the caller reports
 /// those in the inspector error slot without touching any previous
 /// readout.
+///
+/// Temperature (`temperature_k`, the shared Simulate temperature
+/// field's kelvin half; the caller parses -- and names any parse
+/// error -- before this runner runs): `None` (blank field) measures
+/// with no temperature, byte-identically to the legacy run; `Some`
+/// measures probe and persisted re-run at that kelvin (see
+/// [`measure_op_with_overrides_persisted`]). Samples still carry no
+/// temperature corner state -- the temperature is run-level, exactly
+/// as the CLI `--temperature-celsius` flag is. The route pins the
+/// default `open_demo_level1` package (the Simulate package selector
+/// does not extend to experiment arms), whose card defines no
+/// temperature dependence, so a typed temperature changes the history
+/// descriptor and any persisted run identity -- never a Level-1
+/// voltage (see the parser docs).
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_montecarlo(
     root: &Path,
@@ -4064,6 +4107,7 @@ fn run_simulate_montecarlo(
     samples: usize,
     measure: &str,
     persist: bool,
+    temperature_k: Option<f64>,
 ) -> Result<SimulateMonteCarloReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -4127,8 +4171,9 @@ fn run_simulate_montecarlo(
             &overrides,
             measure,
             persist,
-            // Monte Carlo/yield never consume the temperature field.
-            None,
+            // The shared temperature field, typed or blank (see the
+            // function docs).
+            temperature_k,
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -4220,6 +4265,18 @@ fn run_simulate_montecarlo(
 /// package, or a project-library load failure -- return `Err`, and the
 /// caller reports those in the inspector error slot without touching
 /// any previous readout.
+///
+/// Temperature (`temperature_k`, the shared Simulate temperature
+/// field's kelvin half; the caller parses -- and names any parse
+/// error -- before this runner runs): `None` (blank field) measures
+/// with no temperature, byte-identically to the legacy run; `Some`
+/// measures probe and persisted re-run at that kelvin (see
+/// [`measure_op_with_overrides_persisted`]). The route pins the
+/// default `open_demo_level1` package (the Simulate package selector
+/// does not extend to experiment arms), whose card defines no
+/// temperature dependence, so a typed temperature changes the history
+/// descriptor and any persisted run identity -- never a Level-1
+/// voltage or a pass/fail count at this route (see the parser docs).
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_yield(
     root: &Path,
@@ -4231,6 +4288,7 @@ fn run_simulate_yield(
     spec: (f64, f64),
     measure: &str,
     persist: bool,
+    temperature_k: Option<f64>,
 ) -> Result<SimulateYieldReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -4296,8 +4354,9 @@ fn run_simulate_yield(
             &overrides,
             measure,
             persist,
-            // Monte Carlo/yield never consume the temperature field.
-            None,
+            // The shared temperature field, typed or blank (see the
+            // function docs).
+            temperature_k,
         ) {
             Ok((value, run_id)) => (Ok(value), run_id),
             Err(error) => (Err(error), None),
@@ -4384,6 +4443,18 @@ fn run_simulate_yield(
 /// and the caller reports those in the inspector error slot without
 /// touching any previous readout.
 ///
+/// Temperature (`temperature_k`, the shared Simulate temperature
+/// field's kelvin half; the caller parses -- and names any parse
+/// error -- before this runner runs): `None` (blank field) measures
+/// with no temperature, byte-identically to the legacy run; `Some`
+/// measures every objective evaluation and the persisted best-point
+/// re-run at that kelvin (see [`measure_op_with_overrides_persisted`]).
+/// The route pins the default `open_demo_level1` package (the
+/// Simulate package selector does not extend to experiment arms),
+/// whose card defines no temperature dependence, so a typed
+/// temperature changes the history descriptor and any persisted run
+/// identity -- never a Level-1 voltage (see the parser docs).
+///
 /// # Persist (GUI-first; CLI/MCP optimize persists nothing)
 ///
 /// Probe minimization is unchanged whatever `persist` is: every
@@ -4415,6 +4486,7 @@ fn run_simulate_optimize(
     measure: &str,
     options: OptimizeOptions,
     persist: bool,
+    temperature_k: Option<f64>,
 ) -> Result<SimulateOptimizeReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for name in specs.actual_bounds.keys() {
@@ -4468,8 +4540,9 @@ fn run_simulate_optimize(
             &models,
             &overrides,
             measure,
-            // Optimize never consumes the temperature field.
-            None,
+            // The shared temperature field, typed or blank (see the
+            // function docs).
+            temperature_k,
         )?;
         let error = voltage - target;
         Ok(error * error)
@@ -4507,8 +4580,9 @@ fn run_simulate_optimize(
             &overrides,
             measure,
             true,
-            // Optimize never consumes the temperature field.
-            None,
+            // The shared temperature field, typed or blank (see the
+            // function docs).
+            temperature_k,
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -4591,6 +4665,19 @@ fn run_simulate_optimize(
 /// output, is not an error: it is stored as computed and rendered as
 /// the `non-finite` marker (see [`SimulateSensitivityReadout::line`]).
 ///
+/// Temperature (`temperature_k`, the shared Simulate temperature
+/// field's kelvin half; the caller parses -- and names any parse
+/// error -- before this runner runs): `None` (blank field) measures
+/// with no temperature, byte-identically to the legacy run; `Some`
+/// measures nominal, perturbed, and persisted nominal re-run alike
+/// at that kelvin (see [`measure_op_with_overrides_persisted`]). The
+/// route pins the default `open_demo_level1` package (the Simulate
+/// package selector does not extend to experiment arms), whose card
+/// defines no temperature dependence, so a typed temperature changes
+/// the history descriptor and any persisted run identity -- never a
+/// Level-1 voltage or sensitivity at this route (see the parser
+/// docs).
+///
 /// # Persist (nominal only)
 ///
 /// Only the nominal point persists, mirroring the CLI `--persist`
@@ -4612,6 +4699,7 @@ fn run_simulate_optimize(
 /// summary-style readout, rather than corners/Monte Carlo's
 /// error-row turn. With `persist` off nothing is re-run and the
 /// readout is byte-identical to the legacy one.
+#[allow(clippy::too_many_arguments)]
 fn run_simulate_sensitivity(
     root: &Path,
     schematic_name: &str,
@@ -4620,6 +4708,7 @@ fn run_simulate_sensitivity(
     measure: &str,
     step_scale: f64,
     persist: bool,
+    temperature_k: Option<f64>,
 ) -> Result<SimulateSensitivityReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for parameter in parameters {
@@ -4676,8 +4765,9 @@ fn run_simulate_sensitivity(
         &models,
         &BTreeMap::new(),
         measure,
-        // Sensitivity never consumes the temperature field.
-        None,
+        // The shared temperature field, typed or blank (see the
+        // function docs).
+        temperature_k,
     )
     .map_err(|error| {
         format!(
@@ -4716,8 +4806,9 @@ fn run_simulate_sensitivity(
                 &models,
                 &overrides,
                 measure,
-                // Sensitivity never consumes the temperature field.
-                None,
+                // The shared temperature field, typed or blank (see
+                // the function docs).
+                temperature_k,
             )
             .map_err(|error| {
                 format!(
@@ -4757,8 +4848,9 @@ fn run_simulate_sensitivity(
             &BTreeMap::new(),
             measure,
             true,
-            // Sensitivity never consumes the temperature field.
-            None,
+            // The shared temperature field, typed or blank (see the
+            // function docs).
+            temperature_k,
         ) {
             Ok((_, Some(run_id))) => (Some(run_id), None),
             // Unreachable through the helper today (it errors when a
@@ -6545,10 +6637,11 @@ struct SchematicForm {
     /// Run-only simulation temperature in degrees Celsius
     /// (`inspector-simulate-temperature-input`), read by every
     /// Simulate run (schematic mode and parameter-override mode
-    /// alike) and every Corners sweep, and never applied to the
-    /// schematic. The Monte Carlo, optimize, sensitivity, and yield
-    /// runs do not read it (documented bound: corners only among the
-    /// experiment arms). Prefilled blank:
+    /// alike) and every experiment-arm run (corners, Monte Carlo,
+    /// optimize, sensitivity, yield), and never applied to the
+    /// schematic; a saved-experiment save of any kind stores it as
+    /// `temperatureCelsius` iff non-blank (see
+    /// [`experiment_save_spec`]). Prefilled blank:
     /// a blank field is absent (`temperature_k: None`, the nominal
     /// legacy behaviour -- see [`parse_simulate_temperature_celsius`]),
     /// so it is deliberately *not* prefilled with 27.
@@ -12435,7 +12528,8 @@ impl Workbench {
     /// its `temperatureCelsius` member (see
     /// [`simulate_corners_descriptor`]) and any persisted run gains
     /// the temperature in its identity. Monte Carlo, optimize,
-    /// sensitivity, and yield runs do not read this field at all.
+    /// sensitivity, and yield runs read the same field identically
+    /// (see their run actions).
     ///
     /// Whole-action input failures -- an empty param or measure field, a
     /// bad values field ([`parse_simulate_corner_values`]), a bad
@@ -12582,7 +12676,9 @@ impl Workbench {
     /// `inspector-simulate-mc-samples-input`, and
     /// `inspector-simulate-mc-variations-input`, on their own row below
     /// the corners controls) plus the corners measure field
-    /// (`inspector-simulate-corners-measure-input`), mirroring CLI
+    /// (`inspector-simulate-corners-measure-input`) and the shared
+    /// simulate temperature field
+    /// (`inspector-simulate-temperature-input`), mirroring CLI
     /// `experiment montecarlo` through [`run_simulate_montecarlo`].
     ///
     /// Measure-node coupling (documented choice): Monte Carlo reuses
@@ -12614,10 +12710,24 @@ impl Workbench {
     /// recording is unchanged either way (summary only, never run ids),
     /// as in the CLI.
     ///
+    /// Temperature (the shared Simulate temperature field, degrees
+    /// Celsius): parsed by [`parse_simulate_corners_temperature`]
+    /// after the variations grammar and before anything runs -- a bad
+    /// value lands in `last_error` exactly like a malformed Simulate
+    /// temperature, simulates nothing, and keeps the previous Monte
+    /// Carlo readout. A blank field is absent and byte-identical to
+    /// the legacy run; a typed value measures at that kelvin (see
+    /// [`run_simulate_montecarlo`]), so through the Level-1 route the
+    /// sample voltages do not move, but the descriptor gains its
+    /// trailing `temperatureCelsius` member (see
+    /// [`append_temperature_celsius_to_descriptor`]) and any persisted
+    /// run gains the temperature in its identity.
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
     /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
-    /// ([`parse_simulate_montecarlo_variations`]), an undeclared varied
+    /// ([`parse_simulate_montecarlo_variations`]), a bad temperature
+    /// field, an undeclared varied
     /// parameter, or a pre-run library/package failure -- land in
     /// `last_error` (the inspector error slot shared with Simulate and
     /// Corners) naming the problem, simulate nothing, and leave any
@@ -12646,6 +12756,7 @@ impl Workbench {
             samples_text,
             variations_text,
             measure_text,
+            temperature_text,
             persist,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
@@ -12659,6 +12770,7 @@ impl Workbench {
                 form.monte_carlo_variations.read(cx).value().to_string(),
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
+                form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_monte_carlo_persist,
             ))
         })
@@ -12698,6 +12810,17 @@ impl Workbench {
                 return;
             }
         };
+        // Temperature parses after the variations grammar (before
+        // the runner's declared-parameter check and any simulation),
+        // exactly like a malformed Simulate temperature; the previous
+        // Monte Carlo readout is kept. Blank is absent.
+        let temperature = match parse_simulate_corners_temperature(&temperature_text) {
+            Ok(temperature) => temperature,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         match run_simulate_montecarlo(
             &root,
             &name,
@@ -12707,6 +12830,7 @@ impl Workbench {
             samples_count,
             measure,
             persist,
+            temperature.map(|(_celsius, kelvin)| kelvin),
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -12734,12 +12858,15 @@ impl Workbench {
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
                     ),
-                    &experiment_history_montecarlo_descriptor(
-                        &name,
-                        measure,
-                        seed,
-                        samples_count,
-                        &simulate_history_variations(&variations),
+                    &append_temperature_celsius_to_descriptor(
+                        experiment_history_montecarlo_descriptor(
+                            &name,
+                            measure,
+                            seed,
+                            samples_count,
+                            &simulate_history_variations(&variations),
+                        ),
+                        temperature.map(|(celsius, _kelvin)| celsius),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -12759,8 +12886,10 @@ impl Workbench {
     /// variations fields (`inspector-simulate-mc-seed-input`,
     /// `inspector-simulate-mc-samples-input`, and
     /// `inspector-simulate-mc-variations-input`) and the corners
-    /// measure field (`inspector-simulate-corners-measure-input`),
-    /// mirroring CLI `experiment yield` through
+    /// measure field (`inspector-simulate-corners-measure-input`)
+    /// and the shared simulate temperature field
+    /// (`inspector-simulate-temperature-input`), mirroring CLI
+    /// `experiment yield` through
     /// [`run_simulate_yield`].
     ///
     /// Field coupling (documented choices, the same as Monte Carlo):
@@ -12793,11 +12922,24 @@ impl Workbench {
     /// readout is byte-identical to the legacy one. History recording
     /// is unchanged either way (counts only, never run ids).
     ///
+    /// Temperature (the shared Simulate temperature field, degrees
+    /// Celsius): parsed by [`parse_simulate_corners_temperature`]
+    /// after the spec grammar and before anything runs -- a bad value
+    /// lands in `last_error` exactly like a malformed Simulate
+    /// temperature, simulates nothing, and keeps the previous yield
+    /// readout. A blank field is absent and byte-identical to the
+    /// legacy run; a typed value measures at that kelvin (see
+    /// [`run_simulate_yield`]), so through the Level-1 route no
+    /// measured voltage or pass/fail count moves, but the descriptor
+    /// gains its trailing `temperatureCelsius` member (see
+    /// [`append_temperature_celsius_to_descriptor`]) and any persisted
+    /// run gains the temperature in its identity.
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
     /// `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], a bad variations field
     /// ([`parse_simulate_yield_variations`]), a bad spec field
-    /// ([`parse_simulate_yield_spec`]), an undeclared varied parameter,
+    /// ([`parse_simulate_yield_spec`]), a bad temperature field, an undeclared varied parameter,
     /// or a pre-run library/package failure -- land in `last_error`
     /// (the inspector error slot shared with Simulate, Corners, and
     /// Monte Carlo) naming the problem, simulate nothing, and leave any
@@ -12827,6 +12969,7 @@ impl Workbench {
             variations_text,
             measure_text,
             spec_text,
+            temperature_text,
             persist,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
@@ -12842,6 +12985,7 @@ impl Workbench {
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
                 form.yield_spec.read(cx).value().to_string(),
+                form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_yield_persist,
             ))
         })
@@ -12887,6 +13031,17 @@ impl Workbench {
                 return;
             }
         };
+        // Temperature parses after the spec grammar (before the
+        // runner's declared-parameter check and any simulation),
+        // exactly like a malformed Simulate temperature; the previous
+        // yield readout is kept. Blank is absent.
+        let temperature = match parse_simulate_corners_temperature(&temperature_text) {
+            Ok(temperature) => temperature,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         match run_simulate_yield(
             &root,
             &name,
@@ -12897,6 +13052,7 @@ impl Workbench {
             spec,
             measure,
             persist,
+            temperature.map(|(_celsius, kelvin)| kelvin),
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -12927,14 +13083,17 @@ impl Workbench {
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
                     ),
-                    &experiment_history_yield_descriptor(
-                        &name,
-                        measure,
-                        seed,
-                        samples_count,
-                        &simulate_history_variations(&variations),
-                        spec.0,
-                        spec.1,
+                    &append_temperature_celsius_to_descriptor(
+                        experiment_history_yield_descriptor(
+                            &name,
+                            measure,
+                            seed,
+                            samples_count,
+                            &simulate_history_variations(&variations),
+                            spec.0,
+                            spec.1,
+                        ),
+                        temperature.map(|(celsius, _kelvin)| celsius),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -12955,7 +13114,9 @@ impl Workbench {
     /// `inspector-simulate-opt-maxiter-input` /
     /// `inspector-simulate-opt-tolerance-input` on the compact row below
     /// them) plus the corners measure field
-    /// (`inspector-simulate-corners-measure-input`), mirroring CLI
+    /// (`inspector-simulate-corners-measure-input`) and the shared
+    /// simulate temperature field
+    /// (`inspector-simulate-temperature-input`), mirroring CLI
     /// `experiment optimize` through [`run_simulate_optimize`].
     ///
     /// Measure-node coupling (documented choice, the same as Monte
@@ -12999,12 +13160,26 @@ impl Workbench {
     /// the corners toggle this one also rides an optimize save
     /// (`"persist":true` stored iff on at save time).
     ///
+    /// Temperature (the shared Simulate temperature field, degrees
+    /// Celsius): parsed by [`parse_simulate_corners_temperature`]
+    /// after the specs grammar and before anything runs -- a bad
+    /// value lands in `last_error` exactly like a malformed Simulate
+    /// temperature, simulates nothing, and keeps the previous
+    /// optimize readout. A blank field is absent and byte-identical
+    /// to the legacy run; a typed value measures every evaluation at
+    /// that kelvin (see [`run_simulate_optimize`]), so through the
+    /// Level-1 route the best point and objective do not move, but
+    /// the descriptor gains its trailing `temperatureCelsius` member
+    /// (see [`append_temperature_celsius_to_descriptor`]) and any
+    /// persisted best run gains the temperature in its identity.
+    ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// target (not a finite number), bad max-iterations/tolerance
     /// fields (see [`parse_simulate_optimize_max_iterations`] /
     /// [`parse_simulate_optimize_tolerance`]; blank means the library
     /// defaults), a bad specs field
-    /// ([`parse_simulate_optimize_parameters`]), an undeclared optimized
+    /// ([`parse_simulate_optimize_parameters`]), a bad temperature
+    /// field, an undeclared optimized
     /// parameter, or a pre-run library/package failure -- land in
     /// `last_error` (the inspector error slot shared with Simulate,
     /// Corners, and Monte Carlo) naming the problem, simulate nothing,
@@ -13031,6 +13206,7 @@ impl Workbench {
             max_iterations_text,
             tolerance_text,
             measure_text,
+            temperature_text,
             persist,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
@@ -13045,6 +13221,7 @@ impl Workbench {
                 form.optimize_tolerance.read(cx).value().to_string(),
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
+                form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_optimize_persist,
             ))
         })
@@ -13092,6 +13269,17 @@ impl Workbench {
                 return;
             }
         };
+        // Temperature parses after the specs grammar (before the
+        // runner's declared-parameter check and any simulation),
+        // exactly like a malformed Simulate temperature; the previous
+        // optimize readout is kept. Blank is absent.
+        let temperature = match parse_simulate_corners_temperature(&temperature_text) {
+            Ok(temperature) => temperature,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         // The finite-difference step scale has no CLI flag and no GUI
         // field here: it stays at the library default, as in the CLI.
         let options = OptimizeOptions {
@@ -13108,6 +13296,7 @@ impl Workbench {
             measure,
             options,
             persist,
+            temperature.map(|(_celsius, kelvin)| kelvin),
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -13140,13 +13329,16 @@ impl Workbench {
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
                     ),
-                    &experiment_history_optimize_descriptor(
-                        &name,
-                        measure,
-                        target,
-                        &specs.descriptor_specs,
-                        max_iterations,
-                        tolerance,
+                    &append_temperature_celsius_to_descriptor(
+                        experiment_history_optimize_descriptor(
+                            &name,
+                            measure,
+                            target,
+                            &specs.descriptor_specs,
+                            max_iterations,
+                            tolerance,
+                        ),
+                        temperature.map(|(celsius, _kelvin)| celsius),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -13164,7 +13356,9 @@ impl Workbench {
     /// fields (`inspector-simulate-sensitivity-params-input` and
     /// `inspector-simulate-sensitivity-step-input`, on their own row
     /// below the optimize controls) plus the corners measure field
-    /// (`inspector-simulate-corners-measure-input`), mirroring CLI
+    /// (`inspector-simulate-corners-measure-input`) and the shared
+    /// simulate temperature field
+    /// (`inspector-simulate-temperature-input`), mirroring CLI
     /// `experiment sensitivity` through [`run_simulate_sensitivity`].
     ///
     /// Measure-node coupling (documented choice, the same as Monte
@@ -13206,10 +13400,24 @@ impl Workbench {
     /// History recording is unchanged either way (the nominal output
     /// only, never run ids).
     ///
+    /// Temperature (the shared Simulate temperature field, degrees
+    /// Celsius): parsed by [`parse_simulate_corners_temperature`]
+    /// after the params list and before anything runs -- a bad value
+    /// lands in `last_error` exactly like a malformed Simulate
+    /// temperature, simulates nothing, and keeps the previous
+    /// sensitivity readout. A blank field is absent and
+    /// byte-identical to the legacy run; a typed value measures
+    /// nominal and perturbed evaluations at that kelvin (see
+    /// [`run_simulate_sensitivity`]), so through the Level-1 route
+    /// no voltage or sensitivity moves, but the descriptor gains its
+    /// trailing `temperatureCelsius` member (see
+    /// [`append_temperature_celsius_to_descriptor`]) and any persisted
+    /// nominal run gains the temperature in its identity.
+    ///
     /// Whole-action failures -- an empty measure field, a bad params
     /// field ([`parse_simulate_sensitivity_params`]), a bad step-scale
     /// field ([`parse_simulate_sensitivity_step_scale`]; blank means the
-    /// default 1.0), an undeclared or
+    /// default 1.0), a bad temperature field, an undeclared or
     /// unparseable-nominal parameter, a pre-run library/package
     /// failure, or ANY nominal/perturbed evaluation failure (a missing
     /// or non-finite measure node) -- land in `last_error` (the
@@ -13236,6 +13444,7 @@ impl Workbench {
             params_text,
             step_scale_text,
             measure_text,
+            temperature_text,
             persist,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
@@ -13248,6 +13457,7 @@ impl Workbench {
                 form.sensitivity_step_scale.read(cx).value().to_string(),
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
+                form.simulate_temperature.read(cx).value().to_string(),
                 canvas.simulation_sensitivity_persist,
             ))
         })
@@ -13281,6 +13491,17 @@ impl Workbench {
                 return;
             }
         };
+        // Temperature parses after the params list (before the
+        // runner's declared-parameter check and any simulation),
+        // exactly like a malformed Simulate temperature; the previous
+        // sensitivity readout is kept. Blank is absent.
+        let temperature = match parse_simulate_corners_temperature(&temperature_text) {
+            Ok(temperature) => temperature,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         match run_simulate_sensitivity(
             &root,
             &name,
@@ -13289,6 +13510,7 @@ impl Workbench {
             measure,
             step_scale,
             persist,
+            temperature.map(|(_celsius, kelvin)| kelvin),
         ) {
             Ok(readout) => {
                 // Exactly one history line, only on success (unlike
@@ -13316,11 +13538,14 @@ impl Workbench {
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
                     ),
-                    &experiment_history_sensitivity_descriptor(
-                        &name,
-                        measure,
-                        &readout.nominal_parameters,
-                        step_scale,
+                    &append_temperature_celsius_to_descriptor(
+                        experiment_history_sensitivity_descriptor(
+                            &name,
+                            measure,
+                            &readout.nominal_parameters,
+                            step_scale,
+                        ),
+                        temperature.map(|(celsius, _kelvin)| celsius),
                     ),
                 );
                 if let Some(canvas) = self.schematic.as_mut() {
@@ -13553,6 +13778,8 @@ impl Workbench {
             experiment_load_text(pending_fields, SimulationPanelField::SensitivityParams);
         let sensitivity_step_scale =
             experiment_load_text(pending_fields, SimulationPanelField::SensitivityStepScale);
+        let simulate_temperature =
+            experiment_load_text(pending_fields, SimulationPanelField::SimulateTemperature);
         let Some(session) = self
             .schematic
             .as_mut()
@@ -13572,10 +13799,15 @@ impl Workbench {
             // (legacy nominal behaviour and run ids), so it must not
             // be prefilled with a nominal 27 degrees -- any set value
             // folds into the run identity even at nominal (see
-            // `parse_simulate_temperature_celsius`). It is not a
-            // saved-setup field, so a queued experiment load never
-            // names it.
-            simulate_temperature: cx.new(|cx| InputState::new(window, cx)),
+            // `parse_simulate_temperature_celsius`). A queued
+            // saved-experiment load naming `temperatureCelsius`
+            // replaces the blank with its exact stored text, exactly
+            // as the immediate `apply_experiment_panel_load` path
+            // fills it with `set_value` on an existing form.
+            simulate_temperature: cx.new(|cx| match simulate_temperature {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -19506,6 +19738,17 @@ impl Workbench {
     /// clicked with no schematic open restores it when the next form
     /// is created, exactly like the fields.
     ///
+    /// Temperature restoration: a spec of any kind carrying
+    /// `temperatureCelsius` also fills the shared simulate
+    /// temperature field with its exact stored number text when the
+    /// load applies (immediately through `set_value`, or as the new
+    /// field's default for a queued load -- see
+    /// [`experiment_push_temperature_load`]); an absent member leaves
+    /// the field untouched. Unlike the Persist toggles it rides the
+    /// ordinary `fields` assignments, so when present it is part of
+    /// the history-provenance bound (see
+    /// [`LoadedExperimentProvenance`]).
+    ///
     /// Application timing: this window-free surface records the
     /// extracted load in `experiment_panel_load`; the GUI click path
     /// (`apply_experiment_show`, which has the window `set_value`
@@ -19810,6 +20053,15 @@ impl Workbench {
     /// only, and the run re-reads their declared values from the
     /// schematic, exactly as CLI/MCP saved sensitivity setups do.
     ///
+    /// Temperature: a save of any kind (corners included) stores
+    /// `"temperatureCelsius":<num>` iff the shared simulate
+    /// temperature field is non-blank and valid at save time (parsed
+    /// by [`parse_simulate_corners_temperature`], the exact typed
+    /// Celsius in [`experiment_json_number`] spelling); blank stores
+    /// no key, and a non-blank invalid field is the named
+    /// `simulate temperature ...` save error with nothing stored
+    /// (see [`experiment_save_spec`]).
+    ///
     /// Persist: a save of any kind stores `"persist":true` iff the
     /// corresponding Persist toggle is on at save time (corners,
     /// montecarlo, optimize, sensitivity, and yield alike); toggle off
@@ -19893,6 +20145,7 @@ impl Workbench {
             corners_param: form.corners_param.read(cx).value().to_string(),
             corners_values: form.corners_values.read(cx).value().to_string(),
             corners_measure: form.corners_measure.read(cx).value().to_string(),
+            simulate_temperature: form.simulate_temperature.read(cx).value().to_string(),
             corners_persist: canvas.simulation_corners_persist,
             monte_carlo_persist: canvas.simulation_monte_carlo_persist,
             monte_carlo_seed: form.monte_carlo_seed.read(cx).value().to_string(),
@@ -23545,6 +23798,17 @@ const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 /// after application does not invalidate provenance, and a load
 /// naming no `persist` value leaves every toggle untouched, exactly
 /// as absent optional fields leave their texts untouched.
+///
+/// The restored temperature is the opposite choice, deliberately:
+/// it is an ordinary `fields` entry (`SimulateTemperature`) when the
+/// spec carries `temperatureCelsius`, so it *is* part of the record
+/// bound above -- editing the temperature field after application
+/// invalidates provenance exactly like editing the tolerance or
+/// step-scale field, because the history descriptor hashes the
+/// temperature (the toggle, by contrast, never reaches a descriptor).
+/// A spec carrying no `temperatureCelsius` touches no temperature
+/// field text, so editing that field then does not affect the bound,
+/// exactly as for any absent optional.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedExperimentProvenance {
     /// Validated stored setup name (`StoredExperiment::name`).
@@ -23595,6 +23859,9 @@ enum SimulationPanelField {
     /// Shared measure node (corners, montecarlo, optimize,
     /// sensitivity, yield).
     CornersMeasure,
+    /// Shared simulate temperature (loaded only when the spec sets
+    /// `temperatureCelsius`; every kind).
+    SimulateTemperature,
     /// Shared Monte Carlo/yield seed.
     MonteCarloSeed,
     /// Shared Monte Carlo/yield sample count.
@@ -23624,6 +23891,7 @@ impl SimulationPanelField {
             SimulationPanelField::CornersParam => form.corners_param.clone(),
             SimulationPanelField::CornersValues => form.corners_values.clone(),
             SimulationPanelField::CornersMeasure => form.corners_measure.clone(),
+            SimulationPanelField::SimulateTemperature => form.simulate_temperature.clone(),
             SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
             SimulationPanelField::MonteCarloSamples => form.monte_carlo_samples.clone(),
             SimulationPanelField::MonteCarloVariations => form.monte_carlo_variations.clone(),
@@ -23744,6 +24012,38 @@ fn experiment_push_monte_carlo_load(
     Ok(())
 }
 
+/// The shared temperature assignment of one saved-experiment load:
+/// when the spec carries `temperatureCelsius` (any kind), appends
+/// `(SimulateTemperature, exact stored number text)` LAST in `load`;
+/// when absent appends nothing (the temperature field keeps whatever
+/// it holds on application, exactly as absent optionals do).
+///
+/// The stored number text is restored verbatim through
+/// [`experiment_number_value`] -- the same exact-stored-text rule the
+/// tolerance/stepScale/target loads follow, so a stored `20.1` fills
+/// the field with `20.1`, never a drifted re-rendering. Extraction
+/// checks only presence and JSON type/finiteness (a wrong-typed or
+/// non-finite value is the named `'temperatureCelsius' must be a
+/// finite number` error, wrapped in [`experiment_load_error`]); the
+/// above-absolute-zero grammar stays the run-time parser's job,
+/// exactly as for every other loaded number. Through the store a
+/// wrong-typed `temperatureCelsius` may already be refused at `open`
+/// by `ExperimentStore`'s shallow validation before a spec can be
+/// shown; this helper is the defensive half of the same check,
+/// exercised directly by the bypassing-store unit tests, mirroring
+/// [`experiment_persist_toggle`].
+fn experiment_push_temperature_load(
+    stored: &StoredExperiment,
+    load: &mut Vec<(SimulationPanelField, String)>,
+) -> Result<(), String> {
+    if let Some(value) = stored.spec.get("temperatureCelsius") {
+        let text = experiment_number_value(value, "temperatureCelsius")
+            .map_err(|reason| experiment_load_error(stored, reason))?;
+        load.push((SimulationPanelField::SimulateTemperature, text.to_string()));
+    }
+    Ok(())
+}
+
 /// The current Simulation-panel field texts a saved-experiment save
 /// reads (see [`Workbench::save_current_experiment`]): the shared
 /// experiment name, the open session's schematic name, and every
@@ -23761,6 +24061,11 @@ struct ExperimentSaveTexts {
     corners_values: String,
     /// Shared measure-node field text (every kind's `measure`).
     corners_measure: String,
+    /// Shared simulate temperature field text (degrees Celsius):
+    /// every kind's save stores `"temperatureCelsius":<num>` iff this
+    /// is non-blank and valid at save time (see
+    /// [`experiment_save_spec`]); blank stores no key.
+    simulate_temperature: String,
     /// Corners Persist toggle state at save time: a corners save stores
     /// `"persist":true` iff this is on (see [`experiment_save_spec`]).
     /// Irrelevant to every other kind.
@@ -23888,6 +24193,20 @@ fn experiment_variation_json(variation: &Variation) -> String {
 ///   `persist:true` iff the yield Persist toggle is on at save time
 ///   (`texts.yield_persist`).
 ///
+/// Temperature inclusion rule (every kind, corners included):
+/// `"temperatureCelsius":<num>` is stored iff the shared simulate
+/// temperature field (`texts.simulate_temperature`) is non-blank and
+/// valid at save time, parsed by
+/// [`parse_simulate_corners_temperature`] after the kind's other
+/// fields (the run actions' order) and numbered by
+/// [`experiment_json_number`] exactly like the tolerance/stepScale
+/// emissions, from the exact typed Celsius so `20.1` does not drift.
+/// Blank stores no `temperatureCelsius` key at all (absent, never
+/// `0`), byte-identical to a pre-temperature GUI save; a non-blank
+/// invalid field is the shared parser's named
+/// `simulate temperature ...` error and the builder fails before any
+/// spec is produced, so `save_current_experiment` stores nothing.
+///
 /// Persist inclusion rule: `"persist":true` is the only `persist`
 /// value this builder ever emits, and only on the kind whose
 /// corresponding toggle is on at save time (corners, montecarlo,
@@ -23919,6 +24238,17 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
         }
         Ok(measure.to_string())
     };
+    // The shared temperature field, parsed only when a branch asks
+    // (after that kind's other fields, the run actions' order): the
+    // exact typed Celsius, or `None` when blank. A non-blank invalid
+    // field is the shared parser's named error, failing the whole
+    // build so nothing is stored (see the docs above).
+    let temperature_celsius = || -> Result<Option<f64>, String> {
+        Ok(
+            parse_simulate_corners_temperature(&texts.simulate_temperature)?
+                .map(|(celsius, _kelvin)| celsius),
+        )
+    };
     let text = match kind {
         "corners" => {
             let parameter = texts.corners_param.trim();
@@ -23938,6 +24268,14 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 experiment_json_string(parameter),
                 experiment_json_string(&measure)
             );
+            // Temperature inclusion (see the docs above): stored
+            // iff the shared temperature field is non-blank+valid.
+            if let Some(celsius) = temperature_celsius()? {
+                text.push_str(&format!(
+                    ",\"temperatureCelsius\":{}",
+                    experiment_json_number(celsius)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the corners toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -23962,6 +24300,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                  \"samples\":{samples},\"variations\":[{variations}]",
                 experiment_json_string(&measure)
             );
+            // Temperature inclusion (see the docs above).
+            if let Some(celsius) = temperature_celsius()? {
+                text.push_str(&format!(
+                    ",\"temperatureCelsius\":{}",
+                    experiment_json_number(celsius)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the Monte Carlo toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -23992,6 +24337,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 experiment_json_number(low),
                 experiment_json_number(high)
             );
+            // Temperature inclusion (see the docs above).
+            if let Some(celsius) = temperature_celsius()? {
+                text.push_str(&format!(
+                    ",\"temperatureCelsius\":{}",
+                    experiment_json_number(celsius)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the yield toggle is on at save time; toggle
             // off emits no key at all (absent, never `false`).
@@ -24056,6 +24408,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_number(tolerance)
                 ));
             }
+            // Temperature inclusion (see the docs above).
+            if let Some(celsius) = temperature_celsius()? {
+                text.push_str(&format!(
+                    ",\"temperatureCelsius\":{}",
+                    experiment_json_number(celsius)
+                ));
+            }
             // Persist inclusion (see the docs above): the key is
             // stored iff the optimize toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
@@ -24094,6 +24453,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 text.push_str(&format!(
                     ",\"stepScale\":{}",
                     experiment_json_number(step_scale)
+                ));
+            }
+            // Temperature inclusion (see the docs above).
+            if let Some(celsius) = temperature_celsius()? {
+                text.push_str(&format!(
+                    ",\"temperatureCelsius\":{}",
+                    experiment_json_number(celsius)
                 ));
             }
             // Persist inclusion (see the docs above): the key is
@@ -24147,6 +24513,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
 ///   `spec{low,high}` (exact stored text) as `low:high` -> yield spec
 ///   field.
 ///
+/// Every kind: `temperatureCelsius`, only when present (exact
+/// stored number text), -> the shared simulate temperature field,
+/// appended last; absent leaves that field untouched, and a
+/// wrong-typed/non-finite value is the named
+/// `'temperatureCelsius' must be a finite number` load error (see
+/// [`experiment_push_temperature_load`]).
+///
 /// A `persist` member on a spec of any kind is not a field
 /// assignment (the Persist toggles are canvas booleans, not form
 /// fields, so there is nothing here for `set_value` to fill): this
@@ -24191,9 +24564,11 @@ fn experiment_panel_load(
             load.push((SimulationPanelField::CornersParam, parameter.to_string()));
             load.push((SimulationPanelField::CornersValues, texts.join(",")));
             load.push((SimulationPanelField::CornersMeasure, measure.to_string()));
+            experiment_push_temperature_load(stored, &mut load)?;
         }
         "montecarlo" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
+            experiment_push_temperature_load(stored, &mut load)?;
         }
         "yield" => {
             experiment_push_monte_carlo_load(stored, &mut load)?;
@@ -24212,6 +24587,7 @@ fn experiment_panel_load(
             )
             .map_err(invalid)?;
             load.push((SimulationPanelField::YieldSpec, format!("{low}:{high}")));
+            experiment_push_temperature_load(stored, &mut load)?;
         }
         "optimize" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -24264,6 +24640,7 @@ fn experiment_panel_load(
                 let value = experiment_number_value(tolerance, "tolerance").map_err(invalid)?;
                 load.push((SimulationPanelField::OptimizeTolerance, value.to_string()));
             }
+            experiment_push_temperature_load(stored, &mut load)?;
         }
         "sensitivity" => {
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
@@ -24285,6 +24662,7 @@ fn experiment_panel_load(
                     value.to_string(),
                 ));
             }
+            experiment_push_temperature_load(stored, &mut load)?;
         }
         other => {
             return Err(format!(
@@ -33075,7 +33453,7 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             // Celsius, blank = absent) joins this first field row
             // beside the run-only params field it is parsed and
             // applied with on every Simulate click (and every
-            // Corners sweep): the row carries
+            // experiment-arm run and saved-experiment save): the row carries
             // only equal-share fields (no buttons), so a fourth
             // field shrinks the existing three instead of pushing
             // anything out of the 288 px inspector, and adds no
@@ -40938,6 +41316,115 @@ mod tests {
         );
     }
 
+    /// The temperature descriptor append, for every arm: blank returns
+    /// the shared legacy descriptor byte-identically (existing
+    /// `inputHash`es unmoved), and a typed value appends
+    /// `,"temperatureCelsius":<experiment_history_number>` LAST --
+    /// byte-matching the CLI/MCP corners spelling on the montecarlo,
+    /// optimize, sensitivity, and yield descriptors too. Presence-keyed:
+    /// explicit 27 differs from blank; the exact typed Celsius is kept
+    /// (`20.1`, never drifted).
+    #[test]
+    fn experiment_temperature_descriptor_append_is_presence_keyed_and_last_for_every_kind() {
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "divider",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let cases: Vec<(String, String)> = vec![
+            (
+                mc_legacy.clone(),
+                r#"{"kind":"montecarlo","schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":125}"#
+                    .to_string(),
+            ),
+            (
+                experiment_history_yield_descriptor(
+                    "divider",
+                    "out",
+                    7,
+                    3,
+                    &[ExperimentHistoryVariation::Normal {
+                        parameter: "rval".to_string(),
+                        mean: 2000.0,
+                        stddev: 100.0,
+                    }],
+                    0.4,
+                    0.6,
+                ),
+                r#"{"kind":"yield","schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","normal":{"mean":2000,"stddev":100}}],"spec":{"low":0.4,"high":0.6},"temperatureCelsius":125}"#
+                    .to_string(),
+            ),
+            (
+                experiment_history_sensitivity_descriptor(
+                    "divider",
+                    "out",
+                    &BTreeMap::from([
+                        ("r2val".to_string(), 1000.0),
+                        ("rval".to_string(), 1000.0),
+                    ]),
+                    1.0,
+                ),
+                r#"{"kind":"sensitivity","schematic":"divider","measure":"out","parameters":[{"parameter":"r2val","nominal":1000},{"parameter":"rval","nominal":1000}],"stepScale":1,"temperatureCelsius":125}"#
+                    .to_string(),
+            ),
+            (
+                experiment_history_optimize_descriptor(
+                    "divider",
+                    "out",
+                    0.5,
+                    &["rval=500:3000:1000".to_string()],
+                    1000,
+                    1e-8,
+                ),
+                // The optimize hot spelling is anchored structurally
+                // below (append-last before the closing brace); its
+                // legacy tolerance spelling is the shared builder's.
+                String::new(),
+            ),
+        ];
+        for (legacy, expected_hot) in &cases {
+            assert_eq!(
+                append_temperature_celsius_to_descriptor(legacy.clone(), None),
+                *legacy,
+                "blank field keeps the legacy descriptor byte-identically: {legacy}"
+            );
+            let hot = append_temperature_celsius_to_descriptor(legacy.clone(), Some(125.0));
+            if expected_hot.is_empty() {
+                assert!(
+                    hot.ends_with(r#","temperatureCelsius":125}"#),
+                    "temperature member is appended last: {hot}"
+                );
+                assert_eq!(
+                    hot.strip_suffix(r#","temperatureCelsius":125}"#)
+                        .expect("hot suffix"),
+                    legacy.strip_suffix('}').expect("legacy brace")
+                );
+            } else {
+                assert_eq!(&hot, expected_hot);
+            }
+            assert_ne!(hot, *legacy, "typed temperature hashes distinctly");
+            assert_ne!(
+                append_temperature_celsius_to_descriptor(legacy.clone(), Some(27.0)),
+                *legacy,
+                "presence-keyed: explicit 27 differs from blank"
+            );
+        }
+        // The exact typed Celsius: 20.1 keeps its spelling (deriving
+        // it back from kelvin would drift it).
+        let precise = append_temperature_celsius_to_descriptor(mc_legacy.clone(), Some(20.1));
+        assert!(
+            precise.contains(r#""temperatureCelsius":20.1}"#),
+            "{precise}"
+        );
+        assert!(!precise.contains("20.100000000000023"), "{precise}");
+    }
+
     /// Temp project holding the parameterized divider, opened with its
     /// session form created (two frames) in the taller window, for the
     /// corners tests.
@@ -40973,6 +41460,29 @@ mod tests {
         })
         .unwrap();
         (root, window, content)
+    }
+
+    /// The shared simulate temperature field state of the open
+    /// session form.
+    fn simulate_temperature_state(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> Entity<InputState> {
+        cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .simulate_temperature
+                .clone()
+        })
     }
 
     /// The three corners field states of the open session form.
@@ -41553,6 +42063,721 @@ mod tests {
             stored.parameters().get("rval").map(String::as_str),
             Some("10k")
         );
+    }
+
+    /// Headless Monte Carlo click path for the shared temperature
+    /// field, mirroring the corners temperature test.
+    ///
+    /// Tall-window rationale: the same one as `montecarlo_workbench`
+    /// (the Monte Carlo row, its Persist micro-row, and its readout
+    /// sit toward the default window's visible fold; the tall window
+    /// keeps them in view without touching any assertion).
+    ///
+    /// Honest bound: the Monte Carlo measure route pins the default
+    /// `open_demo_level1` package (the Simulate package selector does
+    /// not extend to experiment arms), whose card defines no
+    /// temperature dependence, so with 125 typed the sample lines are
+    /// *identical* to the blank-field ones -- asserted exactly, never
+    /// a fabricated electrical effect through this route (the BSIM4
+    /// direction is asserted only via the override-runner/simulate
+    /// paths). What the typed temperature observably changes is the
+    /// history `inputHash` (appended `temperatureCelsius` member) and,
+    /// with Persist on, each sample's persisted run identity.
+    #[gpui_kit::test]
+    fn simulate_montecarlo_temperature_blank_legacy_hot_descriptor_persist_and_invalid_keeps_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) =
+            montecarlo_workbench(cx, "simulate-montecarlo-temperature-demo");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let variations = parse_simulate_montecarlo_variations("rval=uniform(1000,3000)")
+            .expect("parse variations");
+        let legacy = experiment_history_montecarlo_descriptor(
+            "divider",
+            "out",
+            42,
+            2,
+            &simulate_history_variations(&variations),
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy);
+        let hot_descriptor = append_temperature_celsius_to_descriptor(legacy.clone(), Some(125.0));
+        assert_eq!(
+            hot_descriptor,
+            r#"{"kind":"montecarlo","schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":125}"#
+        );
+        let hot_hash = experiment_history_input_hash(&hot_descriptor);
+        assert_ne!(hot_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-temperature-input")
+                    .is_some()
+            );
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "2",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+
+            // Blank temperature field: the legacy run and hash.
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_lines: Vec<String> = (0..2)
+                .map(|index| {
+                    window
+                        .find(format!("inspector-simulate-mc-{index}"))
+                        .value()
+                        .expect("blank sample line")
+                        .to_string()
+                })
+                .chain(std::iter::once(
+                    window
+                        .find("inspector-simulate-mc-summary")
+                        .value()
+                        .expect("blank summary line")
+                        .to_string(),
+                ))
+                .collect();
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank MC history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+
+            // Typed 125: identical Level-1 readout lines, distinct hash.
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            for (index, blank_line) in blank_lines.iter().enumerate() {
+                let id = if index < 2 {
+                    format!("inspector-simulate-mc-{index}")
+                } else {
+                    "inspector-simulate-mc-summary".to_string()
+                };
+                assert_eq!(
+                    window.find(id).value().map(|value| value.to_string()),
+                    Some(blank_line.clone()),
+                    "Level-1 Monte Carlo line {index} is temperature-unaffected"
+                );
+            }
+            let records = ExperimentStore::read_history(root.path()).expect("read hot MC history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(hot_hash.as_str())
+            );
+
+            // Invalid temperature: named error, readout kept, no history.
+            set_input_value(window, cx, &temperature_state, "-300");
+            window.click("inspector-simulate-mc-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("invalid-temperature error")
+                .to_string();
+            assert!(error.contains("simulate temperature"), "{error}");
+            assert!(error.contains("above absolute zero"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-0")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_lines[0].clone())
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after invalid temperature")
+                    .len(),
+                2,
+                "an invalid temperature records no history"
+            );
+
+            // Persist on, 125 then blank: same values, distinct run ids.
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-mc-persist-toggle", cx);
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let mut hot_run_ids: Vec<String> = Vec::new();
+            for (index, blank_line) in blank_lines[..2].iter().enumerate() {
+                let line = window
+                    .find(format!("inspector-simulate-mc-{index}"))
+                    .value()
+                    .expect("hot persisted sample line")
+                    .to_string();
+                let (value_part, run_id) = line
+                    .split_once(" \u{00b7} ")
+                    .unwrap_or_else(|| panic!("hot line {index} carries a run id: {line}"));
+                assert_eq!(value_part, blank_line, "hot sample {index} value");
+                hot_run_ids.push(run_id.to_string());
+            }
+            set_input_value(window, cx, &temperature_state, "");
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            for (index, blank_line) in blank_lines[..2].iter().enumerate() {
+                let line = window
+                    .find(format!("inspector-simulate-mc-{index}"))
+                    .value()
+                    .expect("blank persisted sample line")
+                    .to_string();
+                let (value_part, run_id) = line
+                    .split_once(" \u{00b7} ")
+                    .unwrap_or_else(|| panic!("blank line {index} carries a run id: {line}"));
+                assert_eq!(value_part, blank_line, "blank sample {index} value");
+                assert_ne!(run_id, hot_run_ids[index], "temperature folds into run id");
+            }
+            let records = ExperimentStore::read_history(root.path()).expect("final MC history");
+            assert_eq!(records.len(), 4);
+            assert_eq!(
+                records[3].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+        })
+        .unwrap();
+    }
+
+    /// Headless Yield click path for the shared temperature field,
+    /// mirroring the Monte Carlo temperature test (the yield readout
+    /// is counts-only, so its persisted run ids are read from the
+    /// stored readout rather than from rendered lines).
+    ///
+    /// Tall-window rationale: `yield_workbench`'s (the yield row and
+    /// readout sit below the sensitivity controls, toward the default
+    /// window's fold; the tall window keeps them in view).
+    ///
+    /// Honest bound: the yield route pins `open_demo_level1` (no
+    /// temperature dependence), so 125 typed leaves the summary line
+    /// byte-identical; only the descriptor hash and persisted run
+    /// identities change.
+    #[gpui_kit::test]
+    fn simulate_yield_temperature_blank_legacy_hot_descriptor_persist_and_invalid_keeps_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = yield_workbench(cx, "simulate-yield-temperature-demo");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let variations =
+            parse_simulate_yield_variations("rval=normal(2000,100)").expect("parse variations");
+        let legacy = experiment_history_yield_descriptor(
+            "divider",
+            "out",
+            7,
+            3,
+            &simulate_history_variations(&variations),
+            0.4,
+            0.6,
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy);
+        let hot_descriptor = append_temperature_celsius_to_descriptor(legacy.clone(), Some(125.0));
+        assert_eq!(
+            hot_descriptor,
+            r#"{"kind":"yield","schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","normal":{"mean":2000,"stddev":100}}],"spec":{"low":0.4,"high":0.6},"temperatureCelsius":125}"#
+        );
+        let hot_hash = experiment_history_input_hash(&hot_descriptor);
+        assert_ne!(hot_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-temperature-input")
+                    .is_some()
+            );
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "7",
+                "3",
+                "rval=normal(2000,100)",
+                "out",
+                "0.4:0.6",
+            );
+
+            // Blank: legacy line and legacy hash.
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("blank yield summary")
+                .to_string();
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank yield history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+
+            // Typed 125: identical Level-1 counts line, distinct hash.
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-summary")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_line.clone()),
+                "Level-1 yield line is temperature-unaffected by construction"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read hot yield history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(hot_hash.as_str())
+            );
+
+            // Invalid temperature: named error, readout kept, no history.
+            set_input_value(window, cx, &temperature_state, "-300");
+            window.click("inspector-simulate-yield-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("invalid-temperature error")
+                .to_string();
+            assert!(error.contains("simulate temperature"), "{error}");
+            assert!(error.contains("above absolute zero"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-summary")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_line.clone())
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after invalid temperature")
+                    .len(),
+                2,
+                "an invalid temperature records no history"
+            );
+
+            // Persist on at 125: the line gains only the persisted
+            // count (the counts themselves are the blank ones).
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-yield-persist-toggle", cx);
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-summary")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(format!("{blank_line} \u{00b7} persisted 3"))
+            );
+            // The hot persisted run ids (rendered nowhere: counts only).
+            let hot_readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_yield
+                .clone()
+                .expect("hot yield readout");
+            assert!(hot_readout.persist_enabled);
+            assert_eq!(hot_readout.persisted_runs.len(), 3);
+            assert!(hot_readout.persisted_runs.iter().all(Option::is_some));
+
+            // Blank again, persist still on: same counts line, legacy
+            // hash, and distinct persisted run ids.
+            set_input_value(window, cx, &temperature_state, "");
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-summary")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(format!("{blank_line} \u{00b7} persisted 3"))
+            );
+            let blank_readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_yield
+                .clone()
+                .expect("blank yield readout");
+            assert_eq!(blank_readout.outcome, hot_readout.outcome);
+            assert_eq!(blank_readout.failed_measures, hot_readout.failed_measures);
+            assert_eq!(blank_readout.persisted_runs.len(), 3);
+            for (blank_run, hot_run) in blank_readout
+                .persisted_runs
+                .iter()
+                .zip(hot_readout.persisted_runs.iter())
+            {
+                assert!(blank_run.is_some() && hot_run.is_some());
+                assert_ne!(
+                    blank_run, hot_run,
+                    "temperature folds into persisted run id"
+                );
+            }
+            let records = ExperimentStore::read_history(root.path()).expect("final yield history");
+            assert_eq!(records.len(), 4);
+            assert_eq!(
+                records[3].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+        })
+        .unwrap();
+    }
+
+    /// Headless Optimize click path for the shared temperature
+    /// field, mirroring the Monte Carlo temperature test.
+    ///
+    /// Tall-window rationale: `optimize_workbench`'s (the optimize
+    /// row and readout sit below the Monte Carlo controls, toward
+    /// the default window's fold; the tall window keeps them in
+    /// view).
+    ///
+    /// Honest bound: the optimize route pins `open_demo_level1`
+    /// (no temperature dependence; the Simulate package selector
+    /// does not extend to experiment arms), so with 125 typed the
+    /// summary line -- best parameters, objective, iterations -- is
+    /// identical to the blank-field one; only the descriptor hash
+    /// and the persisted best run's identity change. The
+    /// already-optimal start (output 0.5 = target) keeps the run at
+    /// iteration 0 exactly as in the existing optimize tests.
+    #[gpui_kit::test]
+    fn simulate_optimize_temperature_blank_legacy_hot_descriptor_persist_and_invalid_keeps_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = optimize_workbench(cx, "simulate-optimize-temperature-demo");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let legacy = experiment_history_optimize_descriptor(
+            "divider",
+            "out",
+            0.5,
+            &["rval=500:2000:1000".to_string()],
+            1000,
+            1e-8,
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy);
+        let hot_descriptor = append_temperature_celsius_to_descriptor(legacy.clone(), Some(125.0));
+        assert!(
+            hot_descriptor.ends_with(r#","temperatureCelsius":125}"#),
+            "{hot_descriptor}"
+        );
+        let hot_hash = experiment_history_input_hash(&hot_descriptor);
+        assert_ne!(hot_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-temperature-input")
+                    .is_some()
+            );
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:2000:1000",
+                "0.5",
+                "out",
+            );
+
+            // Blank field: the legacy line (already optimal, so
+            // iterations 0) and the legacy hash.
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("blank optimize summary")
+                .to_string();
+            assert!(blank_line.contains("iterations 0"), "{blank_line}");
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank optimize history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+
+            // Typed 125: identical Level-1 line, distinct hash.
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-summary")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_line.clone()),
+                "Level-1 optimize line is temperature-unaffected by construction"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read hot optimize history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(hot_hash.as_str())
+            );
+
+            // Invalid temperature: named error, readout kept, no history.
+            set_input_value(window, cx, &temperature_state, "-300");
+            window.click("inspector-simulate-opt-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("invalid-temperature error")
+                .to_string();
+            assert!(error.contains("simulate temperature"), "{error}");
+            assert!(error.contains("above absolute zero"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-summary")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_line.clone())
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after invalid temperature")
+                    .len(),
+                2,
+                "an invalid temperature records no history"
+            );
+
+            // Persist on, 125 then blank: same best line, distinct run ids.
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-opt-persist-toggle", cx);
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let hot_line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("hot persisted optimize summary")
+                .to_string();
+            let (hot_value, hot_run) = hot_line
+                .split_once(" \u{00b7} run ")
+                .unwrap_or_else(|| panic!("hot line carries a run id: {hot_line}"));
+            assert_eq!(hot_value, blank_line, "hot optimize value unchanged");
+            set_input_value(window, cx, &temperature_state, "");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_persisted = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("blank persisted optimize summary")
+                .to_string();
+            let (blank_value, blank_run) = blank_persisted
+                .split_once(" \u{00b7} run ")
+                .unwrap_or_else(|| panic!("blank line carries a run id: {blank_persisted}"));
+            assert_eq!(blank_value, blank_line, "blank optimize value unchanged");
+            assert_ne!(
+                blank_run, hot_run,
+                "temperature folds into persisted run id"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("final optimize history");
+            assert_eq!(records.len(), 4);
+            assert_eq!(
+                records[3].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+        })
+        .unwrap();
+    }
+
+    /// Headless Sensitivity click path for the shared temperature
+    /// field, mirroring the Monte Carlo temperature test.
+    ///
+    /// Tall-window rationale: `sensitivity_workbench`'s (the
+    /// sensitivity row and readout sit below the optimize controls,
+    /// toward the default window's fold; the tall window keeps them
+    /// in view).
+    ///
+    /// Honest bound: the sensitivity route pins
+    /// `open_demo_level1` (no temperature dependence; the Simulate
+    /// package selector does not extend to experiment arms), so with
+    /// 125 typed the nominal line and the sensitivity row are
+    /// identical to the blank-field ones; only the descriptor hash
+    /// and the persisted nominal run's identity change.
+    #[gpui_kit::test]
+    fn simulate_sensitivity_temperature_blank_legacy_hot_descriptor_persist_and_invalid_keeps_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-temperature-demo");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let legacy = experiment_history_sensitivity_descriptor(
+            "divider",
+            "out",
+            &BTreeMap::from([("rval".to_string(), 1000.0)]),
+            1.0,
+        );
+        let legacy_hash = experiment_history_input_hash(&legacy);
+        let hot_descriptor = append_temperature_celsius_to_descriptor(legacy.clone(), Some(125.0));
+        assert_eq!(
+            hot_descriptor,
+            r#"{"kind":"sensitivity","schematic":"divider","measure":"out","parameters":[{"parameter":"rval","nominal":1000}],"stepScale":1,"temperatureCelsius":125}"#
+        );
+        let hot_hash = experiment_history_input_hash(&hot_descriptor);
+        assert_ne!(hot_hash, legacy_hash);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-temperature-input")
+                    .is_some()
+            );
+            set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+
+            // Blank field: legacy nominal/row lines and legacy hash.
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_nominal = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("blank nominal line")
+                .to_string();
+            let blank_row = window
+                .find("inspector-simulate-sensitivity-rval")
+                .value()
+                .expect("blank sensitivity row")
+                .to_string();
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read blank sensitivity history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+
+            // Typed 125: identical Level-1 lines, distinct hash.
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-nominal")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_nominal.clone()),
+                "Level-1 nominal line is temperature-unaffected"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-rval")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_row.clone()),
+                "Level-1 sensitivity row is temperature-unaffected"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read hot sensitivity history");
+            assert_eq!(records.len(), 2);
+            assert_eq!(
+                records[1].get("inputHash").and_then(JsonValue::as_str),
+                Some(hot_hash.as_str())
+            );
+
+            // Invalid temperature: named error, readout kept, no history.
+            set_input_value(window, cx, &temperature_state, "-300");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("invalid-temperature error")
+                .to_string();
+            assert!(error.contains("simulate temperature"), "{error}");
+            assert!(error.contains("above absolute zero"), "{error}");
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-nominal")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_nominal.clone())
+            );
+            assert_eq!(
+                ExperimentStore::read_history(root.path())
+                    .expect("history after invalid temperature")
+                    .len(),
+                2,
+                "an invalid temperature records no history"
+            );
+
+            // Persist on, 125 then blank: nominal values unchanged,
+            // distinct persisted nominal run ids, row untouched.
+            set_input_value(window, cx, &temperature_state, "125");
+            window.click("inspector-simulate-sensitivity-persist-toggle", cx);
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let hot_nominal = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("hot persisted nominal line")
+                .to_string();
+            let (hot_value, hot_run) = hot_nominal
+                .split_once(" \u{00b7} run ")
+                .unwrap_or_else(|| panic!("hot nominal carries a run id: {hot_nominal}"));
+            assert_eq!(hot_value, blank_nominal, "hot nominal value unchanged");
+            set_input_value(window, cx, &temperature_state, "");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_persisted_nominal = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("blank persisted nominal line")
+                .to_string();
+            let (blank_value, blank_run) = blank_persisted_nominal
+                .split_once(" \u{00b7} run ")
+                .unwrap_or_else(|| {
+                    panic!("blank nominal carries a run id: {blank_persisted_nominal}")
+                });
+            assert_eq!(blank_value, blank_nominal, "blank nominal value unchanged");
+            assert_ne!(
+                blank_run, hot_run,
+                "temperature folds into persisted run id"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-rval")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(blank_row.clone()),
+                "sensitivity row never carries the persisted run"
+            );
+            let records =
+                ExperimentStore::read_history(root.path()).expect("final sensitivity history");
+            assert_eq!(records.len(), 4);
+            assert_eq!(
+                records[3].get("inputHash").and_then(JsonValue::as_str),
+                Some(legacy_hash.as_str())
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -51707,6 +52932,137 @@ END LIBRARY
         );
     }
 
+    /// Panel-load temperature restoration, every kind: a present
+    /// `temperatureCelsius` becomes the LAST assignment, filling the
+    /// shared simulate temperature field with its exact stored number
+    /// text (`20.1` un-drifted); absent produces no assignment (the
+    /// field stays untouched on application); a wrong-typed value is
+    /// the named finite-number load error. The wrong-type cases are
+    /// in-memory specs bypassing the store (like the persist
+    /// wrong-type precedent): `ExperimentStore::open` may already
+    /// refuse such a spec at show time, and this extraction check is
+    /// the defensive half that must name it identically.
+    #[test]
+    fn experiment_panel_load_restores_temperature_celsius_only_when_present() {
+        for (name, kind, spec_text, expected) in [
+            (
+                "c-temp",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":125}"#,
+                "125",
+            ),
+            (
+                "m-temp",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":20.1}"#,
+                "20.1",
+            ),
+            (
+                "o-temp",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"temperatureCelsius":125}"#,
+                "125",
+            ),
+            (
+                "s-temp",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"temperatureCelsius":125}"#,
+                "125",
+            ),
+            (
+                "y-temp",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"temperatureCelsius":125}"#,
+                "125",
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert_eq!(
+                load.last(),
+                Some(&(
+                    SimulationPanelField::SimulateTemperature,
+                    expected.to_string()
+                )),
+                "{kind} temperature assignment is last with exact stored text"
+            );
+        }
+        // Absent on every kind: no assignment (field untouched).
+        for (kind, spec_text) in [
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}]}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6}}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load("absent-temp", kind, spec_text);
+            let load =
+                experiment_panel_load(&stored).unwrap_or_else(|e| panic!("{kind} load: {e}"));
+            assert!(
+                experiment_load_text(&load, SimulationPanelField::SimulateTemperature).is_none(),
+                "{kind} without temperatureCelsius assigns nothing"
+            );
+        }
+        // Wrong-typed on every kind: the named finite-number error in
+        // the load-error wrapper, and no partial load.
+        for (name, kind, spec_text) in [
+            (
+                "c-bad-temp",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":"hot"}"#,
+            ),
+            (
+                "m-bad-temp",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":true}"#,
+            ),
+            (
+                "o-bad-temp",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"temperatureCelsius":null}"#,
+            ),
+            (
+                "s-bad-temp",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"temperatureCelsius":"hot"}"#,
+            ),
+            (
+                "y-bad-temp",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"temperatureCelsius":"hot"}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let error = experiment_panel_load(&stored).expect_err("wrong-typed temperature");
+            assert!(
+                error.starts_with(&format!(
+                    "invalid experiment '{name}': invalid spec for kind '{kind}':"
+                )),
+                "{kind}: {error}"
+            );
+            assert!(
+                error.contains("'temperatureCelsius' must be a finite number"),
+                "{kind}: {error}"
+            );
+        }
+    }
+
     #[test]
     fn experiment_persist_toggle_restores_only_a_present_value_for_every_kind() {
         // `persist:true` names its toggle ON and `persist:false` OFF;
@@ -51996,6 +53352,254 @@ END LIBRARY
         })
         .unwrap();
         (root, window, content)
+    }
+
+    /// Immediate-path temperature load: showing a spec carrying
+    /// `temperatureCelsius` fills the shared simulate temperature
+    /// field with the exact stored text (`125`; and `20.1` with no
+    /// drift on the Monte Carlo setup), a spec without the member
+    /// leaves the field untouched, and the restored field joins the
+    /// history-provenance bound (a run right after the load records
+    /// the setup name; editing the temperature invalidates it --
+    /// unlike a Persist toggle, which never reaches a descriptor).
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_temperature_and_bounds_provenance(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-temperature",
+            &[
+                (
+                    "corner-temp",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","temperatureCelsius":125}"#,
+                ),
+                (
+                    "mc-temp",
+                    "montecarlo",
+                    r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":20.1}"#,
+                ),
+                (
+                    "sens-plain",
+                    "sensitivity",
+                    r#"{"schematic":"divider","measure":"out","parameters":["rval"]}"#,
+                ),
+            ],
+        );
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (sens_params_state, _sens_measure_state) = sensitivity_form_states(cx, &content);
+        let hot_hash = experiment_history_input_hash(&simulate_corners_descriptor(
+            "divider",
+            "rval",
+            &["1k".to_string(), "2k".to_string()],
+            "out",
+            Some(125.0),
+        ));
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Corners setup with temperatureCelsius:125 -- the field
+            // fills with the exact stored text.
+            window.click("experiment-show-corner-temp", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(temperature_state.read(cx).value().to_string(), "125");
+            assert_eq!(param_state.read(cx).value().to_string(), "rval");
+            assert_eq!(values_state.read(cx).value().to_string(), "1k,2k");
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+
+            // A run of the loaded fields records the setup name...
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read loaded corners run");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("corner-temp")
+            );
+            assert_eq!(
+                records[0].get("inputHash").and_then(JsonValue::as_str),
+                Some(hot_hash.as_str())
+            );
+
+            // ...until the temperature field is edited: the loaded
+            // temperature is part of the provenance bound, so the
+            // next run records `setup: null`.
+            set_input_value(window, cx, &temperature_state, "126");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records =
+                ExperimentStore::read_history(root.path()).expect("read edited corners run");
+            assert_eq!(records.len(), 2);
+            assert!(
+                matches!(records[1].get("setup"), Some(JsonValue::Null)),
+                "editing the loaded temperature invalidates provenance: {:?}",
+                records[1].get("setup")
+            );
+
+            // Monte Carlo setup with temperatureCelsius:20.1 -- the
+            // exact stored text, un-drifted.
+            window.click("experiment-show-mc-temp", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(temperature_state.read(cx).value().to_string(), "20.1");
+
+            // Sensitivity setup without the member: the field keeps
+            // its sentinel untouched.
+            set_input_value(window, cx, &temperature_state, "999");
+            window.click("experiment-show-sens-plain", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                temperature_state.read(cx).value().to_string(),
+                "999",
+                "an absent temperatureCelsius leaves the field untouched"
+            );
+            assert_eq!(sens_params_state.read(cx).value().to_string(), "rval");
+        })
+        .unwrap();
+    }
+
+    /// Queued-path temperature load (one kind is enough -- the
+    /// queued mechanism in `ensure_form` is shared by every kind,
+    /// and the immediate path is covered per kind above): a show
+    /// clicked with no schematic open queues its
+    /// `temperatureCelsius`, and creating the next form seeds the
+    /// temperature field with the exact stored text.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_temperature(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-temperature",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-temp",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","temperatureCelsius":125}"#,
+        );
+        // No schematic open: the tall window (see
+        // `saved_experiment_load_workbench`) keeps the Hierarchy Show
+        // button and the stored schematic row in view.
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-temp", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            // Opening the schematic creates the form, applying the
+            // queued load as the fields' initial values.
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let temp_text = cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .simulate_temperature
+                .read(app)
+                .value()
+                .to_string()
+        });
+        assert_eq!(
+            temp_text, "125",
+            "queued temperatureCelsius seeds the field"
+        );
+    }
+
+    /// Wrong-typed stored `temperatureCelsius`, via a direct file
+    /// fixture bypassing `save_new` (the setup is seeded valid, the
+    /// workbench lists it, then the file is overwritten): the show
+    /// fails naming `'temperatureCelsius' must be a finite number`
+    /// and leaves every field -- the temperature field included --
+    /// untouched. Whether the refusal comes from `ExperimentStore`'s
+    /// open-time shallow validation or from the panel extraction's
+    /// defensive check, the named needle is the same; the pure
+    /// extraction test covers the latter directly for every kind.
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s.
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_wrong_typed_temperature_names_it_and_keeps_fields(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-bad-temperature",
+            &[(
+                "corner-temp",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+            set_input_value(window, cx, &temperature_state, "999");
+
+            // Corrupt the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-temp")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":"hot"}}"#,
+            )
+            .expect("corrupt stored experiment");
+
+            window.click("experiment-show-corner-temp", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains("'temperatureCelsius' must be a finite number"),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+            assert_eq!(temperature_state.read(cx).value().to_string(), "999");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
@@ -52453,6 +54057,7 @@ END LIBRARY
             corners_param: "rval".to_string(),
             corners_values: "1k,2k".to_string(),
             corners_measure: "out".to_string(),
+            simulate_temperature: "".to_string(),
             corners_persist: false,
             monte_carlo_persist: false,
             yield_persist: false,
@@ -52683,6 +54288,239 @@ END LIBRARY
         assert!(error.contains("unknown experiment kind 'bogus'"), "{error}");
     }
 
+    /// Save-builder temperature emission, every kind: a typed field
+    /// stores `temperatureCelsius` at the exact parsed Celsius
+    /// (`20.1` un-drifted, in the tolerance/stepScale number
+    /// spelling); a blank field stores no key at all (absent, never
+    /// `0`); a non-blank invalid field is the shared parser's named
+    /// `simulate temperature ...` error for every kind, so the build
+    /// fails before any spec exists to store.
+    #[test]
+    fn experiment_save_spec_emits_temperature_celsius_for_every_kind_only_when_non_blank() {
+        let texts = experiment_save_texts_for_tests();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("temperatureCelsius").is_none(),
+                "blank temperature field stores no key on a {kind} save: {spec:?}"
+            );
+        }
+        let mut hot = texts.clone();
+        hot.simulate_temperature = "125".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &hot)
+                .unwrap_or_else(|error| panic!("{kind} hot spec: {error}"));
+            assert_eq!(
+                spec.get("temperatureCelsius").and_then(JsonValue::as_f64),
+                Some(125.0),
+                "{kind} save with 125 typed: {spec:?}"
+            );
+        }
+        let mut precise = texts.clone();
+        precise.simulate_temperature = "20.1".to_string();
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &precise)
+                .unwrap_or_else(|error| panic!("{kind} precise spec: {error}"));
+            assert_eq!(
+                spec.get("temperatureCelsius").and_then(JsonValue::as_f64),
+                Some(20.1),
+                "{kind} save keeps the exact typed 20.1: {spec:?}"
+            );
+        }
+        for bad in ["abc", "-300", "inf"] {
+            let mut bad_texts = texts.clone();
+            bad_texts.simulate_temperature = bad.to_string();
+            for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+                let error = experiment_save_spec(kind, &bad_texts)
+                    .expect_err("invalid temperature must fail the build");
+                assert!(
+                    error.contains("simulate temperature"),
+                    "{kind} bad temperature {bad}: {error}"
+                );
+                assert!(error.contains(bad), "{kind} bad temperature {bad}: {error}");
+            }
+        }
+        // An unknown kind keeps its own named error (the temperature
+        // is parsed only inside a known kind's branch).
+        let error = experiment_save_spec("bogus", &hot).expect_err("unknown kind");
+        assert!(error.contains("unknown experiment kind 'bogus'"), "{error}");
+    }
+
+    /// GUI save with the shared temperature field typed: every kind
+    /// stores `temperatureCelsius` (read back through
+    /// `ExperimentStore::open`), a following blank-field save stores
+    /// no key, and an invalid non-blank field first refuses every
+    /// kind's save by name with nothing stored (the same names then
+    /// save successfully once the field is fixed, proving the failed
+    /// attempts wrote no file).
+    ///
+    /// Tall-window rationale: `saved_experiment_load_workbench`'s
+    /// (the Simulation Save buttons sit deep in the inspector; the
+    /// tall window keeps them in view).
+    #[gpui_kit::test]
+    fn simulation_save_with_typed_temperature_stores_it_for_every_kind_and_invalid_stores_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(cx, "save-temperature", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let temperature_state = simulate_temperature_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (seed_state, samples_state, variations_state, yield_measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let (opt_params_state, opt_target_state, opt_measure_state) =
+            optimize_form_states(cx, &content);
+        let (sens_params_state, sens_measure_state) = sensitivity_form_states(cx, &content);
+        let saves: [(&str, &str, &str); 5] = [
+            (
+                "temp-corners",
+                "corners",
+                "inspector-simulate-corners-save-button",
+            ),
+            ("temp-mc", "montecarlo", "inspector-simulate-mc-save-button"),
+            ("temp-opt", "optimize", "inspector-simulate-opt-save-button"),
+            (
+                "temp-sens",
+                "sensitivity",
+                "inspector-simulate-sensitivity-save-button",
+            ),
+            (
+                "temp-yield",
+                "yield",
+                "inspector-simulate-yield-save-button",
+            ),
+        ];
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // One consistent set of panel fields valid for every kind
+            // (shared seed/samples/variations/measure written once
+            // through the yield row's setter, which fills the Monte
+            // Carlo row yield shares).
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &yield_measure_state,
+                &spec_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000);r2val=normal(2000,100.25)",
+                "out",
+                "0.4:0.6",
+            );
+            set_optimize_fields(
+                window,
+                cx,
+                &opt_params_state,
+                &opt_target_state,
+                &opt_measure_state,
+                "rval=500:3000:1000;r2val=1000:2000",
+                "0.3333333333333333",
+                "out",
+            );
+            set_sensitivity_fields(
+                window,
+                cx,
+                &sens_params_state,
+                &sens_measure_state,
+                "rval,r2val",
+                "out",
+            );
+
+            // Invalid temperature: every kind's save is refused by
+            // name and stores nothing.
+            set_input_value(window, cx, &temperature_state, "-300");
+            for (name, _kind, button) in &saves {
+                set_input_value(window, cx, &name_state, name);
+                window.click(*button, cx);
+                window.render_frame(cx);
+                let error = window
+                    .find("experiment-error")
+                    .value()
+                    .expect("invalid-temperature save error")
+                    .to_string();
+                assert!(error.contains("simulate temperature"), "{name}: {error}");
+                assert!(error.contains("above absolute zero"), "{name}: {error}");
+                assert!(
+                    window.try_find("experiment-save-confirmation").is_none(),
+                    "{name}: a refused save confirms nothing"
+                );
+                let path = icstudio_project::ExperimentStore::path(root.path(), name)
+                    .unwrap_or_else(|e| panic!("{name} path: {e}"));
+                assert!(!path.exists(), "{name}: a refused save stores nothing");
+            }
+
+            // Typed 125: the same names now save (no duplicate-name
+            // refusal -- the failed attempts wrote nothing), each
+            // with its confirmation.
+            set_input_value(window, cx, &temperature_state, "125");
+            for (name, kind, button) in &saves {
+                set_input_value(window, cx, &name_state, name);
+                window.click(*button, cx);
+                window.render_frame(cx);
+                assert!(
+                    window.try_find("experiment-error").is_none(),
+                    "{name}: typed-temperature save must succeed"
+                );
+                assert_eq!(
+                    window
+                        .find("experiment-save-confirmation")
+                        .value()
+                        .expect("save confirmation label")
+                        .to_string(),
+                    format!("saved experiment '{name}' ({kind})")
+                );
+            }
+
+            // Blank again: a corners save stores no temperature key.
+            set_input_value(window, cx, &temperature_state, "");
+            set_input_value(window, cx, &name_state, "plain-corners-temp");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("plain save confirmation")
+                    .to_string(),
+                "saved experiment 'plain-corners-temp' (corners)"
+            );
+        })
+        .unwrap();
+
+        // Read back through the shared store: `temperatureCelsius`
+        // present at 125 on every kind, absent on the blank save.
+        for (name, kind, _button) in &saves {
+            let opened = icstudio_project::ExperimentStore::open(root.path(), name)
+                .unwrap_or_else(|e| panic!("reopen {name}: {e}"));
+            assert_eq!(opened.kind, *kind, "{name}");
+            assert_eq!(
+                opened
+                    .spec
+                    .get("temperatureCelsius")
+                    .and_then(JsonValue::as_f64),
+                Some(125.0),
+                "{name} stored spec carries the typed temperature: {:?}",
+                opened.spec
+            );
+        }
+        let plain = icstudio_project::ExperimentStore::open(root.path(), "plain-corners-temp")
+            .expect("reopen plain corners save");
+        assert!(
+            plain.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            plain.spec
+        );
+    }
+
     #[gpui_kit::test]
     fn simulation_save_corners_stores_the_typed_setup_and_lists_it(cx: &mut TestAppContext) {
         // The tall window (see `saved_experiment_load_workbench` for
@@ -52760,6 +54598,13 @@ END LIBRARY
             experiment_spec_string(&opened.spec, "measure").unwrap(),
             "out"
         );
+        // Additive (temperature parity): the temperature field was
+        // blank in this save, so no `temperatureCelsius` key is stored.
+        assert!(
+            opened.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            opened.spec
+        );
     }
 
     #[gpui_kit::test]
@@ -52836,6 +54681,12 @@ END LIBRARY
         assert_eq!(
             normal.get("stddev").and_then(JsonValue::as_f64),
             Some(100.25)
+        );
+        // Additive (temperature parity): blank temperature field, no key.
+        assert!(
+            opened.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            opened.spec
         );
     }
 
@@ -52926,6 +54777,18 @@ END LIBRARY
             .expect("reopen plain saved optimize setup");
         assert!(plain.spec.get("maxIterations").is_none());
         assert!(plain.spec.get("tolerance").is_none());
+        // Additive (temperature parity): blank temperature field, no
+        // key on either optimize save.
+        assert!(
+            opened.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            opened.spec
+        );
+        assert!(
+            plain.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            plain.spec
+        );
     }
 
     #[gpui_kit::test]
@@ -53028,6 +54891,18 @@ END LIBRARY
         let plain = icstudio_project::ExperimentStore::open(root.path(), "sens-plain-save")
             .expect("reopen plain saved sensitivity setup");
         assert!(plain.spec.get("stepScale").is_none());
+        // Additive (temperature parity): blank temperature field, no
+        // key on either sensitivity save.
+        assert!(
+            opened.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            opened.spec
+        );
+        assert!(
+            plain.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            plain.spec
+        );
 
         let opened = icstudio_project::ExperimentStore::open(root.path(), "yield-save")
             .expect("reopen saved yield setup");
@@ -53039,6 +54914,14 @@ END LIBRARY
         assert_eq!(
             yield_spec.get("high").and_then(JsonValue::as_f64),
             Some(0.6)
+        );
+        // Additive (temperature parity): blank temperature field, no
+        // key on the sensitivity or yield saves. (`opened` here is
+        // the yield setup; the sensitivity setups were read above.)
+        assert!(
+            opened.spec.get("temperatureCelsius").is_none(),
+            "blank temperature field stores no key: {:?}",
+            opened.spec
         );
     }
 
