@@ -1,6 +1,6 @@
 //! Saved-experiment tools: `experiment.save`, `experiment.list`,
-//! `experiment.show`, `experiment.delete`, `experiment.run`, and
-//! `experiment.history` over the
+//! `experiment.show`, `experiment.delete`, `experiment.run`,
+//! `experiment.history`, and `experiment.check` over the
 //! shared [`icstudio_project::ExperimentStore`] of the active project,
 //! mirroring the CLI `experiment save|list|show|delete|run` semantics and
 //! shapes (the CLI's argv synthesis has its MCP twin here: the stored
@@ -24,7 +24,10 @@ use icstudio_project::{
     experiment_spec_string, experiment_string_value, experiment_validate_spec,
 };
 
-use crate::tools::{json_string, optional_string, optional_usize, required_string, tool_result};
+use crate::tools::{
+    json_string, optional_string, optional_usize, reject_unknown_fields, required_string,
+    tool_result,
+};
 use crate::{McpServer, error_response};
 
 impl McpServer {
@@ -272,6 +275,152 @@ impl McpServer {
         )
     }
 
+    /// `experiment.check`: evaluate the recorded run history of the
+    /// active project against caller-supplied spec bounds, mirroring
+    /// the CLI `experiment check` command exactly (filters, per-kind
+    /// evaluation, reason wordings, and the output shape
+    /// `{"total":N,"evaluated":N,"passed":N,"failed":N,"skipped":N,"entries":[{"seq":..,"kind":..,"schematic":..,"status":"pass"|"fail"|"skipped","reason":...}]}`),
+    /// except for the reason-wording mapping documented at
+    /// [`experiment_check_entry`] and the result status: the CLI
+    /// exits `1` when any evaluated entry fails, but that exit-code
+    /// semantics is CLI-only — this tool's result always succeeds
+    /// (when the history itself is readable) and reports `failed > 0`
+    /// inside the JSON.
+    ///
+    /// Argument discipline (all `-32602`, checked before the
+    /// active-project check, as in the neighbouring experiment tools
+    /// and in `experiment.history`): `schematic` and `kind` are
+    /// optional strings filtering by exact match on the record's
+    /// fields (an unknown `kind` lists the kinds); at least one spec
+    /// bound is required — none names `minYield`, `meanRange`, and
+    /// `maxObjective`, mirroring the CLI's three options — and each
+    /// bound must be finite: `minYield` and `maxObjective` are finite
+    /// numbers and `meanRange` is a `{low, high}` object of finite
+    /// numbers with `low <= high` (`low == high` is allowed). With no
+    /// active project the tool reports `-32003`. A missing history
+    /// file is an empty history (every count zero), not an error; a
+    /// corrupt line fails the whole call with the store's named
+    /// `invalid experiment history line <n> in '<path>': ...`
+    /// execution failure (`-32001`), exactly as `experiment.history`.
+    /// Entries are in `seq` order (the stored records are stably
+    /// sorted by `seq`, as the CLI does, so a hand-edited out-of-order
+    /// log still reports in `seq` order) and every matching entry is
+    /// shown — there is deliberately no cap, so
+    /// `entries.len() == total == evaluated + skipped`. Nothing is
+    /// written.
+    pub(crate) fn experiment_check_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_filter = match optional_string(arguments, "schematic") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let kind_filter = match optional_string(arguments, "kind") {
+            Ok(filter) => filter,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if let Some(kind) = &kind_filter
+            && !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str())
+        {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "unknown experiment kind '{kind}'; expected 'corners', 'montecarlo', \
+                     'optimize', 'sensitivity', or 'yield'"
+                ),
+            );
+        }
+        if arguments.get("minYield").is_none()
+            && arguments.get("meanRange").is_none()
+            && arguments.get("maxObjective").is_none()
+        {
+            return error_response(
+                id,
+                -32602,
+                "experiment.check requires at least one spec bound: minYield, \
+                 meanRange, or maxObjective",
+            );
+        }
+        let min_yield = match experiment_check_optional_bound(arguments, "minYield") {
+            Ok(bound) => bound,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let mean_range = match experiment_check_mean_range(arguments) {
+            Ok(range) => range,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let max_objective = match experiment_check_optional_bound(arguments, "maxObjective") {
+            Ok(bound) => bound,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let bounds = ExperimentCheckBounds {
+            min_yield,
+            mean_range,
+            max_objective,
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let mut records = match ExperimentStore::read_history(active) {
+            Ok(records) => records,
+            Err(error) => return error_response(id, -32001, &error.to_string()),
+        };
+        // Entries are reported in `seq` order. Writer-produced logs
+        // are already in that order; the stable sort only matters for
+        // a hand-edited log whose lines were renumbered out of order.
+        // This mirrors the CLI `experiment check` sort exactly.
+        records.sort_by_key(experiment_check_seq);
+        let mut entries: Vec<String> = Vec::new();
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        let mut skipped = 0usize;
+        for record in &records {
+            if let Some(schematic) = &schematic_filter
+                && record.get("schematic").and_then(JsonValue::as_str) != Some(schematic.as_str())
+            {
+                continue;
+            }
+            if let Some(kind) = &kind_filter
+                && record.get("kind").and_then(JsonValue::as_str) != Some(kind.as_str())
+            {
+                continue;
+            }
+            let kind = record
+                .get("kind")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let schematic = record
+                .get("schematic")
+                .and_then(JsonValue::as_str)
+                .unwrap_or_default();
+            let (status, reason) = experiment_check_entry(record, kind, &bounds);
+            match status {
+                "pass" => passed += 1,
+                "fail" => failed += 1,
+                _ => skipped += 1,
+            }
+            entries.push(format!(
+                "{{\"seq\":{},\"kind\":{},\"schematic\":{},\"status\":{},\"reason\":{}}}",
+                experiment_check_seq(record),
+                json_string(kind),
+                json_string(schematic),
+                json_string(status),
+                json_string(&reason)
+            ));
+        }
+        let total = entries.len();
+        // The tool result always succeeds here, even when `failed > 0`:
+        // the CLI's exit-1-on-failure semantics are CLI-only (see the
+        // method docs).
+        tool_result(
+            id,
+            &format!(
+                "{{\"total\":{total},\"evaluated\":{},\"passed\":{passed},\"failed\":{failed},\"skipped\":{skipped},\"entries\":[{}]}}",
+                passed + failed,
+                entries.join(",")
+            ),
+        )
+    }
+
     /// `experiment.run`: load the stored setup `name` and execute it
     /// through the corresponding one-shot experiment tool
     /// (`experiment.corners`, `experiment.montecarlo`,
@@ -509,4 +658,281 @@ fn experiment_run_arguments(stored: &StoredExperiment) -> Result<JsonValue, Stri
         _ => return Err(format!("unknown kind '{}'", stored.kind)),
     };
     parse(&text).map_err(|error| error.to_string())
+}
+
+/// The spec bounds of `experiment.check`: at least one must be given
+/// (see [`McpServer::experiment_check_tool`]). The field meanings mirror
+/// the CLI `experiment check` bounds exactly.
+struct ExperimentCheckBounds {
+    /// Minimum recorded `yield` fraction a yield entry must reach.
+    min_yield: Option<f64>,
+    /// Inclusive `[low, high]` range a corners/montecarlo summary mean
+    /// or a sensitivity nominal output must lie in.
+    mean_range: Option<(f64, f64)>,
+    /// Maximum recorded `objective` an optimize entry must not exceed.
+    max_objective: Option<f64>,
+}
+
+/// Evaluates one history `record` of the given `kind` against `bounds`,
+/// returning the entry status (`"pass"`, `"fail"`, or `"skipped"`) and
+/// its reason, mirroring the CLI `experiment check` per-kind evaluation
+/// exactly.
+///
+/// Reason wording mapping (CLI -> MCP): the CLI names its options
+/// `--min-yield`, `--mean-range`, and `--max-objective`; the MCP
+/// equivalents are the argument names `minYield`, `meanRange` (rendered
+/// `low:high` in reasons, as the CLI renders its range), and
+/// `maxObjective`. Every other reason is verbatim from the CLI,
+/// including the null-summary `no successful corners/samples`, the
+/// `no recorded ...` failures, and the unknown-kind skip. Numbers in
+/// reasons are rendered with the CLI's `json_number` rule (see
+/// [`experiment_check_number_text`]), not the six-significant-digit
+/// rendering used elsewhere in this gateway, so a reason naming a
+/// recorded metric or a bound matches the CLI's byte for byte apart
+/// from the option-name mapping above.
+fn experiment_check_entry(
+    record: &JsonValue,
+    kind: &str,
+    bounds: &ExperimentCheckBounds,
+) -> (&'static str, String) {
+    // The recorded per-kind summary object, if the record carries one
+    // at all; a missing/non-object summary simply yields no metric
+    // below, which is a `fail` (when a bound applies), not a crash.
+    let summary = record.get("summary");
+    let metric = |field: &str| experiment_check_number(summary.and_then(|value| value.get(field)));
+    match kind {
+        "yield" => match bounds.min_yield {
+            None => (
+                "skipped",
+                "no minYield bound given for yield entries".to_string(),
+            ),
+            Some(min_yield) => match metric("yield") {
+                Some(value) if value >= min_yield => (
+                    "pass",
+                    format!(
+                        "yield {} >= minYield {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(min_yield)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "yield {} below minYield {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(min_yield)
+                    ),
+                ),
+                None => ("fail", "no recorded yield".to_string()),
+            },
+        },
+        "corners" | "montecarlo" => match bounds.mean_range {
+            None => (
+                "skipped",
+                format!("no meanRange bound given for {kind} entries"),
+            ),
+            Some((low, high)) => {
+                let mean = experiment_check_number(
+                    summary
+                        .and_then(|value| value.get("summary"))
+                        .and_then(|value| value.get("mean")),
+                );
+                match mean {
+                    Some(mean) if (low..=high).contains(&mean) => (
+                        "pass",
+                        format!(
+                            "mean {} within meanRange {}:{}",
+                            experiment_check_number_text(mean),
+                            experiment_check_number_text(low),
+                            experiment_check_number_text(high)
+                        ),
+                    ),
+                    Some(mean) => (
+                        "fail",
+                        format!(
+                            "mean {} outside meanRange {}:{}",
+                            experiment_check_number_text(mean),
+                            experiment_check_number_text(low),
+                            experiment_check_number_text(high)
+                        ),
+                    ),
+                    // A null inner summary (no corner/sample
+                    // succeeded) or a mean-less one: distinctly
+                    // named, never an out-of-range verdict on a
+                    // measurement that does not exist.
+                    None => ("fail", "no successful corners/samples".to_string()),
+                }
+            }
+        },
+        "optimize" => match bounds.max_objective {
+            None => (
+                "skipped",
+                "no maxObjective bound given for optimize entries".to_string(),
+            ),
+            Some(max_objective) => match metric("objective") {
+                Some(value) if value <= max_objective => (
+                    "pass",
+                    format!(
+                        "objective {} <= maxObjective {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(max_objective)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "objective {} above maxObjective {}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(max_objective)
+                    ),
+                ),
+                None => ("fail", "no recorded objective".to_string()),
+            },
+        },
+        "sensitivity" => match bounds.mean_range {
+            // The sensitivity `nominal` is a measured output voltage:
+            // the same `meanRange` bound and inclusive-range semantics
+            // as a corners/montecarlo mean (see the CLI command docs).
+            None => (
+                "skipped",
+                "no meanRange bound given for sensitivity entries".to_string(),
+            ),
+            Some((low, high)) => match metric("nominal") {
+                Some(value) if (low..=high).contains(&value) => (
+                    "pass",
+                    format!(
+                        "nominal {} within meanRange {}:{}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(low),
+                        experiment_check_number_text(high)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "nominal {} outside meanRange {}:{}",
+                        experiment_check_number_text(value),
+                        experiment_check_number_text(low),
+                        experiment_check_number_text(high)
+                    ),
+                ),
+                None => ("fail", "no recorded nominal".to_string()),
+            },
+        },
+        other => (
+            "skipped",
+            format!("unknown kind '{other}'; no spec bound applies to this kind"),
+        ),
+    }
+}
+
+/// The finite `f64` a recorded JSON number denotes, if it is a number
+/// at all and finite (JSON parse already rejects non-finite literal
+/// spellings, but a parsed `1e999` is infinite). Mirrors the CLI
+/// `experiment_check_number`.
+fn experiment_check_number(value: Option<&JsonValue>) -> Option<f64> {
+    value
+        .and_then(JsonValue::as_f64)
+        .filter(|number| number.is_finite())
+}
+
+/// A finite `f64` as number text in a check reason: `0` for zero,
+/// otherwise the full `Display` text. Mirrors the CLI's `json_number`
+/// (`experiment check` reasons must match the CLI's except for the
+/// option-name mapping documented at [`experiment_check_entry`]), so
+/// this deliberately does not use the gateway's six-significant-digit
+/// number rendering. Callers only pass finite values (recorded metrics
+/// are filtered by [`experiment_check_number`]; bounds are validated
+/// finite), matching the CLI call sites.
+fn experiment_check_number_text(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// The positive-integer `seq` of a validated history record (the
+/// store's `read_history` has already rejected any record without one,
+/// so the `0` fallback is unreachable in practice). Mirrors the CLI
+/// `experiment_check_seq` exactly.
+fn experiment_check_seq(record: &JsonValue) -> u64 {
+    match record.get("seq") {
+        Some(JsonValue::Number(raw)) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|seq| *seq > 0)
+            .or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|number| {
+                        number.is_finite()
+                            && number.fract() == 0.0
+                            && *number >= 1.0
+                            && *number <= u64::MAX as f64
+                    })
+                    .map(|number| number as u64)
+            })
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Reads an optional scalar `experiment.check` bound (`minYield` /
+/// `maxObjective`): absent is `None`; a present value must be a finite
+/// number (a wrong-typed or non-finite value — including a JSON number
+/// such as `1e999` that parses to infinity — is refused naming the
+/// argument, mirroring the CLI's finite-bound parsing). No range
+/// restriction beyond finiteness: an out-of-range bound simply fails
+/// (or passes) every entry it applies to, which the per-entry reasons
+/// then state plainly.
+fn experiment_check_optional_bound(
+    arguments: &JsonValue,
+    key: &str,
+) -> Result<Option<f64>, String> {
+    match arguments.get(key) {
+        Some(value) => value
+            .as_f64()
+            .filter(|number| number.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("experiment.check '{key}' must be a finite number")),
+        None => Ok(None),
+    }
+}
+
+/// Parses the optional `experiment.check` `meanRange` argument:
+/// `{low, high}` finite numbers with `low <= high`, mirroring the CLI
+/// `--mean-range LOW:HIGH` grammar and the `experiment.yield` `spec`
+/// object discipline of this gateway. `low == high` is allowed (an
+/// exact-value range). Absent is `None`; a non-object, unknown fields,
+/// missing bounds, and wrong-typed or non-finite bounds are refused
+/// naming the argument, as is `low > high`.
+fn experiment_check_mean_range(arguments: &JsonValue) -> Result<Option<(f64, f64)>, String> {
+    let Some(range) = arguments.get("meanRange") else {
+        return Ok(None);
+    };
+    if !matches!(range, JsonValue::Object(_)) {
+        return Err("experiment.check 'meanRange' must be an object {low,high}".to_string());
+    }
+    reject_unknown_fields(range, &["low", "high"], "experiment.check 'meanRange'")?;
+    let bound = |key: &str| -> Result<f64, String> {
+        match range.get(key) {
+            Some(value) => value
+                .as_f64()
+                .filter(|number| number.is_finite())
+                .ok_or_else(|| {
+                    format!("experiment.check 'meanRange.{key}' must be a finite number")
+                }),
+            None => Err(format!("missing JSON number field 'meanRange.{key}'")),
+        }
+    };
+    let low = bound("low")?;
+    let high = bound("high")?;
+    if low > high {
+        return Err(format!(
+            "experiment.check 'meanRange' bounds must satisfy low <= high \
+             (low > high), got ({low}, {high})"
+        ));
+    }
+    Ok(Some((low, high)))
 }

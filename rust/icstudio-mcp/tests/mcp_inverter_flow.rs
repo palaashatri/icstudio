@@ -261,7 +261,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "experiment.save",
             "experiment.delete",
             "experiment.run",
-            "experiment.history"
+            "experiment.history",
+            "experiment.check"
         ]
     );
 

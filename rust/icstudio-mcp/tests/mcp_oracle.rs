@@ -82,7 +82,7 @@ const RECORDED_PROMPTS_LIST_PREFIX: &str = "{\"jsonrpc\":\"2.0\",\"id\":18,";
 /// `experiment.corners`, `experiment.montecarlo`, `experiment.optimize`,
 /// `experiment.sensitivity`, `experiment.yield`, `experiment.list`,
 /// `experiment.show`, `experiment.save`, `experiment.delete`,
-/// `experiment.run`).
+/// `experiment.run`, `experiment.history`, `experiment.check`).
 /// They are validated as JSON
 /// here; nothing else in the recorded response may change.
 fn assert_m2_tools_extension(recorded: &str, actual: &str) {
@@ -167,7 +167,8 @@ fn assert_m2_tools_extension(recorded: &str, actual: &str) {
             "experiment.save",
             "experiment.delete",
             "experiment.run",
-            "experiment.history"
+            "experiment.history",
+            "experiment.check"
         ]
     );
 }

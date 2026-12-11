@@ -286,7 +286,11 @@ const TOOLS: &str = "{\"tools\":[\
 {\"name\":\"experiment.history\",\"title\":\"Read experiment run history\",\
 \"description\":\"Return the experiment run-history records stored under the active project (.icstudio/experiments/history.jsonl) as {entries,total,shown}, in log order, mirroring the CLI experiment history command: entries are the stored records, total is the exact number matching the filters, and shown is the number actually returned. Optional exact-match filters schematic and kind (an unknown kind lists the kinds) and an optional positive-integer limit showing only the last N matching records. A missing history file is an empty history; a corrupt line fails the call naming the line. The one-shot experiment tools and experiment.run append one history line per completed run.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Exact-match filter on the record schematic name\"},\"kind\":{\"type\":\"string\",\"enum\":[\"corners\",\"montecarlo\",\"optimize\",\"sensitivity\",\"yield\"],\"description\":\"Exact-match filter on the record kind\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Positive integer; show only the last N matching records\"}},\"additionalProperties\":false},\
-\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
+\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}},\
+ {\"name\":\"experiment.check\",\"title\":\"Check experiment history against spec bounds\",\
+ \"description\":\"Evaluate the experiment run-history records stored under the active project (.icstudio/experiments/history.jsonl) against caller-supplied spec bounds, mirroring the CLI experiment check command, and return {total,evaluated,passed,failed,skipped,entries:[{seq,kind,schematic,status,reason}...]} with entries in seq order and every matching entry shown (no cap). At least one bound is required: minYield (finite number a yield entry must reach), meanRange {low,high} (finite numbers, low <= high, inclusive range a corners/montecarlo summary mean or a sensitivity nominal must lie in), or maxObjective (finite number an optimize entry must not exceed). Optional exact-match filters schematic and kind (an unknown kind lists the kinds); an entry whose kind has no given bound is skipped naming the missing bound, and a corners/montecarlo entry with no successful corner/sample fails as no successful corners/samples. The tool result succeeds even when failed > 0 (the CLI exit status is CLI-only); a missing history file is an empty history with every count zero; a corrupt line fails the call naming the line.\",\
+ \"inputSchema\":{\"type\":\"object\",\"properties\":{\"schematic\":{\"type\":\"string\",\"description\":\"Exact-match filter on the record schematic name\"},\"kind\":{\"type\":\"string\",\"enum\":[\"corners\",\"montecarlo\",\"optimize\",\"sensitivity\",\"yield\"],\"description\":\"Exact-match filter on the record kind\"},\"minYield\":{\"type\":\"number\",\"description\":\"Minimum recorded yield fraction a yield entry must reach (finite number; at least one of minYield, meanRange, maxObjective is required)\"},\"meanRange\":{\"type\":\"object\",\"properties\":{\"low\":{\"type\":\"number\",\"description\":\"Inclusive lower bound\"},\"high\":{\"type\":\"number\",\"description\":\"Inclusive upper bound; low <= high\"}},\"required\":[\"low\",\"high\"],\"additionalProperties\":false,\"description\":\"Inclusive [low,high] range a corners/montecarlo summary mean or a sensitivity nominal must lie in (finite numbers; at least one of minYield, meanRange, maxObjective is required)\"},\"maxObjective\":{\"type\":\"number\",\"description\":\"Maximum recorded objective an optimize entry must not exceed (finite number; at least one of minYield, meanRange, maxObjective is required)\"}},\"additionalProperties\":false},\
+ \"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}\
 ]}";
 
 const PROMPTS: &str = "{\"prompts\":[\
@@ -661,6 +665,7 @@ impl McpServer {
             | "experiment.delete"
             | "experiment.run"
             | "experiment.history"
+            | "experiment.check"
             | "drc.run"
             | "lvs.run"
             | "pex.run"
@@ -717,6 +722,7 @@ impl McpServer {
                     "experiment.delete" => self.experiment_delete_tool(id, &arguments),
                     "experiment.run" => self.experiment_run_tool(id, &arguments),
                     "experiment.history" => self.experiment_history_tool(id, &arguments),
+                    "experiment.check" => self.experiment_check_tool(id, &arguments),
                     "drc.run" => self.drc_run_tool(id, &arguments),
                     "lvs.run" => self.lvs_run_tool(id, &arguments),
                     "pex.run" => self.pex_run_tool(id, &arguments),
