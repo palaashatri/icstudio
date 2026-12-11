@@ -58,15 +58,15 @@ mod experiment_store;
 pub use experiment_store::{
     EXPERIMENT_EXTENSION, EXPERIMENT_HISTORY_FILE, EXPERIMENT_SETUP_KINDS, EXPERIMENTS_DIRECTORY,
     ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore, ExperimentStoreError,
-    MAX_EXPERIMENT_SETUP_BYTES, StoredExperiment, experiment_array_value,
+    MAX_EXPERIMENT_SETUP_BYTES, StoredExperiment, experiment_array_value, experiment_bool_value,
     experiment_canonical_json, experiment_history_corners_descriptor,
     experiment_history_input_hash, experiment_history_montecarlo_descriptor,
     experiment_history_number, experiment_history_optimize_descriptor,
     experiment_history_sensitivity_descriptor, experiment_history_variations_json,
     experiment_history_yield_descriptor, experiment_integer_value, experiment_number_value,
-    experiment_ordered_json, experiment_required, experiment_spec_array, experiment_spec_integer,
-    experiment_spec_number, experiment_spec_string, experiment_string_value,
-    experiment_validate_spec,
+    experiment_optional_bool, experiment_ordered_json, experiment_persist_unsupported_reason,
+    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
+    experiment_spec_string, experiment_string_value, experiment_validate_spec,
 };
 
 mod view_links;

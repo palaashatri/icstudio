@@ -23,9 +23,10 @@ use icstudio_project::{
     experiment_history_corners_descriptor, experiment_history_input_hash,
     experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
     experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
-    experiment_integer_value, experiment_number_value, experiment_ordered_json,
-    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
-    experiment_spec_string, experiment_string_value, experiment_validate_spec,
+    experiment_integer_value, experiment_number_value, experiment_optional_bool,
+    experiment_ordered_json, experiment_persist_unsupported_reason, experiment_required,
+    experiment_spec_array, experiment_spec_integer, experiment_spec_number, experiment_spec_string,
+    experiment_string_value, experiment_validate_spec,
 };
 
 pub mod tapeout;
@@ -3235,7 +3236,13 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// `--variation PARAM=normal(MU,SIGMA)|uniform(LO,HI)` grammar, optimize
 /// parameters become `--param NAME=LOW:HIGH[:START]`, sensitivity
 /// parameters become repeated `--param`, and a yield spec becomes
-/// `--spec LOW:HIGH`.
+/// `--spec LOW:HIGH`. A corners/montecarlo spec with `"persist":true`
+/// synthesizes `--persist` (so a saved run reports `persistedRuns` and
+/// stores runs exactly as the direct `--persist` arm does); `false` or
+/// absent synthesizes no flag and the output is byte-identical to today.
+/// A `persist` key on any other kind is refused by name (the store's
+/// shallow validation already refuses it at save and at read; this is the
+/// same named refusal if a spec ever reaches synthesis unvalidated).
 fn experiment_setup_argv(
     project: &Path,
     name: &str,
@@ -3289,8 +3296,14 @@ fn experiment_setup_argv(
             experiment_push_arg(&mut argv, "--param", parameter);
             experiment_push_arg(&mut argv, "--values", texts.join(","));
             experiment_push_arg(&mut argv, "--measure", measure()?);
+            if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
+                argv.push("--persist".to_string());
+            }
         }
         "montecarlo" | "yield" => {
+            if stored.kind == "yield" && spec.get("persist").is_some() {
+                return Err(invalid(experiment_persist_unsupported_reason("yield")));
+            }
             let seed = experiment_spec_integer(spec, "seed").map_err(invalid)?;
             let samples = experiment_spec_integer(spec, "samples").map_err(invalid)?;
             let variations = experiment_spec_array(spec, "variations").map_err(invalid)?;
@@ -3304,6 +3317,11 @@ fn experiment_setup_argv(
             experiment_push_arg(&mut argv, "--samples", samples.to_string());
             for variation in variation_args {
                 experiment_push_arg(&mut argv, "--variation", variation);
+            }
+            if stored.kind == "montecarlo"
+                && experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true)
+            {
+                argv.push("--persist".to_string());
             }
             if stored.kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec").map_err(invalid)?;
@@ -3321,6 +3339,9 @@ fn experiment_setup_argv(
             }
         }
         "optimize" => {
+            if spec.get("persist").is_some() {
+                return Err(invalid(experiment_persist_unsupported_reason("optimize")));
+            }
             let target = experiment_spec_number(spec, "target")
                 .map(str::to_string)
                 .map_err(invalid)?;
@@ -3370,6 +3391,11 @@ fn experiment_setup_argv(
             }
         }
         "sensitivity" => {
+            if spec.get("persist").is_some() {
+                return Err(invalid(experiment_persist_unsupported_reason(
+                    "sensitivity",
+                )));
+            }
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
             let mut parameter_args = Vec::with_capacity(parameters.len());
             for (index, value) in parameters.iter().enumerate() {
@@ -12864,6 +12890,214 @@ mod tests {
         ));
         assert_eq!(status, 0, "{err}");
         assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_persist_true_specs_persist_exactly_like_direct_persist_runs() {
+        // Corners: a saved spec with `"persist":true` stores one distinct
+        // result run per corner and reports `persistedRuns`, byte-identical
+        // to the direct `experiment corners --persist` invocation.
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-persist-spec.json",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k","3k"],"measure":"out","persist":true}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-persist-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-persist-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&saved_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{saved_out}");
+        let run_ids: Vec<&str> = persisted
+            .iter()
+            .map(|run| run.as_str().expect("persisted run id"))
+            .collect();
+        let distinct: std::collections::BTreeSet<&str> = run_ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        // The result store gains exactly those runs.
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let listed_ids = listed
+            .get("runIds")
+            .and_then(|value| value.as_array())
+            .expect("runIds array");
+        assert_eq!(listed_ids.len(), 3, "{out}");
+        // Output is byte-identical to the direct `--persist` invocation.
+        let mut direct_args = experiment_corners_args(&path, "divider", "rval", "1k,2k,3k", "out");
+        direct_args.push("--persist");
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+
+        // Montecarlo: the same threading, one persisted run per sample.
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "mc-persist-spec.json",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":true}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "mc-persist-setup",
+            "montecarlo",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "mc-persist-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&saved_out);
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        assert!(
+            persisted.iter().all(|run| run.as_str().is_some()),
+            "{saved_out}"
+        );
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("runIds")
+                .and_then(|value| value.as_array())
+                .map(|ids| ids.len()),
+            Some(2),
+            "{out}"
+        );
+        let mut direct_args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        direct_args.push("--persist");
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_persist_false_and_absent_specs_match_direct_runs() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        for (setup, file, text) in [
+            (
+                "corners-false-setup",
+                "corners-false-spec.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k","2k","3k"],"measure":"out","persist":false}"#,
+            ),
+            (
+                "corners-absent-setup",
+                "corners-absent-spec.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k","2k","3k"],"measure":"out"}"#,
+            ),
+        ] {
+            let spec = experiment_setup_spec_file(&root, file, text);
+            let (status, _, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &spec));
+            assert_eq!(status, 0, "{err}");
+            let (status, saved_out, err) =
+                run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+            assert_eq!(status, 0, "{err}");
+            assert!(
+                summary(&saved_out).get("persistedRuns").is_none(),
+                "{saved_out}"
+            );
+            let (status, direct_out, err) = run_capture(&experiment_corners_args(
+                &path, "divider", "rval", "1k,2k,3k", "out",
+            ));
+            assert_eq!(status, 0, "{err}");
+            assert_eq!(saved_out, direct_out);
+            assert!(!root.join(".icstudio/results").exists());
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_persist_is_refused_for_non_persisting_kinds_and_wrong_types() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // (name, kind, spec text, expected stderr fragment)
+        let cases: [(&str, &str, &str, &str); 5] = [
+            (
+                "optimize-persist",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":true}"#,
+                "'persist' is not supported for kind 'optimize'",
+            ),
+            (
+                "sensitivity-persist",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":false}"#,
+                "'persist' is not supported for kind 'sensitivity'",
+            ),
+            (
+                "yield-persist",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true}"#,
+                "'persist' is not supported for kind 'yield'",
+            ),
+            (
+                "corners-bad-persist",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","persist":"yes"}"#,
+                "'persist' must be a boolean",
+            ),
+            (
+                "mc-bad-persist",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":1}"#,
+                "'persist' must be a boolean",
+            ),
+        ];
+        for (name, kind, text, needle) in cases {
+            let spec = experiment_setup_spec_file(&root, "persist-bad-spec.json", text);
+            let (status, out, err) = run_capture(&experiment_save_args(&path, name, kind, &spec));
+            assert_eq!(status, 1, "{name}");
+            assert!(out.is_empty(), "{name}: {out}");
+            assert!(err.contains(needle), "{name}: {err}");
+            assert!(
+                !experiment_setup_stored_file(&root, name).exists(),
+                "{name} must store nothing"
+            );
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
