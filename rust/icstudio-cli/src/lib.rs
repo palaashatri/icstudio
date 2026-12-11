@@ -54,10 +54,10 @@ Commands:\n\
 \x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--temperature-celsius CELSIUS] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--temperature-celsius CELSIUS] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--temperature-celsius CELSIUS] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1221,17 +1221,37 @@ fn parse_experiment_corner_values(text: &str) -> Result<Vec<String>, CliError> {
     Ok(values)
 }
 
-/// The `experiment corners` history descriptor: the shared legacy
-/// descriptor ([`experiment_history_corners_descriptor`]) byte-for-byte
+/// Appends the optional `--temperature-celsius` extension to a legacy
+/// experiment history descriptor: byte-for-byte the legacy descriptor
 /// when no `--temperature-celsius` was given, so existing history hashes
 /// keep their continuity. When a temperature was given, the descriptor
 /// gains one trailing member, `"temperatureCelsius":NUMBER` (the shared
 /// [`json_number`] spelling of the parsed Celsius value, appended last
-/// after `"measure"` like the other append-last extensions), so a hot
-/// sweep hashes differently from the same sweep at the carried default
-/// on every surface that spells the extension this way. Keyed on flag
-/// presence, not value: an explicit `--temperature-celsius 27` differs
-/// from absent, exactly as its `Some(300.15 K)` run identity does.
+/// like the other append-last extensions), so a hot run hashes
+/// differently from the same run at the carried default on every surface
+/// that spells the extension this way. Keyed on flag presence, not
+/// value: an explicit `--temperature-celsius 27` differs from absent,
+/// exactly as its `Some(300.15 K)` run identity does.
+fn append_temperature_celsius_to_history_descriptor(
+    legacy: String,
+    temperature_celsius: Option<f64>,
+) -> String {
+    match temperature_celsius {
+        None => legacy,
+        Some(celsius) => {
+            let base = legacy
+                .strip_suffix('}')
+                .expect("experiment history descriptor is a JSON object");
+            format!("{base},\"temperatureCelsius\":{}}}", json_number(celsius))
+        }
+    }
+}
+
+/// The `experiment corners` history descriptor: the shared legacy
+/// descriptor ([`experiment_history_corners_descriptor`]) with the
+/// optional temperature extension applied by
+/// [`append_temperature_celsius_to_history_descriptor`] (appended last
+/// after `"measure"`, only when the flag was present).
 fn experiment_corners_history_descriptor(
     schematic_name: &str,
     parameter: &str,
@@ -1239,16 +1259,10 @@ fn experiment_corners_history_descriptor(
     measure: &str,
     temperature_celsius: Option<f64>,
 ) -> String {
-    let legacy = experiment_history_corners_descriptor(schematic_name, parameter, values, measure);
-    match temperature_celsius {
-        None => legacy,
-        Some(celsius) => {
-            let base = legacy
-                .strip_suffix('}')
-                .expect("corners history descriptor is a JSON object");
-            format!("{base},\"temperatureCelsius\":{}}}", json_number(celsius))
-        }
-    }
+    append_temperature_celsius_to_history_descriptor(
+        experiment_history_corners_descriptor(schematic_name, parameter, values, measure),
+        temperature_celsius,
+    )
 }
 
 /// The `,"persistedRuns":[...]` output member shared by
@@ -1367,7 +1381,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -1375,14 +1389,34 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// in draw order, an in-memory copy of the stored schematic with every
 /// varied parameter overridden by its drawn value is flattened over the
 /// project schematics, run at an operating point with the same netlist entry
-/// point as `experiment corners`
-/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
+/// point as `experiment corners`, in its temperature form
+/// ([`icstudio_spice::run_netlist_simulation_with_temperature`]), at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense solver,
 /// and the voltage of `--measure NODE` is read from the run summary. The
 /// stored schematic is never modified. One history line is appended after
 /// the output (see `record_experiment_history`); history recording is
 /// unchanged by `--persist` (it still records only the experiment summary,
 /// never the persisted run ids).
+///
+/// `--temperature-celsius CELSIUS` (optional) runs every sample at one
+/// simulation temperature, exactly as `experiment corners` does: the shared
+/// parser converts it to kelvin (`CELSIUS + 273.15`), requiring a finite
+/// value with kelvin > 0, and every rejection is a named usage error echoing
+/// the input before any simulation. Absent is exactly the legacy behaviour:
+/// every measure and persisted re-run passes `None` through
+/// `run_netlist_simulation_with_temperature` -- which the legacy
+/// `run_netlist_simulation_with_solver` entry point delegates to with
+/// `None`, so measured values, output, and the legacy history descriptor
+/// are byte-identical. Present, both runs pass `Some(kelvin)`, so
+/// temperature-consuming evaluators evaluate at it and the temperature is
+/// folded into the run identity; the arm's fixed default model package is
+/// Level-1 (`open_demo_level1`), whose card defines no temperature
+/// coefficient, so on that package measured values are invariant and only
+/// run identity (under `--persist`) and the history hash record the corner.
+/// The history descriptor gains a trailing `"temperatureCelsius":NUMBER`
+/// member only when the flag is present (see
+/// [`append_temperature_celsius_to_history_descriptor`]); an explicit
+/// `--temperature-celsius 27` differs from absent.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -1461,6 +1495,13 @@ fn experiment_montecarlo_command(
     let samples_text = take_option(args, "--samples")?
         .ok_or_else(|| usage("experiment montecarlo requires --samples"))?;
     let variation_specs = take_all_options(args, "--variation")?;
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an invalid temperature is a named usage error that
+    // never starts a run. Absent keeps `temperature_k: None` in the
+    // measure runs below, exactly as before.
+    let temperature = optional_temperature(args)?;
+    let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
+    let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -1511,12 +1552,15 @@ fn experiment_montecarlo_command(
             )));
         }
     }
-    let descriptor = experiment_history_montecarlo_descriptor(
-        &schematic_name,
-        &measure,
-        seed,
-        samples_count,
-        &experiment_history_variations(&variations),
+    let descriptor = append_temperature_celsius_to_history_descriptor(
+        experiment_history_montecarlo_descriptor(
+            &schematic_name,
+            &measure,
+            seed,
+            samples_count,
+            &experiment_history_variations(&variations),
+        ),
+        temperature_celsius,
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -1582,8 +1626,11 @@ fn experiment_montecarlo_command(
             // First run never persists: it reproduces the legacy measure
             // exactly, and only a successful measure is persisted below,
             // so a failing sample stores no run (see the command docs).
+            // `temperature_k` is `None` absent `--temperature-celsius` --
+            // the value the legacy `run_netlist_simulation_with_solver`
+            // delegates with -- and `Some(kelvin)` when present.
             let measured = (|| {
-                let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+                let run_summary = icstudio_spice::run_netlist_simulation_with_temperature(
                     &path,
                     &flattened,
                     &schematic_name,
@@ -1593,6 +1640,7 @@ fn experiment_montecarlo_command(
                     false,
                     icstudio_spice::SolverKind::Dense,
                     false,
+                    temperature_k,
                 )
                 .map_err(|error| error.message().to_string())?;
                 match run_summary
@@ -1623,8 +1671,11 @@ fn experiment_montecarlo_command(
                     // The same entry point with `persist=true` — the path
                     // `simulate --persist` uses. A persistence failure
                     // fails this sample rather than reporting an unstored
-                    // value.
-                    let persisted = icstudio_spice::run_netlist_simulation_with_solver(
+                    // value. The temperature is the measure run's
+                    // `temperature_k`, so a persisted hot sample folds
+                    // `Some(kelvin)` into its run identity exactly as
+                    // the measure did.
+                    let persisted = icstudio_spice::run_netlist_simulation_with_temperature(
                         &path,
                         &flattened,
                         &schematic_name,
@@ -1634,6 +1685,7 @@ fn experiment_montecarlo_command(
                         true,
                         icstudio_spice::SolverKind::Dense,
                         false,
+                        temperature_k,
                     )
                     .map_err(|error| error.message().to_string())?;
                     let run_id = persisted
@@ -1862,7 +1914,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -1874,14 +1926,34 @@ fn experiment_montecarlo_json(
 /// overridden by its drawn value (formatted with `{}` Display, in absolute
 /// base units) is flattened over the project schematics, run at an
 /// operating point with the same netlist entry point as
-/// `experiment montecarlo`
-/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
+/// `experiment montecarlo`, in its temperature form
+/// ([`icstudio_spice::run_netlist_simulation_with_temperature`]), at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
 /// solver, and the voltage of `--measure NODE` is read from the run
 /// summary. The stored schematic is never modified. One history line is
 /// appended after the output (see `record_experiment_history`); history
 /// recording is unchanged by `--persist` (it still records only the
 /// experiment summary, never the persisted run ids).
+///
+/// `--temperature-celsius CELSIUS` (optional) runs every sample at one
+/// simulation temperature, exactly as `experiment montecarlo` does: the
+/// shared parser converts it to kelvin (`CELSIUS + 273.15`), requiring a
+/// finite value with kelvin > 0, and every rejection is a named usage
+/// error echoing the input before any simulation. Absent is exactly the
+/// legacy behaviour: every measure and persisted re-run passes `None`
+/// through `run_netlist_simulation_with_temperature` -- which the legacy
+/// `run_netlist_simulation_with_solver` entry point delegates to with
+/// `None`, so measured values, output, and the legacy history descriptor
+/// are byte-identical. Present, both runs pass `Some(kelvin)`, so
+/// temperature-consuming evaluators evaluate at it and the temperature is
+/// folded into the run identity; the arm's fixed default model package is
+/// Level-1 (`open_demo_level1`), whose card defines no temperature
+/// coefficient, so on that package measured values (and the yield count)
+/// are invariant and only run identity (under `--persist`) and the history
+/// hash record the corner. The history descriptor gains a trailing
+/// `"temperatureCelsius":NUMBER` member only when the flag is present
+/// (see [`append_temperature_celsius_to_history_descriptor`]); an explicit
+/// `--temperature-celsius 27` differs from absent.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -1963,6 +2035,13 @@ fn experiment_yield_command(
     let spec_text =
         take_option(args, "--spec")?.ok_or_else(|| usage("experiment yield requires --spec"))?;
     let variation_specs = take_all_options(args, "--variation")?;
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an invalid temperature is a named usage error that
+    // never starts a run. Absent keeps `temperature_k: None` in the
+    // measure runs below, exactly as before.
+    let temperature = optional_temperature(args)?;
+    let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
+    let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -2014,14 +2093,17 @@ fn experiment_yield_command(
             )));
         }
     }
-    let descriptor = experiment_history_yield_descriptor(
-        &schematic_name,
-        &measure,
-        seed,
-        samples_count,
-        &experiment_history_variations(&variations),
-        spec_low,
-        spec_high,
+    let descriptor = append_temperature_celsius_to_history_descriptor(
+        experiment_history_yield_descriptor(
+            &schematic_name,
+            &measure,
+            seed,
+            samples_count,
+            &experiment_history_variations(&variations),
+            spec_low,
+            spec_high,
+        ),
+        temperature_celsius,
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -2087,8 +2169,11 @@ fn experiment_yield_command(
             // First run never persists: it reproduces the legacy measure
             // exactly, and only a successful measure is persisted below,
             // so a failing sample stores no run (see the command docs).
+            // `temperature_k` is `None` absent `--temperature-celsius` --
+            // the value the legacy `run_netlist_simulation_with_solver`
+            // delegates with -- and `Some(kelvin)` when present.
             let measured = (|| {
-                let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+                let run_summary = icstudio_spice::run_netlist_simulation_with_temperature(
                     &path,
                     &flattened,
                     &schematic_name,
@@ -2098,6 +2183,7 @@ fn experiment_yield_command(
                     false,
                     icstudio_spice::SolverKind::Dense,
                     false,
+                    temperature_k,
                 )
                 .map_err(|error| error.message().to_string())?;
                 match run_summary
@@ -2129,8 +2215,11 @@ fn experiment_yield_command(
                     // `experiment_montecarlo_command`. A persistence
                     // failure fails this sample (counted in
                     // `failedMeasures`) rather than reporting an unstored
-                    // value.
-                    let persisted = icstudio_spice::run_netlist_simulation_with_solver(
+                    // value. The temperature is the measure run's
+                    // `temperature_k`, so a persisted hot sample folds
+                    // `Some(kelvin)` into its run identity exactly as
+                    // the measure did.
+                    let persisted = icstudio_spice::run_netlist_simulation_with_temperature(
                         &path,
                         &flattened,
                         &schematic_name,
@@ -2140,6 +2229,7 @@ fn experiment_yield_command(
                         true,
                         icstudio_spice::SolverKind::Dense,
                         false,
+                        temperature_k,
                     )
                     .map_err(|error| error.message().to_string())?;
                     let run_id = persisted
@@ -2348,7 +2438,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -2358,8 +2448,9 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// evaluation takes an in-memory copy of the stored schematic with every
 /// optimized parameter overridden by its current (denormalized) value,
 /// flattens it over the project schematics, runs it at an operating point
-/// with the same netlist entry point as `experiment corners`
-/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
+/// with the same netlist entry point as `experiment corners`, in its
+/// temperature form
+/// ([`icstudio_spice::run_netlist_simulation_with_temperature`]), at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
 /// solver, and reads the measure node's voltage from the run summary.
 /// The objective is `(voltage - target)^2`, so a perfect match scores 0.
@@ -2367,6 +2458,27 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// after the output (see `record_experiment_history`); history recording
 /// is unchanged by `--persist` (it still records only the experiment
 /// summary, never the persisted run id).
+///
+/// `--temperature-celsius CELSIUS` (optional) runs every objective
+/// evaluation (and the `--persist` re-run) at one simulation temperature,
+/// exactly as `experiment corners` does: the shared parser converts it to
+/// kelvin (`CELSIUS + 273.15`), requiring a finite value with kelvin > 0,
+/// and every rejection is a named usage error echoing the input before any
+/// simulation. Absent is exactly the legacy behaviour: every evaluation
+/// passes `None` through `run_netlist_simulation_with_temperature` --
+/// which the legacy `run_netlist_simulation_with_solver` entry point
+/// delegates to with `None`, so measured values, output, and the legacy
+/// history descriptor are byte-identical. Present, every evaluation passes
+/// `Some(kelvin)`, so temperature-consuming evaluators evaluate at it and
+/// the temperature is folded into the run identity; the arm's fixed
+/// default model package is Level-1 (`open_demo_level1`), whose card
+/// defines no temperature coefficient, so on that package the objective
+/// landscape and measured values are invariant and only run identity
+/// (under `--persist`) and the history hash record the corner. The
+/// history descriptor gains a trailing `"temperatureCelsius":NUMBER`
+/// member only when the flag is present (see
+/// [`append_temperature_celsius_to_history_descriptor`]); an explicit
+/// `--temperature-celsius 27` differs from absent.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -2475,6 +2587,13 @@ fn experiment_optimize_command(
     let max_iterations_text = take_option(args, "--max-iterations")?;
     let tolerance_text = take_option(args, "--tolerance")?;
     let param_specs = take_all_options(args, "--param")?;
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an invalid temperature is a named usage error that
+    // never starts a run. Absent keeps `temperature_k: None` in the
+    // measure runs below, exactly as before.
+    let temperature = optional_temperature(args)?;
+    let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
+    let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -2560,13 +2679,16 @@ fn experiment_optimize_command(
     // Canonical descriptor for the history `inputHash`: the `--param`
     // specs in sorted order (the run itself is order-independent over the
     // bounded parameters), plus the target and tuning values actually run.
-    let descriptor = experiment_history_optimize_descriptor(
-        &schematic_name,
-        &measure,
-        target,
-        &param_specs,
-        max_iterations,
-        tolerance,
+    let descriptor = append_temperature_celsius_to_history_descriptor(
+        experiment_history_optimize_descriptor(
+            &schematic_name,
+            &measure,
+            target,
+            &param_specs,
+            max_iterations,
+            tolerance,
+        ),
+        temperature_celsius,
     );
     let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
         .ok_or_else(|| {
@@ -2641,7 +2763,12 @@ fn experiment_optimize_command(
                 ));
             }
         }
-        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+        // `temperature_k` is `None` absent `--temperature-celsius` --
+        // the value the legacy `run_netlist_simulation_with_solver`
+        // delegates with -- and `Some(kelvin)` when present, so every
+        // objective evaluation and the persisted re-run below run at
+        // the requested temperature.
+        let run_summary = icstudio_spice::run_netlist_simulation_with_temperature(
             &path,
             &flattened,
             &schematic_name,
@@ -2651,6 +2778,7 @@ fn experiment_optimize_command(
             persist_run,
             icstudio_spice::SolverKind::Dense,
             false,
+            temperature_k,
         )
         .map_err(|error| error.message().to_string())?;
         let voltage = match run_summary
@@ -2950,7 +3078,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--temperature-celsius CELSIUS] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -2961,15 +3089,37 @@ fn experiment_optimize_json(
 /// `(f(x+h) - f(x-h)) / (2h)`, where each evaluation takes an in-memory
 /// copy of the stored schematic with that one parameter overridden,
 /// flattens it over the project schematics, runs it at an operating
-/// point with the same netlist entry point as `experiment corners`
-/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at Moderate
-/// accuracy with the dense solver, and reads the measure node's voltage
-/// from the run summary. The nominal output `f(x)` is measured the same
-/// way, with no overrides. The stored schematic is never modified. One
-/// history line is appended after a successful output (see
+/// point with the same netlist entry point as `experiment corners`, in
+/// its temperature form
+/// ([`icstudio_spice::run_netlist_simulation_with_temperature`]) at
+/// Moderate accuracy with the dense solver, and reads the measure node's
+/// voltage from the run summary. The nominal output `f(x)` is measured
+/// the same way, with no overrides. The stored schematic is never
+/// modified. One history line is appended after a successful output (see
 /// `record_experiment_history`); history recording is unchanged by
 /// `--persist` (it still records only the experiment summary, never the
 /// persisted run id).
+///
+/// `--temperature-celsius CELSIUS` (optional) runs the nominal evaluation,
+/// every perturbed evaluation, and the `--persist` re-run at one
+/// simulation temperature, exactly as `experiment corners` does: the
+/// shared parser converts it to kelvin (`CELSIUS + 273.15`), requiring a
+/// finite value with kelvin > 0, and every rejection is a named usage
+/// error echoing the input before any simulation. Absent is exactly the
+/// legacy behaviour: every evaluation passes `None` through
+/// `run_netlist_simulation_with_temperature` -- which the legacy
+/// `run_netlist_simulation_with_solver` entry point delegates to with
+/// `None`, so measured values, output, and the legacy history descriptor
+/// are byte-identical. Present, every evaluation passes `Some(kelvin)`,
+/// so temperature-consuming evaluators evaluate at it and the temperature
+/// is folded into the run identity; the arm's fixed default model package
+/// is Level-1 (`open_demo_level1`), whose card defines no temperature
+/// coefficient, so on that package the nominal output, gradients, and
+/// sensitivities are invariant and only run identity (under `--persist`)
+/// and the history hash record the corner. The history descriptor gains a
+/// trailing `"temperatureCelsius":NUMBER` member only when the flag is
+/// present (see [`append_temperature_celsius_to_history_descriptor`]); an
+/// explicit `--temperature-celsius 27` differs from absent.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -3058,6 +3208,13 @@ fn experiment_sensitivity_command(
         .ok_or_else(|| usage("experiment sensitivity requires --measure"))?;
     let step_scale_text = take_option(args, "--step-scale")?;
     let param_names = take_all_options(args, "--param")?;
+    // Parsed (and validated) here, before any schematic load or
+    // simulation, so an invalid temperature is a named usage error that
+    // never starts a run. Absent keeps `temperature_k: None` in the
+    // measure runs below, exactly as before.
+    let temperature = optional_temperature(args)?;
+    let temperature_celsius = temperature.map(|(celsius, _kelvin)| celsius);
+    let temperature_k = temperature.map(|(_celsius, kelvin)| kelvin);
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -3140,11 +3297,14 @@ fn experiment_sensitivity_command(
     // Canonical descriptor for the history `inputHash`: the measured
     // parameters (in the map's sorted order) at their nominal values,
     // plus the step scale actually run.
-    let descriptor = experiment_history_sensitivity_descriptor(
-        &schematic_name,
-        &measure,
-        &nominal_parameters,
-        step_scale,
+    let descriptor = append_temperature_celsius_to_history_descriptor(
+        experiment_history_sensitivity_descriptor(
+            &schematic_name,
+            &measure,
+            &nominal_parameters,
+            step_scale,
+        ),
+        temperature_celsius,
     );
     let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
         .ok_or_else(|| {
@@ -3204,7 +3364,12 @@ fn experiment_sensitivity_command(
                 ));
             }
         }
-        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+        // `temperature_k` is `None` absent `--temperature-celsius` --
+        // the value the legacy `run_netlist_simulation_with_solver`
+        // delegates with -- and `Some(kelvin)` when present, so the
+        // nominal, perturbed, and persisted evaluations below all run
+        // at the requested temperature.
+        let run_summary = icstudio_spice::run_netlist_simulation_with_temperature(
             &path,
             &flattened,
             &schematic_name,
@@ -3214,6 +3379,7 @@ fn experiment_sensitivity_command(
             persist_run,
             icstudio_spice::SolverKind::Dense,
             false,
+            temperature_k,
         )
         .map_err(|error| error.message().to_string())?;
         let voltage = match run_summary
@@ -3634,16 +3800,16 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// `--variation PARAM=normal(MU,SIGMA)|uniform(LO,HI)` grammar, optimize
 /// parameters become `--param NAME=LOW:HIGH[:START]`, sensitivity
 /// parameters become repeated `--param`, and a yield spec becomes
-/// `--spec LOW:HIGH`. A corners spec with a numeric
+/// `--spec LOW:HIGH`. A spec of any kind with a numeric
 /// `"temperatureCelsius"` synthesizes `--temperature-celsius` with the
 /// stored number text (so a saved run measures at that temperature and
 /// hashes its history exactly as the direct arm at the same temperature
 /// does; absent synthesizes no flag and keeps the legacy default). The
-/// store validator today checks only the required corners keys and the
-/// `persist` boolean, so a wrong-typed or out-of-range
-/// `temperatureCelsius` saves as an unknown key and is refused here by
-/// name at synthesis instead of silently running at the default -- the
-/// CLI never drops the field. A spec of any kind with `"persist":true`
+/// store validator checks an optional finite `temperatureCelsius` above
+/// absolute zero on every kind, so a wrong-typed or out-of-range value is
+/// refused by name there (at save and at open); synthesis refuses it by
+/// name too, instead of silently running at the default -- the CLI never
+/// drops the field. A spec of any kind with `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
 /// run(s) and stores runs exactly as the direct `--persist` arm does);
 /// `false` or absent synthesizes no flag and the output is
@@ -3654,6 +3820,32 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// `experiment run` opens (validates) the stored setup before
 /// synthesis, so this is the same named refusal if a spec ever reaches
 /// synthesis unvalidated.
+/// The stored `--temperature-celsius` argv value of a saved spec, when
+/// present: the stored number text verbatim (so a saved run measures and
+/// hashes exactly as the direct arm at the same temperature does).
+/// Absent is `None` (no flag synthesized, the legacy default). A
+/// wrong-typed or out-of-range (`kelvin <= 0`) value is refused by name
+/// here instead of silently running at the default; the number-text check
+/// is [`experiment_number_value`]'s (finite), and the kelvin bound is the
+/// same one the direct `--temperature-celsius` parser enforces. The
+/// store validator applies the same named refusals at save and at open,
+/// so this is the same refusal if a spec ever reaches synthesis
+/// unvalidated.
+fn experiment_setup_temperature_arg(spec: &JsonValue) -> Result<Option<String>, String> {
+    let Some(value) = spec.get("temperatureCelsius") else {
+        return Ok(None);
+    };
+    let text = experiment_number_value(value, "temperatureCelsius")?;
+    let celsius = text.parse::<f64>().unwrap_or(f64::NAN);
+    if !celsius.is_finite() || celsius + 273.15 <= 0.0 {
+        return Err(format!(
+            "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+             (kelvin > 0), found '{text}'"
+        ));
+    }
+    Ok(Some(text.to_string()))
+}
+
 fn experiment_setup_argv(
     project: &Path,
     name: &str,
@@ -3740,6 +3932,9 @@ fn experiment_setup_argv(
             for variation in variation_args {
                 experiment_push_arg(&mut argv, "--variation", variation);
             }
+            if let Some(text) = experiment_setup_temperature_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--temperature-celsius", text);
+            }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec").map_err(invalid)?;
@@ -3807,6 +4002,9 @@ fn experiment_setup_argv(
                 let value = experiment_number_value(tolerance, "tolerance").map_err(invalid)?;
                 experiment_push_arg(&mut argv, "--tolerance", value.to_string());
             }
+            if let Some(text) = experiment_setup_temperature_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--temperature-celsius", text);
+            }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
             }
@@ -3829,6 +4027,9 @@ fn experiment_setup_argv(
             if let Some(step_scale) = spec.get("stepScale") {
                 let value = experiment_number_value(step_scale, "stepScale").map_err(invalid)?;
                 experiment_push_arg(&mut argv, "--step-scale", value.to_string());
+            }
+            if let Some(text) = experiment_setup_temperature_arg(spec).map_err(invalid)? {
+                experiment_push_arg(&mut argv, "--temperature-celsius", text);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -9702,10 +9903,10 @@ mod tests {
             "[--temperature-celsius CELSIUS]",
             "[--param NAME=VALUE]...",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--temperature-celsius CELSIUS] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--temperature-celsius CELSIUS]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--temperature-celsius CELSIUS]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--temperature-celsius CELSIUS]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--temperature-celsius CELSIUS]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -11790,6 +11991,132 @@ mod tests {
             .collect()
     }
 
+    /// The expected extended history descriptor for a legacy descriptor
+    /// and a Celsius spelling, built the documented way (append last)
+    /// rather than through the production helper.
+    fn extended_temperature_descriptor(legacy: &str, celsius: &str) -> String {
+        format!(
+            "{},\"temperatureCelsius\":{}}}",
+            legacy.strip_suffix('}').expect("legacy descriptor object"),
+            celsius
+        )
+    }
+
+    /// Asserts an experiment arm's printed output gained no temperature
+    /// member (the temperature is recorded only in run identity and the
+    /// history hash, never in the printed shape).
+    fn assert_no_temperature_output_keys(out: &str) {
+        let parsed = summary(out);
+        for key in ["temperatureCelsius", "temperatureK", "temperature"] {
+            assert!(
+                parsed.get(key).is_none(),
+                "experiment output gained '{key}': {out}"
+            );
+        }
+    }
+
+    /// Extracts the `persistedRuns` run ids (in order) from a
+    /// montecarlo/yield output line.
+    fn persisted_run_ids(out: &str) -> Vec<String> {
+        summary(out)
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array")
+            .iter()
+            .map(|run| run.as_str().expect("persisted run id").to_string())
+            .collect()
+    }
+
+    /// Extracts the single `persistedRun` id from an
+    /// optimize/sensitivity output line with `--persist`.
+    fn persisted_run_id(out: &str) -> String {
+        summary(out)
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persistedRun id")
+            .to_string()
+    }
+
+    /// Asserts the recorded history `inputHash` sequence for `root` is
+    /// exactly the hashes of `expected_descriptors`, in order.
+    fn assert_history_hashes(root: &Path, expected_descriptors: &[String]) {
+        let records = experiment_history_records(root);
+        assert_eq!(records.len(), expected_descriptors.len(), "{records:?}");
+        for (record, expected) in records.iter().zip(expected_descriptors) {
+            assert_eq!(
+                record.get("inputHash").and_then(|value| value.as_str()),
+                Some(experiment_history_input_hash(expected).as_str()),
+                "{record:?} vs descriptor {expected}"
+            );
+        }
+    }
+
+    /// Runs `base` with each invalid `--temperature-celsius` value and
+    /// with the flag missing its value, asserting the named usage errors
+    /// echo the input and that nothing was measured, persisted, or
+    /// recorded in `root` (whose only runs are these invalid ones).
+    fn assert_invalid_temperature_is_usage_error(root: &Path, base: &[&str]) {
+        for value in ["-300", "-273.15", "abc", "inf", "nan"] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.extend(["--temperature-celsius", value]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--temperature-celsius"), "{value}: {err}");
+            assert!(err.contains(&format!("'{value}'")), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--temperature-celsius", "-300"]);
+        let (status, _, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(err.contains("-273.15"), "{err}");
+        assert!(err.contains("kelvin"), "{err}");
+
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.push("--temperature-celsius");
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("--temperature-celsius requires a value"),
+            "{err}"
+        );
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(root).exists());
+    }
+
+    /// Saves a spec carrying a bad `temperatureCelsius` and asserts it
+    /// is never silently run at the default temperature: either the
+    /// store validator refuses the save (naming `temperatureCelsius`),
+    /// or -- if the save succeeds -- `experiment run` refuses at
+    /// synthesis (naming `temperatureCelsius`) and prints nothing.
+    /// Robust to either refusal surface, per the corners precedent.
+    fn assert_saved_bad_temperature_refused(
+        root: &Path,
+        path: &str,
+        setup: &str,
+        file: &str,
+        kind: &str,
+        text: String,
+    ) {
+        let bad_spec = experiment_setup_spec_file(root, file, &text);
+        let (status, out, err) = run_capture(&experiment_save_args(path, setup, kind, &bad_spec));
+        if status == 1 {
+            assert!(out.is_empty(), "{setup}");
+            assert!(err.contains("temperatureCelsius"), "{setup}: {err}");
+        } else {
+            assert_eq!(status, 0, "{setup}: {err}");
+            let (status, out, err) =
+                run_capture(&["experiment", "run", "--path", path, "--name", setup]);
+            assert_eq!(status, 1, "{setup}");
+            assert!(out.is_empty(), "{setup}");
+            assert!(err.contains("temperatureCelsius"), "{setup}: {err}");
+        }
+    }
+
     #[test]
     fn experiment_corners_temperature_celsius_threads_to_spice_and_hashes_only_when_present() {
         let root = bsim_nmos_project();
@@ -12069,6 +12396,149 @@ mod tests {
         }
         // Only the three successful runs recorded history.
         assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_temperature_celsius_threads_to_spice_and_hashes_only_when_present() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+        );
+        let sample_values = |out: &str| -> Vec<f64> {
+            summary(out)
+                .get("samples")
+                .and_then(|value| value.as_array())
+                .expect("samples array")
+                .iter()
+                .map(|sample| {
+                    sample
+                        .get("value")
+                        .and_then(|value| value.as_f64())
+                        .expect("sample value")
+                })
+                .collect()
+        };
+
+        // Absent flag: the historical run, byte-identical on repeat.
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let (status, again_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, default_out);
+        let default_values = sample_values(&default_out);
+
+        // 125 C: this arm pins `open_demo_level1`, whose card defines no
+        // temperature coefficient, so measured values are honestly
+        // invariant -- the whole printed line is unchanged and gains no
+        // temperature member. Only run identity (under `--persist`,
+        // below) and the history hash record the temperature; BSIM
+        // electrical temperature direction is pinned via `simulate`.
+        let mut hot_args = base.clone();
+        hot_args.extend(["--temperature-celsius", "125"]);
+        let (status, hot_out, err) = run_capture(&hot_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(hot_out, default_out);
+        assert_eq!(sample_values(&hot_out), default_values);
+        assert_no_temperature_output_keys(&hot_out);
+
+        // With `--persist`: hot persisted ids differ from the default
+        // ids per sample (the temperature folds into each run id),
+        // while the measured sample values stay the Level-1 ones.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, hot_persist_out, err) = {
+            let mut args = hot_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(sample_values(&hot_persist_out), default_values);
+        let default_ids = persisted_run_ids(&default_persist_out);
+        let hot_ids = persisted_run_ids(&hot_persist_out);
+        assert_eq!(default_ids.len(), 4, "{default_persist_out}");
+        assert_eq!(hot_ids.len(), 4, "{hot_persist_out}");
+        for (default_id, hot_id) in default_ids.iter().zip(&hot_ids) {
+            assert!(default_id.starts_with("divider-op-"), "{default_id}");
+            assert!(hot_id.starts_with("divider-op-"), "{hot_id}");
+            assert_ne!(default_id, hot_id, "temperature must fold into the run id");
+        }
+        let distinct_hot: std::collections::BTreeSet<&String> = hot_ids.iter().collect();
+        assert_eq!(distinct_hot.len(), 4, "{hot_ids:?}");
+
+        // Presence, not value: an explicit 27 C folds `Some(300.15 K)`
+        // into each run id and hashes the extended descriptor, unlike
+        // absent -- while its measured values stay the defaults'.
+        let (status, nominal_temp_out, err) = {
+            let mut args = base.clone();
+            args.extend(["--temperature-celsius", "27", "--persist"]);
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(sample_values(&nominal_temp_out), default_values);
+        let nominal_temp_ids = persisted_run_ids(&nominal_temp_out);
+        for (default_id, temp_id) in default_ids.iter().zip(&nominal_temp_ids) {
+            assert_ne!(
+                default_id, temp_id,
+                "explicit 27 C must fold into the run id"
+            );
+        }
+
+        // History: absent hashes the legacy descriptor byte-for-byte;
+        // present (125 or explicit 27) appends `temperatureCelsius` last.
+        let variations = vec![ExperimentHistoryVariation::Uniform {
+            parameter: "rval".to_string(),
+            low: 1000.0,
+            high: 3000.0,
+        }];
+        let legacy = experiment_history_montecarlo_descriptor("divider", "out", 42, 4, &variations);
+        let extended_125 = extended_temperature_descriptor(&legacy, "125");
+        let extended_27 = extended_temperature_descriptor(&legacy, "27");
+        assert_eq!(
+            append_temperature_celsius_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_temperature_celsius_to_history_descriptor(legacy.clone(), Some(125.0)),
+            extended_125
+        );
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                extended_125.clone(),
+                legacy.clone(),
+                extended_125,
+                extended_27,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_temperature_celsius_rejects_invalid_values_before_any_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        assert_invalid_temperature_is_usage_error(&root, &base);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -13309,6 +13779,120 @@ mod tests {
     }
 
     #[test]
+    fn experiment_yield_temperature_celsius_threads_to_spice_and_hashes_only_when_present() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        );
+
+        // Absent flag: the historical run, byte-identical on repeat.
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let (status, again_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, default_out);
+
+        // 125 C: this arm pins `open_demo_level1`, whose card defines no
+        // temperature coefficient, so measured values -- and therefore
+        // the passing count, yield, and interval -- are honestly
+        // invariant: the whole printed line is unchanged and gains no
+        // temperature member. Only run identity (under `--persist`,
+        // below) and the history hash record the temperature; BSIM
+        // electrical temperature direction is pinned via `simulate`.
+        let mut hot_args = base.clone();
+        hot_args.extend(["--temperature-celsius", "125"]);
+        let (status, hot_out, err) = run_capture(&hot_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(hot_out, default_out);
+        assert_no_temperature_output_keys(&hot_out);
+        for field in ["passing", "failedMeasures"] {
+            assert_eq!(
+                summary(&hot_out).get(field),
+                summary(&default_out).get(field),
+                "{field}"
+            );
+        }
+
+        // With `--persist`: hot persisted ids differ from the default
+        // ids per sample, while the measured outcome stays the same.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, hot_persist_out, err) = {
+            let mut args = hot_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&hot_persist_out).get("passing"),
+            summary(&default_persist_out).get("passing")
+        );
+        assert_eq!(
+            summary(&hot_persist_out).get("failedMeasures"),
+            summary(&default_persist_out).get("failedMeasures")
+        );
+        let default_ids = persisted_run_ids(&default_persist_out);
+        let hot_ids = persisted_run_ids(&hot_persist_out);
+        assert_eq!(default_ids.len(), 3, "{default_persist_out}");
+        assert_eq!(hot_ids.len(), 3, "{hot_persist_out}");
+        for (default_id, hot_id) in default_ids.iter().zip(&hot_ids) {
+            assert!(default_id.starts_with("divider-op-"), "{default_id}");
+            assert!(hot_id.starts_with("divider-op-"), "{hot_id}");
+            assert_ne!(default_id, hot_id, "temperature must fold into the run id");
+        }
+
+        // History: absent hashes the legacy descriptor byte-for-byte;
+        // present appends `temperatureCelsius` last.
+        let variations = vec![ExperimentHistoryVariation::Uniform {
+            parameter: "rval".to_string(),
+            low: 1000.0,
+            high: 3000.0,
+        }];
+        let legacy =
+            experiment_history_yield_descriptor("divider", "out", 42, 3, &variations, 0.25, 0.5);
+        let extended = extended_temperature_descriptor(&legacy, "125");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                extended.clone(),
+                legacy,
+                extended,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_yield_temperature_celsius_rejects_invalid_values_before_any_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        );
+        assert_invalid_temperature_is_usage_error(&root, &base);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_yield_rejects_an_undeclared_varied_parameter_before_simulating() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -14099,6 +14683,102 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn experiment_optimize_temperature_celsius_threads_to_spice_and_hashes_only_when_present() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // Both resistors start at the target point (output 0.5), so the
+        // run converges immediately -- the temperature threading is
+        // exercised on the objective evaluation(s) and the persisted
+        // re-run without a long minimization.
+        let params = ["rval=500:2000:1000", "r2val=500:2000:1000"];
+        let base = experiment_optimize_args(&path, "divider", "out", "0.5", &params, &[]);
+
+        // Absent flag: the historical run, byte-identical on repeat.
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let (status, again_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, default_out);
+
+        // 125 C: this arm pins `open_demo_level1`, whose card defines no
+        // temperature coefficient, so the objective landscape and the
+        // measured best parameters/objective are honestly invariant --
+        // the whole printed line is unchanged and gains no temperature
+        // member. Only run identity (under `--persist`, below) and the
+        // history hash record the temperature; BSIM electrical
+        // temperature direction is pinned via `simulate`.
+        let mut hot_args = base.clone();
+        hot_args.extend(["--temperature-celsius", "125"]);
+        let (status, hot_out, err) = run_capture(&hot_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(hot_out, default_out);
+        assert_no_temperature_output_keys(&hot_out);
+
+        // With `--persist`: the persisted re-run of the best point folds
+        // the temperature into its run id, while the reported optimum
+        // (parameters and objective) is the default run's.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, hot_persist_out, err) = {
+            let mut args = hot_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        for field in ["parameters", "objective", "iterations", "converged"] {
+            assert_eq!(
+                summary(&hot_persist_out).get(field),
+                summary(&default_persist_out).get(field),
+                "{field}"
+            );
+        }
+        let default_id = persisted_run_id(&default_persist_out);
+        let hot_id = persisted_run_id(&hot_persist_out);
+        assert!(default_id.starts_with("divider-op-"), "{default_id}");
+        assert!(hot_id.starts_with("divider-op-"), "{hot_id}");
+        assert_ne!(default_id, hot_id, "temperature must fold into the run id");
+
+        // History: absent hashes the legacy descriptor byte-for-byte;
+        // present appends `temperatureCelsius` last. Defaults are the
+        // library's max_iterations/tolerance (1000 / 1e-8).
+        let param_specs: Vec<String> = params.iter().map(|spec| spec.to_string()).collect();
+        let legacy = experiment_history_optimize_descriptor(
+            "divider",
+            "out",
+            0.5,
+            &param_specs,
+            icstudio_experiment::OptimizeOptions::default().max_iterations,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let extended = extended_temperature_descriptor(&legacy, "125");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                extended.clone(),
+                legacy,
+                extended,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_temperature_celsius_rejects_invalid_values_before_any_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base =
+            experiment_optimize_args(&path, "divider", "out", "0.5", &["rval=500:2000:1000"], &[]);
+        assert_invalid_temperature_is_usage_error(&root, &base);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// `experiment sensitivity` arguments for `path` and the given run.
     fn experiment_sensitivity_args<'a>(
         path: &'a str,
@@ -14395,6 +15075,94 @@ mod tests {
             stored.parameters().get("rval").map(String::as_str),
             Some("1k")
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_temperature_celsius_threads_to_spice_and_hashes_only_when_present() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_sensitivity_args(&path, "divider", "out", &["rval", "r2val"], &[]);
+
+        // Absent flag: the historical run, byte-identical on repeat.
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let (status, again_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, default_out);
+
+        // 125 C: this arm pins `open_demo_level1`, whose card defines no
+        // temperature coefficient, so the nominal output, gradients, and
+        // sensitivities are honestly invariant -- the nominal and every
+        // perturbed evaluation measure the same values, the whole
+        // printed line is unchanged, and it gains no temperature member.
+        // Only run identity (under `--persist`, below) and the history
+        // hash record the temperature; BSIM electrical temperature
+        // direction is pinned via `simulate`.
+        let mut hot_args = base.clone();
+        hot_args.extend(["--temperature-celsius", "125"]);
+        let (status, hot_out, err) = run_capture(&hot_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(hot_out, default_out);
+        assert_no_temperature_output_keys(&hot_out);
+
+        // With `--persist`: only the nominal point persists, and its
+        // re-run folds the temperature into the run id, while the
+        // reported nominal and sensitivities are the defaults'.
+        let (status, default_persist_out, err) = {
+            let mut args = base.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        let (status, hot_persist_out, err) = {
+            let mut args = hot_args.clone();
+            args.push("--persist");
+            run_capture(&args)
+        };
+        assert_eq!(status, 0, "{err}");
+        for field in ["nominal", "sensitivities"] {
+            assert_eq!(
+                summary(&hot_persist_out).get(field),
+                summary(&default_persist_out).get(field),
+                "{field}"
+            );
+        }
+        let default_id = persisted_run_id(&default_persist_out);
+        let hot_id = persisted_run_id(&hot_persist_out);
+        assert!(default_id.starts_with("divider-op-"), "{default_id}");
+        assert!(hot_id.starts_with("divider-op-"), "{hot_id}");
+        assert_ne!(default_id, hot_id, "temperature must fold into the run id");
+
+        // History: absent hashes the legacy descriptor byte-for-byte;
+        // present appends `temperatureCelsius` last.
+        let nominal_parameters: std::collections::BTreeMap<String, f64> =
+            std::collections::BTreeMap::from([
+                ("r2val".to_string(), 1000.0),
+                ("rval".to_string(), 1000.0),
+            ]);
+        let legacy =
+            experiment_history_sensitivity_descriptor("divider", "out", &nominal_parameters, 1.0);
+        let extended = extended_temperature_descriptor(&legacy, "125");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy.clone(),
+                legacy.clone(),
+                extended.clone(),
+                legacy,
+                extended,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_sensitivity_temperature_celsius_rejects_invalid_values_before_any_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_sensitivity_args(&path, "divider", "out", &["rval"], &[]);
+        assert_invalid_temperature_is_usage_error(&root, &base);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -15466,6 +16234,404 @@ mod tests {
         ));
         assert_eq!(status, 0, "{err}");
         assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_montecarlo_setup_with_temperature_celsius_runs_like_direct() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "montecarlo-temp-spec.json",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":125}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "montecarlo-temp-setup",
+            "montecarlo",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "show",
+            "--path",
+            &path,
+            "--name",
+            "montecarlo-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("spec")
+                .and_then(|spec| spec.get("temperatureCelsius"))
+                .and_then(|value| value.as_f64()),
+            Some(125.0),
+            "{out}"
+        );
+
+        // The saved run synthesizes `--temperature-celsius 125`: output
+        // byte-identical to the direct hot arm (and, the divider being
+        // Level-1, to the direct default arm too); the history hash is
+        // the extended descriptor's.
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "montecarlo-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_hot = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        direct_hot.extend(["--temperature-celsius", "125"]);
+        let (status, direct_hot_out, err) = run_capture(&direct_hot);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_hot_out);
+        let (status, direct_default_out, err) = run_capture(&experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_default_out);
+
+        let variations = vec![ExperimentHistoryVariation::Uniform {
+            parameter: "rval".to_string(),
+            low: 1000.0,
+            high: 3000.0,
+        }];
+        let legacy = experiment_history_montecarlo_descriptor("divider", "out", 42, 2, &variations);
+        let extended = extended_temperature_descriptor(&legacy, "125");
+        assert_history_hashes(&root, &[extended.clone(), extended, legacy]);
+
+        for (setup, file, text) in [
+            (
+                "montecarlo-temp-bad-setup",
+                "montecarlo-temp-bad-spec.json",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":"hot"}"#,
+            ),
+            (
+                "montecarlo-temp-range-setup",
+                "montecarlo-temp-range-spec.json",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":-300}"#,
+            ),
+        ] {
+            assert_saved_bad_temperature_refused(
+                &root,
+                &path,
+                setup,
+                file,
+                "montecarlo",
+                text.to_string(),
+            );
+        }
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_yield_setup_with_temperature_celsius_runs_like_direct() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "yield-temp-spec.json",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"temperatureCelsius":125}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "yield-temp-setup",
+            "yield",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "show",
+            "--path",
+            &path,
+            "--name",
+            "yield-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("spec")
+                .and_then(|spec| spec.get("temperatureCelsius"))
+                .and_then(|value| value.as_f64()),
+            Some(125.0),
+            "{out}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "yield-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_hot = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        );
+        direct_hot.extend(["--temperature-celsius", "125"]);
+        let (status, direct_hot_out, err) = run_capture(&direct_hot);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_hot_out);
+        let (status, direct_default_out, err) = run_capture(&experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_default_out);
+
+        let variations = vec![ExperimentHistoryVariation::Uniform {
+            parameter: "rval".to_string(),
+            low: 1000.0,
+            high: 3000.0,
+        }];
+        let legacy =
+            experiment_history_yield_descriptor("divider", "out", 42, 2, &variations, 0.25, 0.5);
+        let extended = extended_temperature_descriptor(&legacy, "125");
+        assert_history_hashes(&root, &[extended.clone(), extended, legacy]);
+
+        for (setup, file, text) in [
+            (
+                "yield-temp-bad-setup",
+                "yield-temp-bad-spec.json",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"temperatureCelsius":"hot"}"#,
+            ),
+            (
+                "yield-temp-range-setup",
+                "yield-temp-range-spec.json",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"temperatureCelsius":-300}"#,
+            ),
+        ] {
+            assert_saved_bad_temperature_refused(
+                &root,
+                &path,
+                setup,
+                file,
+                "yield",
+                text.to_string(),
+            );
+        }
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_optimize_setup_with_temperature_celsius_runs_like_direct() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "optimize-temp-spec.json",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":2000,"start":1000},{"name":"r2val","low":500,"high":2000,"start":1000}],"temperatureCelsius":125}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "optimize-temp-setup",
+            "optimize",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "show",
+            "--path",
+            &path,
+            "--name",
+            "optimize-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("spec")
+                .and_then(|spec| spec.get("temperatureCelsius"))
+                .and_then(|value| value.as_f64()),
+            Some(125.0),
+            "{out}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "optimize-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let params = ["rval=500:2000:1000", "r2val=500:2000:1000"];
+        let mut direct_hot = experiment_optimize_args(&path, "divider", "out", "0.5", &params, &[]);
+        direct_hot.extend(["--temperature-celsius", "125"]);
+        let (status, direct_hot_out, err) = run_capture(&direct_hot);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_hot_out);
+        let (status, direct_default_out, err) = run_capture(&experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.5",
+            &params,
+            &[],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_default_out);
+
+        let param_specs: Vec<String> = params.iter().map(|spec| spec.to_string()).collect();
+        let legacy = experiment_history_optimize_descriptor(
+            "divider",
+            "out",
+            0.5,
+            &param_specs,
+            icstudio_experiment::OptimizeOptions::default().max_iterations,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let extended = extended_temperature_descriptor(&legacy, "125");
+        assert_history_hashes(&root, &[extended.clone(), extended, legacy]);
+
+        for (setup, file, text) in [
+            (
+                "optimize-temp-bad-setup",
+                "optimize-temp-bad-spec.json",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":2000,"start":1000}],"temperatureCelsius":"hot"}"#,
+            ),
+            (
+                "optimize-temp-range-setup",
+                "optimize-temp-range-spec.json",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":2000,"start":1000}],"temperatureCelsius":-300}"#,
+            ),
+        ] {
+            assert_saved_bad_temperature_refused(
+                &root,
+                &path,
+                setup,
+                file,
+                "optimize",
+                text.to_string(),
+            );
+        }
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_sensitivity_setup_with_temperature_celsius_runs_like_direct() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "sensitivity-temp-spec.json",
+            r#"{"schematic":"divider","measure":"out","parameters":["rval","r2val"],"temperatureCelsius":125}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "sensitivity-temp-setup",
+            "sensitivity",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, out, err) = run_capture(&[
+            "experiment",
+            "show",
+            "--path",
+            &path,
+            "--name",
+            "sensitivity-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("spec")
+                .and_then(|spec| spec.get("temperatureCelsius"))
+                .and_then(|value| value.as_f64()),
+            Some(125.0),
+            "{out}"
+        );
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "sensitivity-temp-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_hot =
+            experiment_sensitivity_args(&path, "divider", "out", &["rval", "r2val"], &[]);
+        direct_hot.extend(["--temperature-celsius", "125"]);
+        let (status, direct_hot_out, err) = run_capture(&direct_hot);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_hot_out);
+        let (status, direct_default_out, err) = run_capture(&experiment_sensitivity_args(
+            &path,
+            "divider",
+            "out",
+            &["rval", "r2val"],
+            &[],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_default_out);
+
+        let nominal_parameters: std::collections::BTreeMap<String, f64> =
+            std::collections::BTreeMap::from([
+                ("r2val".to_string(), 1000.0),
+                ("rval".to_string(), 1000.0),
+            ]);
+        let legacy =
+            experiment_history_sensitivity_descriptor("divider", "out", &nominal_parameters, 1.0);
+        let extended = extended_temperature_descriptor(&legacy, "125");
+        assert_history_hashes(&root, &[extended.clone(), extended, legacy]);
+
+        for (setup, file, text) in [
+            (
+                "sensitivity-temp-bad-setup",
+                "sensitivity-temp-bad-spec.json",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"temperatureCelsius":"hot"}"#,
+            ),
+            (
+                "sensitivity-temp-range-setup",
+                "sensitivity-temp-range-spec.json",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"temperatureCelsius":-300}"#,
+            ),
+        ] {
+            assert_saved_bad_temperature_refused(
+                &root,
+                &path,
+                setup,
+                file,
+                "sensitivity",
+                text.to_string(),
+            );
+        }
+        assert_eq!(experiment_history_records(&root).len(), 3);
         let _ = std::fs::remove_dir_all(root);
     }
 
