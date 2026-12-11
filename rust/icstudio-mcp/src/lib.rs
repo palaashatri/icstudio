@@ -199,6 +199,10 @@ const TOOLS: &str = "{\"tools\":[\
 \"description\":\"Read a project-relative OASIS, GDSII or DEF file (absolute paths and '..' are rejected; format def requires lef, a project-relative LEF library path, and lef is rejected for oasis|gds), rename the parsed layout to name (the top cell is unchanged; for DEF the top stays the DEF design name), validate it, and store it at revision 1, refusing to clobber an existing layout of the same name. Returns the same bounded summary as layout.inspect.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"New layout name\"},\"format\":{\"type\":\"string\",\"enum\":[\"oasis\",\"gds\",\"def\"],\"description\":\"Import format\"},\"path\":{\"type\":\"string\",\"description\":\"Input path relative to the active project, e.g. layouts/chip.oasis ('..' and absolute paths are rejected)\"},\"lef\":{\"type\":\"string\",\"description\":\"LEF library path relative to the active project, required for format def and rejected for oasis|gds ('..' and absolute paths are rejected)\"}},\"required\":[\"name\",\"format\",\"path\"],\"additionalProperties\":false},\
 \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false,\"openWorldHint\":false}},\
+{\"name\":\"layout.route\",\"title\":\"Route layout nets\",\
+ \"description\":\"Route one named net (net) or every associated candidate net (all:true; exactly one of net and all is required) of a stored schematic against a stored layout with the project maze router, appending the segments to the layout's top cell as exactly one revision. Associations are by hierarchy labels (instance names on a shape's path plus its defining cell name) snapped to the grid; the routing stack starts from the first terminal shape's layer. Options width (default 20), clearance (default 20) and grid (default 50) are positive integers in database units and viaCost (default 50) and ripup (default 0) are non-negative integers. Returns {layout, schematic, mode, net?, routed, failed, skipped, revision, shapesAdded} with failed capped at 64 entries; zero successes commit nothing.\",\
+ \"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout\":{\"type\":\"string\",\"description\":\"Stored layout name\"},\"schematic\":{\"type\":\"string\",\"description\":\"Stored schematic name\"},\"net\":{\"type\":\"string\",\"description\":\"Single net to route (exactly one of net and all)\"},\"all\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Route every associated candidate net (exactly one of net and all)\"},\"width\":{\"type\":\"integer\",\"default\":20,\"description\":\"Routing wire width in database units (positive integer; default 20)\"},\"clearance\":{\"type\":\"integer\",\"default\":20,\"description\":\"Edge-to-edge routing clearance in database units (positive integer; default 20)\"},\"viaCost\":{\"type\":\"integer\",\"default\":50,\"description\":\"A* cost of one via transition in grid steps (non-negative integer; default 50)\"},\"ripup\":{\"type\":\"integer\",\"default\":0,\"description\":\"Maximum rip-up iterations (non-negative integer; default 0)\"},\"grid\":{\"type\":\"integer\",\"default\":50,\"description\":\"Routing lattice pitch in database units (positive integer; default 50)\"}},\"required\":[\"layout\",\"schematic\"],\"additionalProperties\":false},\
+ \"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":false,\"openWorldHint\":false}},\
 {\"name\":\"schematic.import\",\"title\":\"Import schematics from CDL or Spectre netlist\",\
 \"description\":\"Read a project-relative CDL or Spectre netlist file (absolute paths and '..' are rejected), convert every circuit to a stored schematic and save each at revision 1, refusing to write anything if any destination name already exists. Returns a schematics list of name and revision entries, bounded to 64 entries.\",\
 \"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Input path relative to the active project, e.g. netlists/chip.cdl ('..' and absolute paths are rejected)\"},\"format\":{\"type\":\"string\",\"enum\":[\"cdl\",\"spectre\"],\"description\":\"Import format\"}},\"required\":[\"path\",\"format\"],\"additionalProperties\":false},\
@@ -634,6 +638,7 @@ impl McpServer {
             | "layout.patch"
             | "layout.export"
             | "layout.import"
+            | "layout.route"
             | "rf.sparams"
             | "fastspice.report"
             | "digital.simulate"
@@ -683,6 +688,7 @@ impl McpServer {
                     "layout.patch" => self.layout_patch_tool(id, &arguments),
                     "layout.export" => self.layout_export_tool(id, &arguments),
                     "layout.import" => self.layout_import_tool(id, &arguments),
+                    "layout.route" => self.layout_route_tool(id, &arguments),
                     "rf.sparams" => self.rf_sparams_tool(id, &arguments),
                     "fastspice.report" => self.fastspice_report_tool(id, &arguments),
                     "digital.simulate" => self.digital_simulate_tool(id, &arguments),

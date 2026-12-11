@@ -204,6 +204,7 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "waveform.stats",
             "layout.export",
             "layout.import",
+            "layout.route",
             "schematic.import",
             "schematic.export",
             "lef.inspect",

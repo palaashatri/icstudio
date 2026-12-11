@@ -1474,3 +1474,666 @@ fn layout_import_def_discipline_and_named_failures_store_nothing() {
     assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
     assert!(LayoutStore::open(&root, "imported-def").is_err());
 }
+
+// --- `layout.route` -------------------------------------------------------
+//
+// Fixtures adapt the CLI `layout route` fixtures (same names and
+// geometry): `route_single_*` has two pads under the instance named
+// after net `out` with a layer-1 obstacle between them, so the
+// terminal-shape-derived stack is the single layer 1; `route_all_*` is
+// the crossing `aaa`/`bbb` layout with the single-pad `solo` leaf.
+
+fn route_rectangle(min_x: i64, min_y: i64, max_x: i64, max_y: i64) -> LayoutShape {
+    rect_shape(1, 0, Rect::new(min_x, min_y, max_x, max_y).unwrap())
+}
+
+fn route_single_layout() -> Layout {
+    let leaf = LayoutCell {
+        name: "LEAF".to_string(),
+        shapes: vec![
+            route_rectangle(0, 0, 100, 100),
+            route_rectangle(400, 0, 500, 100),
+        ],
+        instances: Vec::new(),
+    };
+    let top = LayoutCell {
+        name: "TOP".to_string(),
+        shapes: vec![route_rectangle(200, -100, 300, 200)],
+        instances: vec![Instance {
+            name: "out".to_string(),
+            cell: "LEAF".to_string(),
+            origin: (0, 0),
+            transform: Transform::R0,
+        }],
+    };
+    Layout {
+        name: "route".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells: [("LEAF".to_string(), leaf), ("TOP".to_string(), top)]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+fn route_single_schematic() -> icstudio_schematic::Schematic {
+    use icstudio_schematic::{DeviceKind, Instance as SchematicInstance, Schematic};
+    let r1 = SchematicInstance::primitive(
+        "R1",
+        DeviceKind::Resistor,
+        vec!["out".into(), "gnd".into()],
+        "10k",
+    )
+    .expect("R1");
+    let r2 = SchematicInstance::primitive(
+        "R2",
+        DeviceKind::Resistor,
+        vec!["out".into(), "gnd".into()],
+        "20k",
+    )
+    .expect("R2");
+    Schematic::new("probe")
+        .expect("schematic")
+        .with_instance(r1)
+        .expect("add R1")
+        .with_instance(r2)
+        .expect("add R2")
+}
+
+/// GUI `route_all_layout`: crossing nets `aaa` (horizontal) and `bbb`
+/// (vertical) walled in by TOP rectangles, plus the single-pad `solo`
+/// leaf. Pad centres are exact multiples of the 50-DBU routing grid.
+fn route_all_layout() -> Layout {
+    let leaf_a = LayoutCell {
+        name: "LEAF_A".to_string(),
+        shapes: vec![
+            route_rectangle(-250, -50, -150, 50),
+            route_rectangle(650, -50, 750, 50),
+        ],
+        instances: Vec::new(),
+    };
+    let leaf_b = LayoutCell {
+        name: "LEAF_B".to_string(),
+        shapes: vec![
+            route_rectangle(200, -450, 300, -350),
+            route_rectangle(200, 350, 300, 450),
+        ],
+        instances: Vec::new(),
+    };
+    let leaf_solo = LayoutCell {
+        name: "LEAF_SOLO".to_string(),
+        shapes: vec![route_rectangle(950, -450, 1050, -350)],
+        instances: Vec::new(),
+    };
+    let top = LayoutCell {
+        name: "TOP".to_string(),
+        shapes: vec![
+            route_rectangle(-300, -550, -250, 550),
+            route_rectangle(750, -550, 800, 550),
+            route_rectangle(-300, -550, 800, -500),
+            route_rectangle(-300, 500, 800, 550),
+        ],
+        instances: vec![
+            Instance {
+                name: "aaa".to_string(),
+                cell: "LEAF_A".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            },
+            Instance {
+                name: "bbb".to_string(),
+                cell: "LEAF_B".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            },
+            Instance {
+                name: "solo".to_string(),
+                cell: "LEAF_SOLO".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            },
+        ],
+    };
+    Layout {
+        name: "routeall".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells: [
+            ("LEAF_A".to_string(), leaf_a),
+            ("LEAF_B".to_string(), leaf_b),
+            ("LEAF_SOLO".to_string(), leaf_solo),
+            ("TOP".to_string(), top),
+        ]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+fn route_all_schematic() -> icstudio_schematic::Schematic {
+    use icstudio_schematic::{DeviceKind, Instance as SchematicInstance, Schematic};
+    let r1 = SchematicInstance::primitive(
+        "R1",
+        DeviceKind::Resistor,
+        vec!["aaa".into(), "bbb".into()],
+        "10k",
+    )
+    .expect("R1");
+    let r2 = SchematicInstance::primitive(
+        "R2",
+        DeviceKind::Resistor,
+        vec!["bbb".into(), "aaa".into()],
+        "20k",
+    )
+    .expect("R2");
+    let r3 = SchematicInstance::primitive(
+        "R3",
+        DeviceKind::Resistor,
+        vec!["solo".into(), "aaa".into()],
+        "30k",
+    )
+    .expect("R3");
+    Schematic::new("routeall")
+        .expect("schematic")
+        .with_instance(r1)
+        .expect("add R1")
+        .with_instance(r2)
+        .expect("add R2")
+        .with_instance(r3)
+        .expect("add R3")
+}
+
+/// A project root with `layout` and `schematic` each stored at revision 1.
+fn layout_route_project(layout: &Layout, schematic: &icstudio_schematic::Schematic) -> PathBuf {
+    let root = unique_temp();
+    ProjectStore::create(
+        &root,
+        "layout-route-demo",
+        icstudio_project::ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+    )
+    .unwrap();
+    assert_eq!(LayoutStore::save_at(&root, 0, layout).unwrap(), 1);
+    icstudio_schematic::SchematicStore::save(&root, 0, schematic).unwrap();
+    root
+}
+
+fn route_string_array(value: &JsonValue) -> Vec<String> {
+    value
+        .as_array()
+        .expect("JSON array")
+        .iter()
+        .map(|entry| entry.as_str().expect("JSON string").to_string())
+        .collect()
+}
+
+/// Routed path segments (`(points, width)`) of a TOP cell's shapes from
+/// index `from`, panicking on any non-path shape.
+fn route_path_segments(shapes: &[LayoutShape]) -> Vec<(Vec<(i64, i64)>, i64)> {
+    shapes
+        .iter()
+        .map(|shape| match &shape.geometry {
+            Geometry::Path { points, width } => (points.clone(), *width),
+            other => panic!("route segment is not a path: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn layout_route_net_commits_one_revision_with_default_width() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // No numeric options: the CLI/GUI defaults apply (width 20).
+    let responses = serve(
+        &server,
+        &[tool_call(
+            200,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(reported.get("layout").unwrap().as_str(), Some("route"));
+    assert_eq!(reported.get("schematic").unwrap().as_str(), Some("probe"));
+    assert_eq!(reported.get("mode").unwrap().as_str(), Some("net"));
+    assert_eq!(reported.get("net").unwrap().as_str(), Some("out"));
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"]
+    );
+    assert_eq!(
+        route_string_array(reported.get("skipped").expect("skipped")),
+        Vec::<String>::new()
+    );
+    assert_eq!(reported.get("failed").unwrap().as_array().unwrap().len(), 0);
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+    assert_eq!(reported.get("shapesAdded").unwrap().as_i64(), Some(3));
+
+    // Verified from disk: exactly one new revision, carrying the
+    // three-run detour on layer 1 at the default width 20.
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 2, "routing commits exactly one revision");
+    let top = &on_disk.cells["TOP"];
+    assert_eq!(top.shapes.len(), 4, "obstacle plus three route runs");
+    assert_eq!(
+        top.shapes[0].geometry,
+        route_rectangle(200, -100, 300, 200).geometry
+    );
+    for shape in &top.shapes[1..] {
+        assert_eq!(
+            (shape.layer, shape.datatype),
+            (1, 0),
+            "on the terminal layer"
+        );
+    }
+    let segments = route_path_segments(&top.shapes[1..]);
+    let mut points: Vec<(i64, i64)> = Vec::new();
+    for (segment, width) in &segments {
+        assert_eq!(*width, 20, "the default width with no options typed");
+        assert_eq!(segment.len(), 2, "one straight run per segment");
+        points.extend(segment.iter().copied());
+    }
+    assert!(
+        points.contains(&(50, 50)),
+        "first snapped terminal: {points:?}"
+    );
+    assert!(
+        points.contains(&(450, 50)),
+        "second snapped terminal: {points:?}"
+    );
+    assert!(
+        points.iter().any(|point| point.1 >= 250 || point.1 <= -150),
+        "route detours north or south of the obstacle: {points:?}"
+    );
+}
+
+#[test]
+fn layout_route_all_ripup_routes_both_nets_in_one_revision() {
+    let root = layout_route_project(&route_all_layout(), &route_all_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            201,
+            "layout.route",
+            "{\"layout\":\"routeall\",\"schematic\":\"routeall\",\"all\":true,\"ripup\":3}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(reported.get("layout").unwrap().as_str(), Some("routeall"));
+    assert_eq!(
+        reported.get("schematic").unwrap().as_str(),
+        Some("routeall")
+    );
+    assert_eq!(reported.get("mode").unwrap().as_str(), Some("all"));
+    assert!(
+        reported.get("net").is_none(),
+        "the net member is single-mode only: {reported:?}"
+    );
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["aaa", "bbb"]
+    );
+    assert_eq!(
+        route_string_array(reported.get("skipped").expect("skipped")),
+        ["solo"]
+    );
+    assert_eq!(reported.get("failed").unwrap().as_array().unwrap().len(), 0);
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+
+    // Verified from disk: one revision, both nets' shapes.
+    let (on_disk, revision) = LayoutStore::open(&root, "routeall").unwrap();
+    assert_eq!(revision, 2, "routing commits exactly one revision");
+    let routed = &on_disk.cells["TOP"].shapes[4..];
+    assert!(!routed.is_empty(), "route shapes were committed");
+    assert_eq!(
+        reported.get("shapesAdded").unwrap().as_i64(),
+        Some(routed.len() as i64)
+    );
+    let mut segments: Vec<Vec<(i64, i64)>> = Vec::new();
+    let mut endpoints: std::collections::BTreeSet<(i64, i64)> = std::collections::BTreeSet::new();
+    for shape in routed {
+        assert_eq!((shape.layer, shape.datatype), (1, 0));
+        let (points, width) = route_path_segments(std::slice::from_ref(shape))
+            .into_iter()
+            .next()
+            .expect("one segment");
+        assert_eq!(width, 20, "the default width");
+        assert_eq!(points.len(), 2, "one straight run per segment");
+        endpoints.extend(points.iter().copied());
+        segments.push(points);
+    }
+    // `bbb` routed straight -- only possible after rip-up removed the
+    // straight `aaa` wire that blocked it.
+    assert!(
+        segments.iter().any(|points| {
+            (points[0] == (250, -400) && points[1] == (250, 400))
+                || (points[0] == (250, 400) && points[1] == (250, -400))
+        }),
+        "bbb straight vertical run: {segments:?}"
+    );
+    for terminal in [(-200, 0), (700, 0), (250, -400), (250, 400)] {
+        assert!(
+            endpoints.contains(&terminal),
+            "terminal {terminal:?}: {endpoints:?}"
+        );
+    }
+    assert!(
+        endpoints.iter().any(|point| point.1.abs() == 450),
+        "aaa detour lane: {endpoints:?}"
+    );
+    for points in &segments {
+        let crosses = points[0].1 == 0
+            && points[1].1 == 0
+            && points[0].0.min(points[1].0) < 250
+            && points[0].0.max(points[1].0) > 250;
+        assert!(!crosses, "aaa must not cross bbb at y=0: {points:?}");
+    }
+}
+
+#[test]
+fn layout_route_unknown_net_and_single_terminal_error_without_a_revision() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            202,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"missingnet\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("layout route: net 'missingnet'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[0]).contains("found 0"),
+        "{}",
+        error_message(&responses[0])
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "no revision change on the named error");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+
+    // A net with exactly one associated shape centre is the found-1
+    // form of the same named error, in single mode.
+    let root = layout_route_project(&route_all_layout(), &route_all_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            203,
+            "layout.route",
+            "{\"layout\":\"routeall\",\"schematic\":\"routeall\",\"net\":\"solo\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("layout route: net 'solo'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(error_message(&responses[0]).contains("found 1"));
+    let (_, revision) = LayoutStore::open(&root, "routeall").unwrap();
+    assert_eq!(revision, 1, "no revision change on a single-terminal net");
+}
+
+#[test]
+fn layout_route_bad_options_are_invalid_params_and_never_write() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let cases: Vec<(u64, &str, &str)> = vec![
+        // Neither net nor all.
+        (
+            210,
+            "{\"layout\":\"route\",\"schematic\":\"probe\"}",
+            "exactly one",
+        ),
+        // Both net and all.
+        (
+            211,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"all\":true}",
+            "not both",
+        ),
+        // Width 0 (positive bound), a float, and a string.
+        (
+            212,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"width\":0}",
+            "'width'",
+        ),
+        (
+            213,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"width\":1.5}",
+            "'width'",
+        ),
+        (
+            214,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"width\":\"20\"}",
+            "'width'",
+        ),
+        // Clearance 0 and grid 0 (positive bounds).
+        (
+            215,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"clearance\":0}",
+            "'clearance'",
+        ),
+        (
+            216,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"grid\":0}",
+            "'grid'",
+        ),
+        // Negative viaCost and ripup (non-negative bounds).
+        (
+            217,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"viaCost\":-1}",
+            "'viaCost'",
+        ),
+        (
+            218,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"ripup\":-1}",
+            "'ripup'",
+        ),
+        // A float grid and a mistyped `all`.
+        (
+            219,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"grid\":1.5}",
+            "'grid'",
+        ),
+        (
+            220,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"all\":\"yes\"}",
+            "'all'",
+        ),
+    ];
+    let requests: Vec<String> = cases
+        .iter()
+        .map(|(id, arguments, _)| tool_call(*id, "layout.route", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for ((_, _, expected), response) in cases.iter().zip(responses.iter()) {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response for '{expected}': {response:?}"
+        );
+        assert!(
+            error_message(response).contains(expected),
+            "expected '{expected}' in: {}",
+            error_message(response)
+        );
+    }
+    // Nothing was committed by any of the invalid-parameter failures.
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "no revision change on invalid parameters");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}
+
+#[test]
+fn layout_route_unknown_layout_and_schematic_are_named_execution_errors() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                230,
+                "layout.route",
+                "{\"layout\":\"missinglayout\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            ),
+            tool_call(
+                231,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"missing\",\"net\":\"out\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("unknown layout 'missinglayout'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[0]).contains("available: route"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32001);
+    assert!(
+        error_message(&responses[1]).contains("unknown schematic 'missing'"),
+        "{}",
+        error_message(&responses[1])
+    );
+    assert!(
+        error_message(&responses[1]).contains("available: probe"),
+        "{}",
+        error_message(&responses[1])
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "no revision change on named errors");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}
+
+#[test]
+fn layout_route_requires_an_active_project_after_argument_validation() {
+    let server = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &server,
+        &[
+            // Valid arguments: the missing active project is reported.
+            tool_call(
+                240,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            ),
+            // Invalid arguments win over the missing active project:
+            // width 0 is -32602 even with no project configured.
+            tool_call(
+                241,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"width\":0}",
+            ),
+            // Both net and all is likewise -32602 before -32003.
+            tool_call(
+                242,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"all\":true}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32003);
+    assert_eq!(error_code(&responses[1]), -32602);
+    assert!(error_message(&responses[1]).contains("'width'"));
+    assert_eq!(error_code(&responses[2]), -32602);
+    assert!(error_message(&responses[2]).contains("not both"));
+}
+
+#[test]
+fn layout_route_tool_listing_carries_the_patch_annotations_and_defaults() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":250,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .expect("tools/list result")
+        .get("tools")
+        .expect("tools array")
+        .as_array()
+        .expect("tools array entries");
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("tool '{name}' listed"))
+            .clone()
+    };
+    let route = find("layout.route");
+    let patch = find("layout.patch");
+    // Annotations mirror `layout.patch` exactly: mutating
+    // (readOnlyHint false), destructive, not idempotent, closed-world.
+    let annotations = route.get("annotations").expect("route annotations");
+    assert_eq!(
+        annotations.get("readOnlyHint").unwrap(),
+        &JsonValue::Bool(false)
+    );
+    assert_eq!(
+        annotations.get("destructiveHint").unwrap(),
+        &JsonValue::Bool(true)
+    );
+    assert_eq!(
+        annotations.get("idempotentHint").unwrap(),
+        &JsonValue::Bool(false)
+    );
+    assert_eq!(
+        annotations.get("openWorldHint").unwrap(),
+        &JsonValue::Bool(false)
+    );
+    let patch_annotations = patch.get("annotations").expect("patch annotations");
+    for hint in [
+        "readOnlyHint",
+        "destructiveHint",
+        "idempotentHint",
+        "openWorldHint",
+    ] {
+        assert_eq!(annotations.get(hint), patch_annotations.get(hint), "{hint}");
+    }
+    // The schema requires layout and schematic and advertises the
+    // CLI/GUI defaults for every routing option.
+    let schema = route.get("inputSchema").expect("route inputSchema");
+    let required: Vec<String> = schema
+        .get("required")
+        .expect("required")
+        .as_array()
+        .expect("required array")
+        .iter()
+        .map(|entry| entry.as_str().expect("required string").to_string())
+        .collect();
+    assert_eq!(required, ["layout", "schematic"]);
+    let properties = schema.get("properties").expect("properties");
+    for (key, default) in [
+        ("width", 20),
+        ("clearance", 20),
+        ("viaCost", 50),
+        ("ripup", 0),
+        ("grid", 50),
+    ] {
+        assert_eq!(
+            properties
+                .get(key)
+                .and_then(|property| property.get("default"))
+                .and_then(JsonValue::as_i64),
+            Some(default),
+            "{key} default"
+        );
+    }
+    assert_eq!(
+        properties
+            .get("all")
+            .and_then(|property| property.get("default")),
+        Some(&JsonValue::Bool(false))
+    );
+}

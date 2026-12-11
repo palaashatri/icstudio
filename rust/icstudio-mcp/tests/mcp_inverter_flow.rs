@@ -240,6 +240,7 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "waveform.stats",
             "layout.export",
             "layout.import",
+            "layout.route",
             "schematic.import",
             "schematic.export",
             "lef.inspect",

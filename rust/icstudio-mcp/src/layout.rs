@@ -7,7 +7,13 @@
 //! applies an ordered, all-or-nothing operation list to a clone of the stored
 //! layout and commits it through [`LayoutStore::save_at`], so a stale
 //! `expectedRevision` is rejected before anything is written.
-//! `layout.export` serializes a stored layout to a project-relative OASIS,
+//! `layout.route` routes one named net (`net`) or every associated
+//! candidate net (`all:true`) of a stored schematic against a stored
+//! layout with the project maze router and commits the segments to the
+//! layout's top cell as exactly one revision, mirroring the CLI
+//! `layout route` semantics (including its documented stack-derivation
+//! divergence from the GUI). `layout.export` serializes a stored layout
+//! to a project-relative OASIS,
 //! GDSII or DEF file (creating parent directories and truncating/replacing
 //! any existing file, mirroring the CLI `layout export` / `results export`
 //! overwrite policy; DEF export goes through
@@ -28,9 +34,11 @@ use std::path::{Component, Path};
 
 use icstudio_platform::json::JsonValue;
 use icstudio_project::{
-    DefDesign, Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError, Rect,
-    parse_def, parse_lef, read_gds, read_oasis, write_def, write_gds, write_oasis,
+    DefDesign, Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError,
+    PreferredDirection, Rect, RouterOptions, RoutingLayer, Transform, ViaSpec, parse_def,
+    parse_lef, read_gds, read_oasis, route_nets, write_def, write_gds, write_oasis,
 };
+use icstudio_schematic::{Schematic, SchematicStore};
 
 use crate::tools::{
     json_array, json_string, optional_bool, optional_number, optional_string,
@@ -44,6 +52,66 @@ pub(crate) const MAX_CELLS: usize = 64;
 pub(crate) const MAX_LAYERS: usize = 64;
 /// Default database unit for a newly created layout, in meters.
 const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
+/// Default routing wire width for `layout.route`, in database units: the
+/// CLI/GUI default (`--width`).
+const ROUTE_DEFAULT_WIDTH_DBU: i64 = 20;
+/// Default edge-to-edge routing clearance for `layout.route`, in
+/// database units: the CLI/GUI default (`--clearance`).
+const ROUTE_DEFAULT_CLEARANCE_DBU: i64 = 20;
+/// Default routing lattice pitch for `layout.route`, in database units:
+/// the CLI/GUI default (`--grid`).
+const ROUTE_DEFAULT_GRID_DBU: i64 = 50;
+/// Default A* cost of one via transition for `layout.route`, in grid
+/// steps: the CLI/GUI default (`--via-cost`).
+const ROUTE_DEFAULT_VIA_COST: i64 = 50;
+/// Default maximum rip-up iterations for `layout.route`: no rip-up,
+/// exactly the CLI/GUI default (`--ripup`).
+const ROUTE_DEFAULT_RIPUP_ITERATIONS: usize = 0;
+/// A* cost of one direction change while routing, in grid steps: the
+/// CLI/GUI value.
+const ROUTE_BEND_PENALTY: i64 = 1;
+/// Maximum A* states expanded per routed leg by `layout.route`: the
+/// CLI/GUI cap.
+const ROUTE_MAX_EXPANSIONS: usize = 100_000;
+/// Maximum number of layers in the `layout.route` routing stack,
+/// including its first (terminal) layer: the CLI/GUI cap.
+const ROUTE_MAX_STACK_LAYERS: usize = 4;
+/// Maximum cell nesting depth flattened by `layout.route` (the top
+/// cell is depth 0): the CLI/GUI flatten cap.
+const ROUTE_FLATTEN_MAX_DEPTH: usize = 8;
+/// Maximum failed net names spelled out in the zero-success
+/// `layout.route` with `all:true` error summary: the rest are counted
+/// as `+N more`, mirroring the CLI bound.
+const MAX_ROUTE_ALL_FAILED_NAMES: usize = 3;
+/// Maximum `failed` entries in one successful `layout.route` response:
+/// the CLI cap (`MAX_SUMMARY_ENTRIES`).
+const ROUTE_MAX_FAILED_ENTRIES: usize = 64;
+
+/// Typed routing options of one `layout.route` invocation.
+///
+/// Bounds mirror the CLI `layout route` options (and the GUI Routing
+/// fields): width, clearance and grid are positive integers; via cost
+/// and rip-up iterations are non-negative. Defaults are the CLI/GUI
+/// defaults above.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutRouteOptions {
+    width: i64,
+    clearance: i64,
+    grid: i64,
+    via_cost: i64,
+    ripup_iterations: usize,
+}
+
+/// Outcome of one successful `layout.route` commit: the routed and
+/// failed net names (in attempted order), the skipped net names, the
+/// new store revision, and how many shapes the commit appended.
+struct LayoutRouteOutcome {
+    routed: Vec<String>,
+    failed: Vec<(String, String)>,
+    skipped: Vec<String>,
+    revision: u64,
+    shapes_added: usize,
+}
 
 /// Interchange format selected by `format` for `layout.export` and
 /// `layout.import` (the OASIS/GDS subsets of `icstudio-project`, plus DEF
@@ -412,6 +480,850 @@ fn layers_json(layout: &Layout) -> String {
             .take(MAX_LAYERS)
             .map(|(layer, datatype)| format!("{{\"layer\":{layer},\"datatype\":{datatype}}}")),
     )
+}
+
+/// Names kept from a list for a `layout.route` error message, bounded
+/// at 64 entries (the MCP `bounded_names` rule in `tools.rs`; the CLI
+/// walker this mirrors uses its own summary bound, which agrees for
+/// lists of at most 16 names — the bound only shows in the tail).
+fn route_bounded_names(names: &[String]) -> String {
+    if names.is_empty() {
+        return "none".to_string();
+    }
+    let mut shown: Vec<&str> = names.iter().take(64).map(String::as_str).collect();
+    if names.len() > shown.len() {
+        shown.push("...");
+    }
+    shown.join(", ")
+}
+
+/// Parses one optional positive-integer routing option (`width`,
+/// `clearance`, `grid`): the default when absent, an invalid-parameter
+/// message naming the field when the JSON value is not an integer or
+/// not positive. Floats and strings are not integers here.
+fn layout_route_positive_option(
+    arguments: &JsonValue,
+    key: &str,
+    default: i64,
+) -> Result<i64, String> {
+    match arguments.get(key) {
+        None => Ok(default),
+        Some(value) => match value.as_i64() {
+            Some(number) if number > 0 => Ok(number),
+            Some(number) => Err(format!(
+                "layout.route '{key}' must be positive, found {number}"
+            )),
+            None => Err(format!("layout.route '{key}' requires a positive integer")),
+        },
+    }
+}
+
+/// Parses one optional non-negative-integer routing option (`viaCost`,
+/// `ripup`): the default when absent, an invalid-parameter message
+/// naming the field when the JSON value is not an integer or is
+/// negative. Floats and strings are not integers here.
+fn layout_route_non_negative_option(
+    arguments: &JsonValue,
+    key: &str,
+    default: i64,
+) -> Result<i64, String> {
+    match arguments.get(key) {
+        None => Ok(default),
+        Some(value) => match value.as_i64() {
+            Some(number) if number >= 0 => Ok(number),
+            Some(number) => Err(format!(
+                "layout.route '{key}' must be non-negative, found {number}"
+            )),
+            None => Err(format!(
+                "layout.route '{key}' requires a non-negative integer"
+            )),
+        },
+    }
+}
+
+/// Routes and commits one `layout.route` invocation over the active
+/// project (see the `layout.route` handler for the surface). This is a
+/// documented mirror of the CLI `execute_layout_route` walker and
+/// semantics:
+///
+/// - Association mirrors the GUI cross-probe name-based association:
+///   a flattened shape belongs to schematic net `N` exactly when `N`
+///   is one of its hierarchy labels — every instance name on its path
+///   from the top cell plus its leaf (defining) cell name
+///   ([`FlatRouteShape::has_label`]). Terminals are the distinct
+///   centres of the associated shapes snapped to the routing grid, in
+///   `ShapeKey` order (instance path, then shape index), deduplicated
+///   in first-seen order; a net needs at least two distinct snapped
+///   centres to be attempted.
+/// - The flatten walk mirrors the CLI walker exactly: shapes in source
+///   order, then instances in source order depth-first, composing the
+///   eight GDS `STRANS` transforms exactly (signed-permutation affine
+///   in `i128`, [`RouteAffine`]), stopping at
+///   [`ROUTE_FLATTEN_MAX_DEPTH`] (top cell depth 0). No viewport clips
+///   shapes away, and only each shape's unclipped top-cell centre is
+///   kept ([`route_shape_center`]).
+/// - `--all` candidates are the schematic's pin-terminal nets
+///   (non-empty stored instance terminals), wire nets (a wire's first
+///   non-empty endpoint terminal) and label nets — the CLI candidate
+///   sources read from the IR, with the same documented divergences
+///   (unnamed-endpoint wires contribute nothing; port names count only
+///   when they also occur in one of those three sources). Single mode
+///   (`net`) is not checked against the schematic's nets: association
+///   is purely by labels.
+/// - Stack derivation is the CLI-specific choice, documented as the
+///   same divergence here: `stack[0]` is the `(layer, datatype)` pair
+///   of the first terminal shape (in attempted-net order, then
+///   `ShapeKey` order), the remainder follows the GUI rules over every
+///   distinct pair present in the layout ([`layout_route_stack`]). The
+///   stack-to-options conversion mirrors the CLI/GUI conversion
+///   ([`layout_route_router_options`]).
+/// - The router's copy of the top cell holds the top cell's shapes on
+///   stack layers, excluding every attempted net's terminal shapes
+///   defined in the top cell. All successful segments are appended to
+///   the top cell in one revision-checked save at the revision `open`
+///   returned: a stale revision is a named `-32001` error carrying the
+///   store wording and nothing is written. Partial success under
+///   `all:true` still commits its successes in that one revision; zero
+///   successes commit nothing.
+///
+/// Returns the CLI-identical JSON summary on success, or the complete
+/// `-32001` message on failure.
+fn execute_layout_route(
+    project: &Path,
+    layout_name: &str,
+    schematic_name: &str,
+    net: Option<&str>,
+    options: &LayoutRouteOptions,
+) -> Result<String, String> {
+    // Same named error as the CLI `layout route` for an unknown layout,
+    // then the revision-checked open the commit is based on.
+    let available = LayoutStore::list(project).map_err(|error| error.to_string())?;
+    if !available.iter().any(|candidate| candidate == layout_name) {
+        return Err(format!(
+            "unknown layout '{layout_name}'; available: {}",
+            route_bounded_names(&available)
+        ));
+    }
+    let (mut layout, opened_revision) =
+        LayoutStore::open(project, layout_name).map_err(|error| error.to_string())?;
+    // Same named error as the CLI `open_stored_schematic` for an unknown
+    // schematic: name it and list what exists.
+    let available = SchematicStore::list(project).map_err(|error| error.0)?;
+    if !available
+        .iter()
+        .any(|candidate| candidate == schematic_name)
+    {
+        return Err(format!(
+            "unknown schematic '{schematic_name}'; available: {}",
+            route_bounded_names(&available)
+        ));
+    }
+    let schematic = SchematicStore::open(project, schematic_name).map_err(|error| error.0)?;
+
+    let flat = flatten_route_shapes(&layout);
+    let candidates: BTreeSet<String> = match net {
+        Some(net) => BTreeSet::from([net.to_string()]),
+        None => layout_route_candidate_nets(&schematic),
+    };
+    if net.is_none() && candidates.is_empty() {
+        return Err(format!(
+            "layout route: no schematic net is known in schematic '{schematic_name}' \
+             (no pin-terminal, wire, or label nets to associate with layout shapes)"
+        ));
+    }
+    let enumeration = enumerate_layout_route_nets(&flat, &layout.top, &candidates, options.grid);
+    if enumeration.attempted.is_empty() {
+        if let Some(net) = net {
+            let found = layout_route_net_terminal_count(&flat, net, options.grid);
+            return Err(format!(
+                "layout route: net '{net}': fewer than two distinct associated shape \
+                 centres in layout '{layout_name}' (found {found})"
+            ));
+        }
+        if enumeration.skipped.is_empty() {
+            return Err(format!(
+                "layout route: no associated nets in layout '{layout_name}' \
+                 (no candidate net names a layout shape)"
+            ));
+        }
+        let shown = enumeration
+            .skipped
+            .iter()
+            .take(MAX_ROUTE_ALL_FAILED_NAMES)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra =
+            enumeration.skipped.len() - MAX_ROUTE_ALL_FAILED_NAMES.min(enumeration.skipped.len());
+        let more = if extra > 0 {
+            format!(", +{extra} more")
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "layout route: no associated nets with at least two distinct shape centres \
+             in top cell '{}' (skipped {}: {shown}{more})",
+            layout.top,
+            enumeration.skipped.len()
+        ));
+    }
+
+    // CLI stack derivation (see the method docs): the first terminal
+    // shape of the first attempted net supplies the active pair.
+    let first_shape = &flat[enumeration.attempted[0].shape_indices[0]];
+    let active = (first_shape.layer, first_shape.datatype);
+    let stack = layout_route_stack(&layout, active);
+    let router_options = layout_route_router_options(active, &stack, options);
+
+    let top_cell = layout.cells.get(&layout.top).ok_or_else(|| {
+        format!(
+            "layout route: top cell '{}' does not exist in layout '{layout_name}'",
+            layout.top
+        )
+    })?;
+    let stack_layers: BTreeSet<u16> = stack.iter().map(|entry| entry.layer).collect();
+    let mut terminal_top_indices: BTreeSet<usize> = BTreeSet::new();
+    for attempted in &enumeration.attempted {
+        terminal_top_indices.extend(attempted.top_shape_indices.iter().copied());
+    }
+    let mut router_cell = top_cell.clone();
+    router_cell.shapes = top_cell
+        .shapes
+        .iter()
+        .enumerate()
+        .filter(|(index, shape)| {
+            stack_layers.contains(&shape.layer) && !terminal_top_indices.contains(index)
+        })
+        .map(|(_, shape)| shape.clone())
+        .collect();
+
+    let nets: Vec<Vec<(i64, i64)>> = enumeration
+        .attempted
+        .iter()
+        .map(|attempted| attempted.terminals.clone())
+        .collect();
+    let batch = route_nets(&router_cell, &nets, &router_options);
+
+    let mut routed: Vec<String> = Vec::new();
+    let mut failed: Vec<(String, String)> = Vec::new();
+    let mut shapes: Vec<LayoutShape> = Vec::new();
+    for (index, attempted) in enumeration.attempted.iter().enumerate() {
+        match batch.routes.get(&index) {
+            Some(result) if !result.segments.is_empty() => {
+                routed.push(attempted.name.clone());
+                shapes.extend(result.segments.iter().cloned());
+            }
+            Some(_) => failed.push((
+                attempted.name.clone(),
+                "router produced no segments".to_string(),
+            )),
+            None => {
+                let reason = batch
+                    .unrouted
+                    .iter()
+                    .find(|unrouted| unrouted.net_index == index)
+                    .map_or_else(
+                        || "router produced no route".to_string(),
+                        |unrouted| unrouted.reason.to_string(),
+                    );
+                failed.push((attempted.name.clone(), reason));
+            }
+        }
+    }
+    if routed.is_empty() {
+        // Zero successes commit nothing. Single mode names the net and
+        // its router reason; `all:true` reports the bounded summary.
+        if let Some(net) = net {
+            let reason = failed
+                .first()
+                .map(|(_, reason)| reason.clone())
+                .unwrap_or_else(|| "router produced no route".to_string());
+            return Err(format!("layout route: net '{net}': {reason}"));
+        }
+        return Err(layout_route_all_summary(
+            0,
+            enumeration.attempted.len(),
+            &failed,
+            enumeration.skipped.len(),
+        ));
+    }
+
+    let shapes_added = shapes.len();
+    let revision = commit_layout_route(project, opened_revision, &mut layout, &shapes)?;
+    let outcome = LayoutRouteOutcome {
+        routed,
+        failed,
+        skipped: enumeration.skipped,
+        revision,
+        shapes_added,
+    };
+    Ok(layout_route_json(
+        layout_name,
+        schematic_name,
+        net,
+        &outcome,
+    ))
+}
+
+/// Appends `shapes` to the top cell of `layout` and saves it at
+/// `expected_revision` through [`LayoutStore::save_at`]: exactly one
+/// new revision on success; a stale revision is the store's named
+/// `revision conflict: expected N, current M` error and nothing is
+/// written (the append happened only in this in-memory copy, which the
+/// caller discards on error).
+fn commit_layout_route(
+    project: &Path,
+    expected_revision: u64,
+    layout: &mut Layout,
+    shapes: &[LayoutShape],
+) -> Result<u64, String> {
+    let top = layout.top.clone();
+    let cell = layout.cells.get_mut(&top).ok_or_else(|| {
+        format!(
+            "layout route: top cell '{top}' does not exist in layout '{}'",
+            layout.name
+        )
+    })?;
+    cell.shapes.extend(shapes.iter().cloned());
+    LayoutStore::save_at(project, expected_revision, layout).map_err(|error| error.to_string())
+}
+
+/// The zero-success `all:true` summary with a CLI prefix:
+/// routed/attempted counts, the failed nets bounded to
+/// [`MAX_ROUTE_ALL_FAILED_NAMES`] entries (`name (reason)`, plus a
+/// `+N more` count), and the skipped-net count when any were skipped.
+fn layout_route_all_summary(
+    routed: usize,
+    attempted: usize,
+    failed: &[(String, String)],
+    skipped: usize,
+) -> String {
+    let mut summary = format!("layout route: routed {routed} of {attempted} nets");
+    if !failed.is_empty() {
+        let shown = failed
+            .iter()
+            .take(MAX_ROUTE_ALL_FAILED_NAMES)
+            .map(|(name, reason)| format!("{name} ({reason})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        summary.push_str(&format!("; failed: {shown}"));
+        let extra = failed.len().saturating_sub(MAX_ROUTE_ALL_FAILED_NAMES);
+        if extra > 0 {
+            summary.push_str(&format!(", +{extra} more"));
+        }
+    }
+    if skipped > 0 {
+        summary.push_str(&format!(
+            "; skipped {skipped} net(s) with fewer than two distinct associated shape centres"
+        ));
+    }
+    summary
+}
+
+/// The one bounded JSON summary of a successful `layout.route` (the
+/// CLI-identical shape): `net` only in single-net mode, `failed`
+/// capped at [`ROUTE_MAX_FAILED_ENTRIES`] entries.
+fn layout_route_json(
+    layout_name: &str,
+    schematic_name: &str,
+    net: Option<&str>,
+    outcome: &LayoutRouteOutcome,
+) -> String {
+    let routed = outcome
+        .routed
+        .iter()
+        .map(|name| json_string(name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let failed = outcome
+        .failed
+        .iter()
+        .take(ROUTE_MAX_FAILED_ENTRIES)
+        .map(|(net, error)| {
+            format!(
+                "{{\"net\":{},\"error\":{}}}",
+                json_string(net),
+                json_string(error)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let skipped = outcome
+        .skipped
+        .iter()
+        .map(|name| json_string(name))
+        .collect::<Vec<_>>()
+        .join(",");
+    let net_member = match net {
+        Some(net) => format!(",\"net\":{}", json_string(net)),
+        None => String::new(),
+    };
+    let mode = if net.is_some() { "net" } else { "all" };
+    format!(
+        "{{\"layout\":{},\"schematic\":{},\"mode\":{}{},\"routed\":[{}],\"failed\":[{}],\"skipped\":[{}],\"revision\":{},\"shapesAdded\":{}}}",
+        json_string(layout_name),
+        json_string(schematic_name),
+        json_string(mode),
+        net_member,
+        routed,
+        failed,
+        skipped,
+        outcome.revision,
+        outcome.shapes_added,
+    )
+}
+
+/// One flattened layout shape for routing: its identity (instance
+/// path plus shape index inside its defining cell — the GUI
+/// `ShapeKey`), its defining cell, its layer/datatype, and its centre
+/// in top-cell coordinates ([`route_shape_center`]).
+struct FlatRouteShape {
+    instance_path: Vec<String>,
+    shape_index: usize,
+    defining_cell: String,
+    layer: u16,
+    datatype: u16,
+    center: (i64, i64),
+}
+
+impl FlatRouteShape {
+    /// Cross-probe label test for net `net` (see
+    /// [`execute_layout_route`]): the net name is one of the instance
+    /// names on the path, or the defining (leaf) cell name.
+    fn has_label(&self, net: &str) -> bool {
+        self.instance_path.iter().any(|name| name == net) || self.defining_cell == net
+    }
+}
+
+/// One candidate net `layout.route` attempts: its name, the distinct
+/// snapped shape centres routing uses as terminals (first-seen order
+/// in `ShapeKey` order), the indices of its shapes in the flattened
+/// list, and the shape indices (inside the top cell) of its terminal
+/// shapes defined directly in the top cell.
+struct AssociatedLayoutRouteNet {
+    name: String,
+    terminals: Vec<(i64, i64)>,
+    shape_indices: Vec<usize>,
+    top_shape_indices: Vec<usize>,
+}
+
+/// Partition of the candidate nets into the ones routing attempts
+/// (ascending net-name order) and the associated nets it skips
+/// (matching shapes but fewer than two distinct snapped centres).
+struct LayoutRouteEnumeration {
+    attempted: Vec<AssociatedLayoutRouteNet>,
+    skipped: Vec<String>,
+}
+
+/// Flattens `layout` from its top cell for routing association.
+///
+/// Mirrors the CLI flatten walker exactly: shapes are visited in
+/// source order, then instances in source order depth-first,
+/// composing the eight GDS `STRANS` transforms exactly
+/// (signed-permutation affine, no floating point), and the walk stops
+/// descending at [`ROUTE_FLATTEN_MAX_DEPTH`] (top cell depth 0). There
+/// is no viewport, so no shape is clipped away; only each shape's
+/// unclipped top-cell centre is kept.
+fn flatten_route_shapes(layout: &Layout) -> Vec<FlatRouteShape> {
+    fn walk(
+        layout: &Layout,
+        cell_name: &str,
+        instance_path: &mut Vec<String>,
+        transform: RouteAffine,
+        depth: usize,
+        out: &mut Vec<FlatRouteShape>,
+    ) {
+        let Some(cell) = layout.cells.get(cell_name) else {
+            return;
+        };
+        for (shape_index, shape) in cell.shapes.iter().enumerate() {
+            out.push(FlatRouteShape {
+                instance_path: instance_path.clone(),
+                shape_index,
+                defining_cell: cell_name.to_string(),
+                layer: shape.layer,
+                datatype: shape.datatype,
+                center: route_shape_center(shape, &transform),
+            });
+        }
+        if depth >= ROUTE_FLATTEN_MAX_DEPTH {
+            return;
+        }
+        for instance in &cell.instances {
+            instance_path.push(instance.name.clone());
+            walk(
+                layout,
+                &instance.cell,
+                instance_path,
+                transform.then(&RouteAffine::from_instance(instance)),
+                depth + 1,
+                out,
+            );
+            instance_path.pop();
+        }
+    }
+    let mut flat = Vec::new();
+    let mut instance_path = Vec::new();
+    walk(
+        layout,
+        &layout.top,
+        &mut instance_path,
+        RouteAffine::IDENTITY,
+        0,
+        &mut flat,
+    );
+    flat
+}
+
+/// Centre of one shape after `transform`: the midpoint of its
+/// transformed bounds (`min + (max - min) / 2` per axis), where the
+/// bounds are the rectangle corners or polygon points transformed,
+/// and for a path the point bounds expanded on every side by half its
+/// width (ceil) — the CLI/GUI bounds-midpoint semantics for all three
+/// geometry kinds.
+fn route_shape_center(shape: &LayoutShape, transform: &RouteAffine) -> (i64, i64) {
+    let (points, expand): (Vec<(i128, i128)>, i128) = match &shape.geometry {
+        Geometry::Rectangle(rect) => {
+            let corners = [
+                (rect.min_x, rect.min_y),
+                (rect.max_x, rect.min_y),
+                (rect.max_x, rect.max_y),
+                (rect.min_x, rect.max_y),
+            ];
+            (
+                corners
+                    .iter()
+                    .map(|(x, y)| transform.apply(*x, *y))
+                    .collect(),
+                0,
+            )
+        }
+        Geometry::Polygon(points) => (
+            points
+                .iter()
+                .map(|(x, y)| transform.apply(*x, *y))
+                .collect(),
+            0,
+        ),
+        Geometry::Path { points, width } => {
+            // Half the stroke width, rounded up.
+            let half = i128::from(*width).div_euclid(2) + i128::from(*width).rem_euclid(2);
+            (
+                points
+                    .iter()
+                    .map(|(x, y)| transform.apply(*x, *y))
+                    .collect(),
+                half,
+            )
+        }
+    };
+    let first = points.first().copied().unwrap_or((0, 0));
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (first.0, first.1, first.0, first.1);
+    for (x, y) in &points[1..] {
+        min_x = min_x.min(*x);
+        min_y = min_y.min(*y);
+        max_x = max_x.max(*x);
+        max_y = max_y.max(*y);
+    }
+    fn midpoint(min: i128, expand_lo: i128, max: i128, expand_hi: i128) -> i64 {
+        let lo = min - expand_lo;
+        let hi = max + expand_hi;
+        let midpoint = lo + (hi - lo).div_euclid(2);
+        midpoint.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    }
+    (
+        midpoint(min_x, expand, max_x, expand),
+        midpoint(min_y, expand, max_y, expand),
+    )
+}
+
+/// Exact signed-permutation affine map `x' = xx*x + xy*y + tx`,
+/// mirroring the CLI/GUI layout scene's transform composition for the
+/// eight GDS `STRANS` transforms (reflection about the X axis when
+/// mirrored, then counterclockwise rotation), in `i128` so composed
+/// origins cannot overflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RouteAffine {
+    xx: i8,
+    xy: i8,
+    yx: i8,
+    yy: i8,
+    tx: i128,
+    ty: i128,
+}
+
+impl RouteAffine {
+    const IDENTITY: RouteAffine = RouteAffine {
+        xx: 1,
+        xy: 0,
+        yx: 0,
+        yy: 1,
+        tx: 0,
+        ty: 0,
+    };
+
+    fn from_instance(instance: &icstudio_project::Instance) -> RouteAffine {
+        let (xx, xy, yx, yy) = match instance.transform {
+            Transform::R0 => (1, 0, 0, 1),
+            Transform::R90 => (0, -1, 1, 0),
+            Transform::R180 => (-1, 0, 0, -1),
+            Transform::R270 => (0, 1, -1, 0),
+            Transform::MX => (1, 0, 0, -1),
+            Transform::MY => (-1, 0, 0, 1),
+            Transform::MXR90 => (0, 1, 1, 0),
+            Transform::MYR90 => (0, -1, -1, 0),
+        };
+        RouteAffine {
+            xx,
+            xy,
+            yx,
+            yy,
+            tx: i128::from(instance.origin.0),
+            ty: i128::from(instance.origin.1),
+        }
+    }
+
+    /// `self(child(point))`: the parent transform applied after the
+    /// child.
+    fn then(&self, child: &RouteAffine) -> RouteAffine {
+        let xx =
+            i16::from(self.xx) * i16::from(child.xx) + i16::from(self.xy) * i16::from(child.yx);
+        let xy =
+            i16::from(self.xx) * i16::from(child.xy) + i16::from(self.xy) * i16::from(child.yy);
+        let yx =
+            i16::from(self.yx) * i16::from(child.xx) + i16::from(self.yy) * i16::from(child.yx);
+        let yy =
+            i16::from(self.yx) * i16::from(child.xy) + i16::from(self.yy) * i16::from(child.yy);
+        RouteAffine {
+            xx: xx as i8,
+            xy: xy as i8,
+            yx: yx as i8,
+            yy: yy as i8,
+            tx: i128::from(self.xx) * child.tx + i128::from(self.xy) * child.ty + self.tx,
+            ty: i128::from(self.yx) * child.tx + i128::from(self.yy) * child.ty + self.ty,
+        }
+    }
+
+    fn apply(&self, x: i64, y: i64) -> (i128, i128) {
+        let (x, y) = (i128::from(x), i128::from(y));
+        (
+            i128::from(self.xx) * x + i128::from(self.xy) * y + self.tx,
+            i128::from(self.yx) * x + i128::from(self.yy) * y + self.ty,
+        )
+    }
+}
+
+/// Candidate net names for `layout.route` with `all:true`: every
+/// schematic net name from the three CLI sources, read from the IR
+/// (see [`execute_layout_route`] for the sources and the divergences
+/// this simplification forces): non-empty stored instance terminals
+/// (pin-terminal nets), each wire's net (its first non-empty endpoint
+/// terminal), and net-label names. Empty names are dropped.
+fn layout_route_candidate_nets(schematic: &Schematic) -> BTreeSet<String> {
+    fn insert(names: &mut BTreeSet<String>, name: &str) {
+        if !name.is_empty() {
+            names.insert(name.to_string());
+        }
+    }
+    fn stored_terminal<'a>(schematic: &'a Schematic, pin: &icstudio_schematic::PinRef) -> &'a str {
+        schematic
+            .instances()
+            .get(&pin.instance)
+            .and_then(|instance| instance.terminals().get(pin.pin))
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+    let mut names = BTreeSet::new();
+    for instance in schematic.instances().values() {
+        for terminal in instance.terminals() {
+            insert(&mut names, terminal);
+        }
+    }
+    for wire in schematic.wires() {
+        let from = stored_terminal(schematic, &wire.from);
+        let to = stored_terminal(schematic, &wire.to);
+        insert(&mut names, if !from.is_empty() { from } else { to });
+    }
+    for label in schematic.labels() {
+        insert(&mut names, &label.net);
+    }
+    names
+}
+
+/// Partitions `candidates` into attempted and skipped nets against
+/// the flattened shapes: associated shapes are those whose labels
+/// contain the net name ([`FlatRouteShape::has_label`]), read in
+/// `ShapeKey` order; terminals are their distinct centres snapped to
+/// `grid`, deduplicated in first-seen order. A candidate with no
+/// associated shape is neither attempted nor skipped; one with shapes
+/// but fewer than two distinct snapped centres is skipped.
+fn enumerate_layout_route_nets(
+    flat: &[FlatRouteShape],
+    top_cell: &str,
+    candidates: &BTreeSet<String>,
+    grid: i64,
+) -> LayoutRouteEnumeration {
+    fn shape_key_order(flat: &[FlatRouteShape], a: &usize, b: &usize) -> std::cmp::Ordering {
+        flat[*a]
+            .instance_path
+            .cmp(&flat[*b].instance_path)
+            .then_with(|| flat[*a].shape_index.cmp(&flat[*b].shape_index))
+    }
+    let mut enumeration = LayoutRouteEnumeration {
+        attempted: Vec::new(),
+        skipped: Vec::new(),
+    };
+    for name in candidates {
+        let mut associated: Vec<usize> = flat
+            .iter()
+            .enumerate()
+            .filter(|(_, shape)| shape.has_label(name))
+            .map(|(index, _)| index)
+            .collect();
+        if associated.is_empty() {
+            continue;
+        }
+        associated.sort_by(|a, b| shape_key_order(flat, a, b));
+        let mut terminals: Vec<(i64, i64)> = Vec::new();
+        for &index in &associated {
+            let terminal = route_snap_point(flat[index].center, grid);
+            if !terminals.contains(&terminal) {
+                terminals.push(terminal);
+            }
+        }
+        if terminals.len() < 2 {
+            enumeration.skipped.push(name.clone());
+        } else {
+            let top_shape_indices = associated
+                .iter()
+                .filter(|&&index| flat[index].defining_cell == top_cell)
+                .map(|&index| flat[index].shape_index)
+                .collect();
+            enumeration.attempted.push(AssociatedLayoutRouteNet {
+                name: name.clone(),
+                terminals,
+                shape_indices: associated,
+                top_shape_indices,
+            });
+        }
+    }
+    enumeration
+}
+
+/// Number of distinct snapped centres among the shapes associated
+/// with `net` (zero when none are): the count the single-net
+/// fewer-than-two-terminals error names.
+fn layout_route_net_terminal_count(flat: &[FlatRouteShape], net: &str, grid: i64) -> usize {
+    flat.iter()
+        .filter(|shape| shape.has_label(net))
+        .map(|shape| route_snap_point(shape.center, grid))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// One coordinate snapped to the nearest multiple of `step`:
+/// ties (exactly half a step) round toward positive infinity. A
+/// non-positive step leaves the value unchanged.
+fn route_snap_dbu(value: i64, step: i64) -> i64 {
+    if step <= 0 {
+        return value;
+    }
+    let remainder = value.rem_euclid(step);
+    let down = value - remainder;
+    if remainder * 2 < step {
+        down
+    } else {
+        down.checked_add(step).unwrap_or(i64::MAX)
+    }
+}
+
+/// Both coordinates of a point snapped with [`route_snap_dbu`].
+fn route_snap_point(point: (i64, i64), step: i64) -> (i64, i64) {
+    (route_snap_dbu(point.0, step), route_snap_dbu(point.1, step))
+}
+
+/// Builds the `layout.route` routing stack for `layout` with `active`
+/// (the first terminal shape's pair; see [`execute_layout_route`])
+/// first: every distinct `(layer, datatype)` pair present on any
+/// shape in any cell, deduplicated by layer *number* keeping the
+/// smallest datatype for a layer (except `active`, whose datatype
+/// always wins), capped at [`ROUTE_MAX_STACK_LAYERS`] entries
+/// including `active`. Preferred directions alternate
+/// Horizontal/Vertical by stack index.
+fn layout_route_stack(layout: &Layout, active: (u16, u16)) -> Vec<RoutingLayer> {
+    let mut present: BTreeSet<(u16, u16)> = BTreeSet::new();
+    for cell in layout.cells.values() {
+        for shape in &cell.shapes {
+            present.insert((shape.layer, shape.datatype));
+        }
+    }
+    let mut seen_layers: BTreeSet<u16> = BTreeSet::from([active.0]);
+    let mut stack = vec![RoutingLayer {
+        layer: active.0,
+        datatype: active.1,
+        preferred_direction: PreferredDirection::Horizontal,
+    }];
+    for &(layer, datatype) in &present {
+        if stack.len() >= ROUTE_MAX_STACK_LAYERS {
+            break;
+        }
+        if !seen_layers.insert(layer) {
+            continue;
+        }
+        stack.push(RoutingLayer {
+            layer,
+            datatype,
+            preferred_direction: if stack.len() % 2 == 0 {
+                PreferredDirection::Horizontal
+            } else {
+                PreferredDirection::Vertical
+            },
+        });
+    }
+    stack
+}
+
+/// Router options for one `layout.route` stack with `active` as the
+/// terminal layer and the typed `options`: a one-layer stack takes
+/// the legacy options (empty `layers`, `via: None`, `via_cost: 0`, so
+/// the typed via cost is ignored there); a larger stack passes the
+/// stack through with one via between its first two layers (`size`
+/// is the typed width, `spacing` the typed clearance, cost the typed
+/// via cost). Only `stack[0] <-> stack[1]` transitions exist — the
+/// router's single via pair — so layers past the second are carried
+/// but unreachable.
+fn layout_route_router_options(
+    active: (u16, u16),
+    stack: &[RoutingLayer],
+    options: &LayoutRouteOptions,
+) -> RouterOptions {
+    let (via, via_cost, layers) = if stack.len() > 1 {
+        (
+            Some(ViaSpec {
+                from_layer: stack[0].layer,
+                to_layer: stack[1].layer,
+                size: options.width,
+                spacing: options.clearance,
+            }),
+            options.via_cost,
+            stack.to_vec(),
+        )
+    } else {
+        (None, 0, Vec::new())
+    };
+    RouterOptions {
+        layer: active.0,
+        datatype: active.1,
+        layers,
+        via,
+        via_cost,
+        grid: options.grid,
+        width: options.width,
+        clearance: options.clearance,
+        bend_penalty: ROUTE_BEND_PENALTY,
+        max_expansions: ROUTE_MAX_EXPANSIONS,
+        max_ripup_iterations: options.ripup_iterations,
+    }
 }
 
 /// Parses the `operations` array of a `layout.patch` call.
@@ -939,6 +1851,139 @@ impl McpServer {
         match LayoutStore::save_at(active, 0, &layout) {
             Ok(revision) => tool_result(id, &layout_summary(&layout, revision)),
             Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `layout.route`: route nets of a stored layout against a stored
+    /// schematic with the project maze router and commit the result to
+    /// the layout's top cell as exactly one revision, mirroring the CLI
+    /// `layout route` semantics (see [`execute_layout_route`] for the
+    /// association walk, candidate enumeration, the documented
+    /// CLI-specific stack derivation, and the commit rules).
+    ///
+    /// Arguments: `layout` and `schematic` are required stored names;
+    /// exactly one of `net` (route that one net) and `all` (route every
+    /// associated candidate net, default `false`) is required — both or
+    /// neither is an invalid parameter (`-32602`). The optional routing
+    /// options mirror the CLI bounds and GUI/CLI defaults: `width`
+    /// (default 20), `clearance` (default 20) and `grid` (default 50)
+    /// are positive integers in database units, and `viaCost` (default
+    /// 50) and `ripup` (default 0) are non-negative integers; floats,
+    /// strings and out-of-bound values are `-32602` naming the field.
+    /// All argument validation happens before the active-project check,
+    /// so an invalid call reports `-32602` even with no active project
+    /// configured; a valid call without one reports `-32003`. Unknown
+    /// layout or schematic names, a net with fewer than two distinct
+    /// associated shape centres, zero routed nets, and store failures
+    /// (including a revision conflict at the single commit, reported
+    /// with the store wording) are named execution failures (`-32001`)
+    /// and commit nothing. Partial success under `all:true` commits its
+    /// successes in the one revision, like the CLI; for a single net
+    /// `ripup` is inert (no routed victim net exists to rip up), as in
+    /// the CLI.
+    ///
+    /// On success the structured result has the CLI-identical keys
+    /// `{layout, schematic, mode, net?, routed, failed, skipped,
+    /// revision, shapesAdded}`: `mode` is `"net"` or `"all"`, `net` is
+    /// present only in single-net mode, `failed` entries are
+    /// `{net, error}` capped at 64, `revision` is the new store
+    /// revision, and `shapesAdded` counts the shapes appended to the
+    /// top cell.
+    pub(crate) fn layout_route_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let layout_name = match required_string(arguments, "layout") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let net = match optional_string(arguments, "net") {
+            Ok(net) => net,
+            Err(_) => {
+                return error_response(id, -32602, "layout.route 'net' must be a string");
+            }
+        };
+        let all = match optional_bool(arguments, "all") {
+            Ok(all) => all,
+            Err(_) => {
+                return error_response(id, -32602, "layout.route 'all' must be a boolean");
+            }
+        };
+        let width = match layout_route_positive_option(arguments, "width", ROUTE_DEFAULT_WIDTH_DBU)
+        {
+            Ok(width) => width,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let clearance =
+            match layout_route_positive_option(arguments, "clearance", ROUTE_DEFAULT_CLEARANCE_DBU)
+            {
+                Ok(clearance) => clearance,
+                Err(message) => return error_response(id, -32602, &message),
+            };
+        let grid = match layout_route_positive_option(arguments, "grid", ROUTE_DEFAULT_GRID_DBU) {
+            Ok(grid) => grid,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let via_cost =
+            match layout_route_non_negative_option(arguments, "viaCost", ROUTE_DEFAULT_VIA_COST) {
+                Ok(via_cost) => via_cost,
+                Err(message) => return error_response(id, -32602, &message),
+            };
+        let ripup = match layout_route_non_negative_option(
+            arguments,
+            "ripup",
+            ROUTE_DEFAULT_RIPUP_ITERATIONS as i64,
+        ) {
+            Ok(ripup) => match usize::try_from(ripup) {
+                Ok(ripup) => ripup,
+                Err(_) => {
+                    return error_response(
+                        id,
+                        -32602,
+                        "layout.route 'ripup' requires a non-negative integer",
+                    );
+                }
+            },
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        match (net.is_some(), all) {
+            (true, true) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "layout.route accepts either 'net' or 'all', not both",
+                );
+            }
+            (false, false) => {
+                return error_response(
+                    id,
+                    -32602,
+                    "layout.route requires 'net' or 'all': exactly one of \"net\" \
+                     or \"all\":true must be given",
+                );
+            }
+            _ => {}
+        }
+        let options = LayoutRouteOptions {
+            width,
+            clearance,
+            grid,
+            via_cost,
+            ripup_iterations: ripup,
+        };
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        match execute_layout_route(
+            active,
+            &layout_name,
+            &schematic_name,
+            net.as_deref(),
+            &options,
+        ) {
+            Ok(summary) => tool_result(id, &summary),
+            Err(message) => error_response(id, -32001, &message),
         }
     }
 }
