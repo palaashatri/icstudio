@@ -41,9 +41,9 @@ use icstudio_project::{
     experiment_history_corners_descriptor, experiment_history_input_hash,
     experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
     experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
-    experiment_integer_value, experiment_number_value, experiment_required, experiment_spec_array,
-    experiment_spec_integer, experiment_spec_number, experiment_spec_string,
-    experiment_string_value, parse_def, parse_lef, read_gds, read_oasis,
+    experiment_integer_value, experiment_number_value, experiment_optional_bool,
+    experiment_required, experiment_spec_array, experiment_spec_integer, experiment_spec_number,
+    experiment_spec_string, experiment_string_value, parse_def, parse_lef, read_gds, read_oasis,
     route_nets as route_layout_nets, write_def, write_gds, write_lef, write_oasis,
 };
 use icstudio_results::{
@@ -4120,7 +4120,13 @@ struct SchematicCanvas {
     /// is the byte-identical legacy behaviour: nothing is stored and the
     /// readout carries no run ids. Session-only UI state on this canvas:
     /// never persisted in the schematic, the workspace file, or history
-    /// (history still records only the summary, as in the CLI).
+    /// (history still records only the summary, as in the CLI) -- the one
+    /// place it leaves the session is a corners save: saving with this
+    /// toggle on stores `"persist":true` in the saved spec (see
+    /// [`experiment_save_spec`]), so the setup persists on CLI/MCP/GUI
+    /// runs alike, and showing a corners spec that carries a `persist`
+    /// value sets this toggle from it on load application (see
+    /// [`Workbench::show_experiment`]).
     simulation_corners_persist: bool,
     /// Last Monte Carlo readout of the Simulation section; `None` until
     /// a run completes. Kept (not cleared) by a later whole-action input
@@ -4134,7 +4140,10 @@ struct SchematicCanvas {
     /// the byte-identical legacy behaviour: nothing is stored and the
     /// readout carries no run ids. Session-only UI state like
     /// `simulation_corners_persist` above, and independent of it:
-    /// turning one toggle on never turns the other on.
+    /// turning one toggle on never turns the other on. Like the corners
+    /// toggle, it also rides a montecarlo save (`"persist":true` stored
+    /// iff on at save time) and is set by showing a montecarlo spec that
+    /// carries a `persist` value (see [`Workbench::show_experiment`]).
     simulation_monte_carlo_persist: bool,
     /// Last yield readout of the Simulation section; `None` until a run
     /// completes. Kept (not cleared) by a later whole-action input
@@ -12427,8 +12436,11 @@ impl Workbench {
     /// A queued saved-experiment load (`experiment_panel_load`, from a
     /// show clicked while no editable schematic was open) is applied
     /// at creation: each loaded field starts from its loaded text as
-    /// its `default_value`, and fields the load does not name keep
-    /// their usual defaults. The queue is cleared once applied, and
+    /// its `default_value`, fields the load does not name keep their
+    /// usual defaults, and a load carrying a `persist` value sets the
+    /// corresponding Persist toggle on the new canvas (see
+    /// [`LoadedExperimentProvenance::persist_toggle`]). The queue is
+    /// cleared once applied, and
     /// the applied load becomes the remembered history provenance
     /// (`experiment_loaded_provenance`, exactly its queued name,
     /// spec schematic, and texts). A
@@ -12581,12 +12593,17 @@ impl Workbench {
         self.experiment_panel_load = None;
         // Applying the queued load as the new fields' defaults is a
         // load application, so it activates history provenance with
-        // exactly the queued snapshot (see the docs above). With no
-        // queued load the form starts blank/prefilled and any
-        // applied provenance is left as-is (a fresh session's
-        // install already cleared it; see `install_schematic`).
-        if pending_provenance.is_some() {
-            self.experiment_loaded_provenance = pending_provenance;
+        // exactly the queued snapshot (see the docs above), and
+        // restores the load's Persist toggle on this new canvas
+        // exactly as `apply_experiment_panel_load` does for an
+        // existing form. With no queued load the form starts
+        // blank/prefilled (toggles at their defaults) and any applied
+        // provenance is left as-is (a fresh session's install already
+        // cleared it; see `install_schematic`).
+        if let Some(provenance) = pending_provenance {
+            let persist_toggle = provenance.persist_toggle;
+            self.experiment_loaded_provenance = Some(provenance);
+            self.apply_loaded_persist_toggle(persist_toggle);
         }
     }
 
@@ -18381,6 +18398,18 @@ impl Workbench {
     /// so the run-time field parsers remain the validators when the
     /// user runs the panel action.
     ///
+    /// Persist restoration: a corners/montecarlo spec carrying a
+    /// boolean `persist` also sets the corresponding Persist toggle
+    /// when the load applies (`true` on, `false` off; see
+    /// [`experiment_persist_toggle`]), so showing a setup saved with
+    /// the toggle on -- in the GUI or through CLI/MCP -- prepares the
+    /// panel to persist its next run the same way, and saving again
+    /// re-emits `"persist":true`. An absent `persist` leaves both
+    /// toggles untouched, and the other kind's toggle is never
+    /// disturbed. The toggle is part of the queued load, so a show
+    /// clicked with no schematic open restores it when the next form
+    /// is created, exactly like the fields.
+    ///
     /// Application timing: this window-free surface records the
     /// extracted load in `experiment_panel_load`; the GUI click path
     /// (`apply_experiment_show`, which has the window `set_value`
@@ -18453,6 +18482,7 @@ impl Workbench {
         let stored =
             ExperimentStore::open(&root, name.trim()).map_err(|error| error.to_string())?;
         let load = experiment_panel_load(&stored)?;
+        let persist_toggle = experiment_persist_toggle(&stored)?;
         // The spec schematic the provenance will be checked against
         // at record time: present as a string for every kind under
         // the store's shallow validation (`open` has applied it);
@@ -18467,6 +18497,7 @@ impl Workbench {
                 .unwrap_or("?")
                 .to_string(),
             fields: load,
+            persist_toggle,
         };
         Ok((experiment_summary(&stored), provenance))
     }
@@ -18481,8 +18512,10 @@ impl Workbench {
     /// is also what activates history provenance: the queued value
     /// (name, spec schematic, and the exact texts just set) becomes
     /// `experiment_loaded_provenance`, replacing any earlier applied
-    /// load. A load put back because no form exists activates
-    /// nothing yet.
+    /// load. The load's Persist-toggle restoration, if it carried one
+    /// (see [`LoadedExperimentProvenance::persist_toggle`]), is
+    /// applied to the canvas toggles alongside the fields. A load put
+    /// back because no form exists activates nothing yet.
     fn apply_experiment_panel_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(load) = self.experiment_panel_load.take() else {
             return;
@@ -18499,7 +18532,32 @@ impl Workbench {
         for (state, text) in states {
             state.update(cx, |state, cx| state.set_value(text, window, cx));
         }
+        let persist_toggle = load.persist_toggle;
         self.experiment_loaded_provenance = Some(load);
+        self.apply_loaded_persist_toggle(persist_toggle);
+    }
+
+    /// Sets the Persist toggle a loaded spec carried (see
+    /// [`LoadedExperimentProvenance::persist_toggle`] and
+    /// [`experiment_persist_toggle`]) on the open canvas: `true`
+    /// turns that toggle on, `false` off. `None` (the spec carried no
+    /// `persist` value, or its kind has no toggle) leaves both
+    /// toggles untouched, and the other toggle is never disturbed --
+    /// the same untouched rule the field loads apply to absent
+    /// optionals. A no-op with no schematic canvas open (the queued
+    /// path applies it at form creation instead, when a canvas
+    /// exists; see `ensure_form`).
+    fn apply_loaded_persist_toggle(&mut self, toggle: Option<(ExperimentPersistToggle, bool)>) {
+        let Some((toggle, value)) = toggle else {
+            return;
+        };
+        let Some(canvas) = self.schematic.as_mut() else {
+            return;
+        };
+        match toggle {
+            ExperimentPersistToggle::Corners => canvas.simulation_corners_persist = value,
+            ExperimentPersistToggle::MonteCarlo => canvas.simulation_monte_carlo_persist = value,
+        }
     }
 
     /// The history `setup` name for a panel run of the schematic
@@ -18654,6 +18712,18 @@ impl Workbench {
     /// only, and the run re-reads their declared values from the
     /// schematic, exactly as CLI/MCP saved sensitivity setups do.
     ///
+    /// Persist: a corners/montecarlo save stores `"persist":true` iff
+    /// the corresponding Persist toggle is on at save time; toggle off
+    /// stores no `persist` key at all (absent, never `false`, so the
+    /// stored spec is byte-identical to a pre-persist GUI save). The
+    /// optimize/sensitivity/yield saves never store the key, whatever
+    /// the toggles hold (the store rejects `persist` on those kinds;
+    /// see [`experiment_save_spec`]). A GUI-saved setup stored with
+    /// `"persist":true` persists on CLI/MCP/GUI runs alike -- the
+    /// CLI/MCP saved-spec run synthesis already honours it by
+    /// synthesizing `--persist` -- so GUI-saved setups can now persist
+    /// exactly like CLI/MCP-saved ones.
+    ///
     /// Bounds and errors: an editable store-backed session with a
     /// created form is required, mirroring the run actions (without
     /// one this is `no editable schematic is open`, and the GUI
@@ -18717,7 +18787,8 @@ impl Workbench {
     /// the run actions enforce; see
     /// [`Workbench::save_current_experiment`]).
     fn experiment_save_texts(&self, cx: &Context<Self>) -> Option<ExperimentSaveTexts> {
-        let session = self.schematic.as_ref()?.session.as_ref()?;
+        let canvas = self.schematic.as_ref()?;
+        let session = canvas.session.as_ref()?;
         let form = session.form.as_ref()?;
         Some(ExperimentSaveTexts {
             schematic: session.name.clone(),
@@ -18725,6 +18796,8 @@ impl Workbench {
             corners_param: form.corners_param.read(cx).value().to_string(),
             corners_values: form.corners_values.read(cx).value().to_string(),
             corners_measure: form.corners_measure.read(cx).value().to_string(),
+            corners_persist: canvas.simulation_corners_persist,
+            monte_carlo_persist: canvas.simulation_monte_carlo_persist,
             monte_carlo_seed: form.monte_carlo_seed.read(cx).value().to_string(),
             monte_carlo_samples: form.monte_carlo_samples.read(cx).value().to_string(),
             monte_carlo_variations: form.monte_carlo_variations.read(cx).value().to_string(),
@@ -22360,6 +22433,18 @@ const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 /// deleted name is this setup's `name` (the queue is discarded by
 /// any successful delete, as before). A panel save does not load
 /// anything and leaves the provenance unchanged.
+///
+/// The `persist_toggle` carried beside `fields` is the load's
+/// corners/montecarlo `persist` restoration (see
+/// [`experiment_persist_toggle`]): application sets the named Persist
+/// toggle to the carried value, so a shown `"persist":true` setup
+/// turns its toggle on (and a shown `"persist":false` one off) for the
+/// next panel run. It is deliberately *not* part of the record bound
+/// above (which is over `fields` texts only, and history records only
+/// the summary, never persisted runs): flipping a Persist toggle after
+/// application does not invalidate provenance, and a load naming no
+/// `persist` value leaves both toggles untouched, exactly as absent
+/// optional fields leave their texts untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedExperimentProvenance {
     /// Validated stored setup name (`StoredExperiment::name`).
@@ -22369,6 +22454,27 @@ struct LoadedExperimentProvenance {
     schematic: String,
     /// `(field, exact applied text)` pairs, in load order.
     fields: Vec<(SimulationPanelField, String)>,
+    /// Persist-toggle restoration for application: `Some((toggle,
+    /// value))` when a corners/montecarlo spec carried a boolean
+    /// `persist`, `None` when it carried none (or the kind has no
+    /// Persist toggle). Applied alongside `fields` (see the type
+    /// docs); carried through the queue so a load applied at form
+    /// creation restores the toggle on the new canvas just like a load
+    /// applied to an existing form.
+    persist_toggle: Option<(ExperimentPersistToggle, bool)>,
+}
+
+/// Which Simulation-panel Persist toggle a saved corners/montecarlo
+/// spec's `persist` value restores on load (see
+/// [`LoadedExperimentProvenance::persist_toggle`]). Optimize,
+/// sensitivity, and yield specs have no toggle (and the store refuses
+/// a `persist` key on them), so no variant names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExperimentPersistToggle {
+    /// The corners Persist toggle (`simulation_corners_persist`).
+    Corners,
+    /// The Monte Carlo Persist toggle (`simulation_monte_carlo_persist`).
+    MonteCarlo,
 }
 
 /// One Simulation-panel field a saved-experiment load can fill: the
@@ -22551,6 +22657,15 @@ struct ExperimentSaveTexts {
     corners_values: String,
     /// Shared measure-node field text (every kind's `measure`).
     corners_measure: String,
+    /// Corners Persist toggle state at save time: a corners save stores
+    /// `"persist":true` iff this is on (see [`experiment_save_spec`]).
+    /// Irrelevant to every other kind.
+    corners_persist: bool,
+    /// Monte Carlo Persist toggle state at save time: a montecarlo save
+    /// stores `"persist":true` iff this is on. Irrelevant to every
+    /// other kind (yield shares the Monte Carlo fields but persists
+    /// nothing, so it never stores the key).
+    monte_carlo_persist: bool,
     /// Monte Carlo seed field text (shared with yield).
     monte_carlo_seed: String,
     /// Monte Carlo samples field text (shared with yield).
@@ -22627,11 +22742,14 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// - corners: `schematic` (open session), `param` (corners param
 ///   field, trimmed), `values` (corners values verbatim strings,
 ///   [`parse_simulate_corner_values`]), `measure` (shared measure
-///   field, trimmed).
+///   field, trimmed), and `persist:true` iff the corners Persist
+///   toggle is on at save time (`texts.corners_persist`).
 /// - montecarlo: `schematic`, `measure`, `seed` ([`parse_simulate_seed`]),
 ///   `samples` ([`parse_simulate_samples`]), `variations` (nested
 ///   objects rebuilt from the structured variations the shared
-///   [`parse_simulate_montecarlo_variations`] parser returns).
+///   [`parse_simulate_montecarlo_variations`] parser returns), and
+///   `persist:true` iff the Monte Carlo Persist toggle is on at save
+///   time (`texts.monte_carlo_persist`).
 /// - optimize: `schematic`, `measure`, `target`
 ///   ([`parse_simulate_optimize_target`]), `parameters`
 ///   (`{name,low,high,start?}` objects from
@@ -22648,6 +22766,21 @@ fn experiment_variation_json(variation: &Variation) -> String {
 ///   parameter values are not stored.
 /// - yield: montecarlo fields (through the yield-labelled parsers)
 ///   plus `spec:{low,high}` from [`parse_simulate_yield_spec`].
+///
+/// Persist inclusion rule: `"persist":true` is the only `persist`
+/// value this builder ever emits, and only on corners/montecarlo when
+/// the corresponding toggle is on at save time. Toggle off emits no
+/// `persist` key at all (absent, never `false`), so a GUI save with
+/// the toggle off is byte-identical to a pre-persist GUI save and runs
+/// at the CLI/MCP `false`-or-absent synthesis (no `--persist`). The
+/// optimize/sensitivity/yield arms never emit the key whatever the
+/// toggle states hold -- by construction, matching the store's
+/// shallow validation, which accepts absent-or-boolean `persist` on
+/// corners/montecarlo and rejects the key entirely on the other
+/// kinds. A GUI-saved corners/montecarlo setup with the toggle on
+/// therefore persists on CLI/MCP/GUI runs alike: the CLI/MCP
+/// saved-spec run synthesis already honours a stored
+/// `"persist":true` by synthesizing `--persist`.
 ///
 /// The JSON text is assembled with the platform escaper and parsed
 /// back through the platform reader (the UI cannot construct
@@ -22682,12 +22815,20 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 .map(|value| experiment_json_string(value))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!(
+            let mut text = format!(
                 "{{\"schematic\":{schematic},\"param\":{},\"values\":[{values}],\
-                 \"measure\":{}}}",
+                 \"measure\":{}",
                 experiment_json_string(parameter),
                 experiment_json_string(&measure)
-            )
+            );
+            // Persist inclusion (see the docs above): the key is
+            // stored iff the corners toggle is on at save time;
+            // toggle off emits no key at all (absent, never `false`).
+            if texts.corners_persist {
+                text.push_str(",\"persist\":true");
+            }
+            text.push('}');
+            text
         }
         "montecarlo" => {
             let measure = measure("monte carlo")?;
@@ -22699,11 +22840,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 .map(experiment_variation_json)
                 .collect::<Vec<_>>()
                 .join(",");
-            format!(
+            let mut text = format!(
                 "{{\"schematic\":{schematic},\"measure\":{},\"seed\":{seed},\
-                 \"samples\":{samples},\"variations\":[{variations}]}}",
+                 \"samples\":{samples},\"variations\":[{variations}]",
                 experiment_json_string(&measure)
-            )
+            );
+            // Persist inclusion (see the docs above): the key is
+            // stored iff the Monte Carlo toggle is on at save time;
+            // toggle off emits no key at all (absent, never `false`).
+            // The yield arm below shares these fields but never emits
+            // the key: yield persists nothing and the store rejects
+            // `persist` on it.
+            if texts.monte_carlo_persist {
+                text.push_str(",\"persist\":true");
+            }
+            text.push('}');
+            text
         }
         "yield" => {
             let measure = measure("yield")?;
@@ -22859,6 +23011,13 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
 ///   `spec{low,high}` (exact stored text) as `low:high` -> yield spec
 ///   field.
 ///
+/// A corners/montecarlo `persist` member is not a field assignment
+/// (the Persist toggles are canvas booleans, not form fields, so
+/// there is nothing here for `set_value` to fill): this extraction
+/// tolerates and ignores it, and the toggle restoration is carried
+/// separately by [`experiment_persist_toggle`] into
+/// [`LoadedExperimentProvenance::persist_toggle`].
+///
 /// Loaded values are the raw stored strings/numbers: extraction
 /// checks only presence and JSON type (through the shared
 /// `icstudio_project::experiment_*` accessors the store and CLI/MCP
@@ -23000,6 +23159,42 @@ fn experiment_panel_load(
         }
     }
     Ok(load)
+}
+
+/// The Persist-toggle restoration one stored experiment's spec
+/// carries: `Some((toggle, value))` for a corners/montecarlo spec
+/// with a boolean `persist` member, `None` when the member is absent
+/// or the kind has no Persist toggle (optimize/sensitivity/yield).
+///
+/// Decision (the coherent round-trip, mirroring the absent-optionals
+/// rule of [`experiment_panel_load`]): a present `persist` value is
+/// applied on load -- `true` turns the corresponding toggle on,
+/// `false` turns it off -- while an absent member leaves both toggles
+/// untouched, exactly as an absent `maxIterations` leaves its field
+/// untouched. The other toggle is never named, so loading one kind
+/// never disturbs the other's toggle. `experiment_panel_load`
+/// tolerates and ignores the member in its field assignments; this
+/// helper is the sole reader of it on the load path, through the
+/// shared [`experiment_optional_bool`] accessor the store's
+/// validation and the CLI/MCP run syntheses use, so a wrong-typed
+/// `persist` is the same named `'persist' must be a boolean` error
+/// (wrapped in [`experiment_load_error`]). Through the store that
+/// error is unreachable -- `ExperimentStore::open` has already
+/// refused a wrong-typed `persist` (and any `persist` key on
+/// optimize/sensitivity/yield) before a spec can be shown -- so this
+/// is the defensive half of the same check, exercised directly by
+/// the bypassing-store unit tests.
+fn experiment_persist_toggle(
+    stored: &StoredExperiment,
+) -> Result<Option<(ExperimentPersistToggle, bool)>, String> {
+    let toggle = match stored.kind.as_str() {
+        "corners" => ExperimentPersistToggle::Corners,
+        "montecarlo" => ExperimentPersistToggle::MonteCarlo,
+        _ => return Ok(None),
+    };
+    let value = experiment_optional_bool(&stored.spec, "persist")
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    Ok(value.map(|flag| (toggle, flag)))
 }
 
 /// One-line summary of a shown saved experiment:
@@ -47670,6 +47865,97 @@ END LIBRARY
     }
 
     #[test]
+    fn experiment_persist_toggle_restores_only_a_present_corners_or_montecarlo_value() {
+        // `persist:true` names its toggle ON and `persist:false` OFF;
+        // the field extraction tolerates the member (it is not a
+        // field assignment) and yields exactly the assignments of the
+        // same spec without it.
+        let stored = stored_experiment_for_load(
+            "c-persist",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","persist":true}"#,
+        );
+        assert_eq!(
+            experiment_persist_toggle(&stored).expect("corners persist toggle"),
+            Some((ExperimentPersistToggle::Corners, true))
+        );
+        assert_eq!(
+            experiment_panel_load(&stored).expect("corners load tolerates persist"),
+            [
+                (SimulationPanelField::CornersParam, "rval".to_string()),
+                (SimulationPanelField::CornersValues, "1k".to_string()),
+                (SimulationPanelField::CornersMeasure, "out".to_string()),
+            ]
+        );
+        let stored = stored_experiment_for_load(
+            "m-persist",
+            "montecarlo",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":false}"#,
+        );
+        assert_eq!(
+            experiment_persist_toggle(&stored).expect("montecarlo persist toggle"),
+            Some((ExperimentPersistToggle::MonteCarlo, false))
+        );
+        assert_eq!(
+            experiment_panel_load(&stored)
+                .expect("montecarlo load tolerates persist")
+                .len(),
+            4
+        );
+
+        // Absent on corners/montecarlo: nothing restored (both toggles
+        // stay untouched on application, like absent optionals).
+        for (kind, spec_text) in [
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+            ),
+        ] {
+            let stored = stored_experiment_for_load("absent", kind, spec_text);
+            assert_eq!(
+                experiment_persist_toggle(&stored).expect("absent persist toggle"),
+                None,
+                "{kind} without persist restores nothing"
+            );
+        }
+
+        // A `persist` member on a toggle-less kind restores nothing
+        // here (the store refuses such a spec at `open`, before it
+        // can be shown; this bypassing-store extraction simply never
+        // names a toggle for them).
+        let stored = stored_experiment_for_load(
+            "o-persist",
+            "optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"persist":true}"#,
+        );
+        assert_eq!(
+            experiment_persist_toggle(&stored).expect("optimize persist toggle"),
+            None
+        );
+
+        // A wrong-typed `persist` is the shared named boolean error,
+        // wrapped in the load-error context (unreachable through the
+        // store, which refuses it at `open`).
+        let stored = stored_experiment_for_load(
+            "c-bad-persist",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","persist":"yes"}"#,
+        );
+        let error = experiment_persist_toggle(&stored).expect_err("wrong-typed persist must fail");
+        assert!(
+            error.starts_with(
+                "invalid experiment 'c-bad-persist': invalid spec for kind 'corners':"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("'persist' must be a boolean"), "{error}");
+    }
+
+    #[test]
     fn experiment_panel_load_failures_name_the_missing_or_wrong_typed_field() {
         // Each case is an in-memory spec `open` would refuse (built
         // bypassing the store); extraction must fail naming the field
@@ -48194,6 +48480,8 @@ END LIBRARY
             corners_param: "rval".to_string(),
             corners_values: "1k,2k".to_string(),
             corners_measure: "out".to_string(),
+            corners_persist: false,
+            monte_carlo_persist: false,
             monte_carlo_seed: "42".to_string(),
             monte_carlo_samples: "4".to_string(),
             monte_carlo_variations: "rval=uniform(1000,3000);r2val=normal(2000,100.25)".to_string(),
@@ -48225,6 +48513,9 @@ END LIBRARY
             .collect();
         assert_eq!(values, ["1k", "2k"]);
         assert_eq!(experiment_spec_string(&spec, "measure").unwrap(), "out");
+        // Persist toggle off (the test texts' default): no `persist`
+        // key at all -- absent, never `false`.
+        assert!(spec.get("persist").is_none(), "corners spec: {spec:?}");
 
         // Montecarlo: structured variations rebuilt as nested
         // uniform/normal objects at the parsed values.
@@ -48318,6 +48609,41 @@ END LIBRARY
             yield_spec.get("high").and_then(JsonValue::as_f64),
             Some(0.6)
         );
+
+        // Persist inclusion: `"persist":true` is emitted iff the
+        // corresponding toggle is on at save time, on corners and
+        // montecarlo only. With both toggles on, optimize, sensitivity,
+        // and yield still carry no `persist` key (the store rejects
+        // the key on those kinds, so the builders must never emit it),
+        // and with a toggle off its kind carries no key either.
+        let mut toggled = texts.clone();
+        toggled.corners_persist = true;
+        let spec = experiment_save_spec("corners", &toggled).expect("persisting corners spec");
+        assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
+        let spec = experiment_save_spec("montecarlo", &toggled).expect("no-persist MC spec");
+        assert!(
+            spec.get("persist").is_none(),
+            "corners toggle does not persist a montecarlo save: {spec:?}"
+        );
+        toggled.corners_persist = false;
+        toggled.monte_carlo_persist = true;
+        let spec = experiment_save_spec("corners", &toggled).expect("no-persist corners spec");
+        assert!(
+            spec.get("persist").is_none(),
+            "MC toggle does not persist a corners save: {spec:?}"
+        );
+        let spec =
+            experiment_save_spec("montecarlo", &toggled).expect("persisting montecarlo spec");
+        assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
+        toggled.corners_persist = true;
+        for kind in ["optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &toggled)
+                .unwrap_or_else(|error| panic!("{kind} spec with toggles on: {error}"));
+            assert!(
+                spec.get("persist").is_none(),
+                "{kind} save never emits persist, toggles on: {spec:?}"
+            );
+        }
 
         // Field failures name the field; an unknown kind is the
         // store's unknown-kind error. Nothing here touches a store.
@@ -48704,6 +49030,253 @@ END LIBRARY
             yield_spec.get("high").and_then(JsonValue::as_f64),
             Some(0.6)
         );
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_includes_persist_only_when_the_kind_toggle_is_on(cx: &mut TestAppContext) {
+        // Tall window: see `simulation_save_corners_stores_the_typed_setup_and_lists_it`.
+        let (root, window, content) = saved_experiment_load_workbench(cx, "save-persist", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (seed_state, samples_state, variations_state, mc_measure_state) =
+            montecarlo_form_states(cx, &content);
+        let (opt_params_state, opt_target_state, opt_measure_state) =
+            optimize_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Both Persist toggles default off.
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+
+            // Corners save with the toggle off: no `persist` key is
+            // stored (absent, never `false`).
+            set_input_value(window, cx, &name_state, "corner-plain-save");
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'corner-plain-save' (corners)"
+            );
+
+            // Corners save with its toggle on: `"persist":true` is
+            // stored, so the setup persists on CLI/MCP/GUI runs alike.
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the corners toggle does not turn on the Monte Carlo toggle"
+            );
+            set_input_value(window, cx, &name_state, "corner-persist-save");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'corner-persist-save' (corners)"
+            );
+
+            // Monte Carlo save with its toggle on (the corners toggle
+            // also still on, irrelevant to this kind): likewise.
+            window.click("inspector-simulate-mc-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            set_input_value(window, cx, &name_state, "mc-persist-save");
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &mc_measure_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'mc-persist-save' (montecarlo)"
+            );
+
+            // Optimize save with BOTH toggles on: the toggle state is
+            // irrelevant -- no `persist` key (the store refuses it on
+            // optimize, so the builder never emits it).
+            set_input_value(window, cx, &name_state, "opt-nopersist-save");
+            set_optimize_fields(
+                window,
+                cx,
+                &opt_params_state,
+                &opt_target_state,
+                &opt_measure_state,
+                "rval=500:3000",
+                "0.5",
+                "out",
+            );
+            window.click("inspector-simulate-opt-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'opt-nopersist-save' (optimize)"
+            );
+        })
+        .unwrap();
+
+        // Read back through the shared store: exactly the persisted
+        // specs CLI `experiment run` / MCP `experiment.run` would
+        // synthesize `--persist` from, and nothing more.
+        let plain = icstudio_project::ExperimentStore::open(root.path(), "corner-plain-save")
+            .expect("reopen plain corners save");
+        assert_eq!(plain.kind, "corners");
+        assert!(
+            plain.spec.get("persist").is_none(),
+            "toggle-off corners save stores no persist key: {:?}",
+            plain.spec
+        );
+        let persisting =
+            icstudio_project::ExperimentStore::open(root.path(), "corner-persist-save")
+                .expect("reopen persisting corners save");
+        assert_eq!(
+            persisting.spec.get("persist"),
+            Some(&JsonValue::Bool(true)),
+            "toggle-on corners save stores persist:true: {:?}",
+            persisting.spec
+        );
+        let mc = icstudio_project::ExperimentStore::open(root.path(), "mc-persist-save")
+            .expect("reopen persisting montecarlo save");
+        assert_eq!(
+            mc.spec.get("persist"),
+            Some(&JsonValue::Bool(true)),
+            "toggle-on montecarlo save stores persist:true: {:?}",
+            mc.spec
+        );
+        let opt = icstudio_project::ExperimentStore::open(root.path(), "opt-nopersist-save")
+            .expect("reopen optimize save made with toggles on");
+        assert_eq!(opt.kind, "optimize");
+        assert!(
+            opt.spec.get("persist").is_none(),
+            "optimize save never stores persist, toggles on: {:?}",
+            opt.spec
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_restores_persist_toggles(cx: &mut TestAppContext) {
+        let (_root, window, _content) = saved_experiment_load_workbench(
+            cx,
+            "show-persist",
+            &[
+                (
+                    "corner-persist",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","persist":true}"#,
+                ),
+                (
+                    "corner-nopersist",
+                    "corners",
+                    r#"{"schematic":"divider","param":"rval","values":["3k"],"measure":"out","persist":false}"#,
+                ),
+                (
+                    "mc-persist",
+                    "montecarlo",
+                    r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":true}"#,
+                ),
+            ],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            macro_rules! assert_toggles {
+                ($corners:expr, $monte_carlo:expr, $label:literal) => {{
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-corners-persist-toggle")
+                            .selected(),
+                        Some($corners),
+                        "{}: corners toggle",
+                        $label
+                    );
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-mc-persist-toggle")
+                            .selected(),
+                        Some($monte_carlo),
+                        "{}: Monte Carlo toggle",
+                        $label
+                    );
+                }};
+            }
+            assert_toggles!(false, false, "both toggles default off");
+
+            // A shown `"persist":true` corners setup turns only the
+            // corners toggle on.
+            window.click("experiment-show-corner-persist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(true, false, "corners persist:true load");
+
+            // A shown `"persist":false` corners setup turns it back off.
+            window.click("experiment-show-corner-nopersist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, false, "corners persist:false load");
+
+            // A shown `"persist":true` montecarlo setup turns only the
+            // Monte Carlo toggle on; the corners toggle is untouched.
+            window.click("experiment-show-mc-persist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, true, "montecarlo persist:true load");
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
