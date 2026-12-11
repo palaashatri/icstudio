@@ -70,8 +70,8 @@ use crate::layout_edit::{
     snap_point, transform_name, via_shape,
 };
 use crate::layout_scene::{
-    LayoutScene, MAX_DEPTH, Point as LayoutPoint, Rect as CanvasRect, SceneGeometry, ShapeKey,
-    ShapeRef, Viewport, layout_bounds,
+    LayoutScene, MAX_DEPTH, MAX_FLATTENED_SHAPES, Point as LayoutPoint, Rect as CanvasRect,
+    SceneGeometry, ShapeKey, ShapeRef, Viewport, layout_bounds,
 };
 use crate::project::{ObjectId, ProjectSnapshot, ProjectStore};
 use crate::review::{
@@ -1423,12 +1423,24 @@ fn parse_simulate_corner_values(text: &str) -> Result<Vec<String>, String> {
 /// `failed`): `summary` is `None` exactly when no corner succeeded (the
 /// readout then ends with the literal `summary: none` line), matching the
 /// CLI's `summary: null` structured-partial result.
+///
+/// `persisted_runs` mirrors the CLI's `--persist` `persistedRuns` member:
+/// one entry per corner in input order, `Some(runId)` exactly when the
+/// corners Persist toggle was on and that corner was measured *and*
+/// persisted, `None` otherwise (toggle off, a failed probe, or a failed
+/// persisted re-run -- the last of which has already turned that corner
+/// into an error, so its row shows the `persist failed: ...` reason; see
+/// [`SimulateCornersReadout::line`]). With the toggle off every entry is
+/// `None` and the rendered readout is byte-identical to the legacy one.
 #[derive(Debug, Clone, PartialEq)]
 struct SimulateCornersReadout {
     /// `(corner name, measured voltage or per-corner error)` in input order.
     corners: Vec<(String, Result<f64, String>)>,
     /// Summary over the successful corner values; `None` when none succeed.
     summary: Option<Summary>,
+    /// Persisted run id per corner, aligned with `corners` by position
+    /// (see the type docs); all `None` when persistence was off.
+    persisted_runs: Vec<Option<String>>,
 }
 
 impl SimulateCornersReadout {
@@ -1437,9 +1449,22 @@ impl SimulateCornersReadout {
     /// readout), `name: error <message>` on failure -- the per-corner error
     /// already names the node and the available nodes (see
     /// [`run_simulate_corners`]).
-    fn line(name: &str, result: &Result<f64, String>) -> String {
+    ///
+    /// Persisted rendering (the one documented choice, mirroring the
+    /// CLI's `persistedRuns` positions): a successful corner that was
+    /// persisted appends ` \u{00b7} <runId>` after the value; a successful
+    /// corner without one (toggle off) renders exactly as before. A
+    /// failed corner never carries an id -- a failed probe shows its own
+    /// error, and a persisted re-run failure after a successful probe
+    /// has already become that corner's error carrying the
+    /// `persist failed: ...` text -- so the `null` positions are the
+    /// plain error rows, with no extra token.
+    fn line(name: &str, result: &Result<f64, String>, persisted_run: Option<&str>) -> String {
         match result {
-            Ok(value) => format!("{name} = {}", metric(*value)),
+            Ok(value) => match persisted_run {
+                Some(run_id) => format!("{name} = {} \u{00b7} {run_id}", metric(*value)),
+                None => format!("{name} = {}", metric(*value)),
+            },
             Err(error) => format!("{name}: error {error}"),
         }
     }
@@ -1650,6 +1675,15 @@ fn parse_simulate_samples(text: &str, action: &str) -> Result<usize, String> {
 /// just as the CLI JSON `algorithm` member does. Every sample is kept
 /// in this readout; only the rendered rows are display-capped (see
 /// [`MAX_SIMULATE_MONTECARLO_DISPLAY_ROWS`]).
+///
+/// `persisted_runs` mirrors the CLI's `--persist` `persistedRuns` member
+/// exactly as on [`SimulateCornersReadout`]: one entry per sample in
+/// draw order, `Some(runId)` exactly when the Monte Carlo Persist toggle
+/// was on and that sample was measured *and* persisted, `None`
+/// otherwise (toggle off, a failed probe, or a failed persisted re-run,
+/// which has already turned that sample into an error). With the toggle
+/// off every entry is `None` and the rendered readout is byte-identical
+/// to the legacy one, display cap included.
 #[derive(Debug, Clone, PartialEq)]
 struct SimulateMonteCarloReadout {
     /// `(drawn parameters, measured voltage or per-sample error)` in
@@ -1662,6 +1696,9 @@ struct SimulateMonteCarloReadout {
     /// ([`MONTE_CARLO_ALGORITHM_VERSION`]), rendered as the readout's
     /// algorithm line.
     algorithm: &'static str,
+    /// Persisted run id per sample, aligned with `samples` by position
+    /// (see the type docs); all `None` when persistence was off.
+    persisted_runs: Vec<Option<String>>,
 }
 
 impl SimulateMonteCarloReadout {
@@ -1672,10 +1709,19 @@ impl SimulateMonteCarloReadout {
     /// the corners readout), `<index>: <drawn parameters>: error
     /// <message>` on failure -- the per-sample error already names the
     /// node and the available nodes (see [`run_simulate_montecarlo`]).
+    ///
+    /// Persisted rendering is the same one choice as the corners rows
+    /// (see [`SimulateCornersReadout::line`]): a successful persisted
+    /// sample appends ` \u{00b7} <runId>` after the value, a successful
+    /// unpersisted sample renders exactly as before, and a failed sample
+    /// never carries an id (its error row shows either the probe failure
+    /// or, for a persisted re-run failure, the `persist failed: ...`
+    /// reason).
     fn line(
         index: usize,
         parameters: &BTreeMap<String, f64>,
         result: &Result<f64, String>,
+        persisted_run: Option<&str>,
     ) -> String {
         let drawn = parameters
             .iter()
@@ -1683,7 +1729,10 @@ impl SimulateMonteCarloReadout {
             .collect::<Vec<_>>()
             .join(", ");
         match result {
-            Ok(value) => format!("{index}: {drawn} = {}", metric(*value)),
+            Ok(value) => match persisted_run {
+                Some(run_id) => format!("{index}: {drawn} = {} \u{00b7} {run_id}", metric(*value)),
+                None => format!("{index}: {drawn} = {}", metric(*value)),
+            },
             Err(error) => format!("{index}: {drawn}: error {error}"),
         }
     }
@@ -3132,13 +3181,18 @@ fn run_simulation_with_parameter_overrides(
 /// named one replaced by its overridden copy), and runs an operating point
 /// through [`icstudio_spice::run_netlist_simulation_with_solver`] at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
-/// solver and no persistence -- the GUI exposes no accuracy/solver choice
-/// for a sweep, documented like the CLI. The flattened MOSFET models are
-/// checked against both the default device and model packages first, with
-/// the same messages the CLI corners path reports. The measure node's
-/// voltage is the corner result; a missing or non-finite node is a
-/// per-corner error naming the node (and, when missing, the available
-/// nodes).
+/// solver -- the GUI exposes no accuracy/solver choice for a sweep,
+/// documented like the CLI. With `persist` off (the default) there is no
+/// persistence and no result set is stored, the legacy behaviour; with
+/// it on, each successfully measured corner is re-run persisted through
+/// the same entry point and its run id captured in the readout's
+/// `persisted_runs` (see [`measure_op_with_overrides_persisted`] for the
+/// measure-first design and the failure rules). The flattened MOSFET
+/// models are checked against both the default device and model packages
+/// first, with the same messages the CLI corners path reports. The
+/// measure node's voltage is the corner result; a missing or non-finite
+/// node is a per-corner error naming the node (and, when missing, the
+/// available nodes).
 ///
 /// Corners are measured with [`run_corners_checked`], so a failing corner
 /// is reported in its own slot and never aborts the sweep: this returns
@@ -3153,7 +3207,7 @@ fn run_simulation_with_parameter_overrides(
 /// the engine has no temperature/supply hooks and the swept variable is
 /// the named schematic parameter, not temperature or supply;
 /// `model_overrides` is empty. The stored schematic file/revision are
-/// never modified and no result set is persisted.
+/// never modified; with `persist` on, only result runs are stored.
 fn run_simulate_corners(
     root: &Path,
     schematic_name: &str,
@@ -3161,6 +3215,7 @@ fn run_simulate_corners(
     parameter: &str,
     values: &[String],
     measure: &str,
+    persist: bool,
 ) -> Result<SimulateCornersReadout, String> {
     if !session_schematic.parameters().contains_key(parameter) {
         let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
@@ -3197,24 +3252,41 @@ fn run_simulate_corners(
         })?;
     let base_library =
         icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
+    // Persisted run id per corner, in corner order (`None` for a failed
+    // corner), collected beside the checked results `run_corners_checked`
+    // returns, exactly as the CLI corners closure does: the closure
+    // pushes exactly one entry per corner, including on early failures,
+    // so the two lists stay aligned position by position. All `None`
+    // (and the readout unchanged) when `persist` is off.
+    let persisted_runs = std::cell::RefCell::new(Vec::with_capacity(corners.len()));
     let results = run_corners_checked(&corners, |corner| {
-        let prefix = format!("{parameter}=");
-        let value = corner
-            .name
-            .strip_prefix(&prefix)
-            .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
-        // Only the swept parameter changes (see `measure_op_with_overrides`).
-        let overrides = BTreeMap::from([(parameter.to_string(), value.to_string())]);
-        measure_op_with_overrides(
-            root,
-            schematic_name,
-            session_schematic,
-            &base_library,
-            &devices,
-            &models,
-            &overrides,
-            measure,
-        )
+        let outcome: Result<(f64, Option<String>), String> = (|| {
+            let prefix = format!("{parameter}=");
+            let value = corner
+                .name
+                .strip_prefix(&prefix)
+                .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
+            // Only the swept parameter changes (see
+            // `measure_op_with_overrides_persisted`: probe first, then
+            // the persisted re-run only on a successful measure).
+            let overrides = BTreeMap::from([(parameter.to_string(), value.to_string())]);
+            measure_op_with_overrides_persisted(
+                root,
+                schematic_name,
+                session_schematic,
+                &base_library,
+                &devices,
+                &models,
+                &overrides,
+                measure,
+                persist,
+            )
+        })();
+        persisted_runs.borrow_mut().push(match &outcome {
+            Ok((_, run_id)) => run_id.clone(),
+            Err(_) => None,
+        });
+        outcome.map(|(voltage, _)| voltage)
     });
     let successful: Vec<f64> = results
         .iter()
@@ -3232,6 +3304,7 @@ fn run_simulate_corners(
     Ok(SimulateCornersReadout {
         corners: results,
         summary,
+        persisted_runs: persisted_runs.into_inner(),
     })
 }
 
@@ -3246,17 +3319,23 @@ fn run_simulate_corners(
 /// perturbed evaluations alike) -- the per-corner closure the CLI
 /// experiment commands carry inline.
 ///
-/// The overridden copy (never persisted) is flattened over the project
-/// library (`base_library`, every stored schematic with the named one
-/// replaced by its overridden copy) and run through
-/// [`icstudio_spice::run_netlist_simulation_with_solver`] at an operating
-/// point, [`icstudio_spice::AccuracyMode::Moderate`] accuracy, the dense
-/// solver, and no persistence -- neither GUI sweep exposes an
-/// accuracy/solver choice, documented like the CLI. The flattened
-/// MOSFET models are checked against both default packages first, with
-/// the same messages the CLI experiment paths report. The measure
-/// node's voltage is the result; a missing or non-finite node is an
-/// error naming the node (and, when missing, the available nodes).
+/// The overridden copy (itself never persisted as a schematic) is
+/// flattened over the project library (`base_library`, every stored
+/// schematic with the named one replaced by its overridden copy) and run
+/// through [`icstudio_spice::run_netlist_simulation_with_solver`] at an
+/// operating point, [`icstudio_spice::AccuracyMode::Moderate`] accuracy,
+/// and the dense solver -- neither GUI sweep exposes an accuracy/solver
+/// choice, documented like the CLI. The flattened MOSFET models are
+/// checked against both default packages first, with the same messages
+/// the CLI experiment paths report. The measure node's voltage is the
+/// result; a missing or non-finite node is an error naming the node
+/// (and, when missing, the available nodes).
+///
+/// This is the non-persisting form: the probe run never persists and the
+/// returned voltage is all the caller gets, exactly the historical
+/// behaviour every caller above (yield, optimize, sensitivity included)
+/// keeps. Corners and Monte Carlo, when their Persist toggle is on, call
+/// [`measure_op_with_overrides_persisted`] instead.
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides(
     root: &Path,
@@ -3268,6 +3347,46 @@ fn measure_op_with_overrides(
     overrides: &BTreeMap<String, String>,
     measure: &str,
 ) -> Result<f64, String> {
+    measure_op_with_overrides_persisted(
+        root,
+        schematic_name,
+        session_schematic,
+        base_library,
+        devices,
+        models,
+        overrides,
+        measure,
+        false,
+    )
+    .map(|(voltage, _)| voltage)
+}
+
+/// The persisted-capable form of [`measure_op_with_overrides`], mirroring
+/// the CLI `experiment corners`/`montecarlo --persist` measure-first
+/// design exactly: the measure is taken from a first non-persisted probe
+/// run (reproducing the legacy measure byte-for-byte), and only a
+/// successful measure is re-run -- the identical flattened netlist and
+/// operating-point parameters through the same
+/// [`icstudio_spice::run_netlist_simulation_with_solver`] entry point --
+/// with `persist=true`, capturing that run's `persisted_run()` id. A
+/// failing probe (for example an unknown measure node) stores no run
+/// and keeps its own error; a failed persisted re-run (or a persisted
+/// run that reports no run id) fails this corner/sample with a
+/// `persist failed: ...` error rather than reporting an unstored value,
+/// exactly as the CLI fails that corner. With `persist=false` this is
+/// the probe alone and the returned run id is always `None`.
+#[allow(clippy::too_many_arguments)]
+fn measure_op_with_overrides_persisted(
+    root: &Path,
+    schematic_name: &str,
+    session_schematic: &Schematic,
+    base_library: &BTreeMap<String, Schematic>,
+    devices: &DevicePackage,
+    models: &icstudio_models::DeviceModelPackage,
+    overrides: &BTreeMap<String, String>,
+    measure: &str,
+    persist: bool,
+) -> Result<(f64, Option<String>), String> {
     let top = session_schematic
         .with_overridden_parameters(overrides)
         .map_err(|error| error.to_string())?;
@@ -3297,40 +3416,73 @@ fn measure_op_with_overrides(
             ));
         }
     }
-    // Operating point at Moderate accuracy with the dense solver and no
-    // persistence (see the function docs).
-    let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
-        root,
-        &flattened,
-        schematic_name,
-        models,
-        &icstudio_spice::Analysis::Op,
-        icstudio_spice::AccuracyMode::Moderate,
-        false,
-        SolverKind::Dense,
-        false,
-    )
-    .map_err(|error| error.message().to_string())?;
-    match run_summary
-        .node_voltages()
-        .iter()
-        .find(|(node, _)| node.as_str() == measure)
-    {
-        Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-        Some((_, voltage)) => Err(format!(
-            "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-             '{schematic_name}'"
-        )),
-        None => Err(format!(
-            "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-            bounded_store_names(
-                &run_summary
-                    .node_voltages()
-                    .iter()
-                    .map(|(node, _)| node.clone())
-                    .collect::<Vec<_>>()
+    // The probe measure: operating point at Moderate accuracy with the
+    // dense solver and no persistence (see the function docs). It runs
+    // first and unchanged whatever `persist` is, so the measured value
+    // and every probe error are exactly the legacy ones.
+    let measured = (|| {
+        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+            root,
+            &flattened,
+            schematic_name,
+            models,
+            &icstudio_spice::Analysis::Op,
+            icstudio_spice::AccuracyMode::Moderate,
+            false,
+            SolverKind::Dense,
+            false,
+        )
+        .map_err(|error| error.message().to_string())?;
+        match run_summary
+            .node_voltages()
+            .iter()
+            .find(|(node, _)| node.as_str() == measure)
+        {
+            Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+            Some((_, voltage)) => Err(format!(
+                "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                 '{schematic_name}'"
+            )),
+            None => Err(format!(
+                "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                 available: {}",
+                bounded_store_names(
+                    &run_summary
+                        .node_voltages()
+                        .iter()
+                        .map(|(node, _)| node.clone())
+                        .collect::<Vec<_>>()
+                )
+            )),
+        }
+    })();
+    match measured {
+        Ok(voltage) if persist => {
+            // Only a successful measure is re-run persisted, through the
+            // same entry point with `persist=true` (the path CLI
+            // `simulate --persist` uses); the returned run id is the
+            // stored run's identity. A persistence failure fails this
+            // corner/sample (see the function docs).
+            let persisted = icstudio_spice::run_netlist_simulation_with_solver(
+                root,
+                &flattened,
+                schematic_name,
+                models,
+                &icstudio_spice::Analysis::Op,
+                icstudio_spice::AccuracyMode::Moderate,
+                true,
+                SolverKind::Dense,
+                false,
             )
-        )),
+            .map_err(|error| format!("persist failed: {}", error.message()))?;
+            let run_id = persisted
+                .persisted_run()
+                .ok_or_else(|| "persist failed: simulation produced no persisted run".to_string())?
+                .to_string();
+            Ok((voltage, Some(run_id)))
+        }
+        Ok(voltage) => Ok((voltage, None)),
+        Err(error) => Err(error),
     }
 }
 
@@ -3351,11 +3503,16 @@ fn measure_op_with_overrides(
 /// the session copy by its [`std::fmt::Display`] text in ABSOLUTE base
 /// units -- no suffix scaling, so `uniform(1000,3000)` for a resistor
 /// draws 1000..3000 ohms -- the copy is flattened and measured at an
-/// operating point through [`measure_op_with_overrides`] (Moderate
-/// accuracy, dense solver, no persistence, the GUI exposing no
-/// accuracy/solver choice for a run, documented like the CLI). The
-/// stored schematic file/revision are never modified and no result set
-/// is persisted.
+/// operating point through [`measure_op_with_overrides_persisted`]
+/// (Moderate accuracy, dense solver, the GUI exposing no accuracy/solver
+/// choice for a run, documented like the CLI). With `persist` off (the
+/// default) there is no persistence and no result set is stored, the
+/// legacy behaviour; with it on, each successfully measured sample is
+/// re-run persisted through the same entry point and its run id captured
+/// in the readout's `persisted_runs` (see
+/// [`measure_op_with_overrides_persisted`] for the measure-first design
+/// and the failure rules). The stored schematic file/revision are never
+/// modified; with `persist` on, only result runs are stored.
 ///
 /// Samples are iterated manually over the draws rather than through
 /// synthesized `sample-<index>` corners, mirroring the CLI: a Monte
@@ -3371,6 +3528,7 @@ fn measure_op_with_overrides(
 /// project-library load failure -- return `Err`, and the caller reports
 /// those in the inspector error slot without touching any previous
 /// readout.
+#[allow(clippy::too_many_arguments)]
 fn run_simulate_montecarlo(
     root: &Path,
     schematic_name: &str,
@@ -3379,6 +3537,7 @@ fn run_simulate_montecarlo(
     seed: u64,
     samples: usize,
     measure: &str,
+    persist: bool,
 ) -> Result<SimulateMonteCarloReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -3421,6 +3580,10 @@ fn run_simulate_montecarlo(
     // and does not abort the run.
     let mut outcomes: Vec<(BTreeMap<String, f64>, Result<f64, String>)> =
         Vec::with_capacity(draws.len());
+    // Persisted run id per sample, in draw order, aligned with `outcomes`
+    // by position (see [`SimulateMonteCarloReadout`]); all `None` when
+    // `persist` is off.
+    let mut persisted_runs: Vec<Option<String>> = Vec::with_capacity(draws.len());
     for draw in &draws {
         // Drawn values are absolute base units: the `{}` Display text is
         // the override string (no suffix scaling).
@@ -3428,7 +3591,7 @@ fn run_simulate_montecarlo(
             .iter()
             .map(|(name, value)| (name.clone(), format!("{value}")))
             .collect();
-        let result = measure_op_with_overrides(
+        let (result, persisted_run) = match measure_op_with_overrides_persisted(
             root,
             schematic_name,
             session_schematic,
@@ -3437,7 +3600,12 @@ fn run_simulate_montecarlo(
             &models,
             &overrides,
             measure,
-        );
+            persist,
+        ) {
+            Ok((value, run_id)) => (Ok(value), run_id),
+            Err(error) => (Err(error), None),
+        };
+        persisted_runs.push(persisted_run);
         outcomes.push((draw.clone(), result));
     }
     let successful: Vec<f64> = outcomes
@@ -3457,6 +3625,7 @@ fn run_simulate_montecarlo(
         samples: outcomes,
         summary,
         algorithm: MONTE_CARLO_ALGORITHM_VERSION,
+        persisted_runs,
     })
 }
 
@@ -3944,11 +4113,29 @@ struct SchematicCanvas {
     /// failure, and cleared only by the next completed sweep -- see
     /// [`Workbench::run_corners`].
     simulation_corners: Option<SimulateCornersReadout>,
+    /// Whether the next corners sweep stores each successfully measured
+    /// corner as a result run (CLI `experiment corners --persist`), via
+    /// the Persist toggle chip on its micro-row below the corners row
+    /// (`inspector-simulate-corners-persist-toggle`). Default off, which
+    /// is the byte-identical legacy behaviour: nothing is stored and the
+    /// readout carries no run ids. Session-only UI state on this canvas:
+    /// never persisted in the schematic, the workspace file, or history
+    /// (history still records only the summary, as in the CLI).
+    simulation_corners_persist: bool,
     /// Last Monte Carlo readout of the Simulation section; `None` until
     /// a run completes. Kept (not cleared) by a later whole-action input
     /// failure, and replaced only by the next completed run -- see
     /// [`Workbench::run_montecarlo`].
     simulation_monte_carlo: Option<SimulateMonteCarloReadout>,
+    /// Whether the next Monte Carlo run stores each successfully
+    /// measured sample as a result run (CLI `experiment montecarlo
+    /// --persist`), via the Persist toggle chip on its micro-row below
+    /// the Monte Carlo row (`inspector-simulate-mc-persist-toggle`). Default off, which is
+    /// the byte-identical legacy behaviour: nothing is stored and the
+    /// readout carries no run ids. Session-only UI state like
+    /// `simulation_corners_persist` above, and independent of it:
+    /// turning one toggle on never turns the other on.
+    simulation_monte_carlo_persist: bool,
     /// Last yield readout of the Simulation section; `None` until a run
     /// completes. Kept (not cleared) by a later whole-action input
     /// failure, and replaced only by the next completed run -- see
@@ -6969,7 +7156,9 @@ impl Workbench {
             simulation: None,
             simulation_controls: SimulationControls::default(),
             simulation_corners: None,
+            simulation_corners_persist: false,
             simulation_monte_carlo: None,
+            simulation_monte_carlo_persist: false,
             simulation_yield: None,
             simulation_optimize: None,
             simulation_sensitivity: None,
@@ -7052,7 +7241,9 @@ impl Workbench {
                 simulation: None,
                 simulation_controls: SimulationControls::default(),
                 simulation_corners: None,
+                simulation_corners_persist: false,
                 simulation_monte_carlo: None,
+                simulation_monte_carlo_persist: false,
                 simulation_yield: None,
                 simulation_optimize: None,
                 simulation_sensitivity: None,
@@ -11127,6 +11318,29 @@ impl Workbench {
         }
     }
 
+    /// Toggles whether the next corners sweep persists each successfully
+    /// measured corner (the Persist chip on its micro-row below the
+    /// corners row, `inspector-simulate-corners-persist-toggle`, in the adaptive
+    /// toggle-chip pattern). Default off; flipping it is session-only
+    /// state on the canvas and simulates/stores nothing by itself. It is
+    /// independent of the Monte Carlo toggle.
+    fn toggle_simulation_corners_persist(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_corners_persist = !canvas.simulation_corners_persist;
+        }
+    }
+
+    /// Toggles whether the next Monte Carlo run persists each
+    /// successfully measured sample (the Persist chip on its micro-row
+    /// below the Monte Carlo row, `inspector-simulate-mc-persist-toggle`). Default off;
+    /// session-only, and independent of the corners toggle (see
+    /// [`Workbench::toggle_simulation_corners_persist`]).
+    fn toggle_simulation_montecarlo_persist(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_monte_carlo_persist = !canvas.simulation_monte_carlo_persist;
+        }
+    }
+
     /// Runs the opened schematic with the analysis, solver, and adaptive
     /// choices of the Simulation section.
     ///
@@ -11229,9 +11443,15 @@ impl Workbench {
     /// session edits sweep exactly as Simulate sees them); without one it
     /// reports the same `no editable schematic is open` named error.
     /// Ephemeral/read-only canvases have no Simulation corners controls
-    /// at all. The sweep is operating-point only (dense, Moderate, no
-    /// persistence -- see [`run_simulate_corners`]); the analysis/solver
-    /// chips of the single-run controls do not apply to it.
+    /// at all. The sweep is operating-point only (dense, Moderate; see
+    /// [`run_simulate_corners`]); the analysis/solver chips of the
+    /// single-run controls do not apply to it. The corners Persist toggle
+    /// chip on its micro-row below the corners row
+    /// (`inspector-simulate-corners-persist-toggle`, default off) makes each successful corner also store its result
+    /// run and appends that run id to its readout row, mirroring CLI
+    /// `experiment corners --persist`; off stores nothing and the readout
+    /// is byte-identical to the legacy one. History recording is
+    /// unchanged either way (summary only, never run ids), as in the CLI.
     ///
     /// Whole-action input failures -- an empty param or measure field, a
     /// bad values field ([`parse_simulate_corner_values`]), an undeclared
@@ -11254,19 +11474,27 @@ impl Workbench {
     /// structured-partial contract. The single-run summary and pin
     /// annotations are never touched by a sweep.
     fn run_corners(&mut self, cx: &mut Context<Self>) {
-        let Some((root, name, session_schematic, parameter_text, values_text, measure_text)) =
-            self.schematic.as_ref().and_then(|canvas| {
-                let session = canvas.session.as_ref()?;
-                let form = session.form.as_ref()?;
-                Some((
-                    session.root.clone(),
-                    session.name.clone(),
-                    session.schematic.clone(),
-                    form.corners_param.read(cx).value().to_string(),
-                    form.corners_values.read(cx).value().to_string(),
-                    form.corners_measure.read(cx).value().to_string(),
-                ))
-            })
+        let Some((
+            root,
+            name,
+            session_schematic,
+            parameter_text,
+            values_text,
+            measure_text,
+            persist,
+        )) = self.schematic.as_ref().and_then(|canvas| {
+            let session = canvas.session.as_ref()?;
+            let form = session.form.as_ref()?;
+            Some((
+                session.root.clone(),
+                session.name.clone(),
+                session.schematic.clone(),
+                form.corners_param.read(cx).value().to_string(),
+                form.corners_values.read(cx).value().to_string(),
+                form.corners_measure.read(cx).value().to_string(),
+                canvas.simulation_corners_persist,
+            ))
+        })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
             return;
@@ -11300,6 +11528,7 @@ impl Workbench {
             parameter,
             &values,
             measure,
+            persist,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -11364,9 +11593,18 @@ impl Workbench {
     /// them); without one it reports the same
     /// `no editable schematic is open` named error. Ephemeral/read-only
     /// canvases have no Simulation Monte Carlo controls at all. The run
-    /// is operating-point only (dense, Moderate, no persistence -- see
+    /// is operating-point only (dense, Moderate; see
     /// [`run_simulate_montecarlo`]); the analysis/solver chips of the
-    /// single-run controls do not apply to it.
+    /// single-run controls do not apply to it. The Monte Carlo Persist
+    /// toggle chip on its micro-row below the Monte Carlo row
+    /// (`inspector-simulate-mc-persist-toggle`,
+    /// default off, independent of the corners toggle) makes each
+    /// successful sample also store its result run and appends that run
+    /// id to its readout row, mirroring CLI `experiment montecarlo
+    /// --persist`; off stores nothing and the readout (16-row display
+    /// cap included) is byte-identical to the legacy one. History
+    /// recording is unchanged either way (summary only, never run ids),
+    /// as in the CLI.
     ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
@@ -11400,6 +11638,7 @@ impl Workbench {
             samples_text,
             variations_text,
             measure_text,
+            persist,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -11412,6 +11651,7 @@ impl Workbench {
                 form.monte_carlo_variations.read(cx).value().to_string(),
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
+                canvas.simulation_monte_carlo_persist,
             ))
         })
         else {
@@ -11458,6 +11698,7 @@ impl Workbench {
             seed,
             samples_count,
             measure,
+            persist,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -26370,11 +26611,19 @@ fn layout_tree(
             );
     }
     if canvas.scene.truncated() {
+        // Either cap can truncate the scene: the nesting depth cap
+        // ([`MAX_DEPTH`]) or the total flattened-shape cap
+        // ([`MAX_FLATTENED_SHAPES`]) -- see `crate::layout_scene`, where
+        // both report through the one `truncated` flag. The label names
+        // both actual constants so a shape-cap cut is never misread as a
+        // depth cut (issue #35).
         panel = panel.child(
-            Label::new(format!("depth limit: {MAX_DEPTH}"))
-                .id("layout-depth-limit")
-                .text_size(gpui_kit::px(type_.caption))
-                .text_color(ink(palette.warning)),
+            Label::new(format!(
+                "scene truncated (depth limit {MAX_DEPTH} / shape cap {MAX_FLATTENED_SHAPES})"
+            ))
+            .id("layout-depth-limit")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.warning)),
         );
     }
     panel
@@ -31467,6 +31716,31 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            // Corners Persist toggle (CLI `experiment corners
+            // --persist`) on its own micro-row directly below the corners
+            // row, in the adaptive-toggle chip pattern (`aria_toggled`,
+            // default off). Joining it onto the corners row was measured
+            // first and does not fit: the row already carries two labelled
+            // fields plus the Corners and Save buttons at their
+            // min-content widths, and the extra chip fell outside the
+            // 288 px inspector (the headless harness reported it not
+            // visible and unclickable) -- the same measured overflow as
+            // the sensitivity Save button's micro-row below. One chip row
+            // is the minimum that stays clickable; the corners tests use
+            // the taller window helper for the added height (see
+            // `corners_workbench`).
+            simulation =
+                simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
+                    simulation_chip(
+                        "inspector-simulate-corners-persist-toggle",
+                        "Persist",
+                        canvas.simulation_corners_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_corners_persist(),
+                    ),
+                ));
             simulation = simulation.child(
                 div()
                     .flex()
@@ -31529,6 +31803,27 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            // Monte Carlo Persist toggle (CLI `experiment montecarlo
+            // --persist`) on its own micro-row directly below the Monte
+            // Carlo row, like the corners chip above: joining it onto
+            // this row (three labelled fields plus the MC and Save
+            // buttons already fill the 288 px inspector at min-content
+            // widths) pushes it outside the panel, so the micro-row is
+            // the minimum clickable placement. Independent of the corners
+            // toggle; the Monte Carlo tests already use the taller window
+            // helper, which absorbs the added row.
+            simulation =
+                simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
+                    simulation_chip(
+                        "inspector-simulate-mc-persist-toggle",
+                        "Persist",
+                        canvas.simulation_monte_carlo_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_montecarlo_persist(),
+                    ),
+                ));
             simulation = simulation.child(
                 div()
                     .flex()
@@ -31854,7 +32149,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             for (index, (name, result)) in corners.corners.iter().enumerate() {
                 readout = readout.child(info_row(
                     format!("inspector-simulate-corners-{index}"),
-                    SimulateCornersReadout::line(name, result),
+                    SimulateCornersReadout::line(
+                        name,
+                        result,
+                        corners.persisted_runs.get(index).and_then(Option::as_deref),
+                    ),
                 ));
             }
             readout = readout.child(info_row(
@@ -31889,7 +32188,15 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             {
                 readout = readout.child(info_row(
                     format!("inspector-simulate-mc-{index}"),
-                    SimulateMonteCarloReadout::line(index, parameters, result),
+                    SimulateMonteCarloReadout::line(
+                        index,
+                        parameters,
+                        result,
+                        monte_carlo
+                            .persisted_runs
+                            .get(index)
+                            .and_then(Option::as_deref),
+                    ),
                 ));
             }
             if monte_carlo.samples.len() > displayed {
@@ -37836,7 +38143,18 @@ mod tests {
     }
 
     /// Temp project holding the parameterized divider, opened with its
-    /// session form created (two frames), for the corners tests.
+    /// session form created (two frames) in the taller window, for the
+    /// corners tests.
+    ///
+    /// Tall-window rationale: the corners and Monte Carlo Persist toggle
+    /// chips each take a micro-row below their action rows (joining the
+    /// rows was measured to push the chip outside the 288 px inspector,
+    /// see the render-site comments), adding two inspector rows above
+    /// the corners readout. At the default window height the toggle
+    /// chips/readout fall toward the visible fold the headless harness
+    /// clicks in; the taller window (see `open_tall_workbench`) keeps
+    /// them in view without touching any assertion, the same approach as
+    /// `montecarlo_workbench`.
     fn corners_workbench(
         cx: &mut TestAppContext,
         project: &str,
@@ -37852,7 +38170,7 @@ mod tests {
         SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
             .expect("save divider");
         let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
-        let (window, content) = open_workbench(cx, workbench);
+        let (window, content) = open_tall_workbench(cx, workbench);
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
@@ -38202,6 +38520,239 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_corners_persist_toggle_stores_one_run_per_corner(cx: &mut TestAppContext) {
+        let (root, window, content) = corners_workbench(cx, "simulate-corners-persist");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The Persist toggle chip sits on the corners row, default
+            // off, in the adaptive-toggle pattern; the Monte Carlo toggle
+            // is independent and also off.
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-persist-toggle")
+                    .is_some()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            // Persist off (the default): the legacy readout lines carry
+            // no run id token and nothing is stored.
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            for (index, corner) in ["rval=1k", "rval=2k", "rval=3k"].iter().enumerate() {
+                let line = window
+                    .find(format!("inspector-simulate-corners-{index}"))
+                    .value()
+                    .expect("corner line")
+                    .to_string();
+                assert!(
+                    line.starts_with(&format!("{corner} = ")),
+                    "off line {index}: {line}"
+                );
+                assert!(
+                    !line.contains('\u{00b7}'),
+                    "persist off appends no run id: {line}"
+                );
+            }
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: each successful corner's row gains its
+            // persisted run id after the value; the summary line is
+            // unchanged.
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the corners toggle does not turn on the Monte Carlo toggle"
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let mut run_ids: Vec<String> = Vec::new();
+            for (index, (corner, expected)) in
+                [("rval=1k", 0.5), ("rval=2k", 1.0 / 3.0), ("rval=3k", 0.25)]
+                    .iter()
+                    .enumerate()
+            {
+                let line = window
+                    .find(format!("inspector-simulate-corners-{index}"))
+                    .value()
+                    .expect("corner line")
+                    .to_string();
+                let (value_part, run_id) = line
+                    .split_once(" \u{00b7} ")
+                    .unwrap_or_else(|| panic!("line {index} carries a run id: {line}"));
+                let measured: f64 = value_part
+                    .strip_prefix(&format!("{corner} = "))
+                    .unwrap_or_else(|| panic!("line {index} names its corner: {line}"))
+                    .parse()
+                    .unwrap_or_else(|_| panic!("line {index} shows a number: {line}"));
+                assert!(
+                    (measured - expected).abs() < 1e-6,
+                    "corner {corner}: {measured}, expected {expected}"
+                );
+                assert!(
+                    run_id.starts_with("divider-op-"),
+                    "corner {corner} run id: {run_id}"
+                );
+                run_ids.push(run_id.to_string());
+            }
+            let distinct: std::collections::BTreeSet<&str> =
+                run_ids.iter().map(String::as_str).collect();
+            assert_eq!(distinct.len(), 3, "distinct run ids: {run_ids:?}");
+            let summary_line = window
+                .find("inspector-simulate-corners-summary")
+                .value()
+                .expect("summary line")
+                .to_string();
+            assert!(
+                summary_line.starts_with("summary: count 3"),
+                "{summary_line}"
+            );
+        })
+        .unwrap();
+
+        // The readout mirrors the CLI `persistedRuns`: one distinct run
+        // id per corner, in corner order, and the result store holds
+        // exactly those runs.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+            })
+            .expect("corners readout");
+        let stored_ids: Vec<String> = readout
+            .persisted_runs
+            .iter()
+            .map(|run| run.clone().expect("persisted run id per corner"))
+            .collect();
+        assert_eq!(stored_ids.len(), 3);
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let mut expected_listed = stored_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+
+        // Results stats on the middle persisted run (`rval=2k`) match
+        // that corner's measured `out` voltage, 1/3 (read back through
+        // the store, as CLI `results stats` would see it).
+        let middle = &stored_ids[1];
+        let set = ResultStore::open(&results_dir.join(middle)).expect("open persisted run");
+        let out_signal = set.signals().get("out").expect("`out` signal");
+        for value in &out_signal.values {
+            assert!((value - 1.0 / 3.0).abs() < 1e-9, "stored out value {value}");
+        }
+        let stats = compute_waveform_stats(&set).expect("stats over persisted run");
+        let (_, summary) = stats
+            .signals
+            .iter()
+            .find(|(name, _)| name == "out")
+            .expect("`out` stats");
+        for field_value in [summary.mean, summary.min, summary.max, summary.p50] {
+            assert!(
+                (field_value - 1.0 / 3.0).abs() < 1e-9,
+                "persisted-run stats match the corner value: {field_value}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn simulate_corners_persist_on_failed_measure_stores_no_run(cx: &mut TestAppContext) {
+        let (root, window, content) =
+            corners_workbench(cx, "simulate-corners-persist-missing-node");
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "missing-node");
+            window.click("inspector-simulate-corners-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-corners-button", cx);
+
+            // The action still succeeds (structured partial results):
+            // every row shows its probe error and no run id, and the
+            // summary is the literal none line.
+            assert!(window.try_find("inspector-error").is_none());
+            for (index, corner) in ["rval=1k", "rval=2k", "rval=3k"].iter().enumerate() {
+                let line = window
+                    .find(format!("inspector-simulate-corners-{index}"))
+                    .value()
+                    .expect("corner line")
+                    .to_string();
+                assert!(line.starts_with(&format!("{corner}: error ")), "{line}");
+                assert!(
+                    line.contains("unknown measure node 'missing-node'"),
+                    "{line}"
+                );
+            }
+            assert_eq!(
+                window.find("inspector-simulate-corners-summary").value(),
+                Some("summary: none")
+            );
+        })
+        .unwrap();
+
+        // No run was stored for any failed corner, and the readout's
+        // persisted positions are all null.
+        assert!(!results_dir.exists());
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_corners
+                    .clone()
+            })
+            .expect("corners readout");
+        assert_eq!(
+            readout.persisted_runs,
+            vec![None, None, None],
+            "failed corners carry no persisted run"
+        );
     }
 
     #[test]
@@ -38971,6 +39522,140 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_montecarlo_persist_toggle_stores_one_distinct_run_per_sample(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = montecarlo_workbench(cx, "simulate-montecarlo-persist");
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The MC Persist toggle chip sits on the Monte Carlo row,
+            // default off, independent of the corners toggle.
+            assert!(
+                window
+                    .try_find("inspector-simulate-mc-persist-toggle")
+                    .is_some()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "3",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+
+            // Persist off (the default): no run id token on any row and
+            // nothing stored.
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            for index in 0..3 {
+                let line = window
+                    .find(format!("inspector-simulate-mc-{index}"))
+                    .value()
+                    .expect("sample line")
+                    .to_string();
+                assert!(
+                    !line.contains('\u{00b7}'),
+                    "persist off appends no run id: {line}"
+                );
+            }
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: each successful sample's row gains its run id;
+            // the summary and algorithm lines are unchanged.
+            window.click("inspector-simulate-mc-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the Monte Carlo toggle does not turn on the corners toggle"
+            );
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let mut run_ids: Vec<String> = Vec::new();
+            for index in 0..3 {
+                let line = window
+                    .find(format!("inspector-simulate-mc-{index}"))
+                    .value()
+                    .expect("sample line")
+                    .to_string();
+                let (_, run_id) = line
+                    .split_once(" \u{00b7} ")
+                    .unwrap_or_else(|| panic!("sample {index} carries a run id: {line}"));
+                assert!(
+                    run_id.starts_with("divider-op-"),
+                    "sample {index} run id: {run_id}"
+                );
+                run_ids.push(run_id.to_string());
+            }
+            let distinct: std::collections::BTreeSet<&str> =
+                run_ids.iter().map(String::as_str).collect();
+            assert_eq!(distinct.len(), 3, "distinct run ids: {run_ids:?}");
+            let summary_line = window
+                .find("inspector-simulate-mc-summary")
+                .value()
+                .expect("summary line")
+                .to_string();
+            assert!(
+                summary_line.starts_with("summary: count 3"),
+                "{summary_line}"
+            );
+            assert_eq!(
+                window.find("inspector-simulate-mc-algorithm").value(),
+                Some(format!("algorithm: {MONTE_CARLO_ALGORITHM_VERSION}").as_str())
+            );
+        })
+        .unwrap();
+
+        // The readout mirrors the CLI `persistedRuns`: one distinct run
+        // id per sample in draw order, and the store holds those runs.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_monte_carlo
+                    .clone()
+            })
+            .expect("monte carlo readout");
+        let stored_ids: Vec<String> = readout
+            .persisted_runs
+            .iter()
+            .map(|run| run.clone().expect("persisted run id per sample"))
+            .collect();
+        assert_eq!(stored_ids.len(), 3);
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let mut expected_listed = stored_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
     }
 
     /// Temp project holding the parameterized divider, opened with its
@@ -56491,6 +57176,74 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             on_disk.cells["LEAF"].shapes[0].geometry,
             Geometry::Rectangle(LayoutRect::new(0, 0, 110, 40).unwrap())
         );
+    }
+
+    /// A scene cut by either flattening cap shows the one truncated
+    /// warning naming BOTH caps from their constants, so a shape-cap cut
+    /// is never misattributed to depth alone (issue #35 remainder). The
+    /// chain below exceeds [`MAX_DEPTH`] nesting, which sets the same
+    /// `truncated` flag the shape cap sets.
+    #[gpui_kit::test]
+    fn layout_truncated_scene_label_names_depth_and_shape_caps(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // A linear chain C0 -> C1 -> ... deeper than MAX_DEPTH, one
+        // shape per cell, so the depth cap cuts the walk.
+        let cells = (0..=MAX_DEPTH + 3)
+            .map(|depth| {
+                let name = format!("C{depth}");
+                let instances = if depth < MAX_DEPTH + 3 {
+                    vec![LayoutInstance {
+                        name: format!("c{}", depth + 1),
+                        cell: format!("C{}", depth + 1),
+                        origin: (0, 0),
+                        transform: Transform::R0,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                (
+                    name.clone(),
+                    LayoutCell {
+                        name,
+                        shapes: vec![rectangle(1, 0, 0, 0, 10, 10)],
+                        instances,
+                    },
+                )
+            })
+            .collect();
+        let layout = Layout {
+            name: "deep".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "C0".to_string(),
+            cells,
+        };
+        let root = TempRoot::new();
+        assert_eq!(
+            LayoutStore::save_at(root.path(), 0, &layout).expect("save fixture"),
+            1
+        );
+        let workbench = Workbench::open_layout(root.path(), "deep").expect("open layout");
+        // The taller window (assertions unchanged): the layout panel
+        // sits below the stored-designs forms in the Hierarchy panel,
+        // outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("layout-depth-limit").value(),
+                Some(
+                    format!(
+                        "scene truncated (depth limit {MAX_DEPTH} / shape cap \
+                         {MAX_FLATTENED_SHAPES})"
+                    )
+                    .as_str()
+                ),
+                "the truncated label covers both caps from the actual constants"
+            );
+        })
+        .unwrap();
     }
 
     /// Nested descend accumulates the instance path, and each ascend
