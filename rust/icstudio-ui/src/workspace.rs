@@ -16,6 +16,11 @@ use std::path::{Path, PathBuf};
 use icstudio_platform::json::{self, JsonValue};
 
 /// Schema version of the workspace file.
+///
+/// Additive optional session fields (`displayResourcesPath`,
+/// `routerOptions`) do not bump this version: an absent or null field
+/// loads as `None`, and older readers ignore an unknown key, so the
+/// version only changes for a breaking shape change.
 pub const SCHEMA_VERSION: i64 = 1;
 
 /// Directory under the project root that holds UI session state.
@@ -524,6 +529,62 @@ impl Workspace {
     }
 }
 
+/// Routing options remembered for the next open, as plain integers.
+///
+/// Session state only: the workbench re-validates the values as its
+/// routing options on restore, so a hand-edited file with out-of-range
+/// values falls back to the documented routing defaults instead of
+/// failing the open. Width and clearance must be positive; via cost
+/// and rip-up iterations may be zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredRouterOptions {
+    /// Wire width in database units.
+    pub width: u64,
+    /// Edge-to-edge clearance in database units.
+    pub clearance: u64,
+    /// A* cost of one via transition in grid steps.
+    pub via_cost: u64,
+    /// Maximum rip-up iterations for the batch router.
+    pub max_ripup_iterations: u64,
+}
+
+impl StoredRouterOptions {
+    /// Parses one `routerOptions` object; a missing or mistyped field
+    /// is a parse error naming the JSON key.
+    fn from_json(value: &JsonValue) -> Result<StoredRouterOptions, WorkspaceError> {
+        if !matches!(value, JsonValue::Object(_)) {
+            return Err(error("routerOptions is not an object"));
+        }
+        let width = router_option_u64(value, "width")?;
+        let clearance = router_option_u64(value, "clearance")?;
+        let via_cost = router_option_u64(value, "viaCost")?;
+        let max_ripup_iterations = router_option_u64(value, "maxRipupIterations")?;
+        if width == 0 {
+            return Err(error("routerOptions.width must be positive"));
+        }
+        if clearance == 0 {
+            return Err(error("routerOptions.clearance must be positive"));
+        }
+        Ok(StoredRouterOptions {
+            width,
+            clearance,
+            via_cost,
+            max_ripup_iterations,
+        })
+    }
+}
+
+/// One non-negative integer field of a `routerOptions` object.
+fn router_option_u64(value: &JsonValue, key: &str) -> Result<u64, WorkspaceError> {
+    let field = value
+        .get(key)
+        .ok_or_else(|| error(format!("routerOptions is missing {key}")))?;
+    field
+        .as_i64()
+        .and_then(|number| u64::try_from(number).ok())
+        .ok_or_else(|| error(format!("routerOptions.{key} is not a non-negative integer")))
+}
+
 /// Everything persisted to the workspace file: the live layout and the named
 /// user workspaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -539,6 +600,14 @@ pub struct WorkspaceFile {
     /// the error surfaced instead of failing the open. `None` (the field is
     /// absent or null in older files) means no file was ever loaded.
     pub display_resources_path: Option<String>,
+    /// Routing options remembered for the next open.
+    ///
+    /// Session state only, like `display_resources_path`: the
+    /// workbench keeps its last successfully parsed options and writes
+    /// them here on save. `None` (the field is absent or null in older
+    /// files, or no routing form was ever successfully parsed) means
+    /// the next open starts from the routing defaults.
+    pub router_options: Option<StoredRouterOptions>,
 }
 
 impl Default for WorkspaceFile {
@@ -547,6 +616,7 @@ impl Default for WorkspaceFile {
             current: Workspace::default_layout(),
             saved: BTreeMap::new(),
             display_resources_path: None,
+            router_options: None,
         }
     }
 }
@@ -581,6 +651,14 @@ impl WorkspaceFile {
             None => "null".to_string(),
         };
         let _ = writeln!(out, "  \"displayResourcesPath\": {display_resources_path},");
+        let router_options = match &self.router_options {
+            Some(options) => format!(
+                "{{\"width\": {}, \"clearance\": {}, \"viaCost\": {}, \"maxRipupIterations\": {}}}",
+                options.width, options.clearance, options.via_cost, options.max_ripup_iterations,
+            ),
+            None => "null".to_string(),
+        };
+        let _ = writeln!(out, "  \"routerOptions\": {router_options},");
         if self.saved.is_empty() {
             out.push_str("  \"saved\": {}\n");
         } else {
@@ -635,10 +713,18 @@ impl WorkspaceFile {
                 }
             },
         };
+        // Absent or null predates the router-options session field (an
+        // additive field, so `SCHEMA_VERSION` is unchanged) and loads
+        // as "no options remembered"; a present non-object is corrupt.
+        let router_options = match value.get("routerOptions") {
+            None | Some(JsonValue::Null) => None,
+            Some(other) => Some(StoredRouterOptions::from_json(other)?),
+        };
         Ok(WorkspaceFile {
             current,
             saved,
             display_resources_path,
+            router_options,
         })
     }
 }
@@ -825,6 +911,73 @@ mod tests {
     }
 
     #[test]
+    fn router_options_absent_in_older_files_load_as_none() {
+        // Files written before the router-options session field existed
+        // carry no key at all; they load with no remembered options,
+        // exactly like the display-resources field. The key is still
+        // always emitted (null when unset), mirroring that precedent,
+        // and no schemaVersion bump separates the two shapes.
+        let older = WorkspaceFile::default()
+            .to_json()
+            .replace("  \"routerOptions\": null,\n", "");
+        assert!(!older.contains("routerOptions"), "{older}");
+        let parsed = WorkspaceFile::parse(&older).expect("older file parses");
+        assert_eq!(parsed.router_options, None);
+    }
+
+    #[test]
+    fn router_options_round_trip_and_malformed_values_are_rejected() {
+        let options = StoredRouterOptions {
+            width: 40,
+            clearance: 30,
+            via_cost: 7,
+            max_ripup_iterations: 3,
+        };
+        let file = WorkspaceFile {
+            router_options: Some(options),
+            ..WorkspaceFile::default()
+        };
+        let text = file.to_json();
+        assert!(
+            text.contains(
+                "\"routerOptions\": {\"width\": 40, \"clearance\": 30, \
+                 \"viaCost\": 7, \"maxRipupIterations\": 3}"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            WorkspaceFile::parse(&text)
+                .expect("round-trip")
+                .router_options,
+            Some(options)
+        );
+        // Unset options are emitted as an explicit null.
+        assert!(
+            WorkspaceFile::default()
+                .to_json()
+                .contains("\"routerOptions\": null")
+        );
+
+        // Wrong types follow the displayResourcesPath discipline: a
+        // named parse error, not a silent fallback.
+        for malformed in [
+            text.replace(
+                "\"routerOptions\": {\"width\": 40, \"clearance\": 30, \"viaCost\": 7, \
+                 \"maxRipupIterations\": 3}",
+                "\"routerOptions\": 7",
+            ),
+            text.replace("\"width\": 40", "\"width\": \"40\""),
+            text.replace("\"width\": 40", "\"width\": -1"),
+            text.replace("\"viaCost\": 7, ", ""),
+            text.replace("\"width\": 40", "\"width\": 0"),
+            text.replace("\"clearance\": 30", "\"clearance\": 0"),
+        ] {
+            let error = WorkspaceFile::parse(&malformed).unwrap_err();
+            assert!(error.0.contains("routerOptions"), "{error} in {malformed}");
+        }
+    }
+
+    #[test]
     fn file_round_trips_through_the_project_root() {
         let root = std::env::temp_dir().join(format!(
             "icstudio-workspace-{}-{}",
@@ -841,6 +994,12 @@ mod tests {
             current: Activity::Verification.preset(),
             saved: BTreeMap::new(),
             display_resources_path: Some("displays/demo.display".to_string()),
+            router_options: Some(StoredRouterOptions {
+                width: 40,
+                clearance: 30,
+                via_cost: 7,
+                max_ripup_iterations: 3,
+            }),
         };
         file.remember("review", Activity::Waveform.preset());
         save(&root, &file).expect("save");

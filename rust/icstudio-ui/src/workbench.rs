@@ -87,7 +87,7 @@ use crate::waveform_view::{
     CursorId, CursorSnap, LayoutMode, PLOT_PADDING, ScaleMode, StripRange, WaveformPoint,
     WaveformView, normalize, smith_grid,
 };
-use crate::workspace::{Activity, Dock, PanelKind, Workspace, WorkspaceFile};
+use crate::workspace::{Activity, Dock, PanelKind, StoredRouterOptions, Workspace, WorkspaceFile};
 
 /// Placeholder text shown in the empty engineering canvas.
 pub const CANVAS_PLACEHOLDER: &str =
@@ -479,10 +479,15 @@ const ROUTE_DEFAULT_RIPUP_ITERATIONS: usize = 0;
 /// width and edge-to-edge clearance in database units, the A* via
 /// cost in grid steps, and the maximum rip-up iterations.
 ///
-/// Session-only bounds (documented in the Routing section): these
-/// values live in the workbench and its text fields only -- they are
-/// never persisted in the layout, project, or any store, and a fresh
-/// workbench starts from the documented defaults
+/// Persistence bound (documented in the Routing section): the last
+/// successfully parsed values are kept in session state and written
+/// with the workspace session file on the next workspace save, so
+/// they prefill the fields on reopen. Typing alone -- including
+/// invalid text sitting in a field -- never overwrites the persisted
+/// values: only a successful parse (a "Route net" / "Route all nets"
+/// click, or a restore) updates them. They are never persisted in
+/// the layout or project model itself. With nothing remembered, a
+/// fresh workbench starts from the documented defaults
 /// ([`ROUTE_WIDTH_DBU`], [`ROUTE_CLEARANCE_DBU`], [`ROUTE_VIA_COST`],
 /// [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]). They apply to the single
 /// probed net "Route net" routes, on the multi-layer stack from
@@ -528,6 +533,41 @@ impl Default for RouteNetOptions {
             via_cost: ROUTE_VIA_COST,
             max_ripup_iterations: ROUTE_DEFAULT_RIPUP_ITERATIONS,
         }
+    }
+}
+
+impl RouteNetOptions {
+    /// The persisted form of these options for the workspace session
+    /// file, or `None` when a value cannot be represented there
+    /// (only reachable by poking session state directly; the form
+    /// parsers guarantee non-negative widths/costs and a `usize`
+    /// rip-up count).
+    fn stored(self) -> Option<StoredRouterOptions> {
+        Some(StoredRouterOptions {
+            width: u64::try_from(self.width).ok()?,
+            clearance: u64::try_from(self.clearance).ok()?,
+            via_cost: u64::try_from(self.via_cost).ok()?,
+            max_ripup_iterations: u64::try_from(self.max_ripup_iterations).ok()?,
+        })
+    }
+
+    /// The routing options remembered in a workspace session file, or
+    /// `None` when a value is out of range for the router (the file
+    /// parser already rejects zero width/clearance; a direct
+    /// construction can still overflow `i64`/`usize`, and the caller
+    /// falls back to the documented defaults).
+    fn from_stored(stored: &StoredRouterOptions) -> Option<RouteNetOptions> {
+        let width = i64::try_from(stored.width).ok()?;
+        let clearance = i64::try_from(stored.clearance).ok()?;
+        if width <= 0 || clearance <= 0 {
+            return None;
+        }
+        Some(RouteNetOptions {
+            width,
+            clearance,
+            via_cost: i64::try_from(stored.via_cost).ok()?,
+            max_ripup_iterations: usize::try_from(stored.max_ripup_iterations).ok()?,
+        })
     }
 }
 
@@ -4842,14 +4882,22 @@ pub struct Workbench {
     /// when that holding is cleared (group "Clear", the number-key toggle,
     /// or "Clear all", which also resets this to `None`).
     probed_net: Option<String>,
-    /// Last successfully parsed Routing-section options (see
-    /// [`RouteNetOptions`]): session-only, never persisted. The text
-    /// fields are the editing surface and the Route click re-parses
-    /// them into this state; direct `route_selected_net` calls (the
-    /// plain unit tests, which have no window/context to read a text
-    /// field through) route with this state, starting at the
-    /// documented defaults, so untouched-field routing is unchanged.
+    /// Active Routing-section options (see [`RouteNetOptions`]). The
+    /// text fields are the editing surface and a successful Route
+    /// click parse replaces this state; direct `route_selected_net`
+    /// calls (the plain unit tests, which have no window/context to
+    /// read a text field through) route with this state, starting at
+    /// the documented defaults (or the restored values, when the
+    /// workspace file remembered some), so untouched-field routing
+    /// is unchanged.
     route_net_options: RouteNetOptions,
+    /// Last successfully parsed Routing-section options, persisted
+    /// into the workspace session file on the next workspace save
+    /// (see [`RouteNetOptions`]). `None` until a form parse succeeds
+    /// or a remembered value is restored -- untouched defaults
+    /// persist nothing; invalid text in a field never overwrites
+    /// the last valid values kept here.
+    last_valid_route_options: Option<RouteNetOptions>,
     /// Design files stored under the project root, refreshed when it changes.
     stored: StoredDesigns,
     /// Links from hierarchy views to stored designs, loaded when the
@@ -5194,17 +5242,20 @@ struct LayoutForm {
     pcell_fingers: Entity<InputState>,
     /// PCell `segments` parameter text (resistor cell only).
     pcell_segments: Entity<InputState>,
-    /// Routing wire width text in dbu, prefilled with
-    /// [`ROUTE_WIDTH_DBU`]; parsed on Route click (session-only).
+    /// Routing wire width text in dbu, prefilled with the restored
+    /// options (or [`ROUTE_WIDTH_DBU`] when none are remembered);
+    /// parsed on Route click, and the last successfully parsed
+    /// values persist with the workspace (see [`RouteNetOptions`]).
     route_width: Entity<InputState>,
-    /// Routing clearance text in dbu, prefilled with
-    /// [`ROUTE_CLEARANCE_DBU`]; parsed on Route click.
+    /// Routing clearance text in dbu, prefilled likewise (default
+    /// [`ROUTE_CLEARANCE_DBU`]); parsed on Route click.
     route_clearance: Entity<InputState>,
-    /// Routing via-cost text, prefilled with [`ROUTE_VIA_COST`];
-    /// parsed on Route click (ignored on one-layer stacks).
+    /// Routing via-cost text, prefilled likewise (default
+    /// [`ROUTE_VIA_COST`]); parsed on Route click (ignored on
+    /// one-layer stacks).
     route_via_cost: Entity<InputState>,
-    /// Routing rip-up iterations text, prefilled with
-    /// [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]; parsed on Route click.
+    /// Routing rip-up iterations text, prefilled likewise (default
+    /// [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]); parsed on Route click.
     route_ripup: Entity<InputState>,
 }
 
@@ -5408,6 +5459,7 @@ impl Workbench {
             highlights: HighlightGroups::default(),
             probed_net: None,
             route_net_options: RouteNetOptions::default(),
+            last_valid_route_options: None,
             stored: StoredDesigns::default(),
             view_links: ViewLinks::new(),
             view_link_error: None,
@@ -5455,7 +5507,7 @@ impl Workbench {
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
-        workbench.restore_display_from_workspace_file();
+        workbench.restore_display_and_router_options_from_workspace_file();
         workbench
     }
 
@@ -8318,6 +8370,11 @@ impl Workbench {
 
     /// Creates the layout editing form on first render.
     fn ensure_layout_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The Routing fields are created lazily with the form, so
+        // they are seeded from the active routing options: the
+        // values restored from the workspace file when there are
+        // any, the documented defaults otherwise.
+        let route_options = self.route_net_options;
         let Some(session) = self
             .layout
             .as_mut()
@@ -8340,21 +8397,22 @@ impl Workbench {
                 pcell_l: cx.new(|cx| InputState::new(window, cx)),
                 pcell_fingers: cx.new(|cx| InputState::new(window, cx)),
                 pcell_segments: cx.new(|cx| InputState::new(window, cx)),
-                // Routing options are prefilled with the documented
-                // defaults, so untouched fields route exactly as the
-                // historical fixed defaults did.
+                // Routing options are prefilled with the active
+                // options seeded above (restored values, or the
+                // documented defaults), so untouched fields route
+                // exactly as they did before persistence existed.
                 route_width: cx.new(|cx| {
-                    InputState::new(window, cx).default_value(ROUTE_WIDTH_DBU.to_string())
+                    InputState::new(window, cx).default_value(route_options.width.to_string())
                 }),
                 route_clearance: cx.new(|cx| {
-                    InputState::new(window, cx).default_value(ROUTE_CLEARANCE_DBU.to_string())
+                    InputState::new(window, cx).default_value(route_options.clearance.to_string())
                 }),
                 route_via_cost: cx.new(|cx| {
-                    InputState::new(window, cx).default_value(ROUTE_VIA_COST.to_string())
+                    InputState::new(window, cx).default_value(route_options.via_cost.to_string())
                 }),
                 route_ripup: cx.new(|cx| {
                     InputState::new(window, cx)
-                        .default_value(ROUTE_DEFAULT_RIPUP_ITERATIONS.to_string())
+                        .default_value(route_options.max_ripup_iterations.to_string())
                 }),
             });
         }
@@ -8704,18 +8762,29 @@ impl Workbench {
 
     /// The Routing section's typed options, parsed from the form
     /// fields: the first invalid field is the named error and nothing
-    /// routes. With no layout form yet (a direct call before any
-    /// render created one), the stored session options are used.
-    fn route_options_from_form(&self, cx: &mut Context<Self>) -> Result<RouteNetOptions, String> {
+    /// routes. A successful parse becomes both the active options
+    /// and the last-valid options persisted with the next workspace
+    /// save; a failed parse leaves both untouched, so invalid text
+    /// sitting in a field never reaches the workspace file. With no
+    /// layout form yet (a direct call before any render created
+    /// one), the stored session options are used unchanged.
+    fn route_options_from_form(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Result<RouteNetOptions, String> {
         let Some(form) = self.layout_form() else {
             return Ok(self.route_net_options);
         };
-        parse_route_net_options(
-            &form.route_width.read(cx).value(),
-            &form.route_clearance.read(cx).value(),
-            &form.route_via_cost.read(cx).value(),
-            &form.route_ripup.read(cx).value(),
-        )
+        let texts = (
+            form.route_width.read(cx).value().to_string(),
+            form.route_clearance.read(cx).value().to_string(),
+            form.route_via_cost.read(cx).value().to_string(),
+            form.route_ripup.read(cx).value().to_string(),
+        );
+        let options = parse_route_net_options(&texts.0, &texts.1, &texts.2, &texts.3)?;
+        self.route_net_options = options;
+        self.last_valid_route_options = Some(options);
+        Ok(options)
     }
 
     /// Routes the probed net with the project maze router and commits the
@@ -14141,16 +14210,42 @@ impl Workbench {
         match crate::workspace::load(root) {
             Ok(Some(file)) => {
                 let display_resources_path = file.display_resources_path;
+                let router_options = file.router_options;
                 self.workspace = file.current;
                 self.saved_workspaces = file.saved;
                 self.workspace_error = None;
                 self.restore_display_resources(display_resources_path);
+                self.restore_router_options(router_options);
             }
-            Ok(None) => self.restore_display_resources(None),
+            Ok(None) => {
+                self.restore_display_resources(None);
+                self.restore_router_options(None);
+            }
             Err(error) => {
                 self.workspace = Workspace::default_layout();
                 self.workspace_error = Some(error.to_string());
                 self.restore_display_resources(None);
+                self.restore_router_options(None);
+            }
+        }
+    }
+
+    /// Restores the routing options remembered in the workspace file.
+    ///
+    /// The Routing fields are created lazily on first render and
+    /// seeded from the active options (see `ensure_layout_form`), so
+    /// restoring into session state here is what prefills them.
+    /// Absent, null, or out-of-range remembered values fall back to
+    /// the documented defaults with nothing marked last-valid.
+    fn restore_router_options(&mut self, remembered: Option<StoredRouterOptions>) {
+        match remembered.and_then(|stored| RouteNetOptions::from_stored(&stored)) {
+            Some(options) => {
+                self.route_net_options = options;
+                self.last_valid_route_options = Some(options);
+            }
+            None => {
+                self.route_net_options = RouteNetOptions::default();
+                self.last_valid_route_options = None;
             }
         }
     }
@@ -14232,21 +14327,31 @@ impl Workbench {
         }
     }
 
-    /// Restores only the remembered display path from the workspace file,
-    /// without touching the panel layout (which `restore_workspace` owns).
+    /// Restores only the remembered display path and routing options
+    /// from the workspace file, without touching the panel layout
+    /// (which `restore_workspace` owns).
     ///
     /// `Workbench::new` calls this so every entry point (`open_layout`,
     /// `open_schematic`, `open_project`) reopens with the remembered
-    /// palette. A missing workspace file means no remembered path; a
-    /// corrupt one is left for `restore_workspace` to surface as a workspace
-    /// error rather than masquerading as a display error here.
-    fn restore_display_from_workspace_file(&mut self) {
+    /// palette and Routing values. A missing workspace file means no
+    /// remembered path or options; a corrupt one is left for
+    /// `restore_workspace` to surface as a workspace error rather
+    /// than masquerading as a display error here.
+    fn restore_display_and_router_options_from_workspace_file(&mut self) {
         let Some(root) = self.project_root.clone() else {
             return;
         };
         match crate::workspace::load(&root) {
-            Ok(Some(file)) => self.restore_display_resources(file.display_resources_path),
-            Ok(None) => self.restore_display_resources(None),
+            Ok(Some(file)) => {
+                let display_resources_path = file.display_resources_path;
+                let router_options = file.router_options;
+                self.restore_display_resources(display_resources_path);
+                self.restore_router_options(router_options);
+            }
+            Ok(None) => {
+                self.restore_display_resources(None);
+                self.restore_router_options(None);
+            }
             Err(_) => {}
         }
     }
@@ -14297,6 +14402,12 @@ impl Workbench {
     }
 
     /// Current layout plus the named workspaces, as persisted.
+    ///
+    /// The routing options written here are the last successfully
+    /// parsed ones (`last_valid_route_options`), never whatever
+    /// unparsed or invalid text currently sits in the Routing
+    /// fields; with no successful parse (and no restore) yet, the
+    /// file carries `routerOptions: null`.
     fn workspace_file(&self) -> WorkspaceFile {
         WorkspaceFile {
             current: self.workspace.clone(),
@@ -14305,6 +14416,9 @@ impl Workbench {
                 .display_path
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
+            router_options: self
+                .last_valid_route_options
+                .and_then(RouteNetOptions::stored),
         }
     }
 
@@ -22546,9 +22660,11 @@ fn layout_tree(
     );
 
     // Routing options: typed width/clearance (dbu), via cost and
-    // rip-up iterations, prefilled with the documented defaults and
-    // session-only (never persisted; see `RouteNetOptions`). The
-    // grid stays fixed at `ROUTE_GRID_DBU` -- no field this slice.
+    // rip-up iterations, prefilled with the restored values (or the
+    // documented defaults); the last successfully parsed values
+    // persist with the workspace session file (see
+    // `RouteNetOptions`). The grid stays fixed at `ROUTE_GRID_DBU`
+    // -- no field this slice.
     panel = panel.child(section_header("Routing"));
     if let Some(form) = canvas
         .session
@@ -22574,7 +22690,7 @@ fn layout_tree(
             ]))
             .child(
                 Label::new(
-                    "session-only \u{00b7} grid fixed 50 dbu \u{00b7} via cost ignored on \
+                    "saved with workspace \u{00b7} grid fixed 50 dbu \u{00b7} via cost ignored on \
                      single-layer stacks",
                 )
                 .id("layout-route-options-help")
@@ -22699,10 +22815,10 @@ fn layout_tree(
                             // bad field is the named error in the
                             // inspector error slot (`last_error`) and
                             // nothing routes; a good parse becomes the
-                            // stored session options for this route.
+                            // active and last-valid options (see
+                            // `route_options_from_form`).
                             match this.route_options_from_form(cx) {
-                                Ok(options) => {
-                                    this.route_net_options = options;
+                                Ok(_) => {
                                     let _ = this.route_selected_net();
                                 }
                                 Err(message) => {
@@ -22730,10 +22846,10 @@ fn layout_tree(
                             // Re-parse the Routing fields on click,
                             // mirroring Route net: a bad field is the
                             // named error and nothing routes; a good
-                            // parse becomes the stored session options.
+                            // parse becomes the active and last-valid
+                            // options.
                             match this.route_options_from_form(cx) {
-                                Ok(options) => {
-                                    this.route_net_options = options;
+                                Ok(_) => {
                                     let _ = this.route_all_nets();
                                 }
                                 Err(message) => {
@@ -44474,6 +44590,161 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert!(saw_path, "the route carries wire shapes: {routed:?}");
         assert!(points.contains(&(50, 50)), "first terminal: {points:?}");
         assert!(points.contains(&(450, 50)), "second terminal: {points:?}");
+    }
+
+    #[test]
+    fn route_options_stored_conversion_round_trips_and_rejects_out_of_range() {
+        let custom = RouteNetOptions {
+            width: 40,
+            clearance: 30,
+            via_cost: 7,
+            max_ripup_iterations: 3,
+        };
+        let stored = StoredRouterOptions {
+            width: 40,
+            clearance: 30,
+            via_cost: 7,
+            max_ripup_iterations: 3,
+        };
+        assert_eq!(custom.stored(), Some(stored));
+        assert_eq!(RouteNetOptions::from_stored(&stored), Some(custom));
+        // A directly poked negative width has no persisted form.
+        assert_eq!(
+            RouteNetOptions {
+                width: -1,
+                ..custom
+            }
+            .stored(),
+            None
+        );
+        // Remembered values the router cannot represent (overflow,
+        // zero width/clearance) restore as nothing.
+        assert_eq!(
+            RouteNetOptions::from_stored(&StoredRouterOptions {
+                width: u64::MAX,
+                ..stored
+            }),
+            None
+        );
+        assert_eq!(
+            RouteNetOptions::from_stored(&StoredRouterOptions { width: 0, ..stored }),
+            None
+        );
+    }
+
+    #[test]
+    fn untouched_routing_options_persist_no_router_options() {
+        // Documented choice: with no successful Routing parse and
+        // nothing restored, a workspace save writes
+        // `routerOptions: null` and the next open starts from the
+        // routing defaults with nothing marked last-valid.
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        assert_eq!(workbench.route_net_options, RouteNetOptions::default());
+        assert_eq!(workbench.last_valid_route_options, None);
+        workbench.persist_workspace();
+
+        let path = crate::workspace::workspace_path(root.path());
+        let text = std::fs::read_to_string(&path).expect("workspace file");
+        assert!(text.contains("\"routerOptions\": null"), "{text}");
+        let file = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(file.router_options, None);
+
+        let reopened = Workbench::open_layout(root.path(), "route").expect("reopen layout");
+        assert_eq!(reopened.route_net_options, RouteNetOptions::default());
+        assert_eq!(reopened.last_valid_route_options, None);
+    }
+
+    #[gpui_kit::test]
+    fn routed_routing_options_persist_and_prefill_on_reopen(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (width_state, clearance_state, via_state, ripup_state) =
+            route_option_states(&content, cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            // Custom values in all four Routing fields, then one
+            // successful Route click makes them the last-valid
+            // options (and commits exactly one revision).
+            set_input_value(window, cx, &width_state, "40");
+            set_input_value(window, cx, &clearance_state, "30");
+            set_input_value(window, cx, &via_state, "7");
+            set_input_value(window, cx, &ripup_state, "3");
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2")
+            );
+
+            // Invalid text typed afterwards is never parsed, so the
+            // workspace save below still persists the last-valid
+            // values from the successful route, not the bad field.
+            set_input_value(window, cx, &width_state, "0");
+            content.update(cx, |workbench, _cx| workbench.persist_workspace());
+        })
+        .unwrap();
+
+        let file = crate::workspace::load(root.path())
+            .expect("load workspace")
+            .expect("workspace file exists");
+        assert_eq!(
+            file.router_options,
+            Some(StoredRouterOptions {
+                width: 40,
+                clearance: 30,
+                via_cost: 7,
+                max_ripup_iterations: 3,
+            })
+        );
+
+        // Reopening the same project restores the options into
+        // session state and prefills the lazily created fields.
+        let restored = Workbench::open_layout(root.path(), "route").expect("reopen layout");
+        let custom = RouteNetOptions {
+            width: 40,
+            clearance: 30,
+            via_cost: 7,
+            max_ripup_iterations: 3,
+        };
+        assert_eq!(restored.route_net_options, custom);
+        assert_eq!(restored.last_valid_route_options, Some(custom));
+
+        let (window, content) = open_tall_workbench(cx, restored);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (width_state, clearance_state, via_state, ripup_state) =
+            route_option_states(&content, cx);
+        cx.update_window(window, |_, _, cx| {
+            assert_eq!(width_state.read(cx).value().to_string(), "40");
+            assert_eq!(clearance_state.read(cx).value().to_string(), "30");
+            assert_eq!(via_state.read(cx).value().to_string(), "7");
+            assert_eq!(ripup_state.read(cx).value().to_string(), "3");
+        })
+        .unwrap();
     }
 
     /// Batch-routing fixture, scaled from the boxed-cell semantics
