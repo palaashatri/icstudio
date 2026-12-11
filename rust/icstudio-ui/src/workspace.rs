@@ -20,8 +20,20 @@ use icstudio_platform::json::{self, JsonValue};
 /// Additive optional session fields (`displayResourcesPath`,
 /// `routerOptions`) do not bump this version: an absent or null field
 /// loads as `None`, and older readers ignore an unknown key, so the
-/// version only changes for a breaking shape change.
+/// version only changes for a breaking shape change. The same applies
+/// to the additive `routerOptions.grid` key inside a present
+/// `routerOptions` object: an absent `grid` loads as
+/// [`DEFAULT_ROUTER_GRID`] (the documented routing-grid default), so
+/// files written before the grid field existed keep loading with the
+/// historical grid instead of needing a schema bump.
 pub const SCHEMA_VERSION: i64 = 1;
+
+/// Default routing grid in database units, used when a persisted
+/// `routerOptions` object has no `grid` key (files written before the
+/// editable grid field). Mirrors the workbench's routing-grid default
+/// (`ds::draw::SNAP_DBU`, surfaced there as its grid default), which
+/// the workbench cross-checks in its tests.
+pub const DEFAULT_ROUTER_GRID: u64 = 50;
 
 /// Directory under the project root that holds UI session state.
 const STATE_DIRECTORY: &str = ".icstudio";
@@ -534,14 +546,16 @@ impl Workspace {
 /// Session state only: the workbench re-validates the values as its
 /// routing options on restore, so a hand-edited file with out-of-range
 /// values falls back to the documented routing defaults instead of
-/// failing the open. Width and clearance must be positive; via cost
-/// and rip-up iterations may be zero.
+/// failing the open. Width, clearance and grid must be positive; via
+/// cost and rip-up iterations may be zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoredRouterOptions {
     /// Wire width in database units.
     pub width: u64,
     /// Edge-to-edge clearance in database units.
     pub clearance: u64,
+    /// Routing lattice pitch in database units.
+    pub grid: u64,
     /// A* cost of one via transition in grid steps.
     pub via_cost: u64,
     /// Maximum rip-up iterations for the batch router.
@@ -551,12 +565,24 @@ pub struct StoredRouterOptions {
 impl StoredRouterOptions {
     /// Parses one `routerOptions` object; a missing or mistyped field
     /// is a parse error naming the JSON key.
+    ///
+    /// The one exception is `grid`: an absent `grid` key in an
+    /// otherwise-present object loads as [`DEFAULT_ROUTER_GRID`],
+    /// because files written by the previous slice (which had no grid
+    /// field) carry the other keys only and must keep loading with
+    /// the historical grid. A present-but-invalid `grid` (zero,
+    /// negative, or non-integer) is a named parse error exactly like
+    /// its siblings; unlike the other keys it is never required.
     fn from_json(value: &JsonValue) -> Result<StoredRouterOptions, WorkspaceError> {
         if !matches!(value, JsonValue::Object(_)) {
             return Err(error("routerOptions is not an object"));
         }
         let width = router_option_u64(value, "width")?;
         let clearance = router_option_u64(value, "clearance")?;
+        let grid = match value.get("grid") {
+            None => DEFAULT_ROUTER_GRID,
+            Some(_) => router_option_u64(value, "grid")?,
+        };
         let via_cost = router_option_u64(value, "viaCost")?;
         let max_ripup_iterations = router_option_u64(value, "maxRipupIterations")?;
         if width == 0 {
@@ -565,9 +591,13 @@ impl StoredRouterOptions {
         if clearance == 0 {
             return Err(error("routerOptions.clearance must be positive"));
         }
+        if grid == 0 {
+            return Err(error("routerOptions.grid must be positive"));
+        }
         Ok(StoredRouterOptions {
             width,
             clearance,
+            grid,
             via_cost,
             max_ripup_iterations,
         })
@@ -653,8 +683,12 @@ impl WorkspaceFile {
         let _ = writeln!(out, "  \"displayResourcesPath\": {display_resources_path},");
         let router_options = match &self.router_options {
             Some(options) => format!(
-                "{{\"width\": {}, \"clearance\": {}, \"viaCost\": {}, \"maxRipupIterations\": {}}}",
-                options.width, options.clearance, options.via_cost, options.max_ripup_iterations,
+                "{{\"width\": {}, \"clearance\": {}, \"grid\": {}, \"viaCost\": {}, \"maxRipupIterations\": {}}}",
+                options.width,
+                options.clearance,
+                options.grid,
+                options.via_cost,
+                options.max_ripup_iterations,
             ),
             None => "null".to_string(),
         };
@@ -930,6 +964,7 @@ mod tests {
         let options = StoredRouterOptions {
             width: 40,
             clearance: 30,
+            grid: 25,
             via_cost: 7,
             max_ripup_iterations: 3,
         };
@@ -940,7 +975,7 @@ mod tests {
         let text = file.to_json();
         assert!(
             text.contains(
-                "\"routerOptions\": {\"width\": 40, \"clearance\": 30, \
+                "\"routerOptions\": {\"width\": 40, \"clearance\": 30, \"grid\": 25, \
                  \"viaCost\": 7, \"maxRipupIterations\": 3}"
             ),
             "{text}"
@@ -958,12 +993,32 @@ mod tests {
                 .contains("\"routerOptions\": null")
         );
 
+        // An absent `grid` key in an otherwise-present object is the
+        // backward-compatible case: files written before the editable
+        // grid field carry only the other four keys and load with the
+        // documented default grid, the rest preserved. No schema
+        // bump separates the shapes (see [`SCHEMA_VERSION`]).
+        let without_grid = text.replace("\"grid\": 25, ", "");
+        assert!(!without_grid.contains("\"grid\""), "{without_grid}");
+        assert_eq!(
+            WorkspaceFile::parse(&without_grid)
+                .expect("file without a grid key parses")
+                .router_options,
+            Some(StoredRouterOptions {
+                grid: DEFAULT_ROUTER_GRID,
+                ..options
+            })
+        );
+        assert_eq!(DEFAULT_ROUTER_GRID, 50);
+
         // Wrong types follow the displayResourcesPath discipline: a
-        // named parse error, not a silent fallback.
+        // named parse error, not a silent fallback. A present `grid`
+        // is held to the same discipline as its siblings (only the
+        // *absent* key defaults).
         for malformed in [
             text.replace(
-                "\"routerOptions\": {\"width\": 40, \"clearance\": 30, \"viaCost\": 7, \
-                 \"maxRipupIterations\": 3}",
+                "\"routerOptions\": {\"width\": 40, \"clearance\": 30, \"grid\": 25, \
+                 \"viaCost\": 7, \"maxRipupIterations\": 3}",
                 "\"routerOptions\": 7",
             ),
             text.replace("\"width\": 40", "\"width\": \"40\""),
@@ -971,6 +1026,9 @@ mod tests {
             text.replace("\"viaCost\": 7, ", ""),
             text.replace("\"width\": 40", "\"width\": 0"),
             text.replace("\"clearance\": 30", "\"clearance\": 0"),
+            text.replace("\"grid\": 25", "\"grid\": 0"),
+            text.replace("\"grid\": 25", "\"grid\": -1"),
+            text.replace("\"grid\": 25", "\"grid\": \"25\""),
         ] {
             let error = WorkspaceFile::parse(&malformed).unwrap_err();
             assert!(error.0.contains("routerOptions"), "{error} in {malformed}");
@@ -997,6 +1055,7 @@ mod tests {
             router_options: Some(StoredRouterOptions {
                 width: 40,
                 clearance: 30,
+                grid: 25,
                 via_cost: 7,
                 max_ripup_iterations: 3,
             }),

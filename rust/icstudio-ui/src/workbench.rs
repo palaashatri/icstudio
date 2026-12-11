@@ -438,9 +438,12 @@ impl WaveformExportFormat {
     }
 }
 
-/// Routing grid for the layout editor's "Route net" action, in database
-/// units: the draw tools' snap step ([`ds::draw::SNAP_DBU`]), so terminal
-/// centres snapped to the grid land where drawn geometry lands.
+/// Default routing grid for the layout editor's "Route net" action, in
+/// database units: the draw tools' snap step ([`ds::draw::SNAP_DBU`]), so
+/// terminal centres snapped to the grid land where drawn geometry lands.
+/// It is only the prefill for the editable Routing grid field (see
+/// [`RouteNetOptions`]); a typed grid replaces it for both terminal
+/// snapping and the router's lattice.
 const ROUTE_GRID_DBU: i64 = ds::draw::SNAP_DBU;
 /// Routing wire width for "Route net", in database units: the draw path
 /// tool's documented default width ([`ds::draw::DEFAULT_PATH_WIDTH_DBU`]).
@@ -476,8 +479,19 @@ const ROUTE_VIA_COST: i64 = 50;
 const ROUTE_DEFAULT_RIPUP_ITERATIONS: usize = 0;
 
 /// Editable "Route net" options typed in the Routing section: wire
-/// width and edge-to-edge clearance in database units, the A* via
-/// cost in grid steps, and the maximum rip-up iterations.
+/// width, edge-to-edge clearance and routing grid pitch in database
+/// units, the A* via cost in grid steps, and the maximum rip-up
+/// iterations.
+///
+/// Bounds: width, clearance and grid are positive integers; via cost
+/// and rip-up iterations are non-negative. The grid is shared by both
+/// halves of a route: shape centres are snapped to it to form the
+/// terminals, and the same value becomes `RouterOptions::grid`, whose
+/// lattice the router requires every terminal to lie on (an off-grid
+/// terminal is the router's `OffGrid` failure). Snapping to a
+/// different pitch than the router's would therefore either fail or
+/// silently route between different points than the ones snapped, so
+/// the two always take this one typed value.
 ///
 /// Persistence bound (documented in the Routing section): the last
 /// successfully parsed values are kept in session state and written
@@ -488,11 +502,10 @@ const ROUTE_DEFAULT_RIPUP_ITERATIONS: usize = 0;
 /// click, or a restore) updates them. They are never persisted in
 /// the layout or project model itself. With nothing remembered, a
 /// fresh workbench starts from the documented defaults
-/// ([`ROUTE_WIDTH_DBU`], [`ROUTE_CLEARANCE_DBU`], [`ROUTE_VIA_COST`],
-/// [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]). They apply to the single
-/// probed net "Route net" routes, on the multi-layer stack from
-/// [`routing_stack`] with its one via pair as today; the routing
-/// grid stays fixed at [`ROUTE_GRID_DBU`] (no field this slice).
+/// ([`ROUTE_WIDTH_DBU`], [`ROUTE_CLEARANCE_DBU`], [`ROUTE_GRID_DBU`],
+/// [`ROUTE_VIA_COST`], [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]). They apply
+/// to the single probed net "Route net" routes, on the multi-layer
+/// stack from [`routing_stack`] with its one via pair as today.
 ///
 /// Rip-up semantics, verified against `icstudio-project`'s router:
 /// `max_ripup_iterations` is read only by the batch entry point
@@ -516,6 +529,10 @@ struct RouteNetOptions {
     width: i64,
     /// Edge-to-edge clearance in database units (positive).
     clearance: i64,
+    /// Routing lattice pitch in database units (positive): the
+    /// terminal-snapping step and `RouterOptions::grid` (see the
+    /// type docs for why the two must agree).
+    grid: i64,
     /// A* cost of one via transition in grid steps (non-negative).
     /// Ignored for a one-layer stack, where the builder keeps the
     /// legacy `via: None, via_cost: 0` options exactly as today.
@@ -530,6 +547,7 @@ impl Default for RouteNetOptions {
         RouteNetOptions {
             width: ROUTE_WIDTH_DBU,
             clearance: ROUTE_CLEARANCE_DBU,
+            grid: ROUTE_GRID_DBU,
             via_cost: ROUTE_VIA_COST,
             max_ripup_iterations: ROUTE_DEFAULT_RIPUP_ITERATIONS,
         }
@@ -546,6 +564,7 @@ impl RouteNetOptions {
         Some(StoredRouterOptions {
             width: u64::try_from(self.width).ok()?,
             clearance: u64::try_from(self.clearance).ok()?,
+            grid: u64::try_from(self.grid).ok()?,
             via_cost: u64::try_from(self.via_cost).ok()?,
             max_ripup_iterations: u64::try_from(self.max_ripup_iterations).ok()?,
         })
@@ -553,18 +572,20 @@ impl RouteNetOptions {
 
     /// The routing options remembered in a workspace session file, or
     /// `None` when a value is out of range for the router (the file
-    /// parser already rejects zero width/clearance; a direct
+    /// parser already rejects zero width/clearance/grid; a direct
     /// construction can still overflow `i64`/`usize`, and the caller
     /// falls back to the documented defaults).
     fn from_stored(stored: &StoredRouterOptions) -> Option<RouteNetOptions> {
         let width = i64::try_from(stored.width).ok()?;
         let clearance = i64::try_from(stored.clearance).ok()?;
-        if width <= 0 || clearance <= 0 {
+        let grid = i64::try_from(stored.grid).ok()?;
+        if width <= 0 || clearance <= 0 || grid <= 0 {
             return None;
         }
         Some(RouteNetOptions {
             width,
             clearance,
+            grid,
             via_cost: i64::try_from(stored.via_cost).ok()?,
             max_ripup_iterations: usize::try_from(stored.max_ripup_iterations).ok()?,
         })
@@ -594,6 +615,18 @@ fn parse_route_clearance(text: &str) -> Result<i64, String> {
     Ok(clearance)
 }
 
+/// Parses the Routing section's grid field: a positive integer in
+/// database units (the router rejects a non-positive lattice pitch,
+/// and terminals snap to this same pitch). Errors name the field or
+/// the bound.
+fn parse_route_grid(text: &str) -> Result<i64, String> {
+    let grid = parse_i64("route grid", text)?;
+    if grid <= 0 {
+        return Err(format!("route grid must be positive, found {grid}"));
+    }
+    Ok(grid)
+}
+
 /// Parses the Routing section's via-cost field: a non-negative
 /// integer in grid steps. The value is ignored for one-layer stacks
 /// (see [`RouteNetOptions`]); it is still validated here so a bad
@@ -616,17 +649,19 @@ fn parse_route_ripup_iterations(text: &str) -> Result<usize, String> {
     })
 }
 
-/// Parses all four Routing fields, in field order, so the first bad
+/// Parses all five Routing fields, in field order, so the first bad
 /// field names the error and nothing is routed.
 fn parse_route_net_options(
     width: &str,
     clearance: &str,
+    grid: &str,
     via_cost: &str,
     ripup: &str,
 ) -> Result<RouteNetOptions, String> {
     Ok(RouteNetOptions {
         width: parse_route_width(width)?,
         clearance: parse_route_clearance(clearance)?,
+        grid: parse_route_grid(grid)?,
         via_cost: parse_route_via_cost(via_cost)?,
         max_ripup_iterations: parse_route_ripup_iterations(ripup)?,
     })
@@ -731,10 +766,11 @@ fn route_candidate_net_names(
 /// Association is the existing cross-probe predicate: the shapes
 /// `matching_shapes(scene, net_labels(net))` returns for the net,
 /// in `ShapeKey` order. Terminals are the distinct centres
-/// (`ShapeRef::layout_center`) of those shapes snapped to
-/// [`ROUTE_GRID_DBU`], deduplicated in first-seen order exactly as
-/// single-net routing does them; the router then projects each
-/// terminal onto `stack[0]` (see `route_selected_net`).
+/// (`ShapeRef::layout_center`) of those shapes snapped to `grid`
+/// (the typed Routing grid, the same pitch the router is built
+/// with), deduplicated in first-seen order exactly as single-net
+/// routing does them; the router then projects each terminal onto
+/// `stack[0]` (see `route_selected_net`).
 ///
 /// Excluded cases, by design:
 ///
@@ -751,6 +787,7 @@ fn route_candidate_net_names(
 fn enumerate_associated_route_nets(
     scene: &LayoutScene,
     candidates: &BTreeSet<String>,
+    grid: i64,
 ) -> RouteNetEnumeration {
     let mut enumeration = RouteNetEnumeration::default();
     for name in candidates {
@@ -770,7 +807,7 @@ fn enumerate_associated_route_nets(
                 continue;
             };
             net_keys.push(key.clone());
-            let terminal = snap_point(shape.layout_center(), ROUTE_GRID_DBU);
+            let terminal = snap_point(shape.layout_center(), grid);
             if !terminals.contains(&terminal) {
                 terminals.push(terminal);
             }
@@ -932,7 +969,8 @@ fn route_options_for_stack(active: (u16, u16), stack: &[RoutingLayer]) -> Router
 /// multi-layer stack passes the stack through with one via between
 /// its first two (consecutive) layers: `size` is the typed routing
 /// width and `spacing` is the typed routing clearance; the cost is
-/// the typed via cost. The grid stays fixed at [`ROUTE_GRID_DBU`].
+/// the typed via cost. The grid is the typed routing grid, the same
+/// pitch the callers snap terminal centres to.
 /// `max_ripup_iterations` is carried into the options verbatim for
 /// the batch router (see [`RouteNetOptions`] on why it cannot engage
 /// for the single probed net).
@@ -967,7 +1005,7 @@ fn route_options_for_stack_with(
         layers,
         via,
         via_cost,
-        grid: ROUTE_GRID_DBU,
+        grid: options.grid,
         width: options.width,
         clearance: options.clearance,
         bend_penalty: ROUTE_BEND_PENALTY,
@@ -5250,6 +5288,10 @@ struct LayoutForm {
     /// Routing clearance text in dbu, prefilled likewise (default
     /// [`ROUTE_CLEARANCE_DBU`]); parsed on Route click.
     route_clearance: Entity<InputState>,
+    /// Routing grid pitch text in dbu, prefilled likewise (default
+    /// [`ROUTE_GRID_DBU`]); parsed on Route click. The parsed value
+    /// snaps terminal centres and sets the router's lattice pitch.
+    route_grid: Entity<InputState>,
     /// Routing via-cost text, prefilled likewise (default
     /// [`ROUTE_VIA_COST`]); parsed on Route click (ignored on
     /// one-layer stacks).
@@ -8407,6 +8449,9 @@ impl Workbench {
                 route_clearance: cx.new(|cx| {
                     InputState::new(window, cx).default_value(route_options.clearance.to_string())
                 }),
+                route_grid: cx.new(|cx| {
+                    InputState::new(window, cx).default_value(route_options.grid.to_string())
+                }),
                 route_via_cost: cx.new(|cx| {
                     InputState::new(window, cx).default_value(route_options.via_cost.to_string())
                 }),
@@ -8778,10 +8823,11 @@ impl Workbench {
         let texts = (
             form.route_width.read(cx).value().to_string(),
             form.route_clearance.read(cx).value().to_string(),
+            form.route_grid.read(cx).value().to_string(),
             form.route_via_cost.read(cx).value().to_string(),
             form.route_ripup.read(cx).value().to_string(),
         );
-        let options = parse_route_net_options(&texts.0, &texts.1, &texts.2, &texts.3)?;
+        let options = parse_route_net_options(&texts.0, &texts.1, &texts.2, &texts.3, &texts.4)?;
         self.route_net_options = options;
         self.last_valid_route_options = Some(options);
         Ok(options)
@@ -8794,18 +8840,19 @@ impl Workbench {
     /// association names for the probed net ([`crate::cross_probe::net_labels`]
     /// over the scene, the same shapes the flight lines anchor on), read in
     /// scene-root layout coordinates ([`ShapeRef::layout_center`]) and
-    /// snapped to [`ROUTE_GRID_DBU`]. Routing happens in the cell being
+    /// snapped to the typed routing grid (`self.route_net_options.grid`,
+    /// the same pitch the router is built with, so every terminal lies
+    /// on the router's lattice). Routing happens in the cell being
     /// edited ([`Self::layout_current_cell`]): the router sees that cell's
     /// shapes on every stack layer as obstacles — which includes any
     /// previously routed geometry committed there — except the terminal
     /// shapes themselves, which are endpoints, not obstacles to their own
     /// connection, so they are removed from the router's copy of the cell.
-    /// Width, clearance, via cost and rip-up iterations are the typed
-    /// Routing options in `self.route_net_options` (the Route click
+    /// Width, clearance, grid, via cost and rip-up iterations are the
+    /// typed Routing options in `self.route_net_options` (the Route click
     /// re-parses the fields into it; direct calls use the stored
-    /// defaults), and the grid stays fixed at [`ROUTE_GRID_DBU`].
-    /// With untouched fields those defaults are the documented
-    /// fixed values, so outcomes and revisions are unchanged.
+    /// options). With untouched fields those are the documented
+    /// defaults, so outcomes and revisions are unchanged.
     ///
     /// # Multi-layer stack and terminal projection
     ///
@@ -8881,7 +8928,7 @@ impl Workbench {
                 let shape = canvas.scene.shape(key).ok_or_else(|| {
                     format!("route net '{net}': associated shape {key:?} is not in the scene")
                 })?;
-                let terminal = snap_point(shape.layout_center(), ROUTE_GRID_DBU);
+                let terminal = snap_point(shape.layout_center(), self.route_net_options.grid);
                 if !terminals.contains(&terminal) {
                     terminals.push(terminal);
                 }
@@ -9061,7 +9108,11 @@ impl Workbench {
                         .to_string(),
                 );
             }
-            let enumeration = enumerate_associated_route_nets(&canvas.scene, &candidates);
+            let enumeration = enumerate_associated_route_nets(
+                &canvas.scene,
+                &candidates,
+                self.route_net_options.grid,
+            );
             if enumeration.attempted.is_empty() {
                 if enumeration.skipped.is_empty() {
                     return Err(format!(
@@ -22659,12 +22710,13 @@ fn layout_tree(
         .text_color(ink(palette.muted)),
     );
 
-    // Routing options: typed width/clearance (dbu), via cost and
+    // Routing options: typed width/clearance/grid (dbu), via cost and
     // rip-up iterations, prefilled with the restored values (or the
     // documented defaults); the last successfully parsed values
     // persist with the workspace session file (see
-    // `RouteNetOptions`). The grid stays fixed at `ROUTE_GRID_DBU`
-    // -- no field this slice.
+    // `RouteNetOptions`). The grid field joins the width/clearance
+    // row instead of adding a row, so the panel does not grow and
+    // push its fold-sensitive rows further down.
     panel = panel.child(section_header("Routing"));
     if let Some(form) = canvas
         .session
@@ -22679,6 +22731,7 @@ fn layout_tree(
                     "clearance (dbu)",
                     &form.route_clearance,
                 ),
+                text_field("layout-route-grid-input", "grid (dbu)", &form.route_grid),
             ]))
             .child(field_row([
                 text_field(
@@ -22690,7 +22743,7 @@ fn layout_tree(
             ]))
             .child(
                 Label::new(
-                    "saved with workspace \u{00b7} grid fixed 50 dbu \u{00b7} via cost ignored on \
+                    "saved with workspace \u{00b7} grid positive dbu \u{00b7} via cost ignored on \
                      single-layer stacks",
                 )
                 .id("layout-route-options-help")
@@ -22705,18 +22758,24 @@ fn layout_tree(
     // button is enabled only while a net is probed, the layout is
     // editable, an active layer is picked, and that layer is present
     // in the layout; the status line names the stack in use (e.g.
-    // `route: layers 68/20 -> 69/20, vias allowed`) plus the four
-    // effective option numbers, or, for an absent active layer, the
-    // documented error. The click itself still reports the named
-    // error for a bad option field, too few terminals, or an
-    // unroutable net.
+    // `route: layers 68/20 -> 69/20, vias allowed`) plus the effective
+    // Routing numbers (grid segment included), or, for an absent
+    // active layer, the documented error. The click itself still
+    // reports the named error for a bad option field, too few
+    // terminals, or an unroutable net.
     //
     // The status numbers are the parsed field values, so an edit
     // shows before the click; a field that does not parse yet shows
     // its raw trimmed text (the click then names that field). Via
     // cost here is the typed setting: on a one-layer stack the
-    // builder maps it to the legacy 0 (see `RouteNetOptions`).
-    let route_numbers = match canvas
+    // builder maps it to the legacy 0 (see `RouteNetOptions`). With
+    // untouched fields the grid segment still reads the default
+    // `grid 50`, so the status text is byte-identical to the
+    // fixed-grid rendering. The batch gate below enumerates with
+    // the same typed grid (the parsed field when it parses, else
+    // the default the click would fall back to after naming the
+    // bad field), so its distinct-centre count matches execution.
+    let (route_numbers, route_grid_status, route_gate_grid) = match canvas
         .session
         .as_ref()
         .and_then(|session| session.form.as_ref())
@@ -22725,29 +22784,42 @@ fn layout_tree(
             let texts = (
                 form.route_width.read(cx).value().to_string(),
                 form.route_clearance.read(cx).value().to_string(),
+                form.route_grid.read(cx).value().to_string(),
                 form.route_via_cost.read(cx).value().to_string(),
                 form.route_ripup.read(cx).value().to_string(),
             );
-            match parse_route_net_options(&texts.0, &texts.1, &texts.2, &texts.3) {
-                Ok(options) => format!(
-                    "width {} \u{00b7} clearance {} \u{00b7} via cost {} \u{00b7} rip-up {}",
-                    options.width,
-                    options.clearance,
-                    options.via_cost,
-                    options.max_ripup_iterations
+            match parse_route_net_options(&texts.0, &texts.1, &texts.2, &texts.3, &texts.4) {
+                Ok(options) => (
+                    format!(
+                        "width {} \u{00b7} clearance {} \u{00b7} via cost {} \u{00b7} rip-up {}",
+                        options.width,
+                        options.clearance,
+                        options.via_cost,
+                        options.max_ripup_iterations
+                    ),
+                    options.grid.to_string(),
+                    options.grid,
                 ),
-                Err(_) => format!(
-                    "width {} \u{00b7} clearance {} \u{00b7} via cost {} \u{00b7} rip-up {}",
-                    texts.0.trim(),
-                    texts.1.trim(),
-                    texts.2.trim(),
-                    texts.3.trim()
+                Err(_) => (
+                    format!(
+                        "width {} \u{00b7} clearance {} \u{00b7} via cost {} \u{00b7} rip-up {}",
+                        texts.0.trim(),
+                        texts.1.trim(),
+                        texts.3.trim(),
+                        texts.4.trim()
+                    ),
+                    texts.2.trim().to_string(),
+                    parse_route_grid(&texts.2).unwrap_or(ROUTE_GRID_DBU),
                 ),
             }
         }
-        None => format!(
-            "width {ROUTE_WIDTH_DBU} \u{00b7} clearance {ROUTE_CLEARANCE_DBU} \u{00b7} \
-             via cost {ROUTE_VIA_COST} \u{00b7} rip-up {ROUTE_DEFAULT_RIPUP_ITERATIONS}"
+        None => (
+            format!(
+                "width {ROUTE_WIDTH_DBU} \u{00b7} clearance {ROUTE_CLEARANCE_DBU} \u{00b7} \
+                 via cost {ROUTE_VIA_COST} \u{00b7} rip-up {ROUTE_DEFAULT_RIPUP_ITERATIONS}"
+            ),
+            ROUTE_GRID_DBU.to_string(),
+            ROUTE_GRID_DBU,
         ),
     };
     let route_stack_outcome: Option<Result<Vec<RoutingLayer>, String>> =
@@ -22773,7 +22845,7 @@ fn layout_tree(
     let route_candidate_nets =
         route_candidate_net_names(schematic.map(|canvas| &canvas.scene), probed_net);
     let route_all_enumeration =
-        enumerate_associated_route_nets(&canvas.scene, &route_candidate_nets);
+        enumerate_associated_route_nets(&canvas.scene, &route_candidate_nets, route_gate_grid);
     let route_all_disabled = canvas.session.is_none()
         || canvas.active_layer.is_none()
         || route_stack_error.is_some()
@@ -22782,7 +22854,7 @@ fn layout_tree(
         None => "route net: no net probed".to_string(),
         Some(net) => match &route_stack_outcome {
             Some(Ok(stack)) => format!(
-                "{} \u{00b7} net {net} \u{00b7} grid {ROUTE_GRID_DBU} \u{00b7} {route_numbers}",
+                "{} \u{00b7} net {net} \u{00b7} grid {route_grid_status} \u{00b7} {route_numbers}",
                 route_stack_status(stack)
             ),
             Some(Err(error)) => error.clone(),
@@ -22801,9 +22873,9 @@ fn layout_tree(
                 Button::new("layout-route-net")
                     .label("Route net")
                     .compact()
-                    .tooltip(format!(
-                        "Route the probed net on the stack from the open layout, active layer first, vias allowed between its first two layers (grid {ROUTE_GRID_DBU} dbu fixed; width, clearance, via cost and rip-up from the Routing fields)"
-                    ))
+                    .tooltip(
+                        "Route the probed net on the stack from the open layout, active layer first, vias allowed between its first two layers (grid, width, clearance, via cost and rip-up from the Routing fields)",
+                    )
                     .disabled(route_disabled)
                     .on_click(cx.listener(
                         |this: &mut Workbench,
@@ -22833,9 +22905,9 @@ fn layout_tree(
                 Button::new("layout-route-all-button")
                     .label("Route all nets")
                     .compact()
-                    .tooltip(format!(
-                        "Route every schematic net associated with shapes in this cell in one batch (ascending net-name order; rip-up from the Routing field reroutes earlier batch nets around a failed net) and commit all successes as one revision (grid {ROUTE_GRID_DBU} dbu fixed)"
-                    ))
+                    .tooltip(
+                        "Route every schematic net associated with shapes in this cell in one batch (ascending net-name order; rip-up from the Routing field reroutes earlier batch nets around a failed net) and commit all successes as one revision (grid from the Routing field)",
+                    )
                     .disabled(route_all_disabled)
                     .on_click(cx.listener(
                         |this: &mut Workbench,
@@ -43996,14 +44068,15 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         // The prefilled defaults parse to the documented defaults,
         // and surrounding whitespace is trimmed like the draw fields.
         assert_eq!(
-            parse_route_net_options("20", "20", "50", "0").expect("defaults"),
+            parse_route_net_options("20", "20", "50", "50", "0").expect("defaults"),
             RouteNetOptions::default()
         );
         assert_eq!(
-            parse_route_net_options(" 40 ", " 30 ", " 7 ", " 3 ").expect("trimmed"),
+            parse_route_net_options(" 40 ", " 30 ", " 25 ", " 7 ", " 3 ").expect("trimmed"),
             RouteNetOptions {
                 width: 40,
                 clearance: 30,
+                grid: 25,
                 via_cost: 7,
                 max_ripup_iterations: 3,
             }
@@ -44026,6 +44099,18 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let error = parse_route_clearance("nope").unwrap_err();
         assert!(error.contains("route clearance"), "{error}");
 
+        // Grid must be positive (the router's lattice pitch); zero,
+        // negative and text all name the field/bound.
+        assert_eq!(parse_route_grid("25").expect("positive grid"), 25);
+        let error = parse_route_grid("0").unwrap_err();
+        assert!(error.contains("route grid must be positive"), "{error}");
+        let error = parse_route_grid("-25").unwrap_err();
+        assert!(error.contains("route grid must be positive"), "{error}");
+        let error = parse_route_grid("nope").unwrap_err();
+        assert!(error.contains("route grid"), "{error}");
+        let error = parse_route_grid("").unwrap_err();
+        assert!(error.contains("route grid"), "{error}");
+
         // Via cost zero is valid (free vias); only negative is refused.
         assert_eq!(parse_route_via_cost("0").expect("zero via cost"), 0);
         let error = parse_route_via_cost("-1").unwrap_err();
@@ -44046,8 +44131,10 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert!(error.contains("route rip-up iterations"), "{error}");
 
         // The combined parse reports the first bad field in field order.
-        let error = parse_route_net_options("20", "x", "-1", "-1").unwrap_err();
+        let error = parse_route_net_options("20", "x", "-1", "-1", "-1").unwrap_err();
         assert!(error.contains("route clearance"), "{error}");
+        let error = parse_route_net_options("20", "20", "0", "-1", "-1").unwrap_err();
+        assert!(error.contains("route grid"), "{error}");
     }
 
     #[test]
@@ -44072,14 +44159,16 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let custom = RouteNetOptions {
             width: 40,
             clearance: 30,
+            grid: 25,
             via_cost: 7,
             max_ripup_iterations: 3,
         };
 
         // Multi-layer: every typed value reaches `RouterOptions`,
-        // including the rip-up iterations (the batch router is the
-        // only reader of that field; asserting pass-through here is
-        // the honest unit-level check -- see `RouteNetOptions`).
+        // including the grid pitch and the rip-up iterations (the
+        // batch router is the only reader of that field; asserting
+        // pass-through here is the honest unit-level check -- see
+        // `RouteNetOptions`).
         let options = route_options_for_stack_with((68, 20), &multi, &custom);
         assert_eq!(options.layers, multi);
         assert_eq!(
@@ -44094,18 +44183,19 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(options.via_cost, 7);
         assert_eq!(options.width, 40);
         assert_eq!(options.clearance, 30);
-        assert_eq!(options.grid, ROUTE_GRID_DBU, "the grid stays fixed");
+        assert_eq!(options.grid, 25, "the typed grid reaches the router");
         assert_eq!(options.max_ripup_iterations, 3);
 
         // Single-layer: the legacy mapping is kept (no via, zero via
-        // cost) whatever was typed, while width/clearance/rip-up are
-        // still carried into the options.
+        // cost) whatever was typed, while width/clearance/grid/rip-up
+        // are still carried into the options.
         let options = route_options_for_stack_with((1, 0), &single, &custom);
         assert!(options.layers.is_empty(), "legacy single-layer stack");
         assert_eq!(options.via, None);
         assert_eq!(options.via_cost, 0, "typed via cost ignored on one layer");
         assert_eq!(options.width, 40);
         assert_eq!(options.clearance, 30);
+        assert_eq!(options.grid, 25);
         assert_eq!(options.max_ripup_iterations, 3);
 
         // The defaults wrapper is exactly the typed builder at the
@@ -44280,6 +44370,45 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         );
     }
 
+    /// Routing fixture whose pad centres (75, 50) and (475, 50) lie on
+    /// a 25-DBU grid but not on the default 50-DBU one: snapped to 25
+    /// they stay (75, 50)/(475, 50), snapped to 50 they move to
+    /// (100, 50)/(500, 50). Routing it at grid 25 therefore proves the
+    /// typed grid reaches both terminal snapping and the router (a
+    /// 50-snapping mismatch would land the terminals elsewhere; a
+    /// 25-snapping/50-router mismatch would be the router's `OffGrid`
+    /// failure and commit nothing). The obstacle mirrors
+    /// [`route_layout`]'s, shifted with the pads.
+    fn route_layout_off_default_grid() -> Layout {
+        let leaf = LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                rectangle(10, 0, 25, 0, 125, 100),
+                rectangle(10, 0, 425, 0, 525, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![rectangle(1, 0, 225, -100, 325, 200)],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
     /// Single-layer routing fixture: pads and obstacle all on 1/0, so the
     /// derived stack has exactly one layer.
     fn route_layout_single_layer() -> Layout {
@@ -44372,18 +44501,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(total_length, 800, "400 across plus a 200 detour each way");
     }
 
-    /// The four Routing option field states of an opened workbench
+    /// The five Routing option field states of an opened workbench
     /// (after a first frame has created the layout form), in field
-    /// order: width, clearance, via cost, rip-up.
+    /// order: width, clearance, grid, via cost, rip-up.
     fn route_option_states(
         content: &Entity<Workbench>,
         cx: &mut TestAppContext,
-    ) -> (
-        Entity<InputState>,
-        Entity<InputState>,
-        Entity<InputState>,
-        Entity<InputState>,
-    ) {
+    ) -> [Entity<InputState>; 5] {
         cx.update(|app| {
             let workbench = content.read(app);
             let form = workbench
@@ -44396,12 +44520,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 .form
                 .as_ref()
                 .expect("layout form");
-            (
+            [
                 form.route_width.clone(),
                 form.route_clearance.clone(),
+                form.route_grid.clone(),
                 form.route_via_cost.clone(),
                 form.route_ripup.clone(),
-            )
+            ]
         })
     }
 
@@ -44420,8 +44545,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
         })
         .unwrap();
-        let (width_state, clearance_state, via_state, ripup_state) =
-            route_option_states(&content, cx);
+        let [
+            width_state,
+            clearance_state,
+            grid_state,
+            via_state,
+            ripup_state,
+        ] = route_option_states(&content, cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -44435,6 +44565,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             // The fields arrive prefilled with the documented defaults.
             assert_eq!(width_state.read(cx).value().to_string(), "20");
             assert_eq!(clearance_state.read(cx).value().to_string(), "20");
+            assert_eq!(grid_state.read(cx).value().to_string(), "50");
             assert_eq!(via_state.read(cx).value().to_string(), "50");
             assert_eq!(ripup_state.read(cx).value().to_string(), "0");
 
@@ -44472,6 +44603,30 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             );
 
             set_input_value(window, cx, &clearance_state, "20");
+            // Grid: zero, negative and text are each a named error
+            // with no revision change (the click re-parses all fields).
+            for (bad_grid, needle) in [
+                ("0", "route grid must be positive"),
+                ("-25", "route grid must be positive"),
+                ("nope", "route grid"),
+            ] {
+                set_input_value(window, cx, &grid_state, bad_grid);
+                window.click("layout-route-net", cx);
+                window.render_frame(cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("grid error")
+                    .to_string();
+                assert!(error.contains(needle), "{error} for grid {bad_grid:?}");
+                assert_eq!(
+                    window.find("inspector-layout-revision").value(),
+                    Some("revision: 1"),
+                    "bad grid {bad_grid:?} commits nothing"
+                );
+            }
+
+            set_input_value(window, cx, &grid_state, "50");
             set_input_value(window, cx, &via_state, "-1");
             window.click("layout-route-net", cx);
             window.render_frame(cx);
@@ -44527,8 +44682,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
         })
         .unwrap();
-        let (width_state, _clearance_state, via_state, ripup_state) =
-            route_option_states(&content, cx);
+        let [
+            width_state,
+            _clearance_state,
+            _grid_state,
+            via_state,
+            ripup_state,
+        ] = route_option_states(&content, cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -44592,23 +44752,124 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert!(points.contains(&(450, 50)), "second terminal: {points:?}");
     }
 
+    #[gpui_kit::test]
+    fn route_net_custom_grid_snaps_terminals_and_routes_on_that_grid(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_off_default_grid())
+            .expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        // The taller window: the Route-net click needs the headroom
+        // (see `route_net_commits_one_revision_detouring_the_obstacle`).
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let [
+            _width_state,
+            _clearance_state,
+            grid_state,
+            _via_state,
+            _ripup_state,
+        ] = route_option_states(&content, cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+
+            // Typed grid 25 shows in the status line before the click
+            // (with the field untouched it would read the default 50).
+            set_input_value(window, cx, &grid_state, "25");
+            window.render_frame(cx);
+            let status = window
+                .find("layout-route-net-status")
+                .value()
+                .expect("route status")
+                .to_string();
+            assert!(status.contains("grid 25"), "{status}");
+            assert_ne!(window.find("layout-route-net").disabled(), Some(true));
+
+            window.click("layout-route-net", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2"),
+                "the custom-grid route commits exactly one revision"
+            );
+        })
+        .unwrap();
+
+        // Verified from disk: the routed path endpoints are the
+        // pad centres snapped to 25 -- (75, 50)/(475, 50), not the
+        // 50-grid snaps (100, 50)/(500, 50) -- and every routed
+        // coordinate lies on the 25-DBU lattice the router walked.
+        // The detour mirrors the default-grid fixture's: lanes at
+        // |y| >= 250 north / <= -150 south clear the obstacle by at
+        // least the 30-DBU margin, so 400 across plus 200 each way.
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert_eq!(routed.len(), 3, "a three-run detour: {routed:?}");
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        let mut total_length: i64 = 0;
+        for shape in routed {
+            assert_eq!((shape.layer, shape.datatype), (1, 0), "on the active layer");
+            let Geometry::Path {
+                points: segment,
+                width,
+            } = &shape.geometry
+            else {
+                panic!("route segment is not a path: {shape:?}");
+            };
+            assert_eq!(*width, ROUTE_WIDTH_DBU);
+            assert_eq!(segment.len(), 2, "one straight run per segment");
+            for point in segment {
+                assert_eq!(point.0 % 25, 0, "x on the 25-grid: {point:?}");
+                assert_eq!(point.1 % 25, 0, "y on the 25-grid: {point:?}");
+            }
+            points.extend(segment.iter().copied());
+            for pair in segment.windows(2) {
+                total_length += (pair[0].0 - pair[1].0).abs() + (pair[0].1 - pair[1].1).abs();
+            }
+        }
+        assert_eq!(total_length, 800, "400 across plus a 200 detour each way");
+        assert!(
+            points.contains(&(75, 50)),
+            "25-snapped first terminal: {points:?}"
+        );
+        assert!(
+            points.contains(&(475, 50)),
+            "25-snapped second terminal: {points:?}"
+        );
+    }
+
     #[test]
     fn route_options_stored_conversion_round_trips_and_rejects_out_of_range() {
         let custom = RouteNetOptions {
             width: 40,
             clearance: 30,
+            grid: 25,
             via_cost: 7,
             max_ripup_iterations: 3,
         };
         let stored = StoredRouterOptions {
             width: 40,
             clearance: 30,
+            grid: 25,
             via_cost: 7,
             max_ripup_iterations: 3,
         };
         assert_eq!(custom.stored(), Some(stored));
         assert_eq!(RouteNetOptions::from_stored(&stored), Some(custom));
-        // A directly poked negative width has no persisted form.
+        // A directly poked negative width/grid has no persisted form.
         assert_eq!(
             RouteNetOptions {
                 width: -1,
@@ -44617,8 +44878,9 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             .stored(),
             None
         );
+        assert_eq!(RouteNetOptions { grid: -1, ..custom }.stored(), None);
         // Remembered values the router cannot represent (overflow,
-        // zero width/clearance) restore as nothing.
+        // zero width/clearance/grid) restore as nothing.
         assert_eq!(
             RouteNetOptions::from_stored(&StoredRouterOptions {
                 width: u64::MAX,
@@ -44629,6 +44891,24 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert_eq!(
             RouteNetOptions::from_stored(&StoredRouterOptions { width: 0, ..stored }),
             None
+        );
+        assert_eq!(
+            RouteNetOptions::from_stored(&StoredRouterOptions { grid: 0, ..stored }),
+            None
+        );
+        assert_eq!(
+            RouteNetOptions::from_stored(&StoredRouterOptions {
+                grid: u64::MAX,
+                ..stored
+            }),
+            None
+        );
+        // The workspace absent-key default is the documented workbench
+        // grid default, so an old file without `grid` routes exactly
+        // as the pre-field build did.
+        assert_eq!(
+            u64::try_from(ROUTE_GRID_DBU).expect("grid default fits"),
+            crate::workspace::DEFAULT_ROUTER_GRID
         );
     }
 
@@ -44671,8 +44951,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
         })
         .unwrap();
-        let (width_state, clearance_state, via_state, ripup_state) =
-            route_option_states(&content, cx);
+        let [
+            width_state,
+            clearance_state,
+            grid_state,
+            via_state,
+            ripup_state,
+        ] = route_option_states(&content, cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -44682,11 +44967,17 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.click("schematic-pin-R1-0", cx);
             window.render_frame(cx);
 
-            // Custom values in all four Routing fields, then one
+            // Custom values in all five Routing fields, then one
             // successful Route click makes them the last-valid
-            // options (and commits exactly one revision).
+            // options (and commits exactly one revision). The
+            // fixture's terminals (50, 50)/(450, 50) lie on the
+            // 25-DBU grid as well as the default 50-DBU one, so the
+            // routing outcome is unchanged here; the grid-threading
+            // proof with off-default centres is the dedicated
+            // custom-grid test below.
             set_input_value(window, cx, &width_state, "40");
             set_input_value(window, cx, &clearance_state, "30");
+            set_input_value(window, cx, &grid_state, "25");
             set_input_value(window, cx, &via_state, "7");
             set_input_value(window, cx, &ripup_state, "3");
             window.click("layout-route-net", cx);
@@ -44713,6 +45004,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             Some(StoredRouterOptions {
                 width: 40,
                 clearance: 30,
+                grid: 25,
                 via_cost: 7,
                 max_ripup_iterations: 3,
             })
@@ -44724,6 +45016,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let custom = RouteNetOptions {
             width: 40,
             clearance: 30,
+            grid: 25,
             via_cost: 7,
             max_ripup_iterations: 3,
         };
@@ -44736,11 +45029,17 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
         })
         .unwrap();
-        let (width_state, clearance_state, via_state, ripup_state) =
-            route_option_states(&content, cx);
+        let [
+            width_state,
+            clearance_state,
+            grid_state,
+            via_state,
+            ripup_state,
+        ] = route_option_states(&content, cx);
         cx.update_window(window, |_, _, cx| {
             assert_eq!(width_state.read(cx).value().to_string(), "40");
             assert_eq!(clearance_state.read(cx).value().to_string(), "30");
+            assert_eq!(grid_state.read(cx).value().to_string(), "25");
             assert_eq!(via_state.read(cx).value().to_string(), "7");
             assert_eq!(ripup_state.read(cx).value().to_string(), "3");
         })
@@ -44880,8 +45179,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             window.render_frame(cx);
         })
         .unwrap();
-        let (_width_state, _clearance_state, _via_state, ripup_state) =
-            route_option_states(&content, cx);
+        let [
+            _width_state,
+            _clearance_state,
+            _grid_state,
+            _via_state,
+            ripup_state,
+        ] = route_option_states(&content, cx);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -45067,7 +45371,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
                 .collect::<BTreeSet<_>>()
         );
 
-        let enumeration = enumerate_associated_route_nets(&scene, &candidates);
+        let enumeration = enumerate_associated_route_nets(&scene, &candidates, ROUTE_GRID_DBU);
         let attempted: Vec<(&str, &[(i64, i64)])> = enumeration
             .attempted
             .iter()
@@ -45081,6 +45385,35 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
             ]
         );
         assert_eq!(enumeration.skipped, vec!["solo".to_string()]);
+    }
+
+    #[test]
+    fn route_all_enumeration_snaps_terminals_to_the_typed_grid() {
+        // The off-default-grid fixture's centres (75, 50)/(475, 50)
+        // snap differently at grid 25 (unchanged) and the default
+        // grid 50 (to (100, 50)/(500, 50)), so the enumeration's
+        // `grid` argument provably drives terminal snapping -- the
+        // same pitch `route_all_nets` builds its router options with.
+        let layout = route_layout_off_default_grid();
+        let scene = LayoutScene::build(
+            &layout,
+            "TOP",
+            Viewport::new(3000.0, 2000.0, 1.0, 400.0, 600.0),
+        );
+        let candidates = BTreeSet::from(["out".to_string()]);
+
+        let at_25 = enumerate_associated_route_nets(&scene, &candidates, 25);
+        assert_eq!(at_25.skipped, Vec::<String>::new());
+        assert_eq!(at_25.attempted.len(), 1);
+        assert_eq!(at_25.attempted[0].name, "out");
+        assert_eq!(at_25.attempted[0].terminals, vec![(75, 50), (475, 50)]);
+
+        let at_default = enumerate_associated_route_nets(&scene, &candidates, ROUTE_GRID_DBU);
+        assert_eq!(at_default.attempted.len(), 1);
+        assert_eq!(
+            at_default.attempted[0].terminals,
+            vec![(100, 50), (500, 50)]
+        );
     }
 
     #[test]
