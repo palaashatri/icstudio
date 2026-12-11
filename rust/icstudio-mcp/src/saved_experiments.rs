@@ -571,6 +571,22 @@ impl From<String> for ExperimentRunArgumentsError {
     }
 }
 
+/// The `,"temperatureCelsius":<exact stored source text>` fragment for
+/// a stored spec, when present (absent stays absent); a
+/// wrong-typed/non-finite stored value is an invalid-spec synthesis
+/// failure naming `temperatureCelsius`.
+fn experiment_optional_temperature(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match spec.get("temperatureCelsius") {
+        Some(temperature) => {
+            let value = experiment_number_value(temperature, "temperatureCelsius")?;
+            Ok(Some(format!(",\"temperatureCelsius\":{value}")))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Converts a validated stored spec into the argument object of the
 /// corresponding one-shot experiment tool, mirroring the CLI's
 /// `experiment_setup_argv` cleaning exactly: only known fields are kept
@@ -580,11 +596,12 @@ impl From<String> for ExperimentRunArgumentsError {
 /// (absent stays absent, `false` stays `false`); a wrong-typed `persist`
 /// is the named `-32602` refusal mirroring the direct handlers (in
 /// practice the store's open-time validation reports it first). A
-/// corners spec's finite-number `temperatureCelsius` likewise passes
-/// through in its stored source text when present (absent stays absent);
-/// a wrong-typed/non-finite stored value is an invalid-spec synthesis
-/// failure, and an at/below-absolute-zero value is refused by the
-/// dispatched corners handler as `-32602` naming `temperatureCelsius`.
+/// corners/montecarlo/optimize/sensitivity/yield spec's finite-number
+/// `temperatureCelsius` likewise passes through in its stored source
+/// text when present (absent stays absent); a wrong-typed/non-finite
+/// stored value is an invalid-spec synthesis failure, and an
+/// at/below-absolute-zero value is refused by the dispatched handler as
+/// `-32602` naming `temperatureCelsius`.
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -612,9 +629,8 @@ fn experiment_run_arguments(
             // an invalid spec (`-32001`, like every neighbouring synthesis
             // failure) -- in practice the store's open-time shallow
             // validation reports it first when it knows the field.
-            if let Some(temperature) = spec.get("temperatureCelsius") {
-                let value = experiment_number_value(temperature, "temperatureCelsius")?;
-                text.push_str(&format!(",\"temperatureCelsius\":{value}"));
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -649,6 +665,9 @@ fn experiment_run_arguments(
                     "spec.high",
                 )?;
                 text.push_str(&format!(",\"spec\":{{\"low\":{low},\"high\":{high}}}"));
+            }
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -701,6 +720,9 @@ fn experiment_run_arguments(
                 let value = experiment_number_value(tolerance, "tolerance")?;
                 text.push_str(&format!(",\"tolerance\":{value}"));
             }
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
+            }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
             {
@@ -727,6 +749,9 @@ fn experiment_run_arguments(
             if let Some(step_scale) = spec.get("stepScale") {
                 let value = experiment_number_value(step_scale, "stepScale")?;
                 text.push_str(&format!(",\"stepScale\":{value}"));
+            }
+            if let Some(temperature) = experiment_optional_temperature(spec)? {
+                text.push_str(&temperature);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?

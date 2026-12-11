@@ -227,6 +227,119 @@ fn corners_with_temperature_records_the_extended_descriptor_hash() {
 }
 
 #[test]
+fn montecarlo_yield_optimize_and_sensitivity_with_temperature_record_extended_hashes() {
+    // Present temperature: each legacy descriptor extended with one
+    // trailing `temperatureCelsius` field appended last (after
+    // `variations` for montecarlo, after `spec` for yield, after
+    // `tolerance` for optimize, after `stepScale` for sensitivity).
+    // Absent: the legacy descriptors byte-for-byte.
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "experiment.montecarlo",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"temperatureCelsius\":125}",
+            ),
+            tool_call(
+                2,
+                "experiment.yield",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"spec\":{\"low\":0.4,\"high\":0.6},\"temperatureCelsius\":125}",
+            ),
+            tool_call(
+                3,
+                "experiment.optimize",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+                 \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000},\
+                 {\"name\":\"r2val\",\"low\":500,\"high\":2000,\"start\":1000}],\
+                 \"temperatureCelsius\":125}",
+            ),
+            tool_call(
+                4,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"parameters\":[\"rval\"],\
+                 \"temperatureCelsius\":125}",
+            ),
+            tool_call(
+                5,
+                "experiment.montecarlo",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}]}",
+            ),
+            tool_call(
+                6,
+                "experiment.yield",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"spec\":{\"low\":0.4,\"high\":0.6}}",
+            ),
+            tool_call(
+                7,
+                "experiment.optimize",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+                 \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000},\
+                 {\"name\":\"r2val\",\"low\":500,\"high\":2000,\"start\":1000}]}",
+            ),
+            tool_call(
+                8,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"parameters\":[\"rval\"]}",
+            ),
+        ],
+    );
+    for response in &responses {
+        structured(response);
+    }
+    let records = history_records(&root);
+    assert_eq!(records.len(), 8);
+    let hot_descriptors: [&[u8]; 4] = [
+        br#"{"kind":"montecarlo","schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":125}"#,
+        br#"{"kind":"yield","schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"temperatureCelsius":125}"#,
+        br#"{"kind":"optimize","schematic":"divider","measure":"out","target":0.5,"parameters":["r2val=500:2000:1000","rval=500:2000:1000"],"maxIterations":1000,"tolerance":0.00000001,"temperatureCelsius":125}"#,
+        br#"{"kind":"sensitivity","schematic":"divider","measure":"out","parameters":[{"parameter":"rval","nominal":1000}],"stepScale":1,"temperatureCelsius":125}"#,
+    ];
+    let legacy_descriptors: [&[u8]; 4] = [
+        br#"{"kind":"montecarlo","schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+        br#"{"kind":"yield","schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6}}"#,
+        br#"{"kind":"optimize","schematic":"divider","measure":"out","target":0.5,"parameters":["r2val=500:2000:1000","rval=500:2000:1000"],"maxIterations":1000,"tolerance":0.00000001}"#,
+        br#"{"kind":"sensitivity","schematic":"divider","measure":"out","parameters":[{"parameter":"rval","nominal":1000}],"stepScale":1}"#,
+    ];
+    for index in 0..4 {
+        assert_eq!(
+            records[index].get("inputHash").and_then(JsonValue::as_str),
+            Some(icstudio_platform::evidence::fnv1a64(hot_descriptors[index]).as_str()),
+            "hot record {index}"
+        );
+        assert_eq!(
+            records[index + 4]
+                .get("inputHash")
+                .and_then(JsonValue::as_str),
+            Some(icstudio_platform::evidence::fnv1a64(legacy_descriptors[index]).as_str()),
+            "absent record {}",
+            index + 4
+        );
+        assert_ne!(
+            records[index].get("inputHash"),
+            records[index + 4].get("inputHash")
+        );
+        // Measured summaries are invariant (Level-1 honest bound): the
+        // hot summary equals the absent summary for each kind.
+        assert_eq!(
+            records[index].get("summary"),
+            records[index + 4].get("summary"),
+            "kind {index} summary invariance"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn saved_run_records_the_setup_name_and_hashes_like_the_direct_call() {
     let root = parameterized_divider_project();
     let server = McpServer::new(root.clone(), Some(root.clone()));

@@ -852,3 +852,144 @@ fn sensitivity_tool_list_persist_schema_is_an_optional_boolean() {
     assert!(description.contains("persistError"), "{description}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn sensitivity_temperature_celsius_values_invariant_but_persisted_run_differ() {
+    // Honest bound: this tool pins open_demo_level1 (no temperature
+    // dependence), so measured outcomes are invariant; only persisted
+    // run identity (and the history descriptor, tested in the history
+    // file) changes when `temperatureCelsius` is present.
+    let root = parameterized_divider_project("1k");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\
+                 \"parameters\":[\"rval\",\"r2val\"],\"persist\":true}",
+            ),
+            tool_call(
+                2,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\
+                 \"parameters\":[\"rval\",\"r2val\"],\"persist\":true,\
+                 \"temperatureCelsius\":125}",
+            ),
+        ],
+    );
+    let absent = structured(&responses[0]).clone();
+    let hot = structured(&responses[1]).clone();
+    for body in [&absent, &hot] {
+        assert!(body.get("temperatureCelsius").is_none(), "{body:?}");
+        assert_eq!(body.get("persistError"), None, "{body:?}");
+    }
+    for field in ["nominal", "stepScale", "sensitivities"] {
+        assert_eq!(hot.get(field), absent.get(field), "field {field}");
+    }
+    let absent_run = absent
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id");
+    let hot_run = hot
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id");
+    assert_ne!(
+        hot_run, absent_run,
+        "a present temperatureCelsius must fold into the persisted run identity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensitivity_temperature_celsius_rejects_bad_values_before_the_active_project_check() {
+    let root = parameterized_divider_project("1k");
+    let unconfigured = McpServer::new(root.clone(), None);
+    let bad_temperatures = ["-300", "-273.15", "\"hot\"", "1e999", "null"];
+    let mut requests: Vec<String> = bad_temperatures
+        .iter()
+        .enumerate()
+        .map(|(index, temperature)| {
+            tool_call(
+                10 + index as u64,
+                "experiment.sensitivity",
+                &format!(
+                    "{{\"schematic\":\"divider\",\"measure\":\"out\",\
+                     \"parameters\":[\"rval\"],\"temperatureCelsius\":{temperature}}}"
+                ),
+            )
+        })
+        .collect();
+    requests.push(tool_call(
+        99,
+        "experiment.sensitivity",
+        "{\"schematic\":\"divider\",\"measure\":\"out\",\
+         \"parameters\":[\"rval\"],\"temperatureCelsius\":125}",
+    ));
+    let responses = serve(&unconfigured, &requests);
+    assert_eq!(responses.len(), requests.len());
+    for (index, response) in responses[..responses.len() - 1].iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+        let message = error_message(response);
+        assert!(
+            message.contains("temperatureCelsius"),
+            "bad temperature {}: {message}",
+            bad_temperatures[index]
+        );
+    }
+    assert_eq!(error_code(&responses[responses.len() - 1]), -32003);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn sensitivity_tool_list_entry_advertises_temperature_celsius() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let sensitivity = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.sensitivity"))
+        .expect("experiment.sensitivity tool");
+    let schema = sensitivity.get("inputSchema").expect("inputSchema");
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["schematic", "measure", "parameters"]);
+    let temperature = schema
+        .get("properties")
+        .and_then(|properties| properties.get("temperatureCelsius"))
+        .expect("temperatureCelsius property");
+    assert_eq!(
+        temperature.get("type").and_then(JsonValue::as_str),
+        Some("number")
+    );
+    let description = temperature
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("temperatureCelsius description");
+    assert!(description.contains("Celsius"), "{description}");
+    assert!(description.contains("kelvin"), "{description}");
+    assert!(description.contains("evaluation"), "{description}");
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -955,3 +955,152 @@ fn optimize_persist_failure_after_finite_objective_reports_persist_error() {
     assert!(root.join(".icstudio/results").is_file());
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn optimize_temperature_celsius_values_invariant_but_persisted_run_differ() {
+    // Honest bound: this tool pins open_demo_level1 (no temperature
+    // dependence), so measured outcomes are invariant; only persisted
+    // run identity (and the history descriptor, tested in the history
+    // file) changes when `temperatureCelsius` is present. The start is
+    // already optimal (output 0.5 at rval=1000), so the run converges
+    // at iteration 0 in both cases.
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "experiment.optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":2000,"start":1000}],"persist":true}"#,
+            ),
+            tool_call(
+                2,
+                "experiment.optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":2000,"start":1000}],"persist":true,"temperatureCelsius":125}"#,
+            ),
+        ],
+    );
+    let absent = structured(&responses[0]).clone();
+    let hot = structured(&responses[1]).clone();
+    for body in [&absent, &hot] {
+        assert!(body.get("temperatureCelsius").is_none(), "{body:?}");
+        assert_eq!(body.get("persistError"), None, "{body:?}");
+    }
+    for field in [
+        "parameters",
+        "objective",
+        "iterations",
+        "converged",
+        "history",
+        "historyLength",
+    ] {
+        assert_eq!(hot.get(field), absent.get(field), "field {field}");
+    }
+    let absent_run = absent
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id");
+    let hot_run = hot
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id");
+    assert_ne!(
+        hot_run, absent_run,
+        "a present temperatureCelsius must fold into the persisted run identity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_temperature_celsius_rejects_bad_values_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    let unconfigured = McpServer::new(root.clone(), None);
+    let bad_temperatures = ["-300", "-273.15", "\"hot\"", "1e999", "null"];
+    let mut requests: Vec<String> = bad_temperatures
+        .iter()
+        .enumerate()
+        .map(|(index, temperature)| {
+            tool_call(
+                10 + index as u64,
+                "experiment.optimize",
+                &format!(
+                    "{{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+                     \"parameters\":[{{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000}}],\
+                     \"temperatureCelsius\":{temperature}}}"
+                ),
+            )
+        })
+        .collect();
+    requests.push(tool_call(
+        99,
+        "experiment.optimize",
+        "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+         \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000}],\
+         \"temperatureCelsius\":125}",
+    ));
+    let responses = serve(&unconfigured, &requests);
+    assert_eq!(responses.len(), requests.len());
+    for (index, response) in responses[..responses.len() - 1].iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+        let message = error_message(response);
+        assert!(
+            message.contains("temperatureCelsius"),
+            "bad temperature {}: {message}",
+            bad_temperatures[index]
+        );
+    }
+    assert_eq!(error_code(&responses[responses.len() - 1]), -32003);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn optimize_tool_list_entry_advertises_temperature_celsius() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let optimize = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.optimize"))
+        .expect("experiment.optimize tool");
+    let schema = optimize.get("inputSchema").expect("inputSchema");
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["schematic", "measure", "target", "parameters"]);
+    let temperature = schema
+        .get("properties")
+        .and_then(|properties| properties.get("temperatureCelsius"))
+        .expect("temperatureCelsius property");
+    assert_eq!(
+        temperature.get("type").and_then(JsonValue::as_str),
+        Some("number")
+    );
+    let description = temperature
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("temperatureCelsius description");
+    assert!(description.contains("Celsius"), "{description}");
+    assert!(description.contains("kelvin"), "{description}");
+    assert!(description.contains("objective"), "{description}");
+    let _ = std::fs::remove_dir_all(root);
+}

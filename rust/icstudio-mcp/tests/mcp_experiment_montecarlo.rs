@@ -821,3 +821,138 @@ fn montecarlo_tool_list_entry_mirrors_the_simulate_annotations() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn montecarlo_temperature_celsius_values_invariant_but_persisted_runs_differ() {
+    // Honest bound: this tool pins open_demo_level1 (no temperature
+    // dependence), so measured values are invariant; only persisted run
+    // identity (and the history descriptor, tested in the history file)
+    // changes when `temperatureCelsius` is present.
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "experiment.montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":true}"#,
+            ),
+            tool_call(
+                2,
+                "experiment.montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":true,"temperatureCelsius":125}"#,
+            ),
+        ],
+    );
+    let absent = structured(&responses[0]).clone();
+    let hot = structured(&responses[1]).clone();
+    for body in [&absent, &hot] {
+        assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+        assert!(body.get("temperatureCelsius").is_none(), "{body:?}");
+    }
+    assert_eq!(hot.get("samples"), absent.get("samples"));
+    assert_eq!(hot.get("summary"), absent.get("summary"));
+    assert_ne!(
+        hot.get("persistedRuns"),
+        absent.get("persistedRuns"),
+        "a present temperatureCelsius must fold into the persisted run identity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn montecarlo_temperature_celsius_rejects_bad_values_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    let unconfigured = McpServer::new(root.clone(), None);
+    let bad_temperatures = ["-300", "-273.15", "\"hot\"", "1e999", "null"];
+    let mut requests: Vec<String> = bad_temperatures
+        .iter()
+        .enumerate()
+        .map(|(index, temperature)| {
+            tool_call(
+                10 + index as u64,
+                "experiment.montecarlo",
+                &format!(
+                    "{{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                     \"variations\":[{{\"parameter\":\"rval\",\"uniform\":{{\"low\":1000,\"high\":3000}}}}],\
+                     \"temperatureCelsius\":{temperature}}}"
+                ),
+            )
+        })
+        .collect();
+    requests.push(tool_call(
+        99,
+        "experiment.montecarlo",
+        "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+         \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+         \"temperatureCelsius\":125}",
+    ));
+    let responses = serve(&unconfigured, &requests);
+    assert_eq!(responses.len(), requests.len());
+    for (index, response) in responses[..responses.len() - 1].iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+        let message = error_message(response);
+        assert!(
+            message.contains("temperatureCelsius"),
+            "bad temperature {}: {message}",
+            bad_temperatures[index]
+        );
+    }
+    assert_eq!(error_code(&responses[responses.len() - 1]), -32003);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn montecarlo_tool_list_entry_advertises_temperature_celsius() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let montecarlo = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.montecarlo"))
+        .expect("experiment.montecarlo tool");
+    let schema = montecarlo.get("inputSchema").expect("inputSchema");
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(
+        required,
+        ["schematic", "measure", "seed", "samples", "variations"]
+    );
+    let temperature = schema
+        .get("properties")
+        .and_then(|properties| properties.get("temperatureCelsius"))
+        .expect("temperatureCelsius property");
+    assert_eq!(
+        temperature.get("type").and_then(JsonValue::as_str),
+        Some("number")
+    );
+    let description = temperature
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("temperatureCelsius description");
+    assert!(description.contains("Celsius"), "{description}");
+    assert!(description.contains("kelvin"), "{description}");
+    assert!(description.contains("measure"), "{description}");
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1123,3 +1123,222 @@ fn saved_corners_temperature_celsius_threads_through_the_run() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn saved_montecarlo_temperature_celsius_threads_through_the_run() {
+    // As for corners (see `saved_corners_temperature_celsius_threads_through_the_run`):
+    // a valid 125 passes the store's shallow validation either way, and
+    // synthesis passes it through; threading is proven by persisted run
+    // identity (Level-1 measured values are temperature-invariant).
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"hot-mc-setup\",\"spec\":{\"kind\":\"montecarlo\",\
+             \"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+             \"temperatureCelsius\":125,\"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_text =
+        std::fs::read_to_string(ExperimentStore::path(&root, "hot-mc-setup").unwrap()).unwrap();
+    assert!(
+        stored_text.contains("\"temperatureCelsius\":125"),
+        "stored document: {stored_text}"
+    );
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"hot-mc-setup\"}"),
+            tool_call(
+                3,
+                "experiment.montecarlo",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"temperatureCelsius\":125,\"persist\":true}",
+            ),
+            tool_call(
+                4,
+                "experiment.montecarlo",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"persist\":true}",
+            ),
+        ],
+    );
+    let saved_run = structured(&responses[0]).clone();
+    let direct_hot = structured(&responses[1]).clone();
+    let direct_absent = structured(&responses[2]).clone();
+    assert_eq!(saved_run, direct_hot);
+    assert_ne!(
+        saved_run.get("persistedRuns"),
+        direct_absent.get("persistedRuns"),
+        "saved temperatureCelsius must reach the dispatched measure runs"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_yield_temperature_celsius_threads_through_the_run() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"hot-yield-setup\",\"spec\":{\"kind\":\"yield\",\
+             \"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+             \"spec\":{\"low\":0.25,\"high\":0.5},\"temperatureCelsius\":125,\"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_text =
+        std::fs::read_to_string(ExperimentStore::path(&root, "hot-yield-setup").unwrap()).unwrap();
+    assert!(
+        stored_text.contains("\"temperatureCelsius\":125"),
+        "stored document: {stored_text}"
+    );
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"hot-yield-setup\"}"),
+            tool_call(
+                3,
+                "experiment.yield",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"spec\":{\"low\":0.25,\"high\":0.5},\"temperatureCelsius\":125,\"persist\":true}",
+            ),
+            tool_call(
+                4,
+                "experiment.yield",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"spec\":{\"low\":0.25,\"high\":0.5},\"persist\":true}",
+            ),
+        ],
+    );
+    let saved_run = structured(&responses[0]).clone();
+    let direct_hot = structured(&responses[1]).clone();
+    let direct_absent = structured(&responses[2]).clone();
+    assert_eq!(saved_run, direct_hot);
+    assert_ne!(
+        saved_run.get("persistedRuns"),
+        direct_absent.get("persistedRuns"),
+        "saved temperatureCelsius must reach the dispatched measure runs"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_optimize_temperature_celsius_threads_through_the_run() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"hot-optimize-setup\",\"spec\":{\"kind\":\"optimize\",\
+             \"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+             \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000}],\
+             \"temperatureCelsius\":125,\"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_text =
+        std::fs::read_to_string(ExperimentStore::path(&root, "hot-optimize-setup").unwrap())
+            .unwrap();
+    assert!(
+        stored_text.contains("\"temperatureCelsius\":125"),
+        "stored document: {stored_text}"
+    );
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"hot-optimize-setup\"}"),
+            tool_call(
+                3,
+                "experiment.optimize",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+                 \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000}],\
+                 \"temperatureCelsius\":125,\"persist\":true}",
+            ),
+            tool_call(
+                4,
+                "experiment.optimize",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+                 \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000}],\
+                 \"persist\":true}",
+            ),
+        ],
+    );
+    let saved_run = structured(&responses[0]).clone();
+    let direct_hot = structured(&responses[1]).clone();
+    let direct_absent = structured(&responses[2]).clone();
+    assert_eq!(saved_run, direct_hot);
+    assert_ne!(
+        saved_run.get("persistedRun"),
+        direct_absent.get("persistedRun"),
+        "saved temperatureCelsius must reach the dispatched measure runs"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_sensitivity_temperature_celsius_threads_through_the_run() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"hot-sensitivity-setup\",\"spec\":{\"kind\":\"sensitivity\",\
+             \"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\
+             \"parameters\":[\"rval\",\"r2val\"],\"temperatureCelsius\":125,\"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_text =
+        std::fs::read_to_string(ExperimentStore::path(&root, "hot-sensitivity-setup").unwrap())
+            .unwrap();
+    assert!(
+        stored_text.contains("\"temperatureCelsius\":125"),
+        "stored document: {stored_text}"
+    );
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"hot-sensitivity-setup\"}"),
+            tool_call(
+                3,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\
+                 \"parameters\":[\"rval\",\"r2val\"],\"temperatureCelsius\":125,\"persist\":true}",
+            ),
+            tool_call(
+                4,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\
+                 \"parameters\":[\"rval\",\"r2val\"],\"persist\":true}",
+            ),
+        ],
+    );
+    let saved_run = structured(&responses[0]).clone();
+    let direct_hot = structured(&responses[1]).clone();
+    let direct_absent = structured(&responses[2]).clone();
+    assert_eq!(saved_run, direct_hot);
+    assert_ne!(
+        saved_run.get("persistedRun"),
+        direct_absent.get("persistedRun"),
+        "saved temperatureCelsius must reach the dispatched measure runs"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

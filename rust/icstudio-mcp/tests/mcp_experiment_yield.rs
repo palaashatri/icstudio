@@ -1147,3 +1147,155 @@ fn yield_tool_list_persist_schema_is_an_optional_boolean() {
     assert!(description.contains("persistedRuns"), "{description}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn yield_temperature_celsius_values_invariant_but_persisted_runs_differ() {
+    // Honest bound: this tool pins open_demo_level1 (no temperature
+    // dependence), so measured outcomes are invariant; only persisted
+    // run identity (and the history descriptor, tested in the history
+    // file) changes when `temperatureCelsius` is present.
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "experiment.yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true}"#,
+            ),
+            tool_call(
+                2,
+                "experiment.yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true,"temperatureCelsius":125}"#,
+            ),
+        ],
+    );
+    let absent = structured(&responses[0]).clone();
+    let hot = structured(&responses[1]).clone();
+    for body in [&absent, &hot] {
+        assert!(body.get("temperatureCelsius").is_none(), "{body:?}");
+        assert_eq!(
+            body.get("failedMeasures").and_then(JsonValue::as_i64),
+            Some(0)
+        );
+    }
+    for field in [
+        "passing",
+        "samples",
+        "yield",
+        "confidenceInterval95",
+        "failedMeasures",
+    ] {
+        assert_eq!(hot.get(field), absent.get(field), "field {field}");
+    }
+    assert_ne!(
+        hot.get("persistedRuns"),
+        absent.get("persistedRuns"),
+        "a present temperatureCelsius must fold into the persisted run identity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn yield_temperature_celsius_rejects_bad_values_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    let unconfigured = McpServer::new(root.clone(), None);
+    let bad_temperatures = ["-300", "-273.15", "\"hot\"", "1e999", "null"];
+    let mut requests: Vec<String> = bad_temperatures
+        .iter()
+        .enumerate()
+        .map(|(index, temperature)| {
+            tool_call(
+                10 + index as u64,
+                "experiment.yield",
+                &format!(
+                    "{{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                     \"variations\":[{{\"parameter\":\"rval\",\"uniform\":{{\"low\":1000,\"high\":3000}}}}],\
+                     \"spec\":{{\"low\":0.25,\"high\":0.5}},\"temperatureCelsius\":{temperature}}}"
+                ),
+            )
+        })
+        .collect();
+    requests.push(tool_call(
+        99,
+        "experiment.yield",
+        "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+         \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+         \"spec\":{\"low\":0.25,\"high\":0.5},\"temperatureCelsius\":125}",
+    ));
+    let responses = serve(&unconfigured, &requests);
+    assert_eq!(responses.len(), requests.len());
+    for (index, response) in responses[..responses.len() - 1].iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+        let message = error_message(response);
+        assert!(
+            message.contains("temperatureCelsius"),
+            "bad temperature {}: {message}",
+            bad_temperatures[index]
+        );
+    }
+    assert_eq!(error_code(&responses[responses.len() - 1]), -32003);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn yield_tool_list_entry_advertises_temperature_celsius() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let yield_tool = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.yield"))
+        .expect("experiment.yield tool");
+    let schema = yield_tool.get("inputSchema").expect("inputSchema");
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(
+        required,
+        [
+            "schematic",
+            "measure",
+            "seed",
+            "samples",
+            "variations",
+            "spec"
+        ]
+    );
+    let temperature = schema
+        .get("properties")
+        .and_then(|properties| properties.get("temperatureCelsius"))
+        .expect("temperatureCelsius property");
+    assert_eq!(
+        temperature.get("type").and_then(JsonValue::as_str),
+        Some("number")
+    );
+    let description = temperature
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("temperatureCelsius description");
+    assert!(description.contains("Celsius"), "{description}");
+    assert!(description.contains("kelvin"), "{description}");
+    assert!(description.contains("measure"), "{description}");
+    let _ = std::fs::remove_dir_all(root);
+}
