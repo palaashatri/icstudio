@@ -13,18 +13,17 @@
 //! re-emission capped at 64 KiB, shallow-validated exactly as a CLI save;
 //! corrupt stored files fail `list`/`show`/`run` wholesale with a named
 //! `invalid experiment '<name>': ...` error. `run` executes through the
-//! one-shot experiment handlers, whose annotations it mirrors: a
-//! corners/montecarlo spec with `"persist":true` persists exactly as the
-//! direct call with `persist:true` does, and every other run persists
-//! nothing.
+//! one-shot experiment handlers, whose annotations it mirrors: a spec
+//! with `"persist":true` persists exactly as the direct call with
+//! `persist:true` does, and every other run persists nothing.
 
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
     EXPERIMENT_SETUP_KINDS, ExperimentStore, StoredExperiment, experiment_canonical_json,
     experiment_integer_value, experiment_number_value, experiment_optional_bool,
-    experiment_ordered_json, experiment_persist_unsupported_reason, experiment_required,
-    experiment_spec_array, experiment_spec_integer, experiment_spec_number, experiment_spec_string,
-    experiment_string_value, experiment_validate_spec,
+    experiment_ordered_json, experiment_required, experiment_spec_array, experiment_spec_integer,
+    experiment_spec_number, experiment_spec_string, experiment_string_value,
+    experiment_validate_spec,
 };
 
 use crate::tools::{
@@ -97,9 +96,9 @@ impl McpServer {
     /// `kind` (one of corners/montecarlo/optimize/sensitivity/yield) and
     /// an object `spec`, and that inner spec passes the store's shallow
     /// validation ([`experiment_validate_spec`]: required keys with the
-    /// right JSON types, exactly one distribution per variation, an
-    /// optional boolean `persist` on corners/montecarlo specs only — any
-    /// `persist` key on optimize/sensitivity/yield is refused by name).
+    /// right JSON types, exactly one distribution per variation, and an
+    /// optional boolean `persist` on every kind — a wrong-typed `persist`
+    /// is refused by name as `'persist' must be a boolean`).
     /// With no
     /// active project the tool reports `-32003`. The store then saves
     /// create-only: a clobber (`experiment '<name>' already exists`), an
@@ -107,8 +106,8 @@ impl McpServer {
     /// named `-32001` errors writing nothing. On success the structured
     /// result is the CLI save shape `{"name":...,"kind":...}`; the stored
     /// bytes are the canonical re-emission (extra spec keys preserved and
-    /// ignored at run time, except a validated corners/montecarlo
-    /// `persist` boolean, which `experiment.run` threads through).
+    /// ignored at run time, except a validated `persist` boolean on any
+    /// kind, which `experiment.run` threads through).
     pub(crate) fn experiment_save_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -445,10 +444,11 @@ impl McpServer {
     /// canonicalized through `u64` so spellings like `42.0` run as `42`)
     /// and dispatched to that tool's handler, inheriting its semantic
     /// validation, error codes, and CLI-identical output JSON per kind.
-    /// A corners/montecarlo spec's boolean `persist` is threaded through
-    /// unchanged (absent stays absent, `false` stays `false`, so the
-    /// dispatched result gains `persistedRuns` and stores runs exactly as
-    /// a direct `persist:true` call); a wrong-typed `persist` at synthesis
+    /// A spec's boolean `persist` is threaded through unchanged for every
+    /// kind (absent stays absent, `false` stays `false`, so the
+    /// dispatched result gains `persistedRun`/`persistedRuns` and stores
+    /// runs exactly as a direct `persist:true` call); a wrong-typed
+    /// `persist` at synthesis
     /// is `-32602` naming `'persist'`, mirroring the direct handlers (in
     /// practice the store's open-time shallow validation reports a
     /// wrong-typed stored `persist` first, as a corrupt file). The
@@ -556,7 +556,7 @@ fn experiment_variation_json(entry: &JsonValue) -> Result<String, String> {
 /// generic invalid-spec reason (reported `-32001` as a corrupt stored
 /// file, like every neighbouring synthesis failure), or a wrong-typed
 /// `persist` (reported `-32602` naming `'persist'`, mirroring the direct
-/// corners/montecarlo handlers' boolean discipline).
+/// handlers' boolean discipline).
 enum ExperimentRunArgumentsError {
     InvalidSpec(String),
     InvalidPersist,
@@ -573,9 +573,10 @@ impl From<String> for ExperimentRunArgumentsError {
 /// `experiment_setup_argv` cleaning exactly: only known fields are kept
 /// (extra keys are ignored, as at CLI run time), numbers keep their stored
 /// source text, and integer fields are canonicalized through `u64`. A
-/// corners/montecarlo spec's boolean `persist` passes through when present
-/// (absent stays absent); a `persist` key on any other kind is the named
-/// unsupported-kind refusal the store validator gives at save.
+/// spec's boolean `persist` passes through when present for every kind
+/// (absent stays absent, `false` stays `false`); a wrong-typed `persist`
+/// is the named `-32602` refusal mirroring the direct handlers (in
+/// practice the store's open-time validation reports it first).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -603,11 +604,6 @@ fn experiment_run_arguments(
             text
         }
         "montecarlo" | "yield" => {
-            if stored.kind == "yield" && spec.get("persist").is_some() {
-                return Err(ExperimentRunArgumentsError::InvalidSpec(
-                    experiment_persist_unsupported_reason("yield"),
-                ));
-            }
             let seed = experiment_spec_integer(spec, "seed")?;
             let samples = experiment_spec_integer(spec, "samples")?;
             let variations = experiment_spec_array(spec, "variations")?;
@@ -621,12 +617,6 @@ fn experiment_run_arguments(
                 json_string(experiment_spec_string(spec, "measure")?),
                 variation_texts.join(",")
             );
-            if stored.kind == "montecarlo"
-                && let Some(persist) = experiment_optional_bool(spec, "persist")
-                    .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
-            {
-                text.push_str(&format!(",\"persist\":{persist}"));
-            }
             if stored.kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
                 let low = experiment_number_value(
@@ -639,15 +629,15 @@ fn experiment_run_arguments(
                 )?;
                 text.push_str(&format!(",\"spec\":{{\"low\":{low},\"high\":{high}}}"));
             }
+            if let Some(persist) = experiment_optional_bool(spec, "persist")
+                .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
+            {
+                text.push_str(&format!(",\"persist\":{persist}"));
+            }
             text.push('}');
             text
         }
         "optimize" => {
-            if spec.get("persist").is_some() {
-                return Err(ExperimentRunArgumentsError::InvalidSpec(
-                    experiment_persist_unsupported_reason("optimize"),
-                ));
-            }
             let target = experiment_spec_number(spec, "target")?;
             let parameters = experiment_spec_array(spec, "parameters")?;
             let mut parameter_texts = Vec::with_capacity(parameters.len());
@@ -690,15 +680,15 @@ fn experiment_run_arguments(
                 let value = experiment_number_value(tolerance, "tolerance")?;
                 text.push_str(&format!(",\"tolerance\":{value}"));
             }
+            if let Some(persist) = experiment_optional_bool(spec, "persist")
+                .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
+            {
+                text.push_str(&format!(",\"persist\":{persist}"));
+            }
             text.push('}');
             text
         }
         "sensitivity" => {
-            if spec.get("persist").is_some() {
-                return Err(ExperimentRunArgumentsError::InvalidSpec(
-                    experiment_persist_unsupported_reason("sensitivity"),
-                ));
-            }
             let parameters = experiment_spec_array(spec, "parameters")?;
             let mut parameter_texts = Vec::with_capacity(parameters.len());
             for (index, value) in parameters.iter().enumerate() {
@@ -716,6 +706,11 @@ fn experiment_run_arguments(
             if let Some(step_scale) = spec.get("stepScale") {
                 let value = experiment_number_value(step_scale, "stepScale")?;
                 text.push_str(&format!(",\"stepScale\":{value}"));
+            }
+            if let Some(persist) = experiment_optional_bool(spec, "persist")
+                .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
+            {
+                text.push_str(&format!(",\"persist\":{persist}"));
             }
             text.push('}');
             text

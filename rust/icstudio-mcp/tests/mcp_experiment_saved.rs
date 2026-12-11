@@ -527,17 +527,22 @@ fn experiment_save_rejects_bad_argument_shapes_and_stores_nothing() {
             -32602,
             "must not contain ','",
         ),
-        // `persist` on a kind that persists nothing is refused by name at
-        // save (the store validator), never stored-and-dropped.
+        // A wrong-typed `persist` is refused by name at save on every
+        // kind (the shared store validator), never stored-and-dropped.
         (
-            "{\"name\":\"x\",\"spec\":{\"kind\":\"optimize\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":3000}],\"persist\":true}}}",
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"optimize\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":3000}],\"persist\":\"yes\"}}}",
             -32602,
-            "'persist' is not supported for kind 'optimize'",
+            "'persist' must be a boolean",
         ),
         (
-            "{\"name\":\"x\",\"spec\":{\"kind\":\"yield\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\"spec\":{\"low\":0.25,\"high\":0.5},\"persist\":true}}}",
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"sensitivity\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"parameters\":[\"rval\"],\"persist\":42}}}",
             -32602,
-            "'persist' is not supported for kind 'yield'",
+            "'persist' must be a boolean",
+        ),
+        (
+            "{\"name\":\"x\",\"spec\":{\"kind\":\"yield\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\"spec\":{\"low\":0.25,\"high\":0.5},\"persist\":\"yes\"}}}",
+            -32602,
+            "'persist' must be a boolean",
         ),
         (
             "{\"name\":\"x\",\"spec\":{\"kind\":\"corners\",\"spec\":{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\"measure\":\"out\",\"persist\":\"yes\"}}}",
@@ -676,6 +681,162 @@ fn saved_montecarlo_persist_true_run_persists_like_the_direct_call() {
 }
 
 #[test]
+fn saved_optimize_persist_true_run_persists_like_the_direct_call() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"optimize-persist\",\"spec\":{\"kind\":\"optimize\",\"spec\":\
+             {\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.3333333333333333,\
+             \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":3000,\"start\":1000}],\
+             \"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"optimize-persist\"}"),
+            tool_call(
+                3,
+                "experiment.optimize",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.3333333333333333,\
+                 \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":3000,\"start\":1000}],\
+                 \"persist\":true}",
+            ),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    assert!(structured(&responses[0]).get("persistError").is_none());
+    let run_id = structured(&responses[0])
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id")
+        .to_string();
+    assert!(!run_id.is_empty());
+    // The stored run is readable and its `out` matches the target.
+    let stored = ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+        .expect("persisted optimize run opens");
+    assert_eq!(stored.manifest().run_id, run_id);
+    let signal = stored.signals().get("out").expect("out signal");
+    assert_eq!(signal.values.len(), 1);
+    assert!(
+        (signal.values[0] - 1.0 / 3.0).abs() < 1e-6,
+        "persisted out {} vs target",
+        signal.values[0]
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_sensitivity_persist_true_run_persists_the_nominal_run() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"sensitivity-persist\",\"spec\":{\"kind\":\"sensitivity\",\"spec\":\
+             {\"schematic\":\"divider\",\"measure\":\"out\",\"parameters\":[\"rval\",\"r2val\"],\
+             \"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"sensitivity-persist\"}"),
+            tool_call(
+                3,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\
+                 \"parameters\":[\"rval\",\"r2val\"],\"persist\":true}",
+            ),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    assert!(structured(&responses[0]).get("persistError").is_none());
+    let run_id = structured(&responses[0])
+        .get("persistedRun")
+        .and_then(JsonValue::as_str)
+        .expect("persistedRun id")
+        .to_string();
+    assert!(!run_id.is_empty());
+    // Only the nominal operating point was re-run persisted, so exactly
+    // one run is stored and it reads back at the nominal output.
+    let nominal = structured(&responses[0])
+        .get("nominal")
+        .and_then(JsonValue::as_f64)
+        .expect("nominal output");
+    let stored = ResultStore::open(&root.join(".icstudio/results").join(&run_id))
+        .expect("persisted sensitivity run opens");
+    assert_eq!(stored.manifest().run_id, run_id);
+    let signal = stored.signals().get("out").expect("out signal");
+    assert_eq!(signal.values.len(), 1);
+    assert!(
+        (signal.values[0] - nominal).abs() < 1e-9,
+        "persisted out {} vs nominal {nominal}",
+        signal.values[0]
+    );
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results"))
+            .unwrap()
+            .len(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_yield_persist_true_run_persists_like_the_direct_call() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"yield-persist\",\"spec\":{\"kind\":\"yield\",\"spec\":\
+             {\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+             \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+             \"spec\":{\"low\":0.25,\"high\":0.5},\"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"yield-persist\"}"),
+            tool_call(
+                3,
+                "experiment.yield",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"spec\":{\"low\":0.25,\"high\":0.5},\"persist\":true}",
+            ),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    let persisted = structured(&responses[0])
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted.len(), 2);
+    assert!(persisted.iter().all(|run| run.as_str().is_some()));
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results"))
+            .unwrap()
+            .len(),
+        2
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn saved_persist_false_run_matches_the_direct_call_without_persisted_runs() {
     let root = parameterized_divider_project();
     let server = McpServer::new(root.clone(), Some(root.clone()));
@@ -732,6 +893,32 @@ fn stored_wrong_typed_persist_fails_run_as_a_named_corrupt_spec() {
     let message = error_message(&responses[0]);
     assert!(
         message.contains("invalid experiment 'bad-persist'"),
+        "{message}"
+    );
+    assert!(message.contains("'persist' must be a boolean"), "{message}");
+
+    // The same open-first precedence holds for the kinds that gained
+    // stored `persist` with this change: a hand-written optimize file
+    // with a wrong-typed `persist` is a named corrupt spec at open.
+    std::fs::write(
+        directory.join("bad-opt-persist.json"),
+        "{\"kind\":\"optimize\",\"spec\":{\"schematic\":\"divider\",\"measure\":\"out\",\
+         \"target\":0.5,\"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":3000}],\
+         \"persist\":\"yes\"}}",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "experiment.run",
+            "{\"name\":\"bad-opt-persist\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("invalid experiment 'bad-opt-persist'"),
         "{message}"
     );
     assert!(message.contains("'persist' must be a boolean"), "{message}");
