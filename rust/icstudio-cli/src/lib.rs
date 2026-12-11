@@ -92,6 +92,7 @@ Commands:\n\
 \x20 technology show --path PATH --name NAME\n\
 \x20 technology export --path PATH --name NAME --output FILE\n\
 \x20 technology update --path PATH --name NAME --input FILE --expected-revision N\n\
+\x20 technology attached --path PATH\n\
 \x20 drc run --path PATH --layout NAME --rules FILE [--persist]\n\
 \x20 lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]\n\
 \x20 pex run --path PATH --layout NAME --rules FILE [--schematic NAME] [--persist]\n\
@@ -6960,7 +6961,7 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
     value.map(json_string).unwrap_or_else(|| "null".to_string())
 }
 
-/// `technology import|list|show|export|update --path PATH ...`.
+/// `technology import|list|show|export|update|attached --path PATH ...`.
 ///
 /// Bounds: storage only. A stored technology is not attached to any library
 /// or cell yet. Storing via `import` is create-only (a duplicate import is
@@ -7003,6 +7004,41 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
 /// truncates/replaces `--output` (parent directories created, mirroring
 /// `lef emit`/`layout export`) and prints one bounded JSON line
 /// `{"name":...,"output":<as given>,"bytes":N,"layers":N,"vias":N,"macros":N}`.
+///
+/// `technology attached` is read-only: it prints the uniform
+/// `{"attached":...,"exists":bool}` shape the MCP `technology.attached`
+/// tool returns. It reads the `attachedTechnology` session record from
+/// `<path>/.icstudio/workspace.json` -- the exact location the GUI
+/// workbench resolves under a project (`workspace_path` in
+/// `icstudio-ui`'s workspace module) -- and resolves existence with
+/// [`icstudio_project::TechnologyStore::list`]. Bounds: this is a
+/// project/workspace-session attachment record only. It is NOT a
+/// per-library or per-cell attachment, it never enters the
+/// authoritative project model, and no engine or library consumes
+/// it. Nothing is modified or written.
+///
+/// Only the `attachedTechnology` key is extracted, mirroring the MCP
+/// deviation: the dock layout, `schemaVersion`, and the other
+/// session fields are not validated here (the GUI
+/// `WorkspaceFile::parse` validates all of them), so this command
+/// never re-implements the GUI workspace parser. Field semantics
+/// mirror that parser exactly: a missing workspace file, or an
+/// absent, null, or empty/whitespace-only `attachedTechnology`,
+/// loads as `{"attached":null,"exists":false}` (a missing file is a
+/// success, mirroring MCP: no file means no session ever attached
+/// anything); a non-blank name is reported verbatim. A workspace
+/// file that cannot be read (other than not-found), is not valid
+/// JSON, is not a JSON object, or carries a non-string
+/// `attachedTechnology` is a named failure, reusing the MCP/GUI
+/// loader wording -- `cannot read '<path>': ...`,
+/// `<path>: invalid workspace JSON: ...`, `<path>: workspace is not
+/// an object`, and `<path>: attachedTechnology is not a string` --
+/// carried as a [`CliError::Failure`], so on stderr it appears in the
+/// usual CLI form `icstudio: <path>: ...` with exit status 1 and no
+/// usage text. A store-listing failure is likewise a named failure
+/// with the store's own wording. `exists` is `false` (still a
+/// success, the GUI's attached/(missing) indicator analogue) when
+/// the named technology is no longer stored on disk.
 fn technology_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -7124,7 +7160,75 @@ fn technology_command(
             )?;
             Ok(())
         }
+        "attached" => {
+            require_empty(args)?;
+            match attached_technology_name(&path)? {
+                None => writeln!(out, "{{\"attached\":null,\"exists\":false}}")?,
+                Some(name) => {
+                    // A store-listing failure is the store's named
+                    // error, via the `TechnologyStoreError` conversion.
+                    let exists = icstudio_project::TechnologyStore::list(&path)?.contains(&name);
+                    writeln!(
+                        out,
+                        "{{\"attached\":{},\"exists\":{}}}",
+                        json_string(&name),
+                        exists
+                    )?;
+                }
+            }
+            Ok(())
+        }
         other => Err(usage(format!("unknown technology command '{other}'"))),
+    }
+}
+
+/// The stored-technology name recorded as attached in the workspace
+/// session of `project`, read from `<project>/.icstudio/workspace.json`
+/// (the GUI workbench's `workspace_path` convention).
+///
+/// `None` when the workspace file is missing, or its
+/// `attachedTechnology` key is absent, null, or an
+/// empty/whitespace-only string; a non-blank name is returned
+/// verbatim. Only that key is extracted -- no `schemaVersion`, dock,
+/// or other session-field validation (see [`technology_command`]).
+/// Read and parse failures are named [`CliError::Failure`]s reusing
+/// the MCP/GUI loader wording (`cannot read '<path>': ...`,
+/// `<path>: invalid workspace JSON: ...`, `<path>: workspace is not
+/// an object`, `<path>: attachedTechnology is not a string`).
+fn attached_technology_name(project: &Path) -> Result<Option<String>, CliError> {
+    let path = project.join(".icstudio").join("workspace.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CliError::Failure(format!(
+                "cannot read '{}': {error}",
+                path.display()
+            )));
+        }
+    };
+    let value = icstudio_platform::json::parse(&text).map_err(|error| {
+        CliError::Failure(format!(
+            "{}: invalid workspace JSON: {error}",
+            path.display()
+        ))
+    })?;
+    if !matches!(value, JsonValue::Object(_)) {
+        return Err(CliError::Failure(format!(
+            "{}: workspace is not an object",
+            path.display()
+        )));
+    }
+    match value.get("attachedTechnology") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(other) => match other.as_str() {
+            Some(name) if !name.trim().is_empty() => Ok(Some(name.to_string())),
+            Some(_) => Ok(None),
+            None => Err(CliError::Failure(format!(
+                "{}: attachedTechnology is not a string",
+                path.display()
+            ))),
+        },
     }
 }
 
@@ -8940,6 +9044,7 @@ mod tests {
             "technology show --path PATH --name NAME",
             "technology export --path PATH --name NAME --output FILE",
             "technology update --path PATH --name NAME --input FILE --expected-revision N",
+            "technology attached --path PATH",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -20998,6 +21103,15 @@ END LIBRARY
                 "unexpected arguments: --bogus x",
             ),
             (
+                vec!["technology", "attached", "--path", path, "--bogus", "x"],
+                "unexpected arguments: --bogus x",
+            ),
+            (
+                vec!["technology", "attached", "--path", path, "extra"],
+                "unexpected arguments: extra",
+            ),
+            (vec!["technology", "attached"], "technology requires --path"),
+            (
                 vec!["technology", "frobnicate", "--path", path],
                 "unknown technology command 'frobnicate'",
             ),
@@ -21032,6 +21146,107 @@ END LIBRARY
             ),
             "{err}"
         );
+        assert!(err.contains("technology attached --path PATH"), "{err}");
+    }
+
+    #[test]
+    fn technology_attached_reads_the_workspace_session_record() {
+        let project = new_commands_project("technologyattached");
+        let path = project.to_string_lossy().to_string();
+        // The exact location the GUI workbench resolves under a project.
+        let workspace_path = project.join(".icstudio").join("workspace.json");
+        std::fs::create_dir_all(workspace_path.parent().unwrap()).unwrap();
+        let write_workspace = |text: &str| std::fs::write(&workspace_path, text).unwrap();
+
+        // A missing workspace file is a successful null (mirroring MCP:
+        // no file means no session ever attached anything).
+        let _ = std::fs::remove_file(&workspace_path);
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert_eq!(out.trim(), "{\"attached\":null,\"exists\":false}");
+        assert_eq!(summary(&out).get("attached"), Some(&JsonValue::Null));
+
+        // Absent, null, and blank strings all load as nothing attached.
+        // `{}` also pins the documented deviation: no schemaVersion or
+        // dock-layout validation, only the one key is extracted.
+        for text in [
+            "{}",
+            r#"{"attachedTechnology":null}"#,
+            r#"{"attachedTechnology":""}"#,
+            r#"{"attachedTechnology":"  "}"#,
+        ] {
+            write_workspace(text);
+            let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+            assert_eq!(status, 0, "{err}");
+            assert_eq!(out.trim(), "{\"attached\":null,\"exists\":false}", "{text}");
+        }
+
+        // A recorded name with nothing stored under it reports the name
+        // verbatim with `exists:false` (still a success).
+        write_workspace(r#"{"attachedTechnology":"tech1"}"#);
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":\"tech1\",\"exists\":false}");
+        assert_eq!(summary(&out).get("exists"), Some(&JsonValue::Bool(false)));
+
+        // Once the technology is stored, the same record reports
+        // `exists:true`, and the read leaves the workspace file untouched.
+        let input = write_text_file(&project, "design.lef", LEF_CLI_FIXTURE);
+        let (status, _, err) = run_capture(&[
+            "technology",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "tech1",
+            "--input",
+            &input,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(out.trim(), "{\"attached\":\"tech1\",\"exists\":true}");
+        assert_eq!(
+            std::fs::read_to_string(&workspace_path).unwrap(),
+            r#"{"attachedTechnology":"tech1"}"#
+        );
+
+        // A non-string attachedTechnology is the named GUI/MCP error.
+        write_workspace(r#"{"attachedTechnology":7}"#);
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("attachedTechnology is not a string"), "{err}");
+        assert!(err.contains(&workspace_path.display().to_string()), "{err}");
+
+        // Malformed JSON is the named invalid-workspace error.
+        write_workspace("{ broken");
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("invalid workspace JSON:"), "{err}");
+        assert!(err.contains(&workspace_path.display().to_string()), "{err}");
+
+        // Valid JSON that is not an object is named the same way.
+        write_workspace("[]");
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("workspace is not an object"), "{err}");
+
+        // A store-listing failure (the technology directory replaced by
+        // a regular file) is the store's named error, not a success.
+        write_workspace(r#"{"attachedTechnology":"tech1"}"#);
+        let technology_root = project.join(".icstudio").join("technology");
+        std::fs::remove_dir_all(&technology_root).unwrap();
+        std::fs::write(&technology_root, "not a directory").unwrap();
+        let (status, out, err) = run_capture(&["technology", "attached", "--path", &path]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("technology file error"), "{err}");
+
+        let _ = std::fs::remove_dir_all(project);
     }
 
     #[test]
