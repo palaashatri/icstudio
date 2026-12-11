@@ -32,11 +32,14 @@ use icstudio_experiment::{
 use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
+use icstudio_platform::json::JsonValue;
 use icstudio_project::{
     DefDesign, ExperimentStore, Geometry, Layout, LayoutCell, LayoutError, LayoutShape,
     LayoutStore, LayoutStoreError, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
     RoutingLayer, StoredExperiment, TechnologyStore, Transform as LayoutTransform, ViaSpec,
-    ViewLink, ViewLinks, parse_def, parse_lef, read_gds, read_oasis,
+    ViewLink, ViewLinks, experiment_integer_value, experiment_number_value, experiment_required,
+    experiment_spec_array, experiment_spec_integer, experiment_spec_number, experiment_spec_string,
+    experiment_string_value, parse_def, parse_lef, read_gds, read_oasis,
     route_nets as route_layout_nets, write_def, write_gds, write_lef, write_oasis,
 };
 use icstudio_results::{
@@ -1089,7 +1092,8 @@ struct StoredDesigns {
     technologies: Vec<String>,
     /// Saved experiment names (`ExperimentStore::list`, sorted by
     /// name), mirroring `technologies` above: only names are kept
-    /// here, and Show re-opens the setup from the store. Listed
+    /// here, and Show re-opens the setup from the store and loads its
+    /// spec into the Simulation panel fields. Listed
     /// beside the designs but excluded from
     /// [`StoredDesigns::is_empty`] and [`StoredDesigns::total`] for
     /// the same reason as technologies: a saved setup is not a
@@ -5236,11 +5240,22 @@ pub struct Workbench {
     /// [`StoredDesigns::experiment_list_error`] when no operation
     /// error is current.
     ///
-    /// Run-from-GUI is out of scope for this slice: saved setups run
-    /// via CLI/MCP (`experiment run` / `experiment.run`), and loading
-    /// a shown spec into the panel fields is a future slice, so no
-    /// shown-experiment selection is remembered here.
+    /// Running a saved setup from the GUI stays out of scope: saved
+    /// setups run via CLI/MCP (`experiment run` / `experiment.run`).
+    /// A successful show does, however, load its spec into the
+    /// Simulation panel fields (see [`Workbench::show_experiment`]);
+    /// no shown-experiment selection is remembered for running.
     experiment_error: Option<String>,
+    /// Extracted Simulation-panel load from the last successful saved-
+    /// experiment show that has not been applied to a form yet: a show
+    /// clicked while no editable schematic session exists queues its
+    /// load here, and it is applied when the next schematic form is
+    /// created (see `ensure_form`) — or replaced by the next show.
+    /// When a form already exists the GUI click path
+    /// (`apply_experiment_show`) applies it immediately and clears it.
+    /// Cleared by any show failure and by a successful delete, so a
+    /// load never outlives the outcome that produced it.
+    experiment_panel_load: Option<Vec<(SimulationPanelField, String)>>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -5700,6 +5715,7 @@ impl Workbench {
             experiment_show_confirmation: None,
             experiment_delete_confirmation: None,
             experiment_error: None,
+            experiment_panel_load: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -10885,7 +10901,46 @@ impl Workbench {
     }
 
     /// Creates the editing form on first render; an [`InputState`] needs a window.
+    ///
+    /// A queued saved-experiment load (`experiment_panel_load`, from a
+    /// show clicked while no editable schematic was open) is applied
+    /// at creation: each loaded field starts from its loaded text as
+    /// its `default_value`, and fields the load does not name keep
+    /// their usual defaults. The queue is cleared once applied. A
+    /// load queued while the form already exists never reaches this
+    /// creation path; the GUI click path applies it immediately (see
+    /// `apply_experiment_show`).
     fn ensure_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self
+            .schematic
+            .as_ref()
+            .and_then(|canvas| canvas.session.as_ref())
+        else {
+            return;
+        };
+        if session.form.is_some() {
+            return;
+        }
+        let pending = self.experiment_panel_load.clone().unwrap_or_default();
+        let corners_param = experiment_load_text(&pending, SimulationPanelField::CornersParam);
+        let corners_values = experiment_load_text(&pending, SimulationPanelField::CornersValues);
+        let corners_measure = experiment_load_text(&pending, SimulationPanelField::CornersMeasure);
+        let monte_carlo_seed = experiment_load_text(&pending, SimulationPanelField::MonteCarloSeed);
+        let monte_carlo_samples =
+            experiment_load_text(&pending, SimulationPanelField::MonteCarloSamples);
+        let monte_carlo_variations =
+            experiment_load_text(&pending, SimulationPanelField::MonteCarloVariations);
+        let yield_spec = experiment_load_text(&pending, SimulationPanelField::YieldSpec);
+        let optimize_params = experiment_load_text(&pending, SimulationPanelField::OptimizeParams);
+        let optimize_target = experiment_load_text(&pending, SimulationPanelField::OptimizeTarget);
+        let optimize_max_iterations =
+            experiment_load_text(&pending, SimulationPanelField::OptimizeMaxIterations);
+        let optimize_tolerance =
+            experiment_load_text(&pending, SimulationPanelField::OptimizeTolerance);
+        let sensitivity_params =
+            experiment_load_text(&pending, SimulationPanelField::SensitivityParams);
+        let sensitivity_step_scale =
+            experiment_load_text(&pending, SimulationPanelField::SensitivityStepScale);
         let Some(session) = self
             .schematic
             .as_mut()
@@ -10893,51 +10948,89 @@ impl Workbench {
         else {
             return;
         };
-        if session.form.is_none() {
-            session.form = Some(SchematicForm {
-                add_name: cx.new(|cx| InputState::new(window, cx)),
-                add_master: cx.new(|cx| InputState::new(window, cx)),
-                add_terminals: cx.new(|cx| InputState::new(window, cx)),
-                add_model: cx.new(|cx| InputState::new(window, cx)),
-                parameter_key: cx.new(|cx| InputState::new(window, cx)),
-                parameter_value: cx.new(|cx| InputState::new(window, cx)),
-                simulate_params: cx.new(|cx| InputState::new(window, cx)),
-                corners_param: cx.new(|cx| InputState::new(window, cx)),
-                corners_values: cx.new(|cx| InputState::new(window, cx)),
-                corners_measure: cx.new(|cx| InputState::new(window, cx)),
-                monte_carlo_seed: cx.new(|cx| InputState::new(window, cx)),
-                monte_carlo_samples: cx.new(|cx| InputState::new(window, cx)),
-                monte_carlo_variations: cx.new(|cx| InputState::new(window, cx)),
-                yield_spec: cx.new(|cx| InputState::new(window, cx)),
-                optimize_params: cx.new(|cx| InputState::new(window, cx)),
-                optimize_target: cx.new(|cx| InputState::new(window, cx)),
-                // Optimize numerics are prefilled with the library
-                // defaults (the CLI `--max-iterations`/`--tolerance`
-                // defaults), so untouched fields optimize exactly as
-                // the pre-field behaviour did; the tolerance is
-                // prefilled in scientific form ("1e-8", the
-                // `{:e}` spelling of the default) rather than the
-                // `Display` expansion "0.00000001". A blank field
-                // also means the default (see the parsers).
-                optimize_max_iterations: cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .default_value(OptimizeOptions::default().max_iterations.to_string())
-                }),
-                optimize_tolerance: cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .default_value(format!("{:e}", OptimizeOptions::default().tolerance))
-                }),
-                sensitivity_params: cx.new(|cx| InputState::new(window, cx)),
-                // Sensitivity step scale, prefilled with the documented
-                // default (the CLI `--step-scale` default, "1"), so an
-                // untouched field perturbs exactly as before; a blank
-                // field also means the default (see the parser).
-                sensitivity_step_scale: cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .default_value(SIMULATE_SENSITIVITY_STEP_SCALE.to_string())
-                }),
-            });
-        }
+        session.form = Some(SchematicForm {
+            add_name: cx.new(|cx| InputState::new(window, cx)),
+            add_master: cx.new(|cx| InputState::new(window, cx)),
+            add_terminals: cx.new(|cx| InputState::new(window, cx)),
+            add_model: cx.new(|cx| InputState::new(window, cx)),
+            parameter_key: cx.new(|cx| InputState::new(window, cx)),
+            parameter_value: cx.new(|cx| InputState::new(window, cx)),
+            simulate_params: cx.new(|cx| InputState::new(window, cx)),
+            corners_param: cx.new(|cx| match corners_param {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            corners_values: cx.new(|cx| match corners_values {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            corners_measure: cx.new(|cx| match corners_measure {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            monte_carlo_seed: cx.new(|cx| match monte_carlo_seed {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            monte_carlo_samples: cx.new(|cx| match monte_carlo_samples {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            monte_carlo_variations: cx.new(|cx| match monte_carlo_variations {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            yield_spec: cx.new(|cx| match yield_spec {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            optimize_params: cx.new(|cx| match optimize_params {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            optimize_target: cx.new(|cx| match optimize_target {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            // Optimize numerics are prefilled with the library
+            // defaults (the CLI `--max-iterations`/`--tolerance`
+            // defaults), so untouched fields optimize exactly as
+            // the pre-field behaviour did; the tolerance is
+            // prefilled in scientific form ("1e-8", the
+            // `{:e}` spelling of the default) rather than the
+            // `Display` expansion "0.00000001". A blank field
+            // also means the default (see the parsers). A queued
+            // saved-experiment load naming the field replaces its
+            // prefill; a load not naming it leaves the prefill.
+            optimize_max_iterations: cx.new(|cx| {
+                InputState::new(window, cx).default_value(match optimize_max_iterations {
+                    Some(text) => text,
+                    None => OptimizeOptions::default().max_iterations.to_string(),
+                })
+            }),
+            optimize_tolerance: cx.new(|cx| {
+                InputState::new(window, cx).default_value(match optimize_tolerance {
+                    Some(text) => text,
+                    None => format!("{:e}", OptimizeOptions::default().tolerance),
+                })
+            }),
+            sensitivity_params: cx.new(|cx| match sensitivity_params {
+                Some(text) => InputState::new(window, cx).default_value(text),
+                None => InputState::new(window, cx),
+            }),
+            // Sensitivity step scale, prefilled with the documented
+            // default (the CLI `--step-scale` default, "1"), so an
+            // untouched field perturbs exactly as before; a blank
+            // field also means the default (see the parser). A queued
+            // saved-experiment load naming it replaces the prefill.
+            sensitivity_step_scale: cx.new(|cx| {
+                InputState::new(window, cx).default_value(match sensitivity_step_scale {
+                    Some(text) => text,
+                    None => SIMULATE_SENSITIVITY_STEP_SCALE.to_string(),
+                })
+            }),
+        });
+        self.experiment_panel_load = None;
     }
 
     fn form(&self) -> Option<&SchematicForm> {
@@ -16544,43 +16637,74 @@ impl Workbench {
         cx.notify();
     }
 
-    /// Opens the saved experiment `name` and shows its one-line
-    /// summary, mirroring CLI `experiment show` (the stored document
+    /// Opens the saved experiment `name`, shows its one-line summary,
+    /// and loads its spec into the Simulation panel fields, mirroring
+    /// CLI `experiment show` (the stored document
     /// `{"kind":KIND,"spec":{...}}` through the shared
-    /// [`ExperimentStore`], as MCP `experiment.show` does).
+    /// [`ExperimentStore`], as MCP `experiment.show` does) plus the
+    /// GUI-only panel load below.
     ///
-    /// Bounds: display only. Run-from-GUI is out of scope for this
-    /// slice — saved setups run via CLI/MCP (`experiment run`), and
-    /// loading the shown spec into the panel fields is a future
-    /// slice — so nothing is remembered as a selection and nothing
-    /// is written. The summary (`showed experiment '<name>': kind
-    /// <kind>, schematic <schematic>, measure <measure>`) takes
-    /// `schematic` and `measure` from the spec fields of the same
-    /// names, present for every kind in the store's shallow
-    /// validation; see [`experiment_summary`] for the extraction and
-    /// its `?` fallback.
+    /// Bounds: run-from-GUI stays out of scope — saved setups run via
+    /// CLI/MCP (`experiment run`) — so nothing is remembered as a
+    /// selection to run and nothing is written to any store. The
+    /// confirmation is exactly `showed experiment '<name>': kind
+    /// <kind>, schematic <schematic>, measure <measure>, loaded into
+    /// Simulation panel` (see [`experiment_summary`], whose
+    /// `schematic`/`measure` extraction and `?` fallback are
+    /// unchanged).
+    ///
+    /// Panel load (per kind; see [`experiment_panel_load`] for the
+    /// extraction itself): corners fills the corners param/values/
+    /// measure fields; montecarlo and yield fill the shared Monte
+    /// Carlo seed/samples/variations fields and the shared measure
+    /// field (yield also fills its spec field); optimize fills its
+    /// specs/target fields and — only when present in the spec — its
+    /// max-iterations/tolerance fields (absent optionals leave those
+    /// fields untouched); sensitivity fills its params field and —
+    /// only when present — its step-scale field, likewise untouched
+    /// when absent. Loaded values are the raw stored strings/numbers
+    /// (integers canonicalized to decimal; other numbers keep their
+    /// exact stored source text): no revalidation beyond extraction,
+    /// so the run-time field parsers remain the validators when the
+    /// user runs the panel action.
+    ///
+    /// Application timing: this window-free surface records the
+    /// extracted load in `experiment_panel_load`; the GUI click path
+    /// (`apply_experiment_show`, which has the window `set_value`
+    /// needs) applies it to the open form immediately when one exists
+    /// — creating the form first when a session exists but has not
+    /// rendered yet — and a load queued while no editable schematic
+    /// is open is applied when the next schematic form is created
+    /// (see `ensure_form`).
     ///
     /// With no project root open this is the named error
     /// `no project root is open`. A missing setup is the store's
     /// named `unknown experiment '<name>'`; a corrupt stored file is
     /// its named `invalid experiment '<name>': ...` (names are
-    /// trimmed, then validated by [`ExperimentStore::open`]). On
-    /// success the confirmation is recorded in
-    /// `experiment_show_confirmation` — rendered in the
+    /// trimmed, then validated by [`ExperimentStore::open`]). A spec
+    /// that opens but cannot be extracted for its kind fails likewise
+    /// with `invalid experiment '<name>': invalid spec for kind
+    /// '<kind>': ...` naming the missing/wrong-typed field, and the
+    /// load is all-or-nothing: extraction completes (or fails) fully
+    /// before any field is touched, so a failed show leaves every
+    /// panel field unchanged. On success the confirmation is recorded
+    /// in `experiment_show_confirmation` — rendered in the
     /// `experiment-show-confirmation` label — the shared
     /// `experiment_error` and the delete confirmation are cleared,
-    /// and the summary is returned. On failure the message is
-    /// recorded in `experiment_error`, both confirmations are
-    /// cleared, and nothing is written.
+    /// and the confirmation is returned. On failure the message is
+    /// recorded in `experiment_error`, both confirmations and any
+    /// queued load are cleared, and nothing is written.
     pub fn show_experiment(&mut self, name: &str) -> Result<String, String> {
         match self.show_experiment_inner(name) {
-            Ok(confirmation) => {
+            Ok((confirmation, load)) => {
+                self.experiment_panel_load = Some(load);
                 self.experiment_error = None;
                 self.experiment_show_confirmation = Some(confirmation.clone());
                 self.experiment_delete_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
+                self.experiment_panel_load = None;
                 self.experiment_show_confirmation = None;
                 self.experiment_delete_confirmation = None;
                 self.experiment_error = Some(message.clone());
@@ -16589,16 +16713,47 @@ impl Workbench {
         }
     }
 
-    /// Opens `name` from the store and formats its summary, in CLI
-    /// order (see [`Workbench::show_experiment`]).
-    fn show_experiment_inner(&self, name: &str) -> Result<String, String> {
+    /// Opens `name` from the store, extracts its panel load, and
+    /// formats its summary, in CLI order (see
+    /// [`Workbench::show_experiment`]). Extraction runs to completion
+    /// before the caller records anything, so a failure here mutates
+    /// no field (all-or-nothing load).
+    fn show_experiment_inner(
+        &self,
+        name: &str,
+    ) -> Result<(String, Vec<(SimulationPanelField, String)>), String> {
         let root = self
             .project_root
             .clone()
             .ok_or_else(|| "no project root is open".to_string())?;
         let stored =
             ExperimentStore::open(&root, name.trim()).map_err(|error| error.to_string())?;
-        Ok(experiment_summary(&stored))
+        let load = experiment_panel_load(&stored)?;
+        Ok((experiment_summary(&stored), load))
+    }
+
+    /// Applies a queued saved-experiment load to the open form's
+    /// fields, in load order, through `set_value` (the programmatic
+    /// setter the form-clearing paths use; it needs the window). A
+    /// no-op when nothing is queued; when no form exists the load is
+    /// put back so `ensure_form` can apply it at creation. Callers
+    /// reach this only after a successful extraction, and `set_value`
+    /// cannot fail, so application itself is not partial.
+    fn apply_experiment_panel_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(load) = self.experiment_panel_load.take() else {
+            return;
+        };
+        let Some(form) = self.form() else {
+            self.experiment_panel_load = Some(load);
+            return;
+        };
+        let states: Vec<(Entity<InputState>, String)> = load
+            .iter()
+            .map(|(field, text)| (field.state(form), text.clone()))
+            .collect();
+        for (state, text) in states {
+            state.update(cx, |state, cx| state.set_value(text, window, cx));
+        }
     }
 
     /// Deletes the saved experiment `name`, mirroring CLI
@@ -16618,7 +16773,8 @@ impl Workbench {
     /// the name as validated by the store) is recorded in
     /// `experiment_delete_confirmation` — rendered in the
     /// `experiment-delete-confirmation` label — the shared
-    /// `experiment_error` and the show confirmation are cleared, the
+    /// `experiment_error` and the show confirmation are cleared, any
+    /// queued panel load from an earlier show is discarded, the
     /// stored listing is refreshed so the deleted setup's buttons
     /// disappear, and the confirmation is returned. On failure the
     /// message is recorded in `experiment_error`, both confirmations
@@ -16626,6 +16782,9 @@ impl Workbench {
     pub fn delete_experiment(&mut self, name: &str) -> Result<String, String> {
         match self.delete_experiment_inner(name) {
             Ok(confirmation) => {
+                // A queued load from an earlier show must not outlive
+                // the setup it came from.
+                self.experiment_panel_load = None;
                 self.experiment_error = None;
                 self.experiment_show_confirmation = None;
                 self.experiment_delete_confirmation = Some(confirmation.clone());
@@ -16656,9 +16815,19 @@ impl Workbench {
 
     /// Applies a saved-experiment list button click to Show. The
     /// outcome lands in `experiment_show_confirmation` /
-    /// `experiment_error` (see [`Workbench::show_experiment`]).
-    fn apply_experiment_show(&mut self, name: &str, cx: &mut Context<Self>) {
+    /// `experiment_error` (see [`Workbench::show_experiment`]). On
+    /// success the extracted load queued by the show is applied to
+    /// the Simulation panel fields right away: `ensure_form` first
+    /// creates the form when a session exists but has not rendered
+    /// yet (applying the queued load as the new fields' defaults),
+    /// then `apply_experiment_panel_load` drains any remaining queue
+    /// into the existing fields through `set_value`. With no editable
+    /// schematic open the load stays queued for the next form
+    /// creation.
+    fn apply_experiment_show(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.show_experiment(name);
+        self.ensure_form(window, cx);
+        self.apply_experiment_panel_load(window, cx);
         cx.notify();
     }
 
@@ -18834,9 +19003,10 @@ struct StoredTechnologyControls<'a> {
 
 /// Borrowed state the saved-experiment show/delete controls render
 /// (see [`Workbench::show_experiment`] and
-/// [`Workbench::delete_experiment`]). Display/storage only: running a
-/// saved setup from the GUI is out of scope for this slice (CLI/MCP
-/// `experiment run` only), so nothing here remembers a selection.
+/// [`Workbench::delete_experiment`]). Show loads the setup's spec
+/// into the Simulation panel fields; running a saved setup from the
+/// GUI stays out of scope (CLI/MCP `experiment run` only), so
+/// nothing here remembers a selection to run.
 struct StoredExperimentControls<'a> {
     /// Saved experiment names, sorted (`ExperimentStore::list` via
     /// [`Workbench::refresh_stored`]); the render bounds how many
@@ -20079,9 +20249,349 @@ fn stored_technology_controls(
 /// `stored_experiment_controls`).
 const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 
+/// One Simulation-panel field a saved-experiment load can fill: the
+/// field's slot in [`SchematicForm`]. The shared fields are named
+/// once (the corners measure field serves every kind; the Monte
+/// Carlo seed/samples/variations fields serve montecarlo and yield),
+/// matching the panel's documented field coupling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SimulationPanelField {
+    /// Corners sweep parameter name.
+    CornersParam,
+    /// Corners sweep values (comma-separated).
+    CornersValues,
+    /// Shared measure node (corners, montecarlo, optimize,
+    /// sensitivity, yield).
+    CornersMeasure,
+    /// Shared Monte Carlo/yield seed.
+    MonteCarloSeed,
+    /// Shared Monte Carlo/yield sample count.
+    MonteCarloSamples,
+    /// Shared Monte Carlo/yield variations.
+    MonteCarloVariations,
+    /// Yield spec (`LOW:HIGH`).
+    YieldSpec,
+    /// Optimize parameter specs.
+    OptimizeParams,
+    /// Optimize target.
+    OptimizeTarget,
+    /// Optimize max-iterations (loaded only when the spec sets it).
+    OptimizeMaxIterations,
+    /// Optimize tolerance (loaded only when the spec sets it).
+    OptimizeTolerance,
+    /// Sensitivity parameter names.
+    SensitivityParams,
+    /// Sensitivity step scale (loaded only when the spec sets it).
+    SensitivityStepScale,
+}
+
+impl SimulationPanelField {
+    /// The form field state this load assignment fills.
+    fn state(self, form: &SchematicForm) -> Entity<InputState> {
+        match self {
+            SimulationPanelField::CornersParam => form.corners_param.clone(),
+            SimulationPanelField::CornersValues => form.corners_values.clone(),
+            SimulationPanelField::CornersMeasure => form.corners_measure.clone(),
+            SimulationPanelField::MonteCarloSeed => form.monte_carlo_seed.clone(),
+            SimulationPanelField::MonteCarloSamples => form.monte_carlo_samples.clone(),
+            SimulationPanelField::MonteCarloVariations => form.monte_carlo_variations.clone(),
+            SimulationPanelField::YieldSpec => form.yield_spec.clone(),
+            SimulationPanelField::OptimizeParams => form.optimize_params.clone(),
+            SimulationPanelField::OptimizeTarget => form.optimize_target.clone(),
+            SimulationPanelField::OptimizeMaxIterations => form.optimize_max_iterations.clone(),
+            SimulationPanelField::OptimizeTolerance => form.optimize_tolerance.clone(),
+            SimulationPanelField::SensitivityParams => form.sensitivity_params.clone(),
+            SimulationPanelField::SensitivityStepScale => form.sensitivity_step_scale.clone(),
+        }
+    }
+}
+
+/// The queued load text for `field`, when the load names it.
+fn experiment_load_text(
+    load: &[(SimulationPanelField, String)],
+    field: SimulationPanelField,
+) -> Option<String> {
+    load.iter()
+        .find(|(candidate, _)| *candidate == field)
+        .map(|(_, text)| text.clone())
+}
+
+/// The named extraction-failure error, mirroring the CLI synthesis
+/// wrapper (`invalid_experiment ... invalid spec for kind ...`),
+/// listing the offending spec field in the bare reason.
+fn experiment_load_error(stored: &StoredExperiment, reason: String) -> String {
+    format!(
+        "invalid experiment '{}': invalid spec for kind '{}': {reason}",
+        stored.name, stored.kind
+    )
+}
+
+/// One montecarlo/yield variation entry as panel-field grammar:
+/// `param=uniform(LOW,HIGH)` or `param=normal(MEAN,STDDEV)`, numbers
+/// in their exact stored source text (full precision, no rounding —
+/// the same rendering CLI saved-experiment synthesis uses for its
+/// `--variation` argv, `experiment_number_value` over the stored
+/// JSON numbers). Exactly one distribution must be present, as the
+/// store's shallow validation requires.
+fn experiment_variation_text(entry: &JsonValue, index: usize) -> Result<String, String> {
+    let label = format!("variations[{index}]");
+    if !matches!(entry, JsonValue::Object(_)) {
+        return Err(format!("'{label}' must be an object"));
+    }
+    let parameter_label = format!("{label}.parameter");
+    let parameter = experiment_string_value(
+        experiment_required(entry, "parameter", &parameter_label)?,
+        &parameter_label,
+    )?;
+    let distribution_field = |distribution: &JsonValue, fields: [&str; 2], kind_label: &str| {
+        if !matches!(distribution, JsonValue::Object(_)) {
+            return Err(format!("'{kind_label}' must be an object"));
+        }
+        let mut texts = Vec::with_capacity(2);
+        for field in fields {
+            let field_label = format!("{kind_label}.{field}");
+            texts.push(
+                experiment_number_value(
+                    experiment_required(distribution, field, &field_label)?,
+                    &field_label,
+                )?
+                .to_string(),
+            );
+        }
+        Ok(texts)
+    };
+    match (entry.get("uniform"), entry.get("normal")) {
+        (Some(_), Some(_)) => Err(format!(
+            "'{label}' must contain exactly one of 'uniform' or 'normal', found both"
+        )),
+        (None, None) => Err(format!(
+            "'{label}' must contain exactly one of 'uniform' or 'normal', found neither"
+        )),
+        (Some(distribution), None) => {
+            let texts =
+                distribution_field(distribution, ["low", "high"], &format!("{label}.uniform"))?;
+            Ok(format!("{parameter}=uniform({},{})", texts[0], texts[1]))
+        }
+        (None, Some(distribution)) => {
+            let texts =
+                distribution_field(distribution, ["mean", "stddev"], &format!("{label}.normal"))?;
+            Ok(format!("{parameter}=normal({},{})", texts[0], texts[1]))
+        }
+    }
+}
+
+/// The shared montecarlo/yield assignments (seed, samples,
+/// variations, measure) both kinds load identically; `load` is
+/// appended to, so a failure part-way discards the caller's whole
+/// vector with the `Err` (all-or-nothing is the caller's contract:
+/// it applies nothing when this returns `Err`).
+fn experiment_push_monte_carlo_load(
+    stored: &StoredExperiment,
+    load: &mut Vec<(SimulationPanelField, String)>,
+) -> Result<(), String> {
+    let spec = &stored.spec;
+    let seed = experiment_spec_integer(spec, "seed")
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    let samples = experiment_spec_integer(spec, "samples")
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    let variations = experiment_spec_array(spec, "variations")
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    let mut texts = Vec::with_capacity(variations.len());
+    for (index, entry) in variations.iter().enumerate() {
+        texts.push(
+            experiment_variation_text(entry, index)
+                .map_err(|reason| experiment_load_error(stored, reason))?,
+        );
+    }
+    let measure = experiment_spec_string(spec, "measure")
+        .map_err(|reason| experiment_load_error(stored, reason))?;
+    load.push((SimulationPanelField::MonteCarloSeed, seed.to_string()));
+    load.push((SimulationPanelField::MonteCarloSamples, samples.to_string()));
+    load.push((SimulationPanelField::MonteCarloVariations, texts.join(";")));
+    load.push((SimulationPanelField::CornersMeasure, measure.to_string()));
+    Ok(())
+}
+
+/// Extracts the Simulation-panel load for one stored experiment:
+/// the `(field, text)` assignments a successful show fills, in the
+/// order documented on [`Workbench::show_experiment`].
+///
+/// Per kind (spec field -> panel field):
+///
+/// - corners: `param` -> corners param; `values[]` (verbatim strings)
+///   joined `,` -> corners values; `measure` -> the shared measure
+///   field.
+/// - montecarlo: `seed`/`samples` (unsigned integers, canonical
+///   decimal) -> the Monte Carlo seed/samples fields; `variations[]`
+///   rebuilt as the semicolon CLI grammar
+///   `param=normal(mu,sigma);param2=uniform(lo,hi)` (numbers in exact
+///   stored source text) -> the variations field; `measure` -> the
+///   shared measure field.
+/// - optimize: `parameters[]` as `name=low:high[:start]` (start
+///   omitted when absent; numbers exact stored text) joined `;` ->
+///   specs field; `target` (exact stored text) -> target field;
+///   `measure` -> the shared measure field; `maxIterations` /
+///   `tolerance`, only when present in the spec, -> the
+///   max-iterations (decimal) / tolerance (exact stored text)
+///   fields — when absent no assignment is produced and those fields
+///   keep whatever they hold.
+/// - sensitivity: `parameters[]` names joined `,` -> params field;
+///   `measure` -> the shared measure field; `stepScale`, only when
+///   present (exact stored text), -> the step-scale field — absent
+///   leaves it untouched.
+/// - yield: seed/samples/variations/measure as montecarlo, plus
+///   `spec{low,high}` (exact stored text) as `low:high` -> yield spec
+///   field.
+///
+/// Loaded values are the raw stored strings/numbers: extraction
+/// checks only presence and JSON type (through the shared
+/// `icstudio_project::experiment_*` accessors the store and CLI/MCP
+/// synthesis use), never panel grammar or semantics — the run-time
+/// field parsers remain the validators. A missing/wrong-typed field
+/// is the named error from [`experiment_load_error`] listing that
+/// field. The function is pure and all-or-nothing: it returns the
+/// complete assignment list or an error, never a partial list, so a
+/// caller that applies only on `Ok` mutates no field on failure.
+fn experiment_panel_load(
+    stored: &StoredExperiment,
+) -> Result<Vec<(SimulationPanelField, String)>, String> {
+    let spec = &stored.spec;
+    if !matches!(spec, JsonValue::Object(_)) {
+        return Err(experiment_load_error(
+            stored,
+            "'spec' must be a JSON object".to_string(),
+        ));
+    }
+    let invalid = |reason: String| experiment_load_error(stored, reason);
+    let mut load: Vec<(SimulationPanelField, String)> = Vec::new();
+    match stored.kind.as_str() {
+        "corners" => {
+            let parameter = experiment_spec_string(spec, "param").map_err(invalid)?;
+            let values = experiment_spec_array(spec, "values").map_err(invalid)?;
+            let mut texts = Vec::with_capacity(values.len());
+            for (index, value) in values.iter().enumerate() {
+                texts.push(
+                    experiment_string_value(value, &format!("values[{index}]"))
+                        .map_err(invalid)?
+                        .to_string(),
+                );
+            }
+            let measure = experiment_spec_string(spec, "measure").map_err(invalid)?;
+            load.push((SimulationPanelField::CornersParam, parameter.to_string()));
+            load.push((SimulationPanelField::CornersValues, texts.join(",")));
+            load.push((SimulationPanelField::CornersMeasure, measure.to_string()));
+        }
+        "montecarlo" => {
+            experiment_push_monte_carlo_load(stored, &mut load)?;
+        }
+        "yield" => {
+            experiment_push_monte_carlo_load(stored, &mut load)?;
+            let yield_spec = experiment_required(spec, "spec", "spec").map_err(invalid)?;
+            if !matches!(yield_spec, JsonValue::Object(_)) {
+                return Err(invalid("'spec' must be an object".to_string()));
+            }
+            let low = experiment_number_value(
+                experiment_required(yield_spec, "low", "spec.low").map_err(invalid)?,
+                "spec.low",
+            )
+            .map_err(invalid)?;
+            let high = experiment_number_value(
+                experiment_required(yield_spec, "high", "spec.high").map_err(invalid)?,
+                "spec.high",
+            )
+            .map_err(invalid)?;
+            load.push((SimulationPanelField::YieldSpec, format!("{low}:{high}")));
+        }
+        "optimize" => {
+            let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
+            let mut texts = Vec::with_capacity(parameters.len());
+            for (index, entry) in parameters.iter().enumerate() {
+                let label = format!("parameters[{index}]");
+                if !matches!(entry, JsonValue::Object(_)) {
+                    return Err(invalid(format!("'{label}' must be an object")));
+                }
+                let name_label = format!("{label}.name");
+                let name = experiment_string_value(
+                    experiment_required(entry, "name", &name_label).map_err(invalid)?,
+                    &name_label,
+                )
+                .map_err(invalid)?;
+                let low_label = format!("{label}.low");
+                let low = experiment_number_value(
+                    experiment_required(entry, "low", &low_label).map_err(invalid)?,
+                    &low_label,
+                )
+                .map_err(invalid)?;
+                let high_label = format!("{label}.high");
+                let high = experiment_number_value(
+                    experiment_required(entry, "high", &high_label).map_err(invalid)?,
+                    &high_label,
+                )
+                .map_err(invalid)?;
+                let mut text = format!("{name}={low}:{high}");
+                if let Some(start) = entry.get("start") {
+                    let start_label = format!("{label}.start");
+                    let start = experiment_number_value(start, &start_label).map_err(invalid)?;
+                    text.push_str(&format!(":{start}"));
+                }
+                texts.push(text);
+            }
+            let target = experiment_spec_number(spec, "target").map_err(invalid)?;
+            let measure = experiment_spec_string(spec, "measure").map_err(invalid)?;
+            load.push((SimulationPanelField::OptimizeParams, texts.join(";")));
+            load.push((SimulationPanelField::OptimizeTarget, target.to_string()));
+            load.push((SimulationPanelField::CornersMeasure, measure.to_string()));
+            if let Some(max_iterations) = spec.get("maxIterations") {
+                let value =
+                    experiment_integer_value(max_iterations, "maxIterations").map_err(invalid)?;
+                load.push((
+                    SimulationPanelField::OptimizeMaxIterations,
+                    value.to_string(),
+                ));
+            }
+            if let Some(tolerance) = spec.get("tolerance") {
+                let value = experiment_number_value(tolerance, "tolerance").map_err(invalid)?;
+                load.push((SimulationPanelField::OptimizeTolerance, value.to_string()));
+            }
+        }
+        "sensitivity" => {
+            let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
+            let mut texts = Vec::with_capacity(parameters.len());
+            for (index, value) in parameters.iter().enumerate() {
+                texts.push(
+                    experiment_string_value(value, &format!("parameters[{index}]"))
+                        .map_err(invalid)?
+                        .to_string(),
+                );
+            }
+            let measure = experiment_spec_string(spec, "measure").map_err(invalid)?;
+            load.push((SimulationPanelField::SensitivityParams, texts.join(",")));
+            load.push((SimulationPanelField::CornersMeasure, measure.to_string()));
+            if let Some(step_scale) = spec.get("stepScale") {
+                let value = experiment_number_value(step_scale, "stepScale").map_err(invalid)?;
+                load.push((
+                    SimulationPanelField::SensitivityStepScale,
+                    value.to_string(),
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "invalid experiment '{}': unknown kind '{other}'; expected 'corners', \
+                 'montecarlo', 'optimize', 'sensitivity', or 'yield'",
+                stored.name
+            ));
+        }
+    }
+    Ok(load)
+}
+
 /// One-line summary of a shown saved experiment:
 /// `showed experiment '<name>': kind <kind>, schematic <schematic>,
-/// measure <measure>`.
+/// measure <measure>, loaded into Simulation panel` — the trailing
+/// clause is the panel load [`Workbench::show_experiment`] performs
+/// (immediately when a form exists, queued for the next form creation
+/// when none does; see there).
 ///
 /// Extraction: `schematic` and `measure` are read from the spec fields
 /// of the same names — present as strings for every kind (`corners`,
@@ -20105,7 +20615,8 @@ fn experiment_summary(stored: &StoredExperiment) -> String {
         .and_then(|value| value.as_str())
         .unwrap_or("?");
     format!(
-        "showed experiment '{}': kind {}, schematic {schematic}, measure {measure}",
+        "showed experiment '{}': kind {}, schematic {schematic}, measure {measure}, \
+         loaded into Simulation panel",
         stored.name, stored.kind
     )
 }
@@ -20128,9 +20639,11 @@ fn experiment_summary(stored: &StoredExperiment) -> String {
 /// on one row (width measured by the tests using ordinary short
 /// setup names; a very long name still gets its own row).
 ///
-/// Run-from-GUI is out of scope for this slice: saved setups run via
-/// CLI/MCP (`experiment run` / `experiment.run`); loading a shown
-/// spec into the panel fields is a future slice.
+/// Show loads the shown spec into the corresponding Simulation
+/// panel fields (see [`Workbench::show_experiment`] for the per-kind
+/// mapping and the queued-load semantics when no editable schematic
+/// is open). Run-from-GUI stays out of scope: saved setups run via
+/// CLI/MCP (`experiment run` / `experiment.run`).
 ///
 /// List bound: at most the first [`MAX_STORED_EXPERIMENTS_SHOWN`]
 /// setups of the sorted store list become rows (no header row, like
@@ -20182,9 +20695,9 @@ fn stored_experiment_controls(
                 .on_click(cx.listener(
                     move |this: &mut Workbench,
                           _: &ClickEvent,
-                          _: &mut Window,
+                          window: &mut Window,
                           cx: &mut Context<Workbench>| {
-                        this.apply_experiment_show(&experiment_name, cx);
+                        this.apply_experiment_show(&experiment_name, window, cx);
                         cx.notify();
                     },
                 )),
@@ -42157,7 +42670,7 @@ END LIBRARY
             assert_eq!(
                 confirmation,
                 "showed experiment 'mc-setup': kind montecarlo, schematic divider, \
-                 measure out"
+                 measure out, loaded into Simulation panel"
             );
 
             // Showing the other kind replaces the summary line.
@@ -42171,7 +42684,7 @@ END LIBRARY
             assert_eq!(
                 confirmation,
                 "showed experiment 'corner-setup': kind corners, schematic divider, \
-                 measure out"
+                 measure out, loaded into Simulation panel"
             );
 
             // Delete: confirmation, the row is gone from the refreshed
@@ -42412,7 +42925,638 @@ END LIBRARY
         };
         assert_eq!(
             experiment_summary(&stored),
-            "showed experiment 'partial': kind corners, schematic ?, measure ?"
+            "showed experiment 'partial': kind corners, schematic ?, measure ?, \
+             loaded into Simulation panel"
+        );
+    }
+
+    /// Builds an in-memory `StoredExperiment` for extraction tests
+    /// (bypassing the store, so specs `open` would refuse can reach
+    /// `experiment_panel_load` directly).
+    fn stored_experiment_for_load(name: &str, kind: &str, spec_text: &str) -> StoredExperiment {
+        StoredExperiment {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(spec_text).expect("parse spec"),
+            document: icstudio_platform::json::parse("{}").expect("parse document"),
+        }
+    }
+
+    #[test]
+    fn experiment_panel_load_maps_each_kind_from_the_raw_stored_spec() {
+        // Corners: verbatim value strings joined with `,`.
+        let stored = stored_experiment_for_load(
+            "c",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"," 2k"],"measure":"out"}"#,
+        );
+        assert_eq!(
+            experiment_panel_load(&stored).expect("corners load"),
+            [
+                (SimulationPanelField::CornersParam, "rval".to_string()),
+                (SimulationPanelField::CornersValues, "1k, 2k".to_string()),
+                (SimulationPanelField::CornersMeasure, "out".to_string()),
+            ]
+        );
+
+        // Montecarlo: `42.0` canonicalizes to `42`; variation numbers
+        // keep their exact stored text (`3000.50`, not `3000.5`).
+        let stored = stored_experiment_for_load(
+            "m",
+            "montecarlo",
+            r#"{"schematic":"divider","measure":"out","seed":42.0,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000.50}},{"parameter":"r2val","normal":{"mean":2000,"stddev":100.25}}]}"#,
+        );
+        assert_eq!(
+            experiment_panel_load(&stored).expect("montecarlo load"),
+            [
+                (SimulationPanelField::MonteCarloSeed, "42".to_string()),
+                (SimulationPanelField::MonteCarloSamples, "4".to_string()),
+                (
+                    SimulationPanelField::MonteCarloVariations,
+                    "rval=uniform(1000,3000.50);r2val=normal(2000,100.25)".to_string()
+                ),
+                (SimulationPanelField::CornersMeasure, "out".to_string()),
+            ]
+        );
+
+        // Optimize with optionals: `start` omitted only where absent;
+        // max-iterations/tolerance assignments appear.
+        let stored = stored_experiment_for_load(
+            "o",
+            "optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.3333333333333333,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000},{"name":"r2val","low":1000.50,"high":2000}],"maxIterations":250,"tolerance":1e-6}"#,
+        );
+        assert_eq!(
+            experiment_panel_load(&stored).expect("optimize load"),
+            [
+                (
+                    SimulationPanelField::OptimizeParams,
+                    "rval=500:3000:1000;r2val=1000.50:2000".to_string()
+                ),
+                (
+                    SimulationPanelField::OptimizeTarget,
+                    "0.3333333333333333".to_string()
+                ),
+                (SimulationPanelField::CornersMeasure, "out".to_string()),
+                (
+                    SimulationPanelField::OptimizeMaxIterations,
+                    "250".to_string()
+                ),
+                (SimulationPanelField::OptimizeTolerance, "1e-6".to_string()),
+            ]
+        );
+
+        // Optimize without optionals: no max-iterations/tolerance
+        // assignment at all (the fields stay untouched on apply).
+        let stored = stored_experiment_for_load(
+            "o2",
+            "optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}]}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("plain optimize load");
+        assert_eq!(load.len(), 3, "{load:?}");
+        assert!(experiment_load_text(&load, SimulationPanelField::OptimizeMaxIterations).is_none());
+        assert!(experiment_load_text(&load, SimulationPanelField::OptimizeTolerance).is_none());
+
+        // Sensitivity with/without stepScale.
+        let stored = stored_experiment_for_load(
+            "s",
+            "sensitivity",
+            r#"{"schematic":"divider","measure":"out","parameters":["rval","r2val"],"stepScale":2.5}"#,
+        );
+        assert_eq!(
+            experiment_panel_load(&stored).expect("sensitivity load"),
+            [
+                (
+                    SimulationPanelField::SensitivityParams,
+                    "rval,r2val".to_string()
+                ),
+                (SimulationPanelField::CornersMeasure, "out".to_string()),
+                (
+                    SimulationPanelField::SensitivityStepScale,
+                    "2.5".to_string()
+                ),
+            ]
+        );
+        let stored = stored_experiment_for_load(
+            "s2",
+            "sensitivity",
+            r#"{"schematic":"divider","measure":"out","parameters":["rval"]}"#,
+        );
+        let load = experiment_panel_load(&stored).expect("plain sensitivity load");
+        assert_eq!(load.len(), 2, "{load:?}");
+        assert!(experiment_load_text(&load, SimulationPanelField::SensitivityStepScale).is_none());
+
+        // Yield: the montecarlo assignments plus `low:high`.
+        let stored = stored_experiment_for_load(
+            "y",
+            "yield",
+            r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","normal":{"mean":2000,"stddev":100}}],"spec":{"low":0.4,"high":0.6}}"#,
+        );
+        assert_eq!(
+            experiment_panel_load(&stored).expect("yield load"),
+            [
+                (SimulationPanelField::MonteCarloSeed, "7".to_string()),
+                (SimulationPanelField::MonteCarloSamples, "3".to_string()),
+                (
+                    SimulationPanelField::MonteCarloVariations,
+                    "rval=normal(2000,100)".to_string()
+                ),
+                (SimulationPanelField::CornersMeasure, "out".to_string()),
+                (SimulationPanelField::YieldSpec, "0.4:0.6".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn experiment_panel_load_failures_name_the_missing_or_wrong_typed_field() {
+        // Each case is an in-memory spec `open` would refuse (built
+        // bypassing the store); extraction must fail naming the field
+        // and return no partial load (all-or-nothing).
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "c-missing-param",
+                "corners",
+                r#"{"schematic":"divider","values":["1k"],"measure":"out"}"#,
+                "missing required field 'param'",
+            ),
+            (
+                "c-typed-values",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k",2],"measure":"out"}"#,
+                "'values[1]' must be a string",
+            ),
+            (
+                "m-typed-seed",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":"42","samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "'seed' must be an unsigned 64-bit integer",
+            ),
+            (
+                "m-missing-variation-high",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000}}]}"#,
+                "missing required field 'variations[0].uniform.high'",
+            ),
+            (
+                "m-both-distributions",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000},"normal":{"mean":2000,"stddev":100}}]}"#,
+                "'variations[0]' must contain exactly one of 'uniform' or 'normal', found both",
+            ),
+            (
+                "m-missing-measure",
+                "montecarlo",
+                r#"{"schematic":"divider","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "missing required field 'measure'",
+            ),
+            (
+                "o-missing-low",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","high":2}]}"#,
+                "missing required field 'parameters[0].low'",
+            ),
+            (
+                "o-missing-target",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","parameters":[{"name":"rval","low":1,"high":2}]}"#,
+                "missing required field 'target'",
+            ),
+            (
+                "s-typed-parameters",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":[3]}"#,
+                "'parameters[0]' must be a string",
+            ),
+            (
+                "y-missing-spec",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+                "missing required field 'spec'",
+            ),
+            (
+                "y-missing-high",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4}}"#,
+                "missing required field 'spec.high'",
+            ),
+        ];
+        for (name, kind, spec_text, needle) in cases {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            let error =
+                experiment_panel_load(&stored).expect_err("corrupt spec must fail extraction");
+            assert!(
+                error.starts_with(&format!(
+                    "invalid experiment '{name}': invalid spec for kind '{kind}':"
+                )),
+                "{name}: {error}"
+            );
+            assert!(error.contains(needle), "{name}: {error}");
+        }
+        // An unknown kind is its own named error.
+        let stored = stored_experiment_for_load("bogus", "bogus", r#"{"measure":"out"}"#);
+        let error = experiment_panel_load(&stored).expect_err("unknown kind must fail");
+        assert!(error.contains("unknown kind 'bogus'"), "{error}");
+    }
+
+    /// Temp project holding the parameterized divider and the given
+    /// saved experiments, opened with its session form created (two
+    /// frames) in the taller window, for the show-loads-panel tests.
+    ///
+    /// Tall-window rationale: the saved-experiment Show buttons sit
+    /// below every other Stored designs control in the Hierarchy
+    /// panel and the Simulation fields sit deep in the inspector
+    /// panel, so at the default window height both the buttons to
+    /// click and the fields are at or below the visible fold the
+    /// headless harness clicks in. The taller window (see
+    /// `open_tall_workbench`) keeps them in view without touching any
+    /// assertion, the same approach as `montecarlo_workbench`.
+    fn saved_experiment_load_workbench(
+        cx: &mut TestAppContext,
+        project: &str,
+        setups: &[(&str, &str, &str)],
+    ) -> (TempRoot, gpui_kit::AnyWindowHandle, Entity<Workbench>) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            project,
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        for (name, kind, spec_text) in setups {
+            save_saved_experiment(root.path(), name, kind, spec_text);
+        }
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        (root, window, content)
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_corners_into_the_panel(cx: &mut TestAppContext) {
+        let (_root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-corners",
+            &[(
+                "corner-load",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k","2k","3k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "showed experiment 'corner-load': kind corners, schematic divider, \
+                 measure out, loaded into Simulation panel"
+            );
+            assert_eq!(param_state.read(cx).value().to_string(), "rval");
+            assert_eq!(values_state.read(cx).value().to_string(), "1k,2k,3k");
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_montecarlo_into_the_panel(cx: &mut TestAppContext) {
+        let (_root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-montecarlo",
+            &[(
+                "mc-load",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42.0,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000.50}},{"parameter":"r2val","normal":{"mean":2000,"stddev":100.25}}]}"#,
+            )],
+        );
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-mc-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert!(
+                confirmation.contains("loaded into Simulation panel"),
+                "{confirmation}"
+            );
+            assert_eq!(seed_state.read(cx).value().to_string(), "42");
+            assert_eq!(samples_state.read(cx).value().to_string(), "4");
+            assert_eq!(
+                variations_state.read(cx).value().to_string(),
+                "rval=uniform(1000,3000.50);r2val=normal(2000,100.25)"
+            );
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_optimize_and_leaves_absent_optionals(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-optimize",
+            &[
+                (
+                    "opt-full",
+                    "optimize",
+                    r#"{"schematic":"divider","measure":"out","target":0.3333333333333333,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000},{"name":"r2val","low":1000.50,"high":2000}],"maxIterations":250,"tolerance":1e-6}"#,
+                ),
+                (
+                    "opt-plain",
+                    "optimize",
+                    r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}]}"#,
+                ),
+            ],
+        );
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let (max_iterations_state, tolerance_state) = optimize_numeric_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Full spec: every field, optionals included, is loaded.
+            window.click("experiment-show-opt-full", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert!(
+                confirmation.contains("loaded into Simulation panel"),
+                "{confirmation}"
+            );
+            assert_eq!(
+                params_state.read(cx).value().to_string(),
+                "rval=500:3000:1000;r2val=1000.50:2000"
+            );
+            assert_eq!(
+                target_state.read(cx).value().to_string(),
+                "0.3333333333333333"
+            );
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+            assert_eq!(max_iterations_state.read(cx).value().to_string(), "250");
+            assert_eq!(tolerance_state.read(cx).value().to_string(), "1e-6");
+
+            // Plain spec (no maxIterations/tolerance): the numeric
+            // fields keep their sentinels untouched.
+            set_input_value(window, cx, &max_iterations_state, "777");
+            set_input_value(window, cx, &tolerance_state, "9e-9");
+            window.click("experiment-show-opt-plain", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(params_state.read(cx).value().to_string(), "rval=1:2");
+            assert_eq!(target_state.read(cx).value().to_string(), "0.5");
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+            assert_eq!(max_iterations_state.read(cx).value().to_string(), "777");
+            assert_eq!(tolerance_state.read(cx).value().to_string(), "9e-9");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_sensitivity_and_leaves_absent_step_scale(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-sensitivity",
+            &[
+                (
+                    "sens-full",
+                    "sensitivity",
+                    r#"{"schematic":"divider","measure":"out","parameters":["rval","r2val"],"stepScale":2.5}"#,
+                ),
+                (
+                    "sens-plain",
+                    "sensitivity",
+                    r#"{"schematic":"divider","measure":"out","parameters":["rval"]}"#,
+                ),
+            ],
+        );
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let step_state = sensitivity_step_state(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-sens-full", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert!(
+                confirmation.contains("loaded into Simulation panel"),
+                "{confirmation}"
+            );
+            assert_eq!(params_state.read(cx).value().to_string(), "rval,r2val");
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+            assert_eq!(step_state.read(cx).value().to_string(), "2.5");
+
+            // Plain spec (no stepScale): the step-scale field keeps
+            // its sentinel untouched.
+            set_input_value(window, cx, &step_state, "7.5");
+            window.click("experiment-show-sens-plain", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(params_state.read(cx).value().to_string(), "rval");
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+            assert_eq!(step_state.read(cx).value().to_string(), "7.5");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_loads_yield_into_the_panel(cx: &mut TestAppContext) {
+        let (_root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-yield",
+            &[(
+                "yield-load",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6}}"#,
+            )],
+        );
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-yield-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert!(
+                confirmation.contains("loaded into Simulation panel"),
+                "{confirmation}"
+            );
+            assert_eq!(seed_state.read(cx).value().to_string(), "7");
+            assert_eq!(samples_state.read(cx).value().to_string(), "3");
+            assert_eq!(
+                variations_state.read(cx).value().to_string(),
+                "rval=uniform(1000,3000)"
+            );
+            assert_eq!(measure_state.read(cx).value().to_string(), "out");
+            assert_eq!(spec_state.read(cx).value().to_string(), "0.4:0.6");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_extraction_failure_leaves_fields_unchanged(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "show-load-failure",
+            &[(
+                "corner-load",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            )],
+        );
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Sentinels the failed load must leave untouched.
+            set_input_value(window, cx, &param_state, "old-param");
+            set_input_value(window, cx, &values_state, "old-values");
+            set_input_value(window, cx, &measure_state, "old-measure");
+
+            // Corrupt the stored file directly, bypassing
+            // `ExperimentStore::save_new` validation, after the
+            // workbench has already listed the setup (so its Show
+            // button is rendered): the spec now lacks `measure`.
+            // Show re-opens through the store, which fails naming the
+            // missing field before any extraction or field mutation.
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "corner-load")
+                    .expect("experiment path"),
+                r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"]}}"#,
+            )
+            .expect("corrupt stored experiment");
+
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains("missing required field 'measure'"),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            // All-or-nothing: every field keeps its sentinel.
+            assert_eq!(param_state.read(cx).value().to_string(), "old-param");
+            assert_eq!(values_state.read(cx).value().to_string(), "old-values");
+            assert_eq!(measure_state.read(cx).value().to_string(), "old-measure");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_queues_the_load(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        );
+        // No schematic open: the tall window (see
+        // `saved_experiment_load_workbench` for the rationale) keeps
+        // the Hierarchy Show button and the stored schematic row in
+        // view.
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Show with no panel open succeeds and queues the load.
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "showed experiment 'corner-load': kind corners, schematic divider, \
+                 measure out, loaded into Simulation panel"
+            );
+            // Opening the schematic creates the form, which applies
+            // the queued load as the fields' initial values.
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let texts = cx.update(|app| {
+            (
+                param_state.read(app).value().to_string(),
+                values_state.read(app).value().to_string(),
+                measure_state.read(app).value().to_string(),
+            )
+        });
+        assert_eq!(
+            texts,
+            ("rval".to_string(), "1k,2k".to_string(), "out".to_string())
         );
     }
 
