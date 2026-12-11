@@ -52,8 +52,8 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--persist]\n\
 \x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH\n\
 \x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]\n\
 \x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]\n\
@@ -768,7 +768,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -798,12 +798,34 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// `simulate --param` path
 /// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
-/// solver and no persistence, so no simulation result is stored and the
-/// stored schematic is never modified; one history line is appended
-/// after the output (see `record_experiment_history`).
+/// solver. Without `--persist` there is no persistence (the default, and
+/// the legacy behaviour byte-for-byte), so no simulation result is stored;
+/// the stored schematic is never modified either way. One history line is
+/// appended after the output (see `record_experiment_history`); history
+/// recording is unchanged by `--persist` (it still records only the
+/// experiment summary, never the persisted run ids: the persisted runs
+/// are ordinary result-store runs, readable via `results list|show|stats`).
+///
+/// `--persist` stores each successfully measured corner through that same
+/// netlist entry point with `persist=true` — the path `simulate --persist`
+/// uses, with no separate store writer here. Run identity is verified in
+/// `icstudio-spice` (`run_bound`): the run id hashes the canonical SPICE
+/// text of the flattened netlist (plus model package, accuracy, solver,
+/// adaptive flag, and analysis parameters), so a referenced parameter
+/// override is part of the canonical text and distinct corner values get
+/// distinct run ids (duplicate values, or a declared-but-unreferenced
+/// parameter the netlister does not substitute, share one id and one
+/// identical result set, exactly as `simulate --param` does). The measure
+/// is taken from a first non-persisted run and only a successful measure
+/// is re-run persisted, so a failing corner (for example an unknown
+/// measure node) stores no run. When `--persist` is given the output
+/// gains `"persistedRuns":[runId|null,...]` in corner order (one entry
+/// per corner, `null` where the corner failed — a persistence failure on
+/// an otherwise measured corner fails that corner); without the flag the
+/// key is absent and the output is byte-identical to the legacy shape.
 ///
 /// Prints one bounded JSON line:
-/// `{"schematic":NAME,"parameter":PARAM,"measure":NODE,"corners":[{"name":...,"value":number|null,"error":string|null}...],"summary":{...}|null,"failed":N}`
+/// `{"schematic":NAME,"parameter":PARAM,"measure":NODE,"corners":[{"name":...,"value":number|null,"error":string|null}...],"summary":{...}|null,"failed":N[,"persistedRuns":[runId|null,...]]}`
 /// where `summary` is the [`icstudio_experiment::Summary`] fields (`count`,
 /// `mean`, `stddev`, `min`, `max`, `p05`, `p50`, `p95`) computed by
 /// `Summary::from_measurements` over the successful corner values only, and
@@ -859,6 +881,7 @@ fn experiment_corners_command(
         .ok_or_else(|| usage("experiment corners requires --values"))?;
     let measure = take_option(args, "--measure")?
         .ok_or_else(|| usage("experiment corners requires --measure"))?;
+    let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
         return Err(usage(
@@ -915,80 +938,130 @@ fn experiment_corners_command(
             ))
         })?;
     let base_library = icstudio_spice::schematic_library(&path)?;
+    // Persisted run id per corner, in corner order (`None` for a failed
+    // corner), collected beside the checked results `run_corners_checked`
+    // returns. The closure pushes exactly one entry per corner, including
+    // on early failures, so the two lists stay aligned position by
+    // position. Only read (and only printed) when `--persist` was given.
+    let persisted_runs = std::cell::RefCell::new(Vec::with_capacity(corners.len()));
     let results = icstudio_experiment::run_corners_checked(&corners, |corner| {
-        let prefix = format!("{parameter}=");
-        let value = corner
-            .name
-            .strip_prefix(&prefix)
-            .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
-        // The overridden copy, flattened over the project library with the
-        // named schematic replaced by its overridden copy (only the swept
-        // parameter changes), mirroring `overridden_flattened`.
-        let overrides = std::collections::BTreeMap::from([(parameter.clone(), value.to_string())]);
-        let top = stored
-            .with_overridden_parameters(&overrides)
-            .map_err(|error| error.to_string())?;
-        let mut library = base_library.clone();
-        library.insert(top.name().to_string(), top.clone());
-        let flattened =
-            icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
-        let top_circuit = flattened
-            .circuits()
-            .get(flattened.top())
-            .ok_or_else(|| "netlist top circuit is missing".to_string())?;
-        for instance in top_circuit.instances().values() {
-            if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
-                continue;
+        let outcome: Result<(f64, Option<String>), String> = (|| {
+            let prefix = format!("{parameter}=");
+            let value = corner
+                .name
+                .strip_prefix(&prefix)
+                .ok_or_else(|| format!("malformed corner name '{}'", corner.name))?;
+            // The overridden copy, flattened over the project library with
+            // the named schematic replaced by its overridden copy (only the
+            // swept parameter changes), mirroring `overridden_flattened`.
+            let overrides =
+                std::collections::BTreeMap::from([(parameter.clone(), value.to_string())]);
+            let top = stored
+                .with_overridden_parameters(&overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened =
+                icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+                    continue;
+                }
+                if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
             }
-            if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
-                return Err(format!(
-                    "unknown MOSFET model '{}' in package '{}'",
-                    instance.model_or_value,
-                    devices.name()
-                ));
-            }
-            if models.device(&instance.model_or_value).is_none() {
-                return Err(format!(
-                    "unknown MOSFET model '{}' in model package '{}'",
-                    instance.model_or_value, models.name
-                ));
-            }
-        }
-        // The same netlist entry point as `simulate --param`, at Moderate
-        // accuracy with the dense solver and no persistence.
-        let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
-            &path,
-            &flattened,
-            &schematic_name,
-            &models,
-            &icstudio_spice::Analysis::Op,
-            icstudio_spice::AccuracyMode::Moderate,
-            false,
-            icstudio_spice::SolverKind::Dense,
-            false,
-        )
-        .map_err(|error| error.message().to_string())?;
-        match run_summary
-            .node_voltages()
-            .iter()
-            .find(|(node, _)| node == &measure)
-        {
-            Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-            Some((_, voltage)) => Err(format!(
-                "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                 '{schematic_name}'"
-            )),
-            None => Err(format!(
-                "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                bounded_names(
-                    &run_summary
-                        .node_voltages()
-                        .iter()
-                        .map(|(node, _)| node.clone())
-                        .collect::<Vec<_>>()
+            // The same netlist entry point as `simulate --param`, at
+            // Moderate accuracy with the dense solver. This first run
+            // never persists: it reproduces the legacy measure exactly,
+            // and only a successful measure is persisted below, so a
+            // failing corner stores no run.
+            let measured = (|| {
+                let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+                    &path,
+                    &flattened,
+                    &schematic_name,
+                    &models,
+                    &icstudio_spice::Analysis::Op,
+                    icstudio_spice::AccuracyMode::Moderate,
+                    false,
+                    icstudio_spice::SolverKind::Dense,
+                    false,
                 )
-            )),
-        }
+                .map_err(|error| error.message().to_string())?;
+                match run_summary
+                    .node_voltages()
+                    .iter()
+                    .find(|(node, _)| node == &measure)
+                {
+                    Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                    Some((_, voltage)) => Err(format!(
+                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                         '{schematic_name}'"
+                    )),
+                    None => Err(format!(
+                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                         available: {}",
+                        bounded_names(
+                            &run_summary
+                                .node_voltages()
+                                .iter()
+                                .map(|(node, _)| node.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    )),
+                }
+            })();
+            match measured {
+                Ok(voltage) if persist => {
+                    // The same entry point with `persist=true` — the path
+                    // `simulate --persist` uses. The run id is derived
+                    // inside `icstudio-spice` from the canonical text of
+                    // this overridden flattened netlist (see the command
+                    // docs), so distinct referenced overrides store
+                    // distinct runs. A persistence failure fails this
+                    // corner rather than reporting an unstored value.
+                    let persisted = icstudio_spice::run_netlist_simulation_with_solver(
+                        &path,
+                        &flattened,
+                        &schematic_name,
+                        &models,
+                        &icstudio_spice::Analysis::Op,
+                        icstudio_spice::AccuracyMode::Moderate,
+                        true,
+                        icstudio_spice::SolverKind::Dense,
+                        false,
+                    )
+                    .map_err(|error| error.message().to_string())?;
+                    let run_id = persisted
+                        .persisted_run()
+                        .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                        .to_string();
+                    Ok((voltage, Some(run_id)))
+                }
+                Ok(voltage) => Ok((voltage, None)),
+                Err(error) => Err(error),
+            }
+        })();
+        persisted_runs.borrow_mut().push(match &outcome {
+            Ok((_, run_id)) => run_id.clone(),
+            Err(_) => None,
+        });
+        outcome.map(|(voltage, _)| voltage)
     });
     let successful: Vec<f64> = results
         .iter()
@@ -1006,6 +1079,7 @@ fn experiment_corners_command(
                 .map_err(CliError::Failure)?,
         )
     };
+    let persisted_runs = persisted_runs.borrow();
     writeln!(
         out,
         "{}",
@@ -1015,7 +1089,8 @@ fn experiment_corners_command(
             &measure,
             &results,
             summary.as_ref(),
-            failed
+            failed,
+            persist.then_some(persisted_runs.as_slice())
         )
     )?;
     // Record exactly one history line after the normal output (including
@@ -1068,6 +1143,30 @@ fn parse_experiment_corner_values(text: &str) -> Result<Vec<String>, CliError> {
     Ok(values)
 }
 
+/// The `,"persistedRuns":[...]` output member shared by
+/// `experiment corners --persist` and `experiment montecarlo --persist`:
+/// one entry per corner/sample in input order, the stored run id for a
+/// measured-and-persisted entry and `null` for a failed one. Absent
+/// entirely (empty string) when `--persist` was not given, keeping the
+/// legacy output byte-identical. The list length is bounded by the
+/// corner/sample bounds ([`MAX_EXPERIMENT_CORNER_VALUES`] /
+/// [`MAX_EXPERIMENT_MONTECARLO_SAMPLES`]).
+fn experiment_persisted_runs_json(persisted_runs: Option<&[Option<String>]>) -> String {
+    match persisted_runs {
+        Some(runs) => format!(
+            ",\"persistedRuns\":[{}]",
+            runs.iter()
+                .map(|run| match run {
+                    Some(run_id) => json_string(run_id),
+                    None => "null".to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        None => String::new(),
+    }
+}
+
 /// The one bounded JSON line printed by `experiment corners` (see
 /// [`experiment_command`] for the documented shape).
 fn experiment_corners_json(
@@ -1077,6 +1176,7 @@ fn experiment_corners_json(
     results: &[(String, Result<f64, String>)],
     summary: Option<&icstudio_experiment::Summary>,
     failed: usize,
+    persisted_runs: Option<&[Option<String>]>,
 ) -> String {
     let corners = results
         .iter()
@@ -1094,8 +1194,9 @@ fn experiment_corners_json(
         })
         .collect::<Vec<_>>();
     let summary = experiment_summary_json(summary);
+    let persisted_runs = experiment_persisted_runs_json(persisted_runs);
     format!(
-        "{{\"schematic\":{},\"parameter\":{},\"measure\":{},\"corners\":[{}],\"summary\":{summary},\"failed\":{failed}}}",
+        "{{\"schematic\":{},\"parameter\":{},\"measure\":{},\"corners\":[{}],\"summary\":{summary},\"failed\":{failed}{persisted_runs}}}",
         json_string(schematic_name),
         json_string(parameter),
         json_string(measure),
@@ -1123,7 +1224,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -1133,11 +1234,29 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// project schematics, run at an operating point with the same netlist entry
 /// point as `experiment corners`
 /// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
-/// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense solver
-/// and no persistence, and the voltage of `--measure NODE` is read from the
-/// run summary. The stored schematic is never modified and no simulation
-/// result is stored; one history line is appended after the output (see
-/// `record_experiment_history`).
+/// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense solver,
+/// and the voltage of `--measure NODE` is read from the run summary. The
+/// stored schematic is never modified. One history line is appended after
+/// the output (see `record_experiment_history`); history recording is
+/// unchanged by `--persist` (it still records only the experiment summary,
+/// never the persisted run ids).
+///
+/// `--persist` (default off, the legacy behaviour byte-for-byte: no result
+/// stored and no extra output key) stores each successfully measured sample
+/// through that same entry point with `persist=true` — the path
+/// `simulate --persist` uses, with no separate store writer here. Run
+/// identity is the verified `icstudio-spice` one (see
+/// `experiment corners`): the canonical text of the flattened netlist with
+/// this sample's drawn overrides is hashed, so distinct draws of a
+/// referenced parameter store distinct runs, while repeated draws (for
+/// example a degenerate distribution) or a declared-but-unreferenced
+/// varied parameter share one id and one identical result set. The measure
+/// is taken from a first non-persisted run and only a successful measure
+/// is re-run persisted, so a failing sample stores no run. When given, the
+/// output gains `"persistedRuns":[runId|null,...]` in sample order (one
+/// entry per sample, `null` where the sample failed — a persistence
+/// failure on an otherwise measured sample fails that sample); without the
+/// flag the key is absent.
 ///
 /// `--variation` is repeatable and required at least once. Each spec is
 /// exactly `PARAM=normal(MU,SIGMA)` or `PARAM=uniform(LO,HI)` with finite
@@ -1167,7 +1286,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// own slot and does not abort the run.
 ///
 /// Prints one bounded JSON line:
-/// `{"schematic":NAME,"measure":NODE,"seed":U64,"algorithm":"splitmix64-boxmuller-v1","samples":[{"index":I,"parameters":{PARAM:number,...},"value":number|null,"error":string|null}...],"summary":{...}|null,"failed":N}`
+/// `{"schematic":NAME,"measure":NODE,"seed":U64,"algorithm":"splitmix64-boxmuller-v1","samples":[{"index":I,"parameters":{PARAM:number,...},"value":number|null,"error":string|null}...],"summary":{...}|null,"failed":N[,"persistedRuns":[runId|null,...]]}`
 /// where `algorithm` is [`icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION`],
 /// each sample's `parameters` are its drawn values as numbers, `summary` is
 /// the [`icstudio_experiment::Summary`] fields computed by
@@ -1199,6 +1318,7 @@ fn experiment_montecarlo_command(
     let samples_text = take_option(args, "--samples")?
         .ok_or_else(|| usage("experiment montecarlo requires --samples"))?;
     let variation_specs = take_all_options(args, "--variation")?;
+    let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
         return Err(usage(
@@ -1279,10 +1399,14 @@ fn experiment_montecarlo_command(
     // Measure one sample, mirroring the per-corner closure of
     // `experiment_corners_command`: the overridden copy, flattened over the
     // project library with the named schematic replaced by its overridden
-    // copy, at an operating point (Moderate accuracy, dense solver, no
-    // persistence), with the measure node's voltage read from the summary.
-    let measure_sample =
-        |overrides: &std::collections::BTreeMap<String, String>| -> Result<f64, String> {
+    // copy, at an operating point (Moderate accuracy, dense solver), with
+    // the measure node's voltage read from the summary. Alongside the
+    // voltage it returns the persisted run id when `--persist` stored this
+    // sample (`None` without the flag).
+    let measure_sample = |overrides: &std::collections::BTreeMap<String, String>| -> Result<
+        (f64, Option<String>),
+        String,
+    > {
             let top = stored
                 .with_overridden_parameters(overrides)
                 .map_err(|error| error.to_string())?;
@@ -1312,38 +1436,71 @@ fn experiment_montecarlo_command(
                     ));
                 }
             }
-            let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
-                &path,
-                &flattened,
-                &schematic_name,
-                &models,
-                &icstudio_spice::Analysis::Op,
-                icstudio_spice::AccuracyMode::Moderate,
-                false,
-                icstudio_spice::SolverKind::Dense,
-                false,
-            )
-            .map_err(|error| error.message().to_string())?;
-            match run_summary
-                .node_voltages()
-                .iter()
-                .find(|(node, _)| node == &measure)
-            {
-                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
-                Some((_, voltage)) => Err(format!(
-                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
-                     '{schematic_name}'"
-                )),
-                None => Err(format!(
-                    "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
-                    bounded_names(
-                        &run_summary
-                            .node_voltages()
-                            .iter()
-                            .map(|(node, _)| node.clone())
-                            .collect::<Vec<_>>()
+            // First run never persists: it reproduces the legacy measure
+            // exactly, and only a successful measure is persisted below,
+            // so a failing sample stores no run (see the command docs).
+            let measured = (|| {
+                let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+                    &path,
+                    &flattened,
+                    &schematic_name,
+                    &models,
+                    &icstudio_spice::Analysis::Op,
+                    icstudio_spice::AccuracyMode::Moderate,
+                    false,
+                    icstudio_spice::SolverKind::Dense,
+                    false,
+                )
+                .map_err(|error| error.message().to_string())?;
+                match run_summary
+                    .node_voltages()
+                    .iter()
+                    .find(|(node, _)| node == &measure)
+                {
+                    Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                    Some((_, voltage)) => Err(format!(
+                        "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                         '{schematic_name}'"
+                    )),
+                    None => Err(format!(
+                        "unknown measure node '{measure}' in schematic '{schematic_name}'; \
+                         available: {}",
+                        bounded_names(
+                            &run_summary
+                                .node_voltages()
+                                .iter()
+                                .map(|(node, _)| node.clone())
+                                .collect::<Vec<_>>()
+                        )
+                    )),
+                }
+            })();
+            match measured {
+                Ok(voltage) if persist => {
+                    // The same entry point with `persist=true` — the path
+                    // `simulate --persist` uses. A persistence failure
+                    // fails this sample rather than reporting an unstored
+                    // value.
+                    let persisted = icstudio_spice::run_netlist_simulation_with_solver(
+                        &path,
+                        &flattened,
+                        &schematic_name,
+                        &models,
+                        &icstudio_spice::Analysis::Op,
+                        icstudio_spice::AccuracyMode::Moderate,
+                        true,
+                        icstudio_spice::SolverKind::Dense,
+                        false,
                     )
-                )),
+                    .map_err(|error| error.message().to_string())?;
+                    let run_id = persisted
+                        .persisted_run()
+                        .ok_or_else(|| "simulation produced no persisted run".to_string())?
+                        .to_string();
+                    Ok((voltage, Some(run_id)))
+                }
+                Ok(voltage) => Ok((voltage, None)),
+                Err(error) => Err(error),
             }
         };
     // Manual checked iteration (see the command docs): every sample is
@@ -1357,9 +1514,14 @@ fn experiment_montecarlo_command(
             .iter()
             .map(|(name, value)| (name.clone(), format!("{value}")))
             .collect();
+        let (result, persisted_run) = match measure_sample(&overrides) {
+            Ok((value, run_id)) => (Ok(value), run_id),
+            Err(error) => (Err(error), None),
+        };
         results.push(MonteCarloSampleOutcome {
             parameters: draw.clone(),
-            result: measure_sample(&overrides),
+            result,
+            persisted_run,
         });
     }
     let successful: Vec<f64> = results
@@ -1381,6 +1543,10 @@ fn experiment_montecarlo_command(
                 .map_err(CliError::Failure)?,
         )
     };
+    let persisted_runs: Vec<Option<String>> = results
+        .iter()
+        .map(|sample| sample.persisted_run.clone())
+        .collect();
     writeln!(
         out,
         "{}",
@@ -1390,7 +1556,8 @@ fn experiment_montecarlo_command(
             seed,
             &results,
             summary.as_ref(),
-            failed
+            failed,
+            persist.then_some(persisted_runs.as_slice())
         )
     )?;
     // Record exactly one history line after the normal output (including
@@ -1500,10 +1667,12 @@ fn parse_experiment_montecarlo_variations(
 
 /// One measured Monte Carlo sample: its drawn parameters beside its
 /// measurement `Result` (the unit of the manual checked iteration in
-/// `experiment_montecarlo_command`).
+/// `experiment_montecarlo_command`), and the run id stored for it under
+/// `--persist` (`None` without the flag or when the sample failed).
 struct MonteCarloSampleOutcome {
     parameters: std::collections::BTreeMap<String, f64>,
     result: Result<f64, String>,
+    persisted_run: Option<String>,
 }
 
 /// The one bounded JSON line printed by `experiment montecarlo` (see
@@ -1515,6 +1684,7 @@ fn experiment_montecarlo_json(
     results: &[MonteCarloSampleOutcome],
     summary: Option<&icstudio_experiment::Summary>,
     failed: usize,
+    persisted_runs: Option<&[Option<String>]>,
 ) -> String {
     let samples = results
         .iter()
@@ -1538,8 +1708,9 @@ fn experiment_montecarlo_json(
             }
         })
         .collect::<Vec<_>>();
+    let persisted_runs = experiment_persisted_runs_json(persisted_runs);
     format!(
-        "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"algorithm\":{},\"samples\":[{}],\"summary\":{},\"failed\":{failed}}}",
+        "{{\"schematic\":{},\"measure\":{},\"seed\":{seed},\"algorithm\":{},\"samples\":[{}],\"summary\":{},\"failed\":{failed}{persisted_runs}}}",
         json_string(schematic_name),
         json_string(measure),
         json_string(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION),
@@ -9987,6 +10158,160 @@ mod tests {
     }
 
     #[test]
+    fn experiment_corners_persist_stores_one_distinct_run_per_corner() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Without `--persist` the legacy output carries no `persistedRuns`
+        // key and nothing is stored.
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "rval", "1k,2k,3k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert!(summary(&out).get("persistedRuns").is_none(), "{out}");
+        assert!(!root.join(".icstudio/results").exists());
+
+        let mut args = experiment_corners_args(&path, "divider", "rval", "1k,2k,3k", "out");
+        args.push("--persist");
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3);
+        let run_ids: Vec<&str> = persisted
+            .iter()
+            .map(|run| run.as_str().expect("persisted run id"))
+            .collect();
+        for run in &run_ids {
+            assert!(run.starts_with("divider-op-"), "{run}");
+        }
+        // Distinct referenced overrides hash into distinct run ids (the
+        // canonical flattened netlist text differs per corner).
+        let distinct: std::collections::BTreeSet<&str> = run_ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+
+        // `results list` gains exactly those three runs.
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed_json = summary(&out);
+        let listed = listed_json
+            .get("runIds")
+            .and_then(|value| value.as_array())
+            .expect("runIds array")
+            .iter()
+            .map(|run| run.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(listed.len(), 3, "{out}");
+        let listed_set: std::collections::BTreeSet<Option<&str>> = listed.iter().copied().collect();
+        assert_eq!(
+            listed_set,
+            run_ids
+                .iter()
+                .map(|run| Some(*run))
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+
+        // `results show` and `results stats` on the middle persisted run
+        // (`rval=2k`) report the corner's measured `out` voltage, 1/3.
+        let run = run_ids[1];
+        let (status, out, err) = run_capture(&["results", "show", "--path", &path, "--run", run]);
+        assert_eq!(status, 0, "{err}");
+        let shown = summary(&out);
+        assert_eq!(
+            shown
+                .get("manifest")
+                .and_then(|manifest| manifest.get("runId"))
+                .and_then(|value| value.as_str()),
+            Some(run)
+        );
+        let shown_out = shown
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("shown signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("shown `out` signal");
+        for field in ["min", "max", "first", "last"] {
+            let actual = shown_out
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .expect("shown field");
+            assert!((actual - 1.0 / 3.0).abs() < 1e-9, "show {field}: {actual}");
+        }
+        let (status, out, err) = run_capture(&["results", "stats", "--path", &path, "--run", run]);
+        assert_eq!(status, 0, "{err}");
+        let stats = summary(&out);
+        let stats_out = stats
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("stats signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("stats `out` signal");
+        for field in ["mean", "min", "max", "p50"] {
+            let actual = stats_out
+                .get(field)
+                .and_then(|value| value.as_f64())
+                .expect("stats field");
+            assert!((actual - 1.0 / 3.0).abs() < 1e-9, "stats {field}: {actual}");
+        }
+
+        // The stored schematic is untouched by persistence.
+        let stored =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_persist_failed_measure_stores_no_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        let mut args =
+            experiment_corners_args(&path, "divider", "rval", "1k,2k,3k", "missing-node");
+        args.push("--persist");
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3);
+        for entry in persisted {
+            assert_eq!(entry, &icstudio_platform::json::JsonValue::Null);
+        }
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        // No run was stored for any failed corner.
+        assert!(!root.join(".icstudio/results").exists());
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("runIds")
+                .and_then(|value| value.as_array())
+                .expect("runIds array")
+                .len(),
+            0
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn experiment_corners_rejects_an_undeclared_parameter_before_simulating() {
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
@@ -10419,6 +10744,136 @@ mod tests {
             parsed.get("failed").and_then(|value| value.as_i64()),
             Some(4)
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_persist_stores_one_run_per_sample() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+        );
+
+        // Without `--persist`: no `persistedRuns` key, nothing stored.
+        let (status, out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert!(summary(&out).get("persistedRuns").is_none(), "{out}");
+        assert!(!root.join(".icstudio/results").exists());
+
+        let mut args = base.clone();
+        args.push("--persist");
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let samples = parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("samples array");
+        assert_eq!(samples.len(), 4);
+        let first_value = samples[0]
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("first sample value");
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        // One persisted entry per sample, in sample order.
+        assert_eq!(persisted.len(), samples.len());
+        let run_ids: Vec<&str> = persisted
+            .iter()
+            .map(|run| run.as_str().expect("persisted run id"))
+            .collect();
+        for run in &run_ids {
+            assert!(run.starts_with("divider-op-"), "{run}");
+        }
+        let distinct: std::collections::BTreeSet<&str> = run_ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 4, "{run_ids:?}");
+
+        // `results list` gains exactly the four sample runs.
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed_json = summary(&out);
+        let listed = listed_json
+            .get("runIds")
+            .and_then(|value| value.as_array())
+            .expect("runIds array")
+            .iter()
+            .map(|run| run.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(listed.len(), 4, "{out}");
+        let listed_set: std::collections::BTreeSet<Option<&str>> = listed.iter().copied().collect();
+        assert_eq!(
+            listed_set,
+            run_ids
+                .iter()
+                .map(|run| Some(*run))
+                .collect::<std::collections::BTreeSet<_>>()
+        );
+
+        // `results stats` on the first persisted run reproduces that
+        // sample's measured `out` value.
+        let (status, out, err) =
+            run_capture(&["results", "stats", "--path", &path, "--run", run_ids[0]]);
+        assert_eq!(status, 0, "{err}");
+        let stats = summary(&out);
+        let stats_out = stats
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("stats signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("stats `out` signal");
+        let mean = stats_out
+            .get("mean")
+            .and_then(|value| value.as_f64())
+            .expect("stats mean");
+        assert!(
+            (mean - first_value).abs() < 1e-9,
+            "stats mean {mean}, sample value {first_value}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_persist_failed_measure_stores_no_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let mut args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "missing-node",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        args.push("--persist");
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3);
+        for entry in persisted {
+            assert_eq!(entry, &icstudio_platform::json::JsonValue::Null);
+        }
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
