@@ -28,8 +28,8 @@ use icstudio_spice::{
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SolverKind, Sparams, device_model_package,
     device_package, load_circuit, mosfet_model, parse_spice_value,
-    run_netlist_simulation_with_temperature, run_simulation_with_accuracy, schematic_library,
-    significant,
+    run_netlist_simulation_with_supply, run_netlist_simulation_with_temperature,
+    run_simulation_with_accuracy, schematic_library, significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -949,7 +949,15 @@ impl McpServer {
     /// `simulate`'s `modelPackage` ([`optional_model_package`]): a
     /// wrong-typed or unknown value is `-32602` naming `modelPackage`
     /// (unknown echoing the expected set), before the active-project
-    /// check. With no
+    /// check. `supplySource`/`supplyVolts` are a paired optional
+    /// explicit named-voltage-source DC override
+    /// ([`optional_supply`]): exactly one present is `-32602` naming
+    /// the missing partner (checked before the active-project check,
+    /// and before either value is inspected, mirroring the project
+    /// validator), `supplySource` must be a non-empty string, and
+    /// `supplyVolts` must be a finite number of any sign (including
+    /// 0 and negatives); a wrong-typed, empty, or non-finite value
+    /// is `-32602` naming the offending argument. With no
     /// active project the tool reports `-32003`. An unknown schematic is a
     /// named `-32001` (`unknown schematic '<name>'; available: ...`, the
     /// CLI `open_stored_schematic` wording) before any simulation, and an
@@ -960,8 +968,16 @@ impl McpServer {
     /// `format!("{param}={value}")`, in input order. Its
     /// `temperature_celsius` is the caller's `temperatureCelsius` when
     /// present and the documented carried default 27.0 when absent;
-    /// `supply_volts` stays at its documented 0.0 default (there is still
-    /// no supply hook) and `model_overrides` is empty. Per value, the
+    /// its `supply_source`/`supply_volts` are the caller's paired
+    /// `supplySource`/`supplyVolts` when present and `None`/0.0 when
+    /// absent (the legacy corner), and `model_overrides` is empty.
+    /// A present pair overrides the named voltage source's DC value
+    /// in every measure and persisted re-run through the spice supply
+    /// entry point; the supplied name addresses a schematic instance
+    /// and is resolved to its flattened bound name before the call
+    /// ([`resolve_bound_supply_source`]), with unresolved names
+    /// passed through so the spice refusal surfaces as-is. Absent,
+    /// every run is byte-identical legacy. Per value, the
     /// measure closure mirrors the CLI exactly: overridden copy via
     /// [`Schematic::with_overridden_parameters`], flattened over the
     /// project library with the named schematic replaced by its overridden
@@ -1027,10 +1043,14 @@ impl McpServer {
     /// [`experiment_history_number`] spelling, so exactly the
     /// temperature-bearing inputs hash differently and legacy hashes are
     /// untouched. A non-default `modelPackage` appends
-    /// `,"modelPackage":"<name>"` last, after the temperature field
+    /// `,"modelPackage":"<name>"` after the temperature field
     /// when present (see [`with_optional_model_package`]);
     /// absent/explicit `open_demo_level1` leaves the descriptor
-    /// byte-identical. A recording failure is silent best-effort and never
+    /// byte-identical. A present supply pair appends
+    /// `,"supplySource":"<name>","supplyVolts":<value>` last, after
+    /// the model-package field when present (see
+    /// [`with_optional_supply_descriptor`]); absent leaves the
+    /// descriptor byte-identical. A recording failure is silent best-effort and never
     /// fails the call (this gateway has no stderr-warning convention, so
     /// — unlike the CLI — nothing is surfaced and the output shape is
     /// unchanged).
@@ -1087,6 +1107,14 @@ impl McpServer {
         // temperature threaded above.
         let model_package_name = match optional_model_package(arguments) {
             Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional paired supply override, validated before the
+        // active-project check: exactly one present names the missing
+        // partner, and a present pair must be a non-empty source name
+        // plus a finite voltage of any sign (see `optional_supply`).
+        let supply = match optional_supply(arguments) {
+            Ok(supply) => supply,
             Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
@@ -1172,15 +1200,18 @@ impl McpServer {
         // One corner per value, in input order. A present
         // `temperatureCelsius` is the corner's carried
         // `temperature_celsius`; absent carries the documented 27.0 C
-        // default. Supply stays at its 0.0 V default (no supply hook) and
-        // the swept variable is the named schematic parameter, so there
-        // are no model overrides either.
+        // default. A present supply pair is the corner's
+        // `supply_source`/`supply_volts`; absent carries `None`/0.0,
+        // the legacy corner with no supply override. The swept
+        // variable is the named schematic parameter, so there are no
+        // model overrides either.
         let corners: Vec<icstudio_experiment::Corner> = values
             .iter()
             .map(|value| icstudio_experiment::Corner {
                 name: format!("{parameter}={value}"),
                 temperature_celsius: temperature_celsius_argument.unwrap_or(27.0),
-                supply_volts: 0.0,
+                supply_source: supply.as_ref().map(|(source, _)| source.clone()),
+                supply_volts: supply.as_ref().map(|(_, volts)| *volts).unwrap_or(0.0),
                 model_overrides: BTreeMap::new(),
             })
             .collect();
@@ -1233,6 +1264,15 @@ impl McpServer {
                     .circuits()
                     .get(flattened.top())
                     .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+                // The caller's supply name addresses a schematic
+                // instance; resolve it to the flattened bound element
+                // name the spice entry point matches on (see
+                // `resolve_bound_supply_source`). Unresolved names pass
+                // through verbatim so spice's named refusal surfaces.
+                let bound_supply_source: Option<String> =
+                    corner.supply_source.as_ref().map(|source| {
+                        resolve_bound_supply_source(top_circuit.instances().keys(), source)
+                    });
                 for instance in top_circuit.instances().values() {
                     if instance.kind != DeviceKind::Mosfet {
                         continue;
@@ -1256,12 +1296,18 @@ impl McpServer {
                 // this call's temperature: `Some(kelvin)` when
                 // `temperatureCelsius` was present, `None` (the legacy
                 // `run_netlist_simulation_with_solver` behaviour and run
-                // identity, byte-identical) when absent. This first run
-                // never persists: it reproduces the legacy measure exactly
-                // in the absent case, and only a successful measure is
-                // persisted below, so a failing corner stores no run.
+                // identity, byte-identical) when absent; and threaded with
+                // this corner's supply pair through the spice supply entry
+                // point (`None`/0.0 when absent -- exactly the legacy
+                // behaviour and run identity). A named-source refusal from
+                // spice (unknown, non-voltage-source, or waveform source)
+                // surfaces as-is in this corner's error slot, before any
+                // persist re-run, so a failing corner stores no run. This
+                // first run never persists: it reproduces the legacy measure
+                // exactly in the absent case, and only a successful measure
+                // is persisted below, so a failing corner stores no run.
                 let measured = (|| {
-                    let run_summary = run_netlist_simulation_with_temperature(
+                    let run_summary = run_netlist_simulation_with_supply(
                         active,
                         &flattened,
                         &schematic_name,
@@ -1272,6 +1318,8 @@ impl McpServer {
                         SolverKind::Dense,
                         false,
                         temperature_k,
+                        bound_supply_source.as_deref(),
+                        corner.supply_volts,
                     )
                     .map_err(|error| error.message().to_string())?;
                     match run_summary
@@ -1299,13 +1347,14 @@ impl McpServer {
                 match measured {
                     Ok(voltage) if persist => {
                         // The same entry point with `persist=true` — the path
-                        // `simulate --persist` uses. The run id is derived
+                        // `simulate --persist` uses, including this corner's
+                        // supply pair. The run id is derived
                         // inside `icstudio-spice` from the canonical text of
                         // this overridden flattened netlist (see the method
                         // docs), so distinct referenced overrides store
                         // distinct runs. A persistence failure fails this
                         // corner rather than reporting an unstored value.
-                        let persisted = run_netlist_simulation_with_temperature(
+                        let persisted = run_netlist_simulation_with_supply(
                             active,
                             &flattened,
                             &schematic_name,
@@ -1316,6 +1365,8 @@ impl McpServer {
                             SolverKind::Dense,
                             false,
                             temperature_k,
+                            bound_supply_source.as_deref(),
+                            corner.supply_volts,
                         )
                         .map_err(|error| error.message().to_string())?;
                         let run_id = persisted
@@ -1368,17 +1419,20 @@ impl McpServer {
         // absent; when present, one trailing field is appended after
         // `measure`, `,"temperatureCelsius":<value>` in the shared
         // history number spelling, before the closing brace.
-        let corners_descriptor = with_optional_model_package(
-            with_optional_temperature_celsius(
-                experiment_history_corners_descriptor(
-                    &schematic_name,
-                    &parameter,
-                    &values,
-                    &measure,
+        let corners_descriptor = with_optional_supply_descriptor(
+            with_optional_model_package(
+                with_optional_temperature_celsius(
+                    experiment_history_corners_descriptor(
+                        &schematic_name,
+                        &parameter,
+                        &values,
+                        &measure,
+                    ),
+                    temperature_celsius_argument,
                 ),
-                temperature_celsius_argument,
+                &model_package_name,
             ),
-            &model_package_name,
+            supply.as_ref(),
         );
         record_experiment_history(
             active,
@@ -4764,6 +4818,116 @@ fn with_optional_model_package(descriptor: String, model_package: &str) -> Strin
         json_string(model_package)
     ));
     extended
+}
+
+/// Reads the paired optional `supplySource`/`supplyVolts` arguments of
+/// `experiment.corners`: an explicit named-voltage-source DC override.
+/// Absent pair is `None` (the legacy corner: `supply_source` `None`,
+/// supply volts 0.0, byte-identical behaviour and run identity).
+/// Exactly one present is refused naming the missing partner, and
+/// that presence pairing is checked before either value -- mirroring
+/// the project validator's wording exactly. When both are present,
+/// `supplySource` must be a non-empty string (`'supplySource' must be
+/// a string` for a wrong-typed value, `'supplySource' must be a
+/// non-empty string` for `""`) and `supplyVolts` must be a finite
+/// number of any sign including 0 and negatives (`'supplyVolts' must
+/// be a finite number` otherwise, including a present `null` or a
+/// non-finite `1e999`). Callers validate this before the
+/// active-project check, exactly like `temperatureCelsius`.
+fn optional_supply(object: &JsonValue) -> Result<Option<(String, f64)>, String> {
+    match (object.get("supplySource"), object.get("supplyVolts")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(source), Some(volts)) => {
+            let source = source
+                .as_str()
+                .filter(|source| !source.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    if source.as_str().is_some() {
+                        "'supplySource' must be a non-empty string".to_string()
+                    } else {
+                        "'supplySource' must be a string".to_string()
+                    }
+                })?;
+            let volts = volts
+                .as_f64()
+                .filter(|volts| volts.is_finite())
+                .ok_or_else(|| "'supplyVolts' must be a finite number".to_string())?;
+            Ok(Some((source, volts)))
+        }
+    }
+}
+
+/// Resolves a caller-supplied `supplySource` to the bound element
+/// name the spice supply entry point matches on. Callers name the
+/// schematic instance (for example `VDD`, or a nested path such as
+/// `X1/VDD`), while a flattened schematic netlist binds primitive
+/// instances as `{designator}_{encoded instance path}` (so that
+/// source is `V_VDD`); a caller may also supply the bound name
+/// directly. Resolution, against the flattened top circuit's
+/// instance names: an exact match wins; otherwise the unique name
+/// equal to `V_<source>` or ending in `_<source>`/`/<source>` is the
+/// bound name. Anything else (no match, or an ambiguous suffix) is
+/// returned unresolved, so the spice entry point's own named refusal
+/// for the supplied name surfaces as-is.
+fn resolve_bound_supply_source<'a>(
+    instance_names: impl Iterator<Item = &'a String>,
+    source: &str,
+) -> String {
+    let prefixed = format!("V_{source}");
+    let suffix_underscore = format!("_{source}");
+    let suffix_slash = format!("/{source}");
+    let mut exact = false;
+    let mut candidates: Vec<&'a String> = Vec::new();
+    for name in instance_names {
+        if name == source {
+            exact = true;
+        }
+        if name == &prefixed || name.ends_with(&suffix_underscore) || name.ends_with(&suffix_slash)
+        {
+            candidates.push(name);
+        }
+    }
+    if exact {
+        return source.to_string();
+    }
+    match candidates.as_slice() {
+        [only] => (*only).clone(),
+        _ => source.to_string(),
+    }
+}
+
+/// Appends `,"supplySource":"<name>","supplyVolts":<value>` as the
+/// last fields of a history descriptor, but only when the supply pair
+/// was present: absent leaves the legacy descriptor byte-identical.
+/// The voltage uses the shared [`experiment_history_number`] spelling.
+/// Callers apply this after [`with_optional_model_package`], so the
+/// pair lands last, after `modelPackage` when present.
+fn with_optional_supply_descriptor(descriptor: String, supply: Option<&(String, f64)>) -> String {
+    match supply {
+        Some((source, volts)) => {
+            let mut extended = descriptor;
+            debug_assert!(extended.ends_with('}'));
+            extended.pop();
+            extended.push_str(&format!(
+                ",\"supplySource\":{},\"supplyVolts\":{}}}",
+                json_string(source),
+                experiment_history_number(*volts)
+            ));
+            extended
+        }
+        None => descriptor,
+    }
 }
 
 fn optional_temperature_celsius_k(object: &JsonValue) -> Result<Option<(f64, f64)>, String> {

@@ -440,7 +440,12 @@ impl McpServer {
     /// `modelPackage` passes through in its stored source text when
     /// present (absent stays absent), so a saved BSIM4 run measures,
     /// persists, and records history exactly like the direct BSIM4
-    /// call.
+    /// call. A corners spec's paired `supplySource`/`supplyVolts`
+    /// likewise passes through in its stored source text when
+    /// present (absent stays absent), so a saved supply-override run
+    /// measures, persists, and records history exactly like the
+    /// direct call; every other kind's synthesis is untouched, and
+    /// the project validator refuses either supply key there.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -613,6 +618,49 @@ fn experiment_optional_model_package(
     }
 }
 
+/// The `,"supplySource":"<name>","supplyVolts":<exact stored source
+/// text>` fragment for a stored corners spec, when the pair is
+/// present (absent stays absent); this synthesis is corners-only --
+/// the project validator refuses either supply key on every other
+/// kind, so no other branch passes them through. Exactly one present
+/// (a present `null` counts as present) is an invalid-spec synthesis
+/// failure naming the missing partner, checked before either value,
+/// mirroring the validator; when both are present, a wrong-typed or
+/// empty `supplySource` or a wrong-typed/non-finite `supplyVolts` is
+/// likewise an invalid-spec synthesis failure naming the argument
+/// (in integrated flows the store's open-time shallow validation
+/// reports it first, as a corrupt file).
+fn experiment_optional_supply(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match (spec.get("supplySource"), spec.get("supplyVolts")) {
+        (None, None) => Ok(None),
+        (Some(_), None) => Err(ExperimentRunArgumentsError::InvalidSpec(
+            "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        )),
+        (None, Some(_)) => Err(ExperimentRunArgumentsError::InvalidSpec(
+            "'supplyVolts' requires 'supplySource'; supplySource and supplyVolts must be \
+             given together"
+                .to_string(),
+        )),
+        (Some(source), Some(volts)) => {
+            let source = experiment_string_value(source, "supplySource")?;
+            if source.is_empty() {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(
+                    "'supplySource' must be a non-empty string".to_string(),
+                ));
+            }
+            let volts = experiment_number_value(volts, "supplyVolts")?;
+            Ok(Some(format!(
+                ",\"supplySource\":{},\"supplyVolts\":{volts}",
+                json_string(source)
+            )))
+        }
+    }
+}
+
 /// Converts a validated stored spec into the argument object of the
 /// corresponding one-shot experiment tool, mirroring the CLI's
 /// `experiment_setup_argv` cleaning exactly: only known fields are kept
@@ -631,7 +679,14 @@ fn experiment_optional_model_package(
 /// `modelPackage` likewise passes through when present (absent stays
 /// absent); a wrong-typed or unknown stored value is an invalid-spec
 /// synthesis failure naming `modelPackage` (in practice the store's
-/// open-time validation reports it first).
+/// open-time validation reports it first). A corners spec's paired
+/// `supplySource`/`supplyVolts` likewise passes through in its exact
+/// stored source text when present (absent stays absent); exactly
+/// one present, or a wrong-typed/empty `supplySource` or
+/// wrong-typed/non-finite `supplyVolts`, is an invalid-spec synthesis
+/// failure (in practice the store's open-time validation reports it
+/// first). No other kind's synthesis passes supply keys through: the
+/// project validator refuses either key on every other kind.
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -664,6 +719,17 @@ fn experiment_run_arguments(
             }
             if let Some(model_package) = experiment_optional_model_package(spec)? {
                 text.push_str(&model_package);
+            }
+            // A stored corners supply pair passes through in its exact
+            // stored source text when present (absent stays absent, so
+            // the dispatched call keeps the legacy byte-identical
+            // shape); the dispatched handler re-validates it (`-32602`
+            // naming the argument or the missing partner). This is the
+            // only kind whose synthesis passes supply keys through:
+            // the project validator refuses either key on every other
+            // kind, so their branches stay untouched.
+            if let Some(supply) = experiment_optional_supply(spec)? {
+                text.push_str(&supply);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?

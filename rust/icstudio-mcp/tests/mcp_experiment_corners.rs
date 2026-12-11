@@ -176,6 +176,48 @@ fn bsim_divider_project() -> PathBuf {
     root
 }
 
+/// A divider whose rail is the named voltage source `VDD` at 1.8 V:
+/// R1/R2 (both `rval`/`r2val` at `1k`) divide `vdd` onto `out`, so at
+/// nominal values `out` is analytically half the `VDD` value --
+/// 0.9 V absent any override, 0.45 V under a 0.9 V supply override,
+/// and 0 V under an explicit 0.0 V override.
+fn supply_divider() -> Schematic {
+    Schematic::new("supplydivider")
+        .unwrap()
+        .with_port("out")
+        .unwrap()
+        .with_parameter("rval", "1k")
+        .unwrap()
+        .with_parameter("r2val", "1k")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R1", DeviceKind::Resistor, nets(&["vdd", "out"]), "rval").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val").unwrap(),
+        )
+        .unwrap()
+}
+
+fn supply_divider_project() -> PathBuf {
+    let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "corners-supply-divider-demo",
+        icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+    )
+    .unwrap();
+    let saved = SchematicStore::save(&root, 0, &supply_divider()).unwrap();
+    assert_eq!(saved.revision(), 1);
+    root
+}
+
 fn corner_values(body: &JsonValue) -> Vec<f64> {
     body.get("corners")
         .and_then(JsonValue::as_array)
@@ -1111,5 +1153,408 @@ fn corners_model_package_bsim4_electrical_direction_and_temperature_compose() {
         structured(&responses[0]).get("persistedRuns"),
         "the model package must fold into the persisted run identity"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_supply_pair_overrides_the_named_source_and_absent_is_legacy() {
+    let root = supply_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let sweep = |suffix: &str| {
+        format!(
+            "{{\"schematic\":\"supplydivider\",\"param\":\"rval\",\
+             \"values\":[\"1k\"],\"measure\":\"out\",\"persist\":true{suffix}}}"
+        )
+    };
+    let responses = serve(
+        &server,
+        &[
+            tool_call(1, "experiment.corners", &sweep("")),
+            tool_call(
+                2,
+                "experiment.corners",
+                &sweep(",\"supplySource\":\"VDD\",\"supplyVolts\":0.9"),
+            ),
+            tool_call(
+                3,
+                "experiment.corners",
+                &sweep(",\"supplySource\":\"VDD\",\"supplyVolts\":0.0"),
+            ),
+            tool_call(
+                4,
+                "experiment.corners",
+                &sweep(",\"supplySource\":\"VDD\",\"supplyVolts\":-1.8"),
+            ),
+        ],
+    );
+    // Absent pair is the legacy measurement (half of the netlist
+    // 1.8 V rail); the pair overrides VDD electrically in the measure
+    // and the persisted re-run (half of the override, analytic).
+    let expected = [0.9, 0.45, 0.0, -0.9];
+    let mut run_ids = Vec::new();
+    for (response, expected_value) in responses.iter().zip(expected) {
+        let body = structured(response);
+        assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+        let values = corner_values(body);
+        assert_eq!(values.len(), 1);
+        assert!(
+            (values[0] - expected_value).abs() < 1e-6,
+            "corner {} vs analytic {expected_value}",
+            values[0]
+        );
+        // No new output field: the shape is the legacy corners shape.
+        assert!(body.get("supplySource").is_none(), "{body:?}");
+        assert!(body.get("supplyVolts").is_none(), "{body:?}");
+        let persisted = body
+            .get("persistedRuns")
+            .and_then(JsonValue::as_array)
+            .expect("persistedRuns array");
+        run_ids.push(persisted[0].as_str().expect("persisted run id").to_string());
+    }
+    // Every supply configuration folds into the persisted run
+    // identity, explicit 0.0 included, so all four runs differ. The
+    // persisted override run stores the overridden measurement.
+    let mut distinct = run_ids.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 4, "run ids: {run_ids:?}");
+    let stored = ResultStore::open(&root.join(".icstudio/results").join(&run_ids[1]))
+        .expect("persisted supply corner run opens");
+    let signal = stored.signals().get("out").expect("out signal");
+    assert!((signal.values[0] - 0.45).abs() < 1e-6, "{signal:?}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_supply_pairing_and_types_are_rejected_before_the_active_project_check() {
+    let root = supply_divider_project();
+    // No active project: every bad supply argument is still `-32602`
+    // naming the argument or its missing partner (before `-32003`),
+    // and a valid pair reaches the `-32003` check.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let base = "{\"schematic\":\"supplydivider\",\"param\":\"rval\",\
+                \"values\":[\"1k\"],\"measure\":\"out\"";
+    let cases: Vec<(String, &str)> = [
+        // Exactly one present: names the missing partner.
+        (format!("{base},\"supplySource\":\"VDD\"}}"), "supplyVolts"),
+        (format!("{base},\"supplyVolts\":0.9}}"), "supplySource"),
+        // Both present, bad `supplySource` (wrong type, null, empty).
+        (
+            format!("{base},\"supplySource\":42,\"supplyVolts\":0.9}}"),
+            "supplySource",
+        ),
+        (
+            format!("{base},\"supplySource\":null,\"supplyVolts\":0.9}}"),
+            "supplySource",
+        ),
+        (
+            format!("{base},\"supplySource\":\"\",\"supplyVolts\":0.9}}"),
+            "supplySource",
+        ),
+        // Both present, bad `supplyVolts` (wrong type, null, non-finite).
+        (
+            format!("{base},\"supplySource\":\"VDD\",\"supplyVolts\":\"0.9\"}}"),
+            "supplyVolts",
+        ),
+        (
+            format!("{base},\"supplySource\":\"VDD\",\"supplyVolts\":null}}"),
+            "supplyVolts",
+        ),
+        (
+            format!("{base},\"supplySource\":\"VDD\",\"supplyVolts\":1e999}}"),
+            "supplyVolts",
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let mut requests: Vec<String> = cases
+        .iter()
+        .enumerate()
+        .map(|(index, (arguments, _))| {
+            tool_call(10 + index as u64, "experiment.corners", arguments)
+        })
+        .collect();
+    requests.push(tool_call(
+        99,
+        "experiment.corners",
+        &format!("{base},\"supplySource\":\"VDD\",\"supplyVolts\":0.9}}"),
+    ));
+    let responses = serve(&unconfigured, &requests);
+    assert_eq!(responses.len(), requests.len());
+    for (index, response) in responses[..responses.len() - 1].iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+        let message = error_message(response);
+        assert!(
+            message.contains(cases[index].1),
+            "case {} should name {}: {message}",
+            cases[index].0,
+            cases[index].1
+        );
+    }
+    // The unpaired errors name the partnership explicitly.
+    assert!(error_message(&responses[0]).contains("must be given together"));
+    assert!(error_message(&responses[1]).contains("must be given together"));
+    assert_eq!(error_code(&responses[responses.len() - 1]), -32003);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_supply_unknown_source_surfaces_the_spice_error_and_persists_nothing() {
+    let root = supply_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"supplydivider\",\"param\":\"rval\",\
+             \"values\":[\"1k\"],\"measure\":\"out\",\"persist\":true,\
+             \"supplySource\":\"NOPE\",\"supplyVolts\":0.9}",
+        )],
+    );
+    // The spice named refusal surfaces as-is in the corner's error
+    // slot (the sweep still succeeds structurally), the measure
+    // failure aborts before the persist re-run, so nothing is stored.
+    let body = structured(&responses[0]);
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(1));
+    assert_eq!(body.get("summary"), Some(&JsonValue::Null));
+    let corners = body
+        .get("corners")
+        .and_then(JsonValue::as_array)
+        .expect("corners array");
+    assert_eq!(corners.len(), 1);
+    assert_eq!(corners[0].get("value"), Some(&JsonValue::Null));
+    let error = corners[0]
+        .get("error")
+        .and_then(JsonValue::as_str)
+        .expect("corner error");
+    assert!(
+        error.contains("unknown voltage source 'NOPE'"),
+        "spice error surfaced as-is: {error}"
+    );
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted[..], [JsonValue::Null]);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_saved_supply_pair_persist_run_equals_the_direct_call() {
+    let root = supply_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"corners-supply\",\"spec\":{\"kind\":\"corners\",\"spec\":\
+             {\"schematic\":\"supplydivider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+             \"measure\":\"out\",\"supplySource\":\"VDD\",\"supplyVolts\":0.9,\
+             \"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"corners-supply\"}"),
+            tool_call(
+                3,
+                "experiment.corners",
+                "{\"schematic\":\"supplydivider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\"],\"measure\":\"out\",\"persist\":true,\
+                 \"supplySource\":\"VDD\",\"supplyVolts\":0.9}",
+            ),
+            tool_call(
+                4,
+                "experiment.corners",
+                "{\"schematic\":\"supplydivider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\"],\"measure\":\"out\",\"persist\":true}",
+            ),
+        ],
+    );
+    // The saved supply run is exactly the direct supply call,
+    // persisted run id included; the absent-pair run differs.
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    let values = corner_values(structured(&responses[0]));
+    assert!(
+        (values[0] - 0.45).abs() < 1e-6,
+        "saved supply value {values:?}"
+    );
+    assert_ne!(
+        structured(&responses[2]).get("persistedRuns"),
+        structured(&responses[0]).get("persistedRuns"),
+        "the supply pair must fold into the persisted run identity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_tool_list_advertises_the_supply_pair_after_model_package() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let raw = serve_raw(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let tools = response
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let corners = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.corners"))
+        .expect("experiment.corners tool");
+    let schema = corners.get("inputSchema").expect("inputSchema");
+    // Optional (not required): a string source and a number voltage.
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["schematic", "param", "values", "measure"]);
+    let properties = schema.get("properties").expect("properties");
+    let source = properties
+        .get("supplySource")
+        .expect("supplySource property");
+    assert_eq!(
+        source.get("type").and_then(JsonValue::as_str),
+        Some("string")
+    );
+    let volts = properties.get("supplyVolts").expect("supplyVolts property");
+    assert_eq!(
+        volts.get("type").and_then(JsonValue::as_str),
+        Some("number")
+    );
+    // Placed after modelPackage in the schema text, inside the
+    // experiment.corners entry.
+    let entry_start = raw.find("\"experiment.corners\"").expect("corners entry");
+    let entry = &raw[entry_start..];
+    let model_package = entry
+        .find("\"modelPackage\"")
+        .expect("modelPackage property");
+    let supply_source = entry
+        .find("\"supplySource\"")
+        .expect("supplySource property");
+    let supply_volts = entry.find("\"supplyVolts\"").expect("supplyVolts property");
+    assert!(
+        model_package < supply_source && supply_source < supply_volts,
+        "supply pair must follow modelPackage: {model_package}, {supply_source}, {supply_volts}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_supply_history_descriptor_appends_last_after_model_package() {
+    let root = supply_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "experiment.corners",
+                "{\"schematic\":\"supplydivider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\"],\"measure\":\"out\",\
+                 \"temperatureCelsius\":125,\"modelPackage\":\"open_demo_bsim4\",\
+                 \"supplySource\":\"VDD\",\"supplyVolts\":0.9}",
+            ),
+            tool_call(
+                2,
+                "experiment.history",
+                "{\"schematic\":\"supplydivider\",\"kind\":\"corners\"}",
+            ),
+        ],
+    );
+    let values = corner_values(structured(&responses[0]));
+    assert!((values[0] - 0.45).abs() < 1e-6, "supply value {values:?}");
+    // The recorded inputHash is the legacy descriptor extended with
+    // temperature, then modelPackage, then the supply pair LAST.
+    let legacy = icstudio_project::experiment_history_corners_descriptor(
+        "supplydivider",
+        "rval",
+        &["1k".to_string()],
+        "out",
+    );
+    let mut expected = legacy.trim_end_matches('}').to_string();
+    expected.push_str(&format!(
+        ",\"temperatureCelsius\":{},\"modelPackage\":\"open_demo_bsim4\",\
+         \"supplySource\":\"VDD\",\"supplyVolts\":{}}}",
+        icstudio_project::experiment_history_number(125.0),
+        icstudio_project::experiment_history_number(0.9)
+    ));
+    let expected_hash = icstudio_project::experiment_history_input_hash(&expected);
+    let entries = structured(&responses[1])
+        .get("entries")
+        .and_then(JsonValue::as_array)
+        .expect("history entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0].get("inputHash").and_then(JsonValue::as_str),
+        Some(expected_hash.as_str()),
+        "supply-extended descriptor: {expected}"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn experiment_save_refuses_supply_keys_on_other_kinds_and_unpaired_on_corners() {
+    let root = supply_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            // The supply pair is corners-only: the validator refuses
+            // it by name on montecarlo (even the full pair).
+            tool_call(
+                1,
+                "experiment.save",
+                "{\"name\":\"mc-supply\",\"spec\":{\"kind\":\"montecarlo\",\"spec\":\
+                 {\"schematic\":\"supplydivider\",\"measure\":\"out\",\"seed\":42,\
+                 \"samples\":2,\"variations\":[{\"parameter\":\"rval\",\
+                 \"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"supplySource\":\"VDD\",\"supplyVolts\":0.9}}}",
+            ),
+            // Unpaired on corners: refused naming the missing partner
+            // (at save, by the shared validator; synthesis/open name
+            // it identically for a spec that reaches them unvalidated).
+            tool_call(
+                2,
+                "experiment.save",
+                "{\"name\":\"corners-unpaired\",\"spec\":{\"kind\":\"corners\",\"spec\":\
+                 {\"schematic\":\"supplydivider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+                 \"measure\":\"out\",\"supplySource\":\"VDD\"}}}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32602, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("'supplySource' is only valid for kind 'corners'"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert_eq!(error_code(&responses[1]), -32602, "{responses:?}");
+    assert!(error_message(&responses[1]).contains("supplyVolts"));
+    // Neither refused save stored anything.
+    let responses = serve(&server, &[tool_call(3, "experiment.list", "{}")]);
+    let experiments = structured(&responses[0])
+        .get("experiments")
+        .and_then(JsonValue::as_array)
+        .expect("experiments array");
+    assert!(experiments.is_empty(), "{experiments:?}");
     let _ = std::fs::remove_dir_all(root);
 }
