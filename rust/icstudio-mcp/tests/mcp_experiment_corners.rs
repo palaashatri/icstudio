@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
+use icstudio_results::ResultStore;
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +39,15 @@ fn serve(server: &McpServer, requests: &[String]) -> Vec<JsonValue> {
         .lines()
         .map(|line| parse(line).expect("response is JSON"))
         .collect()
+}
+
+fn serve_raw(server: &McpServer, requests: &[String]) -> String {
+    let input = format!("{}\n", requests.join("\n"));
+    let mut output = Vec::new();
+    server
+        .serve(&mut Cursor::new(input.into_bytes()), &mut output)
+        .unwrap();
+    String::from_utf8(output).unwrap()
 }
 
 fn tool_call(id: u64, name: &str, arguments: &str) -> String {
@@ -140,6 +150,8 @@ fn corners_sweep_a_declared_parameter_and_summarize() {
     );
     assert_eq!(body.get("measure").and_then(JsonValue::as_str), Some("out"));
     assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+    // Without `persist` the output is the legacy shape: no `persistedRuns`.
+    assert!(body.get("persistedRuns").is_none());
 
     let corners = body
         .get("corners")
@@ -364,6 +376,186 @@ fn corners_requires_an_active_project_after_argument_validation() {
 }
 
 #[test]
+fn corners_persist_stores_each_successful_corner_and_reports_persisted_runs() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let raw = serve_raw(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\
+             \"values\":[\"1k\",\"2k\",\"3k\"],\"measure\":\"out\",\"persist\":true}",
+        )],
+    );
+    // `persistedRuns` sits immediately after `failed`, as in the CLI output.
+    assert!(
+        raw.contains("\"failed\":0,\"persistedRuns\":["),
+        "persistedRuns placement: {raw}"
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let body = structured(&response);
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted.len(), 3);
+    let run_ids: Vec<String> = persisted
+        .iter()
+        .map(|run| run.as_str().expect("persisted run id").to_string())
+        .collect();
+    // Three distinct referenced corner values store three distinct runs.
+    let mut distinct = run_ids.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 3, "run ids: {run_ids:?}");
+
+    // Every persisted run is an ordinary result-store run whose `out`
+    // signal equals its corner value, and the store lists exactly them.
+    let expected = [0.5, 1.0 / 3.0, 0.25];
+    for (run_id, expected_value) in run_ids.iter().zip(expected) {
+        let stored = ResultStore::open(&root.join(".icstudio/results").join(run_id))
+            .expect("persisted corner run opens");
+        assert_eq!(stored.manifest().run_id, *run_id);
+        assert_eq!(stored.manifest().analysis, "op");
+        let signal = stored.signals().get("out").expect("out signal");
+        assert_eq!(signal.values.len(), 1);
+        assert!(
+            (signal.values[0] - expected_value).abs() < 1e-6,
+            "run {run_id} out {} vs corner {expected_value}",
+            signal.values[0]
+        );
+    }
+    let mut listed = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed.sort();
+    assert_eq!(listed, distinct);
+
+    // The stored schematic itself is untouched by the persisted corners.
+    let stored_schematic = SchematicStore::open(&root, "divider").unwrap();
+    assert_eq!(stored_schematic.revision(), 1);
+    assert_eq!(
+        stored_schematic
+            .parameters()
+            .get("rval")
+            .map(String::as_str),
+        Some("1k")
+    );
+
+    // An explicit `persist:false` afterwards reports no `persistedRuns`
+    // key and stores nothing new (the legacy byte-identical shape).
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "experiment.corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\
+             \"values\":[\"1k\",\"2k\",\"3k\"],\"measure\":\"out\",\"persist\":false}",
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRuns").is_none());
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+    let mut listed_after = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed_after.sort();
+    assert_eq!(listed_after, distinct);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_without_persist_stores_nothing() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\
+             \"values\":[\"1k\",\"2k\",\"3k\"],\"measure\":\"out\"}",
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRuns").is_none());
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_persist_with_unknown_measure_node_returns_all_nulls_and_stores_nothing() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\
+             \"values\":[\"1k\",\"2k\",\"3k\"],\"measure\":\"missing-node\",\
+             \"persist\":true}",
+        )],
+    );
+    // Structured partial results, as without persist: the tool succeeds,
+    // every corner fails on the measure probe, and no run is stored.
+    let body = structured(&responses[0]);
+    assert_eq!(body.get("summary"), Some(&JsonValue::Null));
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(3));
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted.len(), 3);
+    assert!(
+        persisted.iter().all(|run| *run == JsonValue::Null),
+        "persistedRuns: {persisted:?}"
+    );
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_persist_wrong_type_is_invalid_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    // Wrong-typed `persist` is a `-32602` even with no active project.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            1,
+            "experiment.corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\
+             \"values\":[\"1k\"],\"measure\":\"out\",\"persist\":\"yes\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                2,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\"],\"measure\":\"out\",\"persist\":1}",
+            ),
+            tool_call(
+                3,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\"],\"measure\":\"out\",\"persist\":null}",
+            ),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn corners_tool_list_entry_mirrors_the_simulate_annotations() {
     let root = unique_temp();
     let server = McpServer::new(root.clone(), None);
@@ -434,5 +626,29 @@ fn corners_tool_list_entry_mirrors_the_simulate_annotations() {
     );
     assert_eq!(values.get("minItems").and_then(JsonValue::as_i64), Some(1));
     assert_eq!(values.get("maxItems").and_then(JsonValue::as_i64), Some(64));
+    // `persist` is an optional boolean (not required), documented with
+    // the measure-first semantics.
+    let persist = schema
+        .get("properties")
+        .and_then(|properties| properties.get("persist"))
+        .expect("persist property");
+    assert_eq!(
+        persist.get("type").and_then(JsonValue::as_str),
+        Some("boolean")
+    );
+    assert_eq!(persist.get("default"), Some(&JsonValue::Bool(false)));
+    let persist_description = persist
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("persist description");
+    assert!(
+        persist_description.contains("persistedRuns"),
+        "{persist_description}"
+    );
+    let description = corners
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("description");
+    assert!(description.contains("persistedRuns"), "{description}");
     let _ = std::fs::remove_dir_all(root);
 }

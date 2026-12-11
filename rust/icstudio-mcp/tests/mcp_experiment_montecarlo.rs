@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
+use icstudio_results::ResultStore;
 use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -38,6 +39,15 @@ fn serve(server: &McpServer, requests: &[String]) -> Vec<JsonValue> {
         .lines()
         .map(|line| parse(line).expect("response is JSON"))
         .collect()
+}
+
+fn serve_raw(server: &McpServer, requests: &[String]) -> String {
+    let input = format!("{}\n", requests.join("\n"));
+    let mut output = Vec::new();
+    server
+        .serve(&mut Cursor::new(input.into_bytes()), &mut output)
+        .unwrap();
+    String::from_utf8(output).unwrap()
 }
 
 fn tool_call(id: u64, name: &str, arguments: &str) -> String {
@@ -144,6 +154,8 @@ fn montecarlo_uniform_variation_seed42_matches_direct_draws_and_analytic_values(
         Some(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION)
     );
     assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+    // Without `persist` the output is the legacy shape: no `persistedRuns`.
+    assert!(body.get("persistedRuns").is_none());
 
     // The direct Monte Carlo draws for the same seed and variation.
     let draws = icstudio_experiment::MonteCarlo {
@@ -517,6 +529,160 @@ fn montecarlo_requires_an_active_project_after_argument_validation() {
 }
 
 #[test]
+fn montecarlo_persist_stores_each_successful_sample_and_reports_persisted_runs() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let raw = serve_raw(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.montecarlo",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":true}"#,
+        )],
+    );
+    // `persistedRuns` sits immediately after `failed`, as in the CLI output.
+    assert!(
+        raw.contains("\"failed\":0,\"persistedRuns\":["),
+        "persistedRuns placement: {raw}"
+    );
+    let response = parse(raw.lines().next().expect("one response line")).unwrap();
+    let body = structured(&response);
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+
+    let samples = body
+        .get("samples")
+        .and_then(JsonValue::as_array)
+        .expect("samples array");
+    assert_eq!(samples.len(), 3);
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    // One persisted run id per sample, in draw order.
+    assert_eq!(persisted.len(), samples.len());
+    let run_ids: Vec<String> = persisted
+        .iter()
+        .map(|run| run.as_str().expect("persisted run id").to_string())
+        .collect();
+    let mut distinct = run_ids.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(distinct.len(), 3, "run ids: {run_ids:?}");
+
+    // Every persisted run is an ordinary result-store run whose `out`
+    // signal equals its sample value.
+    for (sample, run_id) in samples.iter().zip(&run_ids) {
+        let expected = sample
+            .get("value")
+            .and_then(JsonValue::as_f64)
+            .expect("sample value");
+        let stored = ResultStore::open(&root.join(".icstudio/results").join(run_id))
+            .expect("persisted sample run opens");
+        assert_eq!(stored.manifest().run_id, *run_id);
+        let signal = stored.signals().get("out").expect("out signal");
+        assert_eq!(signal.values.len(), 1);
+        assert!(
+            (signal.values[0] - expected).abs() < 1e-6,
+            "run {run_id} out {} vs sample {expected}",
+            signal.values[0]
+        );
+    }
+    let mut listed = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed.sort();
+    assert_eq!(listed, distinct);
+
+    // The stored schematic itself is untouched by the persisted samples.
+    let stored_schematic = SchematicStore::open(&root, "divider").unwrap();
+    assert_eq!(stored_schematic.revision(), 1);
+
+    // An explicit `persist:false` afterwards reports no `persistedRuns`
+    // key and stores nothing new (the legacy byte-identical shape).
+    let responses = serve(
+        &server,
+        &[tool_call(
+            2,
+            "experiment.montecarlo",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":false}"#,
+        )],
+    );
+    let body = structured(&responses[0]);
+    assert!(body.get("persistedRuns").is_none());
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+    let mut listed_after = ResultStore::list(&root.join(".icstudio/results")).unwrap();
+    listed_after.sort();
+    assert_eq!(listed_after, distinct);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn montecarlo_persist_with_unknown_measure_node_returns_all_nulls_and_stores_nothing() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.montecarlo",
+            r#"{"schematic":"divider","measure":"missing-node","seed":42,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":true}"#,
+        )],
+    );
+    // Structured partial results, as without persist: the tool succeeds,
+    // every sample fails on the measure probe, and no run is stored.
+    let body = structured(&responses[0]);
+    assert_eq!(body.get("summary"), Some(&JsonValue::Null));
+    assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(3));
+    let persisted = body
+        .get("persistedRuns")
+        .and_then(JsonValue::as_array)
+        .expect("persistedRuns array");
+    assert_eq!(persisted.len(), 3);
+    assert!(
+        persisted.iter().all(|run| *run == JsonValue::Null),
+        "persistedRuns: {persisted:?}"
+    );
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn montecarlo_persist_wrong_type_is_invalid_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    // Wrong-typed `persist` is a `-32602` even with no active project.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            1,
+            "experiment.montecarlo",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":"yes"}"#,
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                2,
+                "experiment.montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":1}"#,
+            ),
+            tool_call(
+                3,
+                "experiment.montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":null}"#,
+            ),
+        ],
+    );
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn montecarlo_tool_list_entry_mirrors_the_simulate_annotations() {
     let root = unique_temp();
     let server = McpServer::new(root.clone(), None);
@@ -571,6 +737,7 @@ fn montecarlo_tool_list_entry_mirrors_the_simulate_annotations() {
         description.contains("normal:{mean,stddev}"),
         "{description}"
     );
+    assert!(description.contains("persistedRuns"), "{description}");
 
     // The schema requires all five arguments, bounds `samples` to the
     // same 256 cap the handler enforces, and describes the variation
@@ -636,5 +803,21 @@ fn montecarlo_tool_list_entry_mirrors_the_simulate_annotations() {
     };
     assert_eq!(required_of("normal"), ["mean", "stddev"]);
     assert_eq!(required_of("uniform"), ["low", "high"]);
+    // `persist` is an optional boolean (not required), documented with
+    // the measure-first semantics.
+    let persist = properties.get("persist").expect("persist property");
+    assert_eq!(
+        persist.get("type").and_then(JsonValue::as_str),
+        Some("boolean")
+    );
+    assert_eq!(persist.get("default"), Some(&JsonValue::Bool(false)));
+    let persist_description = persist
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("persist description");
+    assert!(
+        persist_description.contains("persistedRuns"),
+        "{persist_description}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
