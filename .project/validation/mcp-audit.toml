@@ -61,7 +61,7 @@ detail = "icstudio://status returns a JSON body with capabilities and truth"
 [[case]]
 name = "tools_list_answers"
 passed = true
-detail = "62 tools listed, first Some(\"capability.report\")"
+detail = "63 tools listed, first Some(\"capability.report\")"
 
 [[case]]
 name = "tools_call_answers"

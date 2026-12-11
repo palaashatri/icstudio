@@ -1,8 +1,10 @@
 //! Stored-technology tools: `technology.import`, `technology.update`,
-//! `technology.list`, `technology.show`, and `technology.export` over the
-//! [`icstudio_project::TechnologyStore`] of the active project, mirroring
-//! the CLI `technology import|update|list|show|export` semantics and
-//! shapes.
+//! `technology.list`, `technology.show`, `technology.attached`, and
+//! `technology.export` over the [`icstudio_project::TechnologyStore`] of
+//! the active project, mirroring the CLI
+//! `technology import|update|list|show|export` semantics and shapes.
+//! `technology.attached` additionally reads the workspace-session
+//! attachment record the GUI persists (see its handler documentation).
 //!
 //! Bounds (mirroring the store documentation): this is storage only.
 //! Nothing attaches a stored technology to any library or cell yet.
@@ -20,7 +22,7 @@
 
 use std::path::Path;
 
-use icstudio_platform::json::JsonValue;
+use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{TechnologyStore, write_lef};
 
 use crate::lef::{lef_summary_json, load_lef_library, validate_lef_path};
@@ -71,6 +73,111 @@ impl McpServer {
         };
         match TechnologyStore::open(active, &name) {
             Ok(library) => tool_result(id, &lef_summary_json(&library)),
+            Err(error) => error_response(id, -32001, &error.to_string()),
+        }
+    }
+
+    /// `technology.attached`: the stored-technology name recorded as
+    /// attached for the active project's workspace session, read from
+    /// `<active project>/.icstudio/workspace.json`
+    /// (`attachedTechnology`), the session file the GUI workbench
+    /// persists beside the project.
+    ///
+    /// Session state only, mirroring the workspace file's own bound: this
+    /// is a project/workspace-session attachment record only. It is NOT a
+    /// per-library or per-cell attachment, it never enters the
+    /// authoritative project model, and no engine or library consumes it
+    /// -- it only records which stored technology the user attached in
+    /// the workbench session. The result is always the uniform shape
+    /// `{attached, exists}`: `attached` is the recorded name, or `null`
+    /// when nothing is attached, and `exists` is whether
+    /// [`TechnologyStore::list`] contains that name (`false` when nothing
+    /// is attached, and `false` -- still a success, the GUI's
+    /// attached/(missing) indicator analogue -- when the named
+    /// technology is no longer stored on disk).
+    ///
+    /// With no active project the tool reports `-32003`. A missing
+    /// workspace file is a successful `{attached:null, exists:false}`:
+    /// no file means no session ever attached anything. Only the
+    /// `attachedTechnology` key is extracted (the dock layout and the
+    /// other session fields are not validated here, so this tool never
+    /// re-implements the GUI workspace parser), with the GUI field
+    /// semantics mirrored exactly: an absent or null key, or an
+    /// empty/whitespace-only string, loads as `null` (nothing
+    /// attached), and a non-blank name is reported verbatim. A workspace
+    /// file that cannot be read (other than not-found), is not valid
+    /// JSON, is not a JSON object, or carries a non-string
+    /// `attachedTechnology` is a `-32001` execution failure named as the
+    /// workspace loader names it (`cannot read '<path>': ...`,
+    /// `<path>: invalid workspace JSON: ...`, and
+    /// `<path>: attachedTechnology is not a string`); a store-listing
+    /// failure is likewise `-32001` with the store's own wording.
+    /// Nothing is written.
+    pub(crate) fn technology_attached_tool(&self, id: &str, _arguments: &JsonValue) -> String {
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        let path = active.join(".icstudio").join("workspace.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return tool_result(id, "{\"attached\":null,\"exists\":false}");
+            }
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("cannot read '{}': {error}", path.display()),
+                );
+            }
+        };
+        let value = match parse(&text) {
+            Ok(value) => value,
+            Err(error) => {
+                return error_response(
+                    id,
+                    -32001,
+                    &format!("{}: invalid workspace JSON: {error}", path.display()),
+                );
+            }
+        };
+        if !matches!(value, JsonValue::Object(_)) {
+            return error_response(
+                id,
+                -32001,
+                &format!("{}: workspace is not an object", path.display()),
+            );
+        }
+        // Absent or null predates the attached-technology session field
+        // and loads as "nothing attached"; an empty/whitespace string
+        // loads as `None`, and a present non-string is corrupt -- exactly
+        // the GUI `WorkspaceFile::parse` discipline for this key.
+        let attached = match value.get("attachedTechnology") {
+            None | Some(JsonValue::Null) => None,
+            Some(other) => match other.as_str() {
+                Some(text) if !text.trim().is_empty() => Some(text.to_string()),
+                Some(_) => None,
+                None => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("{}: attachedTechnology is not a string", path.display()),
+                    );
+                }
+            },
+        };
+        let Some(name) = attached else {
+            return tool_result(id, "{\"attached\":null,\"exists\":false}");
+        };
+        match TechnologyStore::list(active) {
+            Ok(names) => tool_result(
+                id,
+                &format!(
+                    "{{\"attached\":{},\"exists\":{}}}",
+                    json_string(&name),
+                    names.contains(&name)
+                ),
+            ),
             Err(error) => error_response(id, -32001, &error.to_string()),
         }
     }

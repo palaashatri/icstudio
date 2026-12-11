@@ -1,5 +1,6 @@
 //! Stored-technology MCP surface: `technology.import`, `technology.update`,
-//! `technology.list`, `technology.show`, and `technology.export`, mirroring
+//! `technology.list`, `technology.show`, `technology.attached`, and
+//! `technology.export`, mirroring
 //! the CLI `technology import|update|list|show|export` semantics and shapes
 //! over the active project's [`icstudio_project::TechnologyStore`] (storage
 //! only: no attachment to a library or cell, create-only at revision 1
@@ -8,7 +9,7 @@
 //! error codes.
 
 use std::io::Cursor;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use icstudio_mcp::McpServer;
@@ -115,6 +116,45 @@ END LIBRARY
 /// A second, different fixture (one layer, no vias or macros, default DBU)
 /// used to prove a refused duplicate import changes nothing.
 const OTHER_LEF: &str = "LAYER m1\n  TYPE ROUTING ;\n  WIDTH 0.1 ;\nEND m1\n";
+
+/// Workspace-session file text in the shape the GUI `WorkspaceFile`
+/// writer emits (`schemaVersion` 1, the default Hierarchy preset as
+/// `current`, every additive session field present, no saved
+/// workspaces), with `attached` as the raw JSON fragment for
+/// `attachedTechnology` -- or `None` to omit the key entirely, as a
+/// file written before the attached-technology session field existed
+/// would look.
+fn workspace_json(attached: Option<&str>) -> String {
+    let attached_line = match attached {
+        Some(raw) => format!("  \"attachedTechnology\": {raw},\n"),
+        None => String::new(),
+    };
+    format!(
+        "{{\n\
+         \x20 \"schemaVersion\": 1,\n\
+         \x20 \"current\": {{\n\
+         \x20   \"activity\": \"hierarchy\",\n\
+         \x20   \"docks\": [\n\
+         \x20     {{\"dock\": \"left\", \"collapsed\": false, \"active\": \"hierarchy\", \"tabs\": [\"hierarchy\", \"signals\", \"markers\"]}},\n\
+         \x20     {{\"dock\": \"right\", \"collapsed\": false, \"active\": \"inspector\", \"tabs\": [\"inspector\", \"review\"]}},\n\
+         \x20     {{\"dock\": \"bottom\", \"collapsed\": false, \"active\": null, \"tabs\": []}}\n\
+         \x20   ]\n\
+         \x20 }},\n\
+         \x20 \"displayResourcesPath\": null,\n\
+         \x20 \"routerOptions\": null,\n\
+         {attached_line}\
+         \x20 \"saved\": {{}}\n\
+         }}\n"
+    )
+}
+
+/// Writes `text` as the workspace-session file of the project at `root`
+/// (`.icstudio/workspace.json`, the GUI writer's location).
+fn write_workspace(root: &Path, text: &str) {
+    let directory = root.join(".icstudio");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("workspace.json"), text).unwrap();
+}
 
 #[test]
 fn technology_import_list_show_and_export_round_trip() {
@@ -730,6 +770,95 @@ fn technology_tools_reject_traversal_absolute_and_bad_arguments() {
 }
 
 #[test]
+fn technology_attached_reads_the_workspace_session_record() {
+    let root = technology_project();
+    // Store `demo` so an attachment naming it reports exists:true; the
+    // tool itself never writes the store or the workspace file.
+    TechnologyStore::save_new(&root, "demo", &parse_lef(LEF_FIXTURE).unwrap()).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // No workspace file at all: a successful null attachment (the
+    // uniform {attached, exists} shape), not an error.
+    let responses = serve(&server, &[tool_call(80, "technology.attached", "{}")]);
+    let attached = structured(&responses[0]).clone();
+    assert_eq!(attached.get("attached"), Some(&JsonValue::Null));
+    assert_eq!(attached.get("exists"), Some(&JsonValue::Bool(false)));
+
+    // Each seeded session file: a stored name reports exists:true, a
+    // name with no stored file reports exists:false (still success),
+    // and absent/null/blank all load as nothing attached, mirroring
+    // the GUI field semantics.
+    for (raw, expected_name, expected_exists) in [
+        (Some("\"demo\""), Some("demo"), true),
+        (Some("\"ghost\""), Some("ghost"), false),
+        (Some("null"), None, false),
+        (None, None, false),
+        (Some("\"\""), None, false),
+        (Some("\"  \""), None, false),
+    ] {
+        let text = workspace_json(raw);
+        write_workspace(&root, &text);
+        let responses = serve(&server, &[tool_call(81, "technology.attached", "{}")]);
+        let attached = structured(&responses[0]).clone();
+        match expected_name {
+            Some(name) => assert_eq!(
+                attached.get("attached").and_then(|value| value.as_str()),
+                Some(name),
+                "seeded attachedTechnology {raw:?}"
+            ),
+            None => assert_eq!(
+                attached.get("attached"),
+                Some(&JsonValue::Null),
+                "seeded attachedTechnology {raw:?}"
+            ),
+        }
+        assert_eq!(
+            attached.get("exists"),
+            Some(&JsonValue::Bool(expected_exists)),
+            "seeded attachedTechnology {raw:?}"
+        );
+        // Read-only: the seeded session file is byte-identical afterwards.
+        assert_eq!(
+            std::fs::read_to_string(root.join(".icstudio").join("workspace.json")).unwrap(),
+            text
+        );
+    }
+}
+
+#[test]
+fn technology_attached_names_a_malformed_workspace_file() {
+    let root = technology_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // A non-string attachedTechnology is the workspace parser's named
+    // error, prefixed with the file path as the GUI loader prefixes it.
+    write_workspace(&root, &workspace_json(Some("7")));
+    let responses = serve(&server, &[tool_call(82, "technology.attached", "{}")]);
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("attachedTechnology is not a string"),
+        "{}",
+        error_message(&responses[0])
+    );
+
+    // A file that is not JSON at all, and a JSON non-object, are named
+    // -32001 failures rather than a silent null attachment.
+    for (text, needle) in [
+        ("{ broken", "invalid workspace JSON"),
+        ("[1, 2]", "workspace is not an object"),
+    ] {
+        write_workspace(&root, text);
+        let responses = serve(&server, &[tool_call(83, "technology.attached", "{}")]);
+        assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+        assert!(
+            error_message(&responses[0]).contains(needle),
+            "{}",
+            error_message(&responses[0])
+        );
+    }
+}
+
+#[test]
 fn technology_tools_require_an_active_project() {
     let server = McpServer::new(unique_temp(), None);
     let responses = serve(
@@ -752,6 +881,7 @@ fn technology_tools_require_an_active_project() {
                 "technology.update",
                 "{\"name\":\"demo\",\"path\":\"design.lef\",\"expectedRevision\":1}",
             ),
+            tool_call(71, "technology.attached", "{}"),
             // Parameter validation precedes the active-project check, as
             // in the neighbouring LEF tools.
             tool_call(
@@ -782,10 +912,10 @@ fn technology_tools_require_an_active_project() {
             ),
         ],
     );
-    for response in &responses[..5] {
+    for response in &responses[..6] {
         assert_eq!(error_code(response), -32003, "{response:?}");
     }
-    for response in &responses[5..] {
+    for response in &responses[6..] {
         assert_eq!(error_code(response), -32602, "{response:?}");
     }
 }
@@ -839,6 +969,35 @@ fn technology_tools_advertise_honest_annotations() {
         Some(&JsonValue::Bool(true))
     );
     assert_eq!(required(show), ["name"]);
+
+    // attached mirrors show's annotations exactly (read-only, not
+    // destructive, idempotent, closed-world), takes no arguments, and
+    // its description carries the workspace-session bound: a session
+    // record only, no per-library/cell attachment, no engine use.
+    let attached = find("technology.attached");
+    assert_eq!(
+        attached.get("annotations").unwrap(),
+        show.get("annotations").unwrap()
+    );
+    assert_eq!(required(attached), Vec::<String>::new());
+    assert_eq!(
+        attached
+            .get("inputSchema")
+            .unwrap()
+            .get("additionalProperties"),
+        Some(&JsonValue::Bool(false))
+    );
+    let description = attached
+        .get("description")
+        .and_then(|value| value.as_str())
+        .expect("attached description");
+    for needle in [
+        "workspace session",
+        "NOT a per-library or per-cell attachment",
+        "no engine or library consumes it",
+    ] {
+        assert!(description.contains(needle), "{description}");
+    }
 
     // import/update/export write, so they are honestly not read-only (and
     // join the parity mutating-tool inventory), but none is annotated
