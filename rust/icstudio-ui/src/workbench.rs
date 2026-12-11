@@ -1943,12 +1943,101 @@ impl SimulateOptimizeReadout {
     }
 }
 
-/// The step scale of a Simulation-section sensitivity run: the CLI
-/// `experiment sensitivity` default (`--step-scale` is optional there and
-/// defaults to 1.0). This GUI slice deliberately has no step-scale field
-/// (see [`Workbench::run_sensitivity`]); the perturbation is
-/// `h = SIMULATE_SENSITIVITY_STEP_SCALE * 1e-6 * (1 + |x|)`.
+/// The default step scale of a Simulation-section sensitivity run: the
+/// CLI `experiment sensitivity` default (`--step-scale` is optional there
+/// and defaults to 1.0). The GUI step-scale field
+/// (`inspector-simulate-sensitivity-step-input`, prefilled with this
+/// default) is threaded into [`run_simulate_sensitivity`] in its place;
+/// a blank field also means this default (see
+/// [`parse_simulate_sensitivity_step_scale`]). With the default the
+/// perturbation is `h = SIMULATE_SENSITIVITY_STEP_SCALE * 1e-6 * (1 + |x|)`.
 const SIMULATE_SENSITIVITY_STEP_SCALE: f64 = 1.0;
+
+/// Parses the Simulation section's sensitivity step-scale field,
+/// mirroring CLI `experiment sensitivity --step-scale` validation: a
+/// positive finite number. A blank field means the documented default
+/// [`SIMULATE_SENSITIVITY_STEP_SCALE`] (1.0, the CLI default) -- the
+/// blank-means-default precedent of [`parse_export_threshold`], and
+/// documented here and at the field so clearing the prefilled field is
+/// not an error. Anything else is a named error echoing the field
+/// (step-scale) and the found text, reported before any simulation
+/// (see [`Workbench::run_sensitivity`]).
+fn parse_simulate_sensitivity_step_scale(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(SIMULATE_SENSITIVITY_STEP_SCALE);
+    }
+    let value: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate sensitivity step-scale requires a positive finite number, \
+             found '{trimmed}'"
+        )
+    })?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "simulate sensitivity step-scale requires a positive finite number, \
+             found '{trimmed}'"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses the Simulation section's optimize max-iterations field,
+/// mirroring CLI `experiment optimize --max-iterations` validation: a
+/// positive integer. A blank field means the documented default
+/// [`OptimizeOptions::default`]'s `max_iterations` (1000) -- the
+/// blank-means-default precedent of [`parse_export_threshold`] (see
+/// [`parse_simulate_sensitivity_step_scale`]). Anything else is a named
+/// error echoing the field (max-iterations) and the found text, reported
+/// before any simulation (see [`Workbench::run_optimize`]).
+fn parse_simulate_optimize_max_iterations(text: &str) -> Result<usize, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(OptimizeOptions::default().max_iterations);
+    }
+    let value: usize = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate optimize max-iterations requires a positive integer, \
+             found '{trimmed}'"
+        )
+    })?;
+    if value == 0 {
+        return Err(format!(
+            "simulate optimize max-iterations requires a positive integer, \
+             found '{trimmed}'"
+        ));
+    }
+    Ok(value)
+}
+
+/// Parses the Simulation section's optimize tolerance field, mirroring
+/// CLI `experiment optimize --tolerance` validation: a positive finite
+/// number (in the normalized unit-box coordinates the GUI minimizes
+/// over, exactly as in the CLI). A blank field means the documented
+/// default [`OptimizeOptions::default`]'s `tolerance` (1e-8) -- the
+/// blank-means-default precedent of [`parse_export_threshold`] (see
+/// [`parse_simulate_sensitivity_step_scale`]). Anything else is a named
+/// error echoing the field (tolerance) and the found text, reported
+/// before any simulation (see [`Workbench::run_optimize`]).
+fn parse_simulate_optimize_tolerance(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(OptimizeOptions::default().tolerance);
+    }
+    let value: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate optimize tolerance requires a positive finite number, \
+             found '{trimmed}'"
+        )
+    })?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!(
+            "simulate optimize tolerance requires a positive finite number, \
+             found '{trimmed}'"
+        ));
+    }
+    Ok(value)
+}
 
 /// Parses the Simulation section's sensitivity params field.
 ///
@@ -2017,8 +2106,9 @@ struct SimulateSensitivityReadout {
     measure: String,
     /// Nominal output `f(x)` at the declared parameter values.
     nominal_output: f64,
-    /// Step scale in effect ([`SIMULATE_SENSITIVITY_STEP_SCALE`]; the GUI
-    /// slice has no step-scale field, so this is always the CLI default).
+    /// Step scale in effect: the typed sensitivity step-scale field, or
+    /// [`SIMULATE_SENSITIVITY_STEP_SCALE`] when that field is blank (the
+    /// CLI `--step-scale` default, 1.0).
     step_scale: f64,
     /// Declared nominal value `x` of each requested parameter, parsed
     /// from its declared SPICE string.
@@ -2668,11 +2758,15 @@ fn run_simulate_yield(
 /// `(0.0, 1.0)`, converting each candidate back for the simulation
 /// override and denormalizing the best values for the readout -- the
 /// library's semantics are unchanged, only the coordinates fed to it
-/// differ. [`OptimizeOptions::default`]'s tolerance (1e-8) consequently
-/// applies in normalized coordinates (gradient and step sizes over the
-/// unit box), while `objective`, `iterations`, `converged`, and the
-/// history keep their usual meanings; `max_iterations` and `step_scale`
-/// stay at the library defaults, as in the CLI.
+/// differ. The tolerance consequently applies in normalized
+/// coordinates (gradient and step sizes over the unit box), while
+/// `objective`, `iterations`, `converged`, and the history keep their
+/// usual meanings. `max_iterations` and `tolerance` come from the
+/// optimize fields (`options`, mirroring CLI `--max-iterations` /
+/// `--tolerance`, whose defaults are
+/// [`OptimizeOptions::default`]'s 1000 / 1e-8); the finite-difference
+/// `step_scale` stays at the library default (1.0), as in the CLI,
+/// which deliberately has no flag for it.
 ///
 /// A missing or non-finite measure node makes the objective `Err`
 /// (naming the node and, when missing, the available nodes, through
@@ -2694,6 +2788,7 @@ fn run_simulate_optimize(
     specs: &SimulateOptimizeParameters,
     target: f64,
     measure: &str,
+    options: OptimizeOptions,
 ) -> Result<SimulateOptimizeReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for name in specs.actual_bounds.keys() {
@@ -2753,11 +2848,7 @@ fn run_simulate_optimize(
     };
     // `specs.normalized` is the unit-box vector built by the parser; the
     // library minimizes over it unchanged (see the docs above).
-    let result = minimize(
-        objective,
-        specs.normalized.clone(),
-        OptimizeOptions::default(),
-    );
+    let result = minimize(objective, specs.normalized.clone(), options);
     let parameters = result
         .parameters
         .values
@@ -2794,9 +2885,10 @@ fn run_simulate_optimize(
 /// and its string, before any simulation. The nominal output `f(x)` is
 /// measured with no overrides, then each parameter's gradient is the
 /// CENTRAL finite difference `(f(x+h) - f(x-h)) / (2h)` with
-/// `h = step_scale * 1e-6 * (1 + |x|)` and `step_scale` the documented
-/// GUI default [`SIMULATE_SENSITIVITY_STEP_SCALE`] (1.0, the CLI
-/// default; this slice has no step-scale field). Every evaluation goes
+/// `h = step_scale * 1e-6 * (1 + |x|)` and `step_scale` the typed GUI
+/// step-scale field (`--step-scale` in the CLI; a blank field means the
+/// documented default [`SIMULATE_SENSITIVITY_STEP_SCALE`], 1.0). Every
+/// evaluation goes
 /// through the shared [`measure_op_with_overrides`] helper --
 /// operating point, Moderate accuracy, dense solver, no persistence,
 /// the GUI exposing no accuracy/solver choice for a run, documented
@@ -2823,6 +2915,7 @@ fn run_simulate_sensitivity(
     session_schematic: &Schematic,
     parameters: &[String],
     measure: &str,
+    step_scale: f64,
 ) -> Result<SimulateSensitivityReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for parameter in parameters {
@@ -2867,7 +2960,6 @@ fn run_simulate_sensitivity(
         })?;
     let base_library =
         icstudio_spice::schematic_library(root).map_err(|error| error.to_string())?;
-    let step_scale = SIMULATE_SENSITIVITY_STEP_SCALE;
     // The nominal output first: if the measure node is missing or
     // non-finite there, the whole action fails named before any
     // perturbed evaluation is attempted.
@@ -4654,13 +4746,28 @@ struct SchematicForm {
     optimize_params: Entity<InputState>,
     /// Optimize target (a finite number), read by every Optimize run.
     optimize_target: Entity<InputState>,
+    /// Optimize max-iterations (a positive integer, CLI
+    /// `--max-iterations`), prefilled with
+    /// [`OptimizeOptions::default`]'s 1000; a blank field means that
+    /// default (see [`parse_simulate_optimize_max_iterations`]), read
+    /// by every Optimize run.
+    optimize_max_iterations: Entity<InputState>,
+    /// Optimize tolerance (a positive finite number, CLI
+    /// `--tolerance`), prefilled with [`OptimizeOptions::default`]'s
+    /// 1e-8; a blank field means that default (see
+    /// [`parse_simulate_optimize_tolerance`]), read by every Optimize
+    /// run.
+    optimize_tolerance: Entity<InputState>,
     /// Sensitivity parameters (comma-separated parameter names), read
     /// by every Sensitivity run. The measure node is the shared
-    /// `corners_measure` field above, not a field of its own, and there
-    /// is deliberately no step-scale field in this slice (the library/
-    /// CLI default 1.0 always applies; see
-    /// [`SIMULATE_SENSITIVITY_STEP_SCALE`]).
+    /// `corners_measure` field above, not a field of its own.
     sensitivity_params: Entity<InputState>,
+    /// Sensitivity step scale (a positive finite number, CLI
+    /// `--step-scale`), prefilled with
+    /// [`SIMULATE_SENSITIVITY_STEP_SCALE`] (1.0); a blank field means
+    /// that default (see [`parse_simulate_sensitivity_step_scale`]),
+    /// read by every Sensitivity run.
+    sensitivity_step_scale: Entity<InputState>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -10451,7 +10558,10 @@ impl Workbench {
     /// Runs the Simulation section's optimize experiment from its fields
     /// (`inspector-simulate-opt-params-input` and
     /// `inspector-simulate-opt-target-input`, on their own row below the
-    /// Monte Carlo controls) plus the corners measure field
+    /// Monte Carlo controls, plus the max-iterations/tolerance fields
+    /// `inspector-simulate-opt-maxiter-input` /
+    /// `inspector-simulate-opt-tolerance-input` on the compact row below
+    /// them) plus the corners measure field
     /// (`inspector-simulate-corners-measure-input`), mirroring CLI
     /// `experiment optimize` through [`run_simulate_optimize`].
     ///
@@ -10460,8 +10570,9 @@ impl Workbench {
     /// dedicated field. The field is the shared `measure node` input of
     /// the param/measure row, so one typed node serves all three
     /// experiment actions and the optimize surface needs only its
-    /// specs/target row (see the render-site comment for why joining
-    /// the existing rows is not feasible at the inspector width).
+    /// specs/target row plus the numeric row below it (see the
+    /// render-site comment for why joining the existing rows is not
+    /// feasible at the inspector width).
     ///
     /// Like Simulate, Corners, and Monte Carlo, this requires an
     /// editable store-backed session schematic (the session copy is the
@@ -10474,13 +10585,16 @@ impl Workbench {
     /// single-run controls do not apply to it. The minimization runs in
     /// normalized unit-box coordinates (see
     /// [`run_simulate_optimize`] for why raw absolute-unit steps would
-    /// be negligible), with the library-default
-    /// [`OptimizeOptions`] (1000 iterations, tolerance 1e-8 in
-    /// normalized space) -- the GUI exposes no iteration/tolerance
-    /// fields in this slice.
+    /// be negligible), with `max_iterations`/`tolerance` from their
+    /// fields (mirroring CLI `--max-iterations`/`--tolerance`; blank
+    /// means the library defaults 1000 / 1e-8 in normalized space,
+    /// prefilled into the fields at form creation).
     ///
     /// Whole-action input failures -- an empty measure field, a bad
-    /// target (not a finite number), a bad specs field
+    /// target (not a finite number), bad max-iterations/tolerance
+    /// fields (see [`parse_simulate_optimize_max_iterations`] /
+    /// [`parse_simulate_optimize_tolerance`]; blank means the library
+    /// defaults), a bad specs field
     /// ([`parse_simulate_optimize_parameters`]), an undeclared optimized
     /// parameter, or a pre-run library/package failure -- land in
     /// `last_error` (the inspector error slot shared with Simulate,
@@ -10496,29 +10610,40 @@ impl Workbench {
     /// readout, and Monte Carlo readout are never touched by a run, and
     /// the stored schematic is never modified.
     fn run_optimize(&mut self, cx: &mut Context<Self>) {
-        let Some((root, name, session_schematic, params_text, target_text, measure_text)) =
-            self.schematic.as_ref().and_then(|canvas| {
-                let session = canvas.session.as_ref()?;
-                let form = session.form.as_ref()?;
-                Some((
-                    session.root.clone(),
-                    session.name.clone(),
-                    session.schematic.clone(),
-                    form.optimize_params.read(cx).value().to_string(),
-                    form.optimize_target.read(cx).value().to_string(),
-                    // The shared corners measure field (see the docs above).
-                    form.corners_measure.read(cx).value().to_string(),
-                ))
-            })
+        let Some((
+            root,
+            name,
+            session_schematic,
+            params_text,
+            target_text,
+            max_iterations_text,
+            tolerance_text,
+            measure_text,
+        )) = self.schematic.as_ref().and_then(|canvas| {
+            let session = canvas.session.as_ref()?;
+            let form = session.form.as_ref()?;
+            Some((
+                session.root.clone(),
+                session.name.clone(),
+                session.schematic.clone(),
+                form.optimize_params.read(cx).value().to_string(),
+                form.optimize_target.read(cx).value().to_string(),
+                form.optimize_max_iterations.read(cx).value().to_string(),
+                form.optimize_tolerance.read(cx).value().to_string(),
+                // The shared corners measure field (see the docs above).
+                form.corners_measure.read(cx).value().to_string(),
+            ))
+        })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
             return;
         };
         // Whole-action validation, in the CLI's order: non-empty
-        // measure, then the finite target, then the specs grammar, then
-        // (inside the runner) the declared-parameter check before any
-        // simulation. Any failure keeps the previous readout (see the
-        // docs above).
+        // measure, then the finite target, then max-iterations and
+        // tolerance (blank means the library defaults), then the specs
+        // grammar, then (inside the runner) the declared-parameter
+        // check before any simulation. Any failure keeps the previous
+        // readout (see the docs above).
         let measure = measure_text.trim();
         if measure.is_empty() {
             self.last_error =
@@ -10536,6 +10661,20 @@ impl Workbench {
                 return;
             }
         };
+        let max_iterations = match parse_simulate_optimize_max_iterations(&max_iterations_text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        let tolerance = match parse_simulate_optimize_tolerance(&tolerance_text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         let specs = match parse_simulate_optimize_parameters(&params_text) {
             Ok(specs) => specs,
             Err(error) => {
@@ -10543,7 +10682,22 @@ impl Workbench {
                 return;
             }
         };
-        match run_simulate_optimize(&root, &name, &session_schematic, &specs, target, measure) {
+        // The finite-difference step scale has no CLI flag and no GUI
+        // field here: it stays at the library default, as in the CLI.
+        let options = OptimizeOptions {
+            max_iterations,
+            tolerance,
+            step_scale: OptimizeOptions::default().step_scale,
+        };
+        match run_simulate_optimize(
+            &root,
+            &name,
+            &session_schematic,
+            &specs,
+            target,
+            measure,
+            options,
+        ) {
             Ok(readout) => {
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_optimize = Some(readout);
@@ -10557,8 +10711,9 @@ impl Workbench {
     }
 
     /// Runs the Simulation section's sensitivity experiment from its
-    /// field (`inspector-simulate-sensitivity-params-input`, on its own
-    /// row below the optimize controls) plus the corners measure field
+    /// fields (`inspector-simulate-sensitivity-params-input` and
+    /// `inspector-simulate-sensitivity-step-input`, on their own row
+    /// below the optimize controls) plus the corners measure field
     /// (`inspector-simulate-corners-measure-input`), mirroring CLI
     /// `experiment sensitivity` through [`run_simulate_sensitivity`].
     ///
@@ -10567,12 +10722,13 @@ impl Workbench {
     /// field instead of a dedicated field. The field is the shared
     /// `measure node` input of the param/measure row, so one typed
     /// node serves all four experiment actions and the sensitivity
-    /// surface needs only its params row (see the render-site comment
-    /// for why joining the existing rows is not feasible at the
-    /// inspector width). There is deliberately no step-scale field in
-    /// this slice: the perturbation always uses the library/CLI
-    /// default step scale 1.0 ([`SIMULATE_SENSITIVITY_STEP_SCALE`],
-    /// `h = 1e-6 * (1 + |x|)`).
+    /// surface needs only its params/step-scale row (see the
+    /// render-site comment for why joining the existing rows is not
+    /// feasible at the inspector width). The perturbation uses the
+    /// typed step-scale field (CLI `--step-scale`); a blank field means
+    /// the library/CLI default 1.0
+    /// ([`SIMULATE_SENSITIVITY_STEP_SCALE`], `h = 1e-6 * (1 + |x|)` at
+    /// the default).
     ///
     /// Like Simulate, Corners, Monte Carlo, and Optimize, this requires
     /// an editable store-backed session schematic (the session copy is
@@ -10585,7 +10741,9 @@ impl Workbench {
     /// single-run controls do not apply to it.
     ///
     /// Whole-action failures -- an empty measure field, a bad params
-    /// field ([`parse_simulate_sensitivity_params`]), an undeclared or
+    /// field ([`parse_simulate_sensitivity_params`]), a bad step-scale
+    /// field ([`parse_simulate_sensitivity_step_scale`]; blank means the
+    /// default 1.0), an undeclared or
     /// unparseable-nominal parameter, a pre-run library/package
     /// failure, or ANY nominal/perturbed evaluation failure (a missing
     /// or non-finite measure node) -- land in `last_error` (the
@@ -10601,7 +10759,7 @@ impl Workbench {
     /// corners, Monte Carlo, and optimize readouts are never touched,
     /// and the stored schematic is never modified.
     fn run_sensitivity(&mut self, cx: &mut Context<Self>) {
-        let Some((root, name, session_schematic, params_text, measure_text)) =
+        let Some((root, name, session_schematic, params_text, step_scale_text, measure_text)) =
             self.schematic.as_ref().and_then(|canvas| {
                 let session = canvas.session.as_ref()?;
                 let form = session.form.as_ref()?;
@@ -10610,6 +10768,7 @@ impl Workbench {
                     session.name.clone(),
                     session.schematic.clone(),
                     form.sensitivity_params.read(cx).value().to_string(),
+                    form.sensitivity_step_scale.read(cx).value().to_string(),
                     // The shared corners measure field (see the docs above).
                     form.corners_measure.read(cx).value().to_string(),
                 ))
@@ -10619,9 +10778,10 @@ impl Workbench {
             return;
         };
         // Whole-action validation, in the CLI's order: non-empty
-        // measure, then the params list (empties/duplicates), then
-        // (inside the runner) the declared-parameter and nominal-value
-        // checks before any simulation. Any failure keeps the previous
+        // measure, then the step scale (blank means the default 1.0),
+        // then the params list (empties/duplicates), then (inside the
+        // runner) the declared-parameter and nominal-value checks
+        // before any simulation. Any failure keeps the previous
         // readout (see the docs above).
         let measure = measure_text.trim();
         if measure.is_empty() {
@@ -10629,6 +10789,13 @@ impl Workbench {
                 Some("simulate sensitivity requires a non-empty measure value".to_string());
             return;
         }
+        let step_scale = match parse_simulate_sensitivity_step_scale(&step_scale_text) {
+            Ok(value) => value,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
         let parameters = match parse_simulate_sensitivity_params(&params_text) {
             Ok(parameters) => parameters,
             Err(error) => {
@@ -10636,7 +10803,14 @@ impl Workbench {
                 return;
             }
         };
-        match run_simulate_sensitivity(&root, &name, &session_schematic, &parameters, measure) {
+        match run_simulate_sensitivity(
+            &root,
+            &name,
+            &session_schematic,
+            &parameters,
+            measure,
+            step_scale,
+        ) {
             Ok(readout) => {
                 if let Some(canvas) = self.schematic.as_mut() {
                     canvas.simulation_sensitivity = Some(readout);
@@ -10676,7 +10850,31 @@ impl Workbench {
                 yield_spec: cx.new(|cx| InputState::new(window, cx)),
                 optimize_params: cx.new(|cx| InputState::new(window, cx)),
                 optimize_target: cx.new(|cx| InputState::new(window, cx)),
+                // Optimize numerics are prefilled with the library
+                // defaults (the CLI `--max-iterations`/`--tolerance`
+                // defaults), so untouched fields optimize exactly as
+                // the pre-field behaviour did; the tolerance is
+                // prefilled in scientific form ("1e-8", the
+                // `{:e}` spelling of the default) rather than the
+                // `Display` expansion "0.00000001". A blank field
+                // also means the default (see the parsers).
+                optimize_max_iterations: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(OptimizeOptions::default().max_iterations.to_string())
+                }),
+                optimize_tolerance: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(format!("{:e}", OptimizeOptions::default().tolerance))
+                }),
                 sensitivity_params: cx.new(|cx| InputState::new(window, cx)),
+                // Sensitivity step scale, prefilled with the documented
+                // default (the CLI `--step-scale` default, "1"), so an
+                // untouched field perturbs exactly as before; a blank
+                // field also means the default (see the parser).
+                sensitivity_step_scale: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(SIMULATE_SENSITIVITY_STEP_SCALE.to_string())
+                }),
             });
         }
     }
@@ -27969,10 +28167,26 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // and is documented in full on
         // `parse_simulate_optimize_parameters`.
         //
+        // The optimize numerics (CLI `--max-iterations` /
+        // `--tolerance`) get one additional compact row directly below
+        // the optimize row, with no button of its own: joining them
+        // into the optimize row was not feasible at the same 288 px
+        // inner width (that row already fills it with two labelled
+        // fields plus the Optimize button at their min-content widths,
+        // so two more fields would push the button outside the panel,
+        // the measured failure mode of the Monte Carlo joining above),
+        // and one row is again the minimum for readable labelled
+        // fields. The fields are prefilled with the library defaults
+        // (1000 / 1e-8) and a blank field means the default, documented
+        // on their parsers; the taller window helper the optimize and
+        // sensitivity tests already use absorbs the one added row with
+        // assertions unchanged.
+        //
         // The sensitivity controls (CLI `experiment sensitivity`:
         // comma-separated parameter names, one measure node, central
-        // differences at the declared nominal values, operating point
-        // per perturbed evaluation, no step-scale field in this slice)
+        // differences at the declared nominal values with the typed
+        // step-scale field beside the params field, operating point
+        // per perturbed evaluation)
         // get one dedicated row below the optimize row, for the same
         // width reason: every existing experiment row already fills
         // the 288 px inspector's inner width at the fields' min-content
@@ -27980,8 +28194,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
         // the corners rows was verified to push the Corners button
         // outside the panel), and the Sensitivity button's long label
         // would face the same overflow in any of them -- one row is
-        // the minimum for a readable labelled field plus its button,
-        // so this row stands alone and the sensitivity tests (like the
+        // the minimum for readable labelled fields plus its button
+        // (the step-scale field joins this row, whose single field
+        // left room for it at the min-content widths, rather than
+        // taking a row of its own), so this row stands alone and the
+        // sensitivity tests (like the
         // optimize, Monte Carlo, and drag-move tests above) use the
         // taller window helper, assertions unchanged. The measure
         // node is again the corners measure field reused as-is (the
@@ -28133,7 +28350,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  semicolon-separated param=low:high[:start] in absolute \
                                  units (start defaults to the bounds midpoint), opt \
                                  target is the finite voltage to match at the measure \
-                                 node field above",
+                                 node field above; the max iterations and tolerance \
+                                 fields below bound the run (blank: defaults 1000 \
+                                 and 1e-8)",
                             )
                             .on_click(cx.listener(
                                 |this: &mut Workbench,
@@ -28146,6 +28365,26 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            // Optimize numerics row (see the render-site rationale
+            // above): the max-iterations/tolerance fields for the
+            // Optimize button on the row above, with no button here.
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-simulate-opt-maxiter-input",
+                        "max iterations",
+                        &form.optimize_max_iterations,
+                    ))
+                    .child(text_field(
+                        "inspector-simulate-opt-tolerance-input",
+                        "tolerance",
+                        &form.optimize_tolerance,
+                    )),
+            );
             simulation = simulation.child(
                 div()
                     .flex()
@@ -28157,6 +28396,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                         "sensitivity params",
                         &form.sensitivity_params,
                     ))
+                    .child(text_field(
+                        "inspector-simulate-sensitivity-step-input",
+                        "step scale",
+                        &form.sensitivity_step_scale,
+                    ))
                     .child(
                         Button::new("inspector-simulate-sensitivity-button")
                             .label("Sensitivity")
@@ -28164,8 +28408,9 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             .tooltip(
                                 "Run sensitivity (operating point): sensitivity params are \
                                  comma-separated parameter names measured at their declared \
-                                 nominal values (central differences, step scale 1.0), at \
-                                 the measure node field above",
+                                 nominal values (central differences with the step scale \
+                                 field, blank: default 1.0), at the measure node field \
+                                 above",
                             )
                             .on_click(cx.listener(
                                 |this: &mut Workbench,
@@ -36628,6 +36873,179 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn simulate_optimize_max_iterations_one_caps_the_iterations(cx: &mut TestAppContext) {
+        let (_root, window, content) = optimize_workbench(cx, "simulate-optimize-max-iterations-1");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let (maxiter_state, tolerance_state) = optimize_numeric_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-opt-maxiter-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-opt-tolerance-input")
+                    .is_some()
+            );
+            assert!(window.try_find("inspector-simulate-opt-button").is_some());
+            // Prefilled with the library defaults (`{:e}` tolerance).
+            assert_eq!(maxiter_state.read(cx).value().to_string(), "1000");
+            assert_eq!(tolerance_state.read(cx).value().to_string(), "1e-8");
+
+            // The converging divider case, capped at one iteration; a
+            // blank tolerance means its library default (1e-8).
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000:1000",
+                "0.3333333333333333",
+                "out",
+            );
+            set_input_value(window, cx, &maxiter_state, "1");
+            set_input_value(window, cx, &tolerance_state, "");
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            assert!(
+                line.contains("iterations 0") || line.contains("iterations 1"),
+                "max-iterations 1 must cap the readout iterations: {line}"
+            );
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_optimize
+                    .clone()
+            })
+            .expect("optimize readout");
+        assert!(
+            readout.iterations <= 1,
+            "iterations {} must be <= the typed max-iterations 1",
+            readout.iterations
+        );
+        assert_eq!(readout.history_length, readout.iterations + 1);
+        assert!(readout.objective.is_finite(), "{}", readout.objective);
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_invalid_numeric_fields_are_named_errors_keeping_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = optimize_workbench(cx, "simulate-optimize-numeric-errors");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let (maxiter_state, tolerance_state) = optimize_numeric_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A good (already-optimal, so fast) run at the prefilled
+            // numeric defaults establishes the readout to keep.
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:2000:1000",
+                "0.5",
+                "out",
+            );
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("good optimize line")
+                .to_string();
+            assert!(good_line.contains("converged true"), "{good_line}");
+
+            // (case label, max-iterations, tolerance, expected error
+            // substrings). Every case is a whole-action failure: a
+            // named inspector error echoing the field, nothing
+            // computed, and the previous readout kept untouched.
+            let cases: [(&str, &str, &str, &[&str]); 4] = [
+                (
+                    "zero max-iterations",
+                    "0",
+                    "1e-8",
+                    &["max-iterations requires a positive integer", "'0'"],
+                ),
+                (
+                    "non-integer max-iterations",
+                    "abc",
+                    "1e-8",
+                    &["max-iterations requires a positive integer", "'abc'"],
+                ),
+                (
+                    "bad tolerance",
+                    "1000",
+                    "abc",
+                    &["tolerance requires a positive finite number", "'abc'"],
+                ),
+                (
+                    "non-positive tolerance",
+                    "1000",
+                    "0",
+                    &["tolerance requires a positive finite number", "'0'"],
+                ),
+            ];
+            for (label, max_iterations, tolerance, expected) in cases {
+                set_optimize_fields(
+                    window,
+                    cx,
+                    &params_state,
+                    &target_state,
+                    &measure_state,
+                    "rval=500:2000:1000",
+                    "0.5",
+                    "out",
+                );
+                set_input_value(window, cx, &maxiter_state, max_iterations);
+                set_input_value(window, cx, &tolerance_state, tolerance);
+                window.click("inspector-simulate-opt-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .unwrap_or_else(|| panic!("{label}: named error expected"))
+                    .to_string();
+                for needle in expected {
+                    assert!(
+                        error.contains(needle),
+                        "{label}: error {error:?} must contain {needle:?}"
+                    );
+                }
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-opt-summary")
+                        .value()
+                        .map(|v| v.to_string()),
+                    Some(good_line.clone()),
+                    "{label}: a bad input must keep the previous readout"
+                );
+            }
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
     fn simulate_optimize_unknown_measure_node_reports_objective_none(cx: &mut TestAppContext) {
         let (_root, window, content) = optimize_workbench(cx, "simulate-optimize-missing-node");
         let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
@@ -36770,6 +37188,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn simulate_numeric_fields_parse_like_the_cli_with_blank_defaults() {
+        // Sensitivity step-scale (CLI `--step-scale`): a positive finite
+        // number; blank means the documented default 1.0 (the
+        // export-threshold blank-means-default precedent).
+        assert_eq!(
+            parse_simulate_sensitivity_step_scale("2").expect("step scale 2"),
+            2.0
+        );
+        assert_eq!(
+            parse_simulate_sensitivity_step_scale(" 0.5 ").expect("trimmed step scale"),
+            0.5
+        );
+        for text in ["", "   "] {
+            assert_eq!(
+                parse_simulate_sensitivity_step_scale(text).expect("blank step scale is default"),
+                SIMULATE_SENSITIVITY_STEP_SCALE,
+                "{text:?}"
+            );
+        }
+        for text in ["abc", "0", "-1", "inf", "NaN"] {
+            let error =
+                parse_simulate_sensitivity_step_scale(text).expect_err("bad step scale must fail");
+            assert!(
+                error.contains("step-scale requires a positive finite number"),
+                "{text}: {error}"
+            );
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+        }
+
+        // Optimize max-iterations (CLI `--max-iterations`): a positive
+        // integer; blank means the library default 1000.
+        let defaults = OptimizeOptions::default();
+        assert_eq!(
+            parse_simulate_optimize_max_iterations("1").expect("max iterations 1"),
+            1
+        );
+        assert_eq!(
+            parse_simulate_optimize_max_iterations(" 42 ").expect("trimmed max iterations"),
+            42
+        );
+        for text in ["", "   "] {
+            assert_eq!(
+                parse_simulate_optimize_max_iterations(text)
+                    .expect("blank max iterations is default"),
+                defaults.max_iterations,
+                "{text:?}"
+            );
+        }
+        // The prefilled field text is the default's Display form.
+        assert_eq!(
+            parse_simulate_optimize_max_iterations(&defaults.max_iterations.to_string())
+                .expect("prefilled max iterations"),
+            defaults.max_iterations
+        );
+        for text in ["0", "-1", "abc", "1.5", "inf"] {
+            let error = parse_simulate_optimize_max_iterations(text)
+                .expect_err("bad max iterations must fail");
+            assert!(
+                error.contains("max-iterations requires a positive integer"),
+                "{text}: {error}"
+            );
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+        }
+
+        // Optimize tolerance (CLI `--tolerance`): a positive finite
+        // number; blank means the library default 1e-8.
+        assert_eq!(
+            parse_simulate_optimize_tolerance("1e-8").expect("tolerance 1e-8"),
+            defaults.tolerance
+        );
+        assert_eq!(
+            parse_simulate_optimize_tolerance(" 0.001 ").expect("trimmed tolerance"),
+            0.001
+        );
+        for text in ["", "   "] {
+            assert_eq!(
+                parse_simulate_optimize_tolerance(text).expect("blank tolerance is default"),
+                defaults.tolerance,
+                "{text:?}"
+            );
+        }
+        for text in ["0", "-1e-8", "abc", "inf", "NaN"] {
+            let error =
+                parse_simulate_optimize_tolerance(text).expect_err("bad tolerance must fail");
+            assert!(
+                error.contains("tolerance requires a positive finite number"),
+                "{text}: {error}"
+            );
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+        }
+    }
+
     /// Temp project holding the parameterized divider, opened with its
     /// session form created (two frames) in the taller window, for the
     /// sensitivity tests.
@@ -36846,6 +37357,53 @@ mod tests {
     ) {
         set_input_value(window, cx, params_state, params);
         set_input_value(window, cx, measure_state, measure);
+    }
+
+    /// The sensitivity step-scale field state of the open session form.
+    fn sensitivity_step_state(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> Entity<InputState> {
+        cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .sensitivity_step_scale
+                .clone()
+        })
+    }
+
+    /// The optimize numeric field states of the open session form:
+    /// `(max_iterations, tolerance)`.
+    fn optimize_numeric_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (Entity<InputState>, Entity<InputState>) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.optimize_max_iterations.clone(),
+                form.optimize_tolerance.clone(),
+            )
+        })
     }
 
     #[gpui_kit::test]
@@ -37193,6 +37751,156 @@ mod tests {
                     .map(|v| v.to_string()),
                 Some(good_line)
             );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_step_scale_field_changes_the_perturbation(cx: &mut TestAppContext) {
+        let (_root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-step-scale-field");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let step_state = sensitivity_step_state(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-step-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-button")
+                    .is_some()
+            );
+            // Prefilled with the documented default (CLI `--step-scale`).
+            assert_eq!(step_state.read(cx).value().to_string(), "1");
+
+            set_sensitivity_fields(
+                window,
+                cx,
+                &params_state,
+                &measure_state,
+                "rval,r2val",
+                "out",
+            );
+            set_input_value(window, cx, &step_state, "2");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("sensitivity readout at step scale 2");
+            assert_eq!(readout.step_scale, 2.0);
+            // Expected gradients derived directly in this test from the
+            // 1k/1k divider law (1 V in): `rval` perturbs the series
+            // resistor in `out = 1000 / (rval + 1000)`, `r2val`
+            // perturbs the lower resistor in `out = r2val /
+            // (1000 + r2val)`, each by the CLI central difference at
+            // `h = step_scale * 1e-6 * (1 + |x|)` with step scale 2.
+            // Tolerances mirror the CLI/existing GUI analytic bounds
+            // (1e-6), far above the measured solver deviations.
+            let x: f64 = 1000.0;
+            let h = 2.0 * 1e-6 * (1.0 + x.abs());
+            let expected_rval = (1000.0 / (x + h + 1000.0) - 1000.0 / (x - h + 1000.0)) / (2.0 * h);
+            let expected_r2val =
+                (((x + h) / (1000.0 + x + h)) - ((x - h) / (1000.0 + x - h))) / (2.0 * h);
+            for (parameter, expected_gradient) in
+                [("rval", expected_rval), ("r2val", expected_r2val)]
+            {
+                let gradient = readout.gradient[parameter];
+                assert!(
+                    (gradient - expected_gradient).abs() < 1e-6,
+                    "{parameter}: gradient {gradient} vs direct central-difference \
+                     expectation {expected_gradient} at step scale 2 (h = {h})"
+                );
+                let expected_value = expected_gradient * x / readout.nominal_output;
+                let value = readout.sensitivities[parameter];
+                assert!(
+                    value.is_finite() && (value - expected_value).abs() < 1e-6,
+                    "{parameter}: sensitivity {value} vs direct expectation {expected_value}"
+                );
+            }
+
+            // A blank step-scale field means the documented default 1.0
+            // (documented on the parser), not an error.
+            set_input_value(window, cx, &step_state, "");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let blank_readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_sensitivity
+                .clone()
+                .expect("sensitivity readout at blank step scale");
+            assert_eq!(blank_readout.step_scale, SIMULATE_SENSITIVITY_STEP_SCALE);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_invalid_step_scale_is_named_error_keeping_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-step-scale-errors");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let step_state = sensitivity_step_state(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // A good run at the prefilled default establishes the
+            // readout the failures must keep.
+            set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_line = window
+                .find("inspector-simulate-sensitivity-rval")
+                .value()
+                .expect("good sensitivity line")
+                .to_string();
+            assert!(good_line.starts_with("rval = -0.5"), "{good_line}");
+
+            // Each bad step scale is a whole-action failure: a named
+            // inspector error echoing the step-scale field, nothing
+            // computed, and the previous readout kept untouched.
+            for value in ["abc", "0", "-1", "inf"] {
+                set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+                set_input_value(window, cx, &step_state, value);
+                window.click("inspector-simulate-sensitivity-button", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .unwrap_or_else(|| panic!("step scale {value}: named error expected"))
+                    .to_string();
+                assert!(
+                    error.contains("step-scale requires a positive finite number"),
+                    "step scale {value}: {error}"
+                );
+                assert!(
+                    error.contains(&format!("'{value}'")),
+                    "step scale {value}: {error}"
+                );
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-sensitivity-rval")
+                        .value()
+                        .map(|v| v.to_string()),
+                    Some(good_line.clone()),
+                    "step scale {value}: a bad input must keep the previous readout"
+                );
+            }
         })
         .unwrap();
     }
