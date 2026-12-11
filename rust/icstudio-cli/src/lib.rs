@@ -45,6 +45,7 @@ Commands:\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH\n\
 \x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]\n\
 \x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]\n\
 \x20 tapeout package --path PATH --design NAME\n\
@@ -794,6 +795,7 @@ fn experiment_command(
     match subcommand.as_str() {
         "corners" => experiment_corners_command(root, args, out),
         "montecarlo" => experiment_montecarlo_command(root, args, out),
+        "yield" => experiment_yield_command(root, args, out),
         "optimize" => experiment_optimize_command(root, args, out),
         "sensitivity" => experiment_sensitivity_command(root, args, out),
         other => Err(usage(format!("unknown experiment command '{other}'"))),
@@ -1457,6 +1459,388 @@ fn experiment_montecarlo_json(
         json_string(icstudio_experiment::MONTE_CARLO_ALGORITHM_VERSION),
         samples.join(","),
         experiment_summary_json(summary)
+    )
+}
+
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH`.
+///
+/// Draws deterministic Monte Carlo samples exactly as
+/// `experiment montecarlo` does (same `--variation` grammar parsed by
+/// [`parse_experiment_montecarlo_variations`], the same declared-parameter
+/// check, and the same `--seed`/`--samples` discipline: a required `u64`
+/// seed and a required `--samples` count in `1..=256`
+/// ([`MAX_EXPERIMENT_MONTECARLO_SAMPLES`])). For each draw, in draw order,
+/// an in-memory copy of the stored schematic with every varied parameter
+/// overridden by its drawn value (formatted with `{}` Display, in absolute
+/// base units) is flattened over the project schematics, run at an
+/// operating point with the same netlist entry point as
+/// `experiment montecarlo`
+/// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
+/// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
+/// solver and no persistence, and the voltage of `--measure NODE` is read
+/// from the run summary. The stored schematic is never modified and no
+/// result is stored.
+///
+/// # Spec and adaptation of the library yield estimate
+///
+/// `--spec LOW:HIGH` is required: exactly one `:` separating two finite
+/// `f64` bounds on the MEASURED node voltage, with `low <= high`
+/// ([`parse_experiment_yield_spec`]). `low == high` is allowed and means an
+/// exact-value pass: a sample passes only when its measured voltage equals
+/// that bound exactly. Passing is inclusive: a measured value in
+/// `[LOW, HIGH]` passes.
+///
+/// In the library, [`icstudio_experiment::yield_estimate`] applies its
+/// spec predicate to the parameter DRAWS of a Monte Carlo run. This
+/// command adapts that draw-predicate to a measured-output predicate: the
+/// spec bounds are on the simulated `--measure` voltage, which is an
+/// outcome of a draw rather than a draw itself, so counting is computed
+/// over the measured outcomes (mirroring the manual per-sample iteration
+/// of `experiment montecarlo`), not by calling `yield_estimate` with a
+/// predicate over the draws. The Wilson 95% interval and the yield
+/// fraction are nevertheless computed exactly as the library's
+/// [`icstudio_experiment::YieldResult`] computes them over
+/// `(passing, samples)`: [`experiment_yield_outcome`] mirrors the
+/// library formula (including the `samples == 0` degenerate `NaN` fraction
+/// with a `(0, 1)` interval, which the CLI's `1..=256` `--samples` range
+/// makes unreachable here, and the exact pinning of the lower bound to
+/// `0.0` when nothing passes and the upper bound to `1.0` when everything
+/// passes). The tests cross-check this mirror against `yield_estimate`
+/// itself on a synthetic analytic predicate.
+///
+/// A failed measure (an unknown or non-finite `--measure` node, or any
+/// other per-sample operating-point failure) counts as NOT passing and is
+/// counted in `failedMeasures`; the denominator is always the total
+/// number of draws (`samples`), never the number of successful measures.
+///
+/// Prints one bounded JSON line:
+/// `{"schematic":NAME,"measure":NODE,"spec":{"low":NUMBER,"high":NUMBER},"seed":U64,"samples":N,"passing":N,"failedMeasures":N,"yield":FRACTION,"confidenceInterval95":[LOWER,UPPER]}`
+/// where `yield` is `passing / samples` and `confidenceInterval95` is the
+/// Wilson interval above. The command exits 0 even when no sample passes
+/// or every measure fails (with `passing: 0`, `yield: 0`, and
+/// `failedMeasures` counting every failed measure): structured results
+/// are the contract, matching the non-aborting semantics of
+/// `experiment montecarlo`, and automation reads the outcome from the
+/// JSON rather than from the exit status. Usage and execution failures
+/// before the run (missing options, a malformed `--spec`, an unknown
+/// schematic, an undeclared varied parameter) still exit 1 with a named
+/// error.
+fn experiment_yield_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment yield requires --path"))?;
+    let schematic_name = take_option(args, "--schematic")?
+        .ok_or_else(|| usage("experiment yield requires --schematic"))?;
+    let measure = take_option(args, "--measure")?
+        .ok_or_else(|| usage("experiment yield requires --measure"))?;
+    let seed_text =
+        take_option(args, "--seed")?.ok_or_else(|| usage("experiment yield requires --seed"))?;
+    let samples_text = take_option(args, "--samples")?
+        .ok_or_else(|| usage("experiment yield requires --samples"))?;
+    let spec_text =
+        take_option(args, "--spec")?.ok_or_else(|| usage("experiment yield requires --spec"))?;
+    let variation_specs = take_all_options(args, "--variation")?;
+    require_empty(args)?;
+    if schematic_name.is_empty() {
+        return Err(usage(
+            "experiment yield requires a non-empty --schematic value",
+        ));
+    }
+    if measure.is_empty() {
+        return Err(usage(
+            "experiment yield requires a non-empty --measure value",
+        ));
+    }
+    let seed: u64 = seed_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment yield --seed requires an unsigned 64-bit integer, found '{seed_text}'"
+        ))
+    })?;
+    let samples_count: usize = samples_text.parse().map_err(|_| {
+        usage(format!(
+            "experiment yield --samples requires an integer between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        ))
+    })?;
+    if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+        return Err(usage(format!(
+            "experiment yield --samples must be between 1 and \
+             {MAX_EXPERIMENT_MONTECARLO_SAMPLES}, found '{samples_text}'"
+        )));
+    }
+    if variation_specs.is_empty() {
+        return Err(usage(
+            "experiment yield requires at least one --variation \
+             PARAM=normal(MU,SIGMA)|PARAM=uniform(LO,HI)",
+        ));
+    }
+    let variations = parse_experiment_montecarlo_variations(&variation_specs)?;
+    let (spec_low, spec_high) = parse_experiment_yield_spec(&spec_text)?;
+    // The existing named error for a missing schematic, before the
+    // declared-parameter check and any simulation.
+    let stored = open_stored_schematic(&path, &schematic_name)?;
+    let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+    for variation in &variations {
+        if !stored.parameters().contains_key(&variation.parameter) {
+            return Err(usage(format!(
+                "experiment yield --variation '{}' is not declared on schematic \
+                 '{schematic_name}'; declared parameters: {}",
+                variation.parameter,
+                bounded_names(&declared)
+            )));
+        }
+    }
+    let experiment = icstudio_experiment::MonteCarlo {
+        seed,
+        samples: samples_count,
+        variations,
+    };
+    let draws = experiment.samples();
+    let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown model package '{}'; expected 'open_demo_level1' or 'open_demo_bsim4'",
+                icstudio_spice::DEFAULT_MODEL_PACKAGE
+            ))
+        })?;
+    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+        .ok_or_else(|| {
+            CliError::Failure(format!(
+                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+                icstudio_spice::DEFAULT_DEVICE_PACKAGE
+            ))
+        })?;
+    let base_library = icstudio_spice::schematic_library(&path)?;
+    // Measure one sample, mirroring the per-sample closure of
+    // `experiment_montecarlo_command`: the overridden copy, flattened over
+    // the project library with the named schematic replaced by its
+    // overridden copy, at an operating point (Moderate accuracy, dense
+    // solver, no persistence), with the measure node's voltage read from
+    // the summary.
+    let measure_sample =
+        |overrides: &std::collections::BTreeMap<String, String>| -> Result<f64, String> {
+            let top = stored
+                .with_overridden_parameters(overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened =
+                icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
+                    continue;
+                }
+                if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = icstudio_spice::run_netlist_simulation_with_solver(
+                &path,
+                &flattened,
+                &schematic_name,
+                &models,
+                &icstudio_spice::Analysis::Op,
+                icstudio_spice::AccuracyMode::Moderate,
+                false,
+                icstudio_spice::SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                Some((_, voltage)) => Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                )),
+                None => Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                )),
+            }
+        };
+    // Count over measured outcomes (see the command docs): a finite
+    // measured voltage inside the inclusive spec passes; a finite voltage
+    // outside it does not; every failed measure counts as not passing and
+    // is tallied in `failedMeasures`, with the total number of draws as
+    // the denominator.
+    let mut passing = 0usize;
+    let mut failed_measures = 0usize;
+    for draw in &draws {
+        // Drawn values are absolute base units: the `{}` Display text is
+        // the override string (no suffix scaling).
+        let overrides: std::collections::BTreeMap<String, String> = draw
+            .iter()
+            .map(|(name, value)| (name.clone(), format!("{value}")))
+            .collect();
+        match measure_sample(&overrides) {
+            Ok(value) if value.is_finite() && (spec_low..=spec_high).contains(&value) => {
+                passing += 1;
+            }
+            Ok(value) if value.is_finite() => {}
+            Ok(_) | Err(_) => {
+                failed_measures += 1;
+            }
+        }
+    }
+    let outcome = experiment_yield_outcome(passing, draws.len());
+    writeln!(
+        out,
+        "{}",
+        experiment_yield_json(
+            &schematic_name,
+            &measure,
+            (spec_low, spec_high),
+            seed,
+            &outcome,
+            failed_measures
+        )
+    )?;
+    Ok(())
+}
+
+/// Parses the `--spec LOW:HIGH` of `experiment yield`.
+///
+/// The text must be exactly two finite `f64` bounds separated by one `:`,
+/// with `low <= high`. `low == high` is allowed (an exact-value pass on
+/// the measured voltage; see [`experiment_yield_command`]); `low > high`
+/// is a usage error. A missing or extra `:`, an unparseable bound, and a
+/// non-finite bound (`inf`/`NaN`) are likewise usage errors echoing the
+/// offending text.
+fn parse_experiment_yield_spec(text: &str) -> Result<(f64, f64), CliError> {
+    let invalid = |reason: String| {
+        usage(format!(
+            "invalid --spec '{text}': {reason}; expected LOW:HIGH"
+        ))
+    };
+    let finite_arg = |part: &str, what: &str| -> Result<f64, CliError> {
+        let part = part.trim();
+        part.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid(format!("{what} must be a finite number")))
+    };
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() != 2 {
+        return Err(invalid(format!(
+            "expected exactly one ':' separating LOW and HIGH, found {} part(s)",
+            parts.len()
+        )));
+    }
+    let low = finite_arg(parts[0], "low bound")?;
+    let high = finite_arg(parts[1], "high bound")?;
+    if low > high {
+        return Err(invalid(format!(
+            "bounds must satisfy low <= high (low > high), got ({low}, {high})"
+        )));
+    }
+    Ok((low, high))
+}
+
+/// Two-sided standard normal quantile for a 95% interval; the same
+/// constant [`icstudio_experiment::yield_estimate`] uses (it is not
+/// exported, so the mirror in [`experiment_yield_outcome`] restates it).
+const EXPERIMENT_YIELD_Z_95: f64 = 1.959_963_984_540_054;
+
+/// The yield fraction and Wilson 95% interval for `(passing, samples)`,
+/// mirroring [`icstudio_experiment::yield_estimate`] exactly (see
+/// [`experiment_yield_command`] for why the counting is mirrored rather
+/// than delegated): the same `z`, denominator, center, and half-width,
+/// clamped to `[0, 1]`, with the degenerate ends pinned (a zero lower
+/// bound when `passing == 0`, a unit upper bound when
+/// `passing == samples`) and the `samples == 0` case returning a `NaN`
+/// fraction with a `(0, 1)` interval. The result is returned in the
+/// library's [`icstudio_experiment::YieldResult`] shape.
+fn experiment_yield_outcome(passing: usize, samples: usize) -> icstudio_experiment::YieldResult {
+    if samples == 0 {
+        return icstudio_experiment::YieldResult {
+            samples,
+            passing,
+            yield_fraction: f64::NAN,
+            confidence_interval_95: (0.0, 1.0),
+        };
+    }
+    let n = samples as f64;
+    let p = passing as f64 / n;
+    let z_squared = EXPERIMENT_YIELD_Z_95 * EXPERIMENT_YIELD_Z_95;
+    let denominator = 1.0 + z_squared / n;
+    let center = (p + z_squared / (2.0 * n)) / denominator;
+    let half = EXPERIMENT_YIELD_Z_95 / denominator
+        * (p * (1.0 - p) / n + z_squared / (4.0 * n * n)).sqrt();
+    let lower = if passing == 0 {
+        0.0
+    } else {
+        (center - half).max(0.0)
+    };
+    let upper = if passing == samples {
+        1.0
+    } else {
+        (center + half).min(1.0)
+    };
+    icstudio_experiment::YieldResult {
+        samples,
+        passing,
+        yield_fraction: p,
+        confidence_interval_95: (lower, upper),
+    }
+}
+
+/// The one bounded JSON line printed by `experiment yield` (see
+/// [`experiment_yield_command`] for the documented shape). A non-finite
+/// yield fraction (only the `samples == 0` degenerate, unreachable through
+/// the CLI's `--samples` range) has no JSON number spelling and prints as
+/// `null`, the same convention as `experiment optimize`'s objective; the
+/// spec bounds and interval ends are always finite here.
+fn experiment_yield_json(
+    schematic_name: &str,
+    measure: &str,
+    spec: (f64, f64),
+    seed: u64,
+    outcome: &icstudio_experiment::YieldResult,
+    failed_measures: usize,
+) -> String {
+    let yield_json = if outcome.yield_fraction.is_finite() {
+        json_number(outcome.yield_fraction)
+    } else {
+        "null".to_string()
+    };
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"spec\":{{\"low\":{},\"high\":{}}},\"seed\":{seed},\"samples\":{},\"passing\":{},\"failedMeasures\":{failed_measures},\"yield\":{yield_json},\"confidenceInterval95\":[{},{}]}}",
+        json_string(schematic_name),
+        json_string(measure),
+        json_number(spec.0),
+        json_number(spec.1),
+        outcome.samples,
+        outcome.passing,
+        json_number(outcome.confidence_interval_95.0),
+        json_number(outcome.confidence_interval_95.1)
     )
 }
 
@@ -5761,6 +6145,7 @@ mod tests {
             "[--param NAME=VALUE]...",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH",
             "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64]",
             "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64]",
         ] {
@@ -7821,6 +8206,612 @@ mod tests {
             );
             assert!(err.contains("Usage: icstudio"), "{option}: {err}");
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// `experiment yield` arguments for `path` and the given run.
+    fn experiment_yield_args<'a>(
+        path: &'a str,
+        schematic: &'a str,
+        measure: &'a str,
+        seed: &'a str,
+        samples: &'a str,
+        variations: &[&'a str],
+        spec: &'a str,
+    ) -> Vec<&'a str> {
+        let mut args = vec![
+            "experiment",
+            "yield",
+            "--path",
+            path,
+            "--schematic",
+            schematic,
+            "--measure",
+            measure,
+            "--seed",
+            seed,
+            "--samples",
+            samples,
+        ];
+        for variation in variations {
+            args.push("--variation");
+            args.push(variation);
+        }
+        args.push("--spec");
+        args.push(spec);
+        args
+    }
+
+    /// Direct Wilson 95% mirror used to check `experiment yield` output
+    /// independently of the production helper (same formula as the
+    /// library's `yield_estimate`: `z = 1.959963984540054`, clamped to
+    /// `[0, 1]`, degenerate ends pinned).
+    fn experiment_yield_direct_wilson(passing: usize, samples: usize) -> (f64, f64) {
+        let n = samples as f64;
+        let p = passing as f64 / n;
+        let z: f64 = 1.959_963_984_540_054;
+        let z_squared = z * z;
+        let denominator = 1.0 + z_squared / n;
+        let center = (p + z_squared / (2.0 * n)) / denominator;
+        let half = z / denominator * (p * (1.0 - p) / n + z_squared / (4.0 * n * n)).sqrt();
+        let lower = if passing == 0 {
+            0.0
+        } else {
+            (center - half).max(0.0)
+        };
+        let upper = if passing == samples {
+            1.0
+        } else {
+            (center + half).min(1.0)
+        };
+        (lower, upper)
+    }
+
+    #[test]
+    fn experiment_yield_wilson_mirror_matches_library_yield_estimate() {
+        // `--spec` parser: equal bounds are allowed (exact-value pass).
+        assert_eq!(
+            parse_experiment_yield_spec("0.5:0.5").expect("equal spec bounds"),
+            (0.5, 0.5)
+        );
+        assert_eq!(
+            parse_experiment_yield_spec("0.25:0.5").expect("spec bounds"),
+            (0.25, 0.5)
+        );
+        for bad in ["0.5", "0.5:0.25", "0.1:inf", "NaN:0.5", "0.1:0.2:0.3"] {
+            assert!(
+                parse_experiment_yield_spec(bad).is_err(),
+                "bad spec {bad} must be rejected"
+            );
+        }
+        // The production Wilson mirror agrees with the library's
+        // `yield_estimate` on a synthetic analytic predicate (the divider
+        // formula on the draws), including the degenerate ends and the
+        // empty run.
+        let experiment = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 16,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let analytic = |draw: &std::collections::BTreeMap<String, f64>| {
+            let out = 1000.0 / (draw["rval"] + 1000.0);
+            (0.3..=0.45).contains(&out)
+        };
+        for library in [
+            icstudio_experiment::yield_estimate(analytic, &experiment),
+            icstudio_experiment::yield_estimate(|_| false, &experiment),
+            icstudio_experiment::yield_estimate(|_| true, &experiment),
+        ] {
+            let mirror = experiment_yield_outcome(library.passing, library.samples);
+            assert_eq!(mirror.samples, library.samples);
+            assert_eq!(mirror.passing, library.passing);
+            assert!(
+                (mirror.yield_fraction - library.yield_fraction).abs() <= 1e-12,
+                "yield {} vs library {}",
+                mirror.yield_fraction,
+                library.yield_fraction
+            );
+            assert!(
+                (mirror.confidence_interval_95.0 - library.confidence_interval_95.0).abs() <= 1e-12,
+                "CI low {} vs library {}",
+                mirror.confidence_interval_95.0,
+                library.confidence_interval_95.0
+            );
+            assert!(
+                (mirror.confidence_interval_95.1 - library.confidence_interval_95.1).abs() <= 1e-12,
+                "CI high {} vs library {}",
+                mirror.confidence_interval_95.1,
+                library.confidence_interval_95.1
+            );
+        }
+        // Degenerate ends are pinned exactly, as the library pins them.
+        assert_eq!(
+            experiment_yield_outcome(0, 16).confidence_interval_95.0,
+            0.0
+        );
+        assert_eq!(
+            experiment_yield_outcome(16, 16).confidence_interval_95.1,
+            1.0
+        );
+        // The empty run mirrors the library: NaN fraction, whole interval.
+        let empty_experiment = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 0,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let library_empty = icstudio_experiment::yield_estimate(|_| true, &empty_experiment);
+        let mirror_empty = experiment_yield_outcome(library_empty.passing, library_empty.samples);
+        assert_eq!(mirror_empty.samples, 0);
+        assert!(mirror_empty.yield_fraction.is_nan());
+        assert_eq!(mirror_empty.confidence_interval_95, (0.0, 1.0));
+        assert_eq!(
+            mirror_empty.confidence_interval_95,
+            library_empty.confidence_interval_95
+        );
+    }
+
+    #[test]
+    fn experiment_yield_partial_passes_match_analytic_divider_and_library() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // rval uniform(1000,3000) against the fixed 1k r2val: the analytic
+        // output 1000/(rval+1000) lies in [0.25, 0.5]. The narrower spec
+        // 0.3:0.45 cuts that range, so only some draws pass.
+        let (spec_low, spec_high): (f64, f64) = (0.3, 0.45);
+        let args = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "16",
+            &["rval=uniform(1000,3000)"],
+            "0.3:0.45",
+        );
+        // Independent expectation from direct Monte Carlo draws plus the
+        // analytic divider formula.
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 16,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let analytic_values: Vec<f64> = direct
+            .samples()
+            .iter()
+            .map(|draw| 1000.0 / (draw["rval"] + 1000.0))
+            .collect();
+        let expected_passing = analytic_values
+            .iter()
+            .filter(|&value| (spec_low..=spec_high).contains(value))
+            .count();
+        assert!(
+            expected_passing > 0 && expected_passing < 16,
+            "spec {spec_low}:{spec_high} must partially pass, got {expected_passing}/16 \
+             from analytic values {analytic_values:?}"
+        );
+        // Cross-check: the library's yield_estimate on the analytic
+        // (draw) predicate agrees with the direct count and, through the
+        // direct Wilson mirror below, with the CLI's measured outcomes.
+        let library = icstudio_experiment::yield_estimate(
+            |draw| {
+                let out = 1000.0 / (draw["rval"] + 1000.0);
+                (spec_low..=spec_high).contains(&out)
+            },
+            &direct,
+        );
+        assert_eq!(library.samples, 16);
+        assert_eq!(library.passing, expected_passing);
+        let expected_ci = experiment_yield_direct_wilson(expected_passing, 16);
+        assert!(
+            (expected_ci.0 - library.confidence_interval_95.0).abs() <= 1e-12,
+            "direct Wilson low {} vs library {}",
+            expected_ci.0,
+            library.confidence_interval_95.0
+        );
+        assert!(
+            (expected_ci.1 - library.confidence_interval_95.1).abs() <= 1e-12,
+            "direct Wilson high {} vs library {}",
+            expected_ci.1,
+            library.confidence_interval_95.1
+        );
+
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.trim().lines().count(), 1, "{out}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("schematic").and_then(|value| value.as_str()),
+            Some("divider")
+        );
+        assert_eq!(
+            parsed.get("measure").and_then(|value| value.as_str()),
+            Some("out")
+        );
+        let spec = parsed.get("spec").expect("spec object");
+        assert_eq!(
+            spec.get("low").and_then(|value| value.as_f64()),
+            Some(spec_low)
+        );
+        assert_eq!(
+            spec.get("high").and_then(|value| value.as_f64()),
+            Some(spec_high)
+        );
+        assert_eq!(
+            parsed.get("seed").and_then(|value| value.as_i64()),
+            Some(42)
+        );
+        assert_eq!(
+            parsed.get("samples").and_then(|value| value.as_i64()),
+            Some(16)
+        );
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(expected_passing as i64)
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        let expected_yield = expected_passing as f64 / 16.0;
+        let yielded = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield");
+        assert!(
+            (yielded - expected_yield).abs() <= 1e-12,
+            "yield {yielded} vs expected {expected_yield}"
+        );
+        assert!(
+            (yielded - library.yield_fraction).abs() <= 1e-12,
+            "yield {yielded} vs library {}",
+            library.yield_fraction
+        );
+        let interval = parsed
+            .get("confidenceInterval95")
+            .and_then(|value| value.as_array())
+            .expect("confidence interval array");
+        assert_eq!(interval.len(), 2);
+        let low = interval[0].as_f64().expect("CI low");
+        let high = interval[1].as_f64().expect("CI high");
+        assert!(
+            (low - expected_ci.0).abs() <= 1e-12,
+            "CI low {low} vs expected {}",
+            expected_ci.0
+        );
+        assert!(
+            (high - expected_ci.1).abs() <= 1e-12,
+            "CI high {high} vs expected {}",
+            expected_ci.1
+        );
+        assert!(
+            (low - library.confidence_interval_95.0).abs() <= 1e-12,
+            "CI low {low} vs library {}",
+            library.confidence_interval_95.0
+        );
+        assert!(
+            (high - library.confidence_interval_95.1).abs() <= 1e-12,
+            "CI high {high} vs library {}",
+            library.confidence_interval_95.1
+        );
+        // No persistence was requested, and the stored schematic is untouched.
+        assert!(!root.join(".icstudio/results").exists());
+        let stored =
+            icstudio_schematic::SchematicStore::open(&root, "divider").expect("stored divider");
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("1k")
+        );
+        assert_eq!(
+            stored.parameters().get("r2val").map(String::as_str),
+            Some("1k")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_yield_none_and_all_pass_pin_the_interval_ends() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // No pass: the analytic output never exceeds 0.5, so a spec above
+        // that range passes nothing. The Wilson lower bound is pinned to
+        // exactly 0.0, as in the library.
+        let args = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.6:0.7",
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            parsed.get("samples").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed.get("yield").and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        let interval = parsed
+            .get("confidenceInterval95")
+            .and_then(|value| value.as_array())
+            .expect("confidence interval array");
+        assert_eq!(interval[0].as_f64(), Some(0.0));
+        let expected_upper = experiment_yield_direct_wilson(0, 4).1;
+        let upper = interval[1].as_f64().expect("CI high");
+        assert!(
+            (upper - expected_upper).abs() <= 1e-12,
+            "CI high {upper} vs expected {expected_upper}"
+        );
+        assert!(upper < 1.0, "CI high {upper}");
+
+        // Every pass: the spec 0.25:0.5 is the whole analytic range
+        // [1000/4000, 1000/2000], so every draw passes. The Wilson upper
+        // bound is pinned to exactly 1.0, as in the library.
+        let args = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            parsed.get("yield").and_then(|value| value.as_f64()),
+            Some(1.0)
+        );
+        let interval = parsed
+            .get("confidenceInterval95")
+            .and_then(|value| value.as_array())
+            .expect("confidence interval array");
+        assert_eq!(interval[1].as_f64(), Some(1.0));
+        let expected_lower = experiment_yield_direct_wilson(4, 4).0;
+        let lower = interval[0].as_f64().expect("CI low");
+        assert!(
+            (lower - expected_lower).abs() <= 1e-12,
+            "CI low {lower} vs expected {expected_lower}"
+        );
+        assert!(lower > 0.0, "CI low {lower}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_yield_unknown_measure_node_counts_every_measure_as_failed() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let args = experiment_yield_args(
+            &path,
+            "divider",
+            "missing-node",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        );
+        // Documented choice (see `experiment_yield_command`): failed
+        // measures count as not passing, are tallied in `failedMeasures`,
+        // and keep the total draw count as the denominator. The command
+        // still exits 0 with structured results.
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed.get("samples").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed.get("yield").and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        let interval = parsed
+            .get("confidenceInterval95")
+            .and_then(|value| value.as_array())
+            .expect("confidence interval array");
+        assert_eq!(interval[0].as_f64(), Some(0.0));
+        let expected_upper = experiment_yield_direct_wilson(0, 4).1;
+        let upper = interval[1].as_f64().expect("CI high");
+        assert!(
+            (upper - expected_upper).abs() <= 1e-12,
+            "CI high {upper} vs expected {expected_upper}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_yield_rejects_an_undeclared_varied_parameter_before_simulating() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let args = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,2000)", "nope=normal(1,1)"],
+            "0.25:0.5",
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "experiment yield --variation 'nope' is not declared on schematic 'divider'"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("rval"), "{err}");
+        assert!(err.contains("r2val"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_yield_bad_spec_samples_and_seed_usage_errors() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // Bad `--spec` shapes: missing colon, low > high, non-finite or
+        // unparseable bounds, and extra parts are all usage errors.
+        for spec in [
+            "0.5",
+            "0.5:0.25",
+            "0.1:inf",
+            "NaN:0.5",
+            "0.1:0.2:0.3",
+            ":0.5",
+            "0.1:",
+            "abc:0.5",
+            "0.1:xyz",
+            "",
+        ] {
+            let args = experiment_yield_args(
+                &path,
+                "divider",
+                "out",
+                "42",
+                "1",
+                &["rval=uniform(1000,3000)"],
+                spec,
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{spec}");
+            assert!(out.is_empty(), "{spec}");
+            assert!(err.contains("--spec"), "{spec}: {err}");
+            if !spec.is_empty() {
+                assert!(err.contains(spec), "{spec}: {err}");
+            }
+            assert!(err.contains("Usage: icstudio"), "{spec}: {err}");
+            if spec == "0.5:0.25" {
+                assert!(err.contains("low <= high"), "{spec}: {err}");
+                assert!(err.contains("low > high"), "{spec}: {err}");
+            }
+        }
+        // Missing `--spec` is a usage error naming the option.
+        let missing_spec: Vec<&str> = vec![
+            "experiment",
+            "yield",
+            "--path",
+            &path,
+            "--schematic",
+            "divider",
+            "--measure",
+            "out",
+            "--seed",
+            "42",
+            "--samples",
+            "1",
+            "--variation",
+            "rval=uniform(1000,3000)",
+        ];
+        let (status, out, err) = run_capture(&missing_spec);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("experiment yield requires --spec"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        // `--samples` keeps the Monte Carlo bounds: an integer in 1..=256.
+        for samples in ["0", "257", "1.5", "abc", "-1"] {
+            let args = experiment_yield_args(
+                &path,
+                "divider",
+                "out",
+                "42",
+                samples,
+                &["rval=uniform(1000,3000)"],
+                "0.25:0.5",
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{samples}");
+            assert!(out.is_empty(), "{samples}");
+            assert!(err.contains("--samples"), "{samples}: {err}");
+            assert!(err.contains(samples), "{samples}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{samples}: {err}");
+        }
+        // `--seed` keeps the Monte Carlo discipline: a u64.
+        for seed in ["abc", "-1", "1.5"] {
+            let args = experiment_yield_args(
+                &path,
+                "divider",
+                "out",
+                seed,
+                "1",
+                &["rval=uniform(1000,3000)"],
+                "0.25:0.5",
+            );
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{seed}");
+            assert!(out.is_empty(), "{seed}");
+            assert!(err.contains("--seed"), "{seed}: {err}");
+            assert!(err.contains(seed), "{seed}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{seed}: {err}");
+        }
+        // No `--variation` at all is a usage error, as for Monte Carlo.
+        let args = experiment_yield_args(&path, "divider", "out", "42", "1", &[], "0.25:0.5");
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("at least one --variation"), "{err}");
+        assert!(err.contains("Usage: icstudio"), "{err}");
         let _ = std::fs::remove_dir_all(root);
     }
 
