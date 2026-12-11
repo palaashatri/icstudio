@@ -2488,6 +2488,423 @@ fn simulate_history_line(record: &JsonValue) -> String {
     )
 }
 
+/// Maximum matching run-history entries shown by one Check readout:
+/// a GUI-only display bound (16, the same cap as the History readout
+/// above and the waveform statistics readout). Every matching record
+/// is still evaluated and counted; only the rendered lines are capped
+/// to the most recent 16 matching entries (in `seq` order), with the
+/// exact `showing last 16 of N entries` note naming the omitted head
+/// -- the History readout's cap pattern (see
+/// [`Workbench::run_experiment_check`]).
+const MAX_SIMULATE_CHECK_ENTRIES: usize = 16;
+
+/// The spec bounds of one Simulation-section experiment check: the
+/// GUI analogue of CLI `experiment check`'s `--min-yield` /
+/// `--mean-range` / `--max-objective` options.
+///
+/// Bound semantics (documented at the parsers below): a blank field
+/// gives no bound (`None` here); at least one bound is required to
+/// run a check at all. Skipped rules mirror the CLI exactly -- an
+/// entry whose kind has no corresponding bound is `skipped` naming
+/// the missing GUI field (the missing-bound check comes first, so a
+/// null-summary corners entry with no mean-range bound is skipped,
+/// not failed), and so is an entry of an unknown kind. The GUI/CLI
+/// name mapping in reasons is: `min-yield` field = CLI `--min-yield`,
+/// `mean-range` field = CLI `--mean-range`, `max-objective` field =
+/// CLI `--max-objective`; every other reason wording (including
+/// `no successful corners/samples`) is CLI-identical.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SimulateCheckBounds {
+    /// Minimum recorded `yield` fraction a yield entry must reach.
+    min_yield: Option<f64>,
+    /// Inclusive `[LOW, HIGH]` range a corners/montecarlo summary mean
+    /// or a sensitivity nominal output must lie in.
+    mean_range: Option<(f64, f64)>,
+    /// Maximum recorded `objective` an optimize entry must not exceed.
+    max_objective: Option<f64>,
+}
+
+/// Parses one scalar Simulation-section check bound field
+/// (`inspector-simulate-check-min-yield-input` /
+/// `inspector-simulate-check-max-objective-input`): a blank field
+/// (whitespace only) gives no bound (`None`); anything else must be
+/// a finite `f64`, echoed in the named error. No range restriction
+/// beyond finiteness, exactly as CLI `experiment check`
+/// (`parse_experiment_check_bound`): an out-of-range bound simply
+/// fails (or passes) every entry it applies to, which the per-entry
+/// reasons then state plainly. `field` is the GUI field name
+/// (`min-yield`/`max-objective`, the CLI `--min-yield` /
+/// `--max-objective` spellings without the dashes).
+fn parse_simulate_check_bound(text: &str, field: &str) -> Result<Option<f64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .map(Some)
+        .ok_or_else(|| {
+            format!("simulate check {field} requires a finite number, found '{trimmed}'")
+        })
+}
+
+/// Parses the Simulation section's mean-range check field
+/// (`inspector-simulate-check-mean-range-input`, CLI `--mean-range`):
+/// a blank field gives no bound (`None`); otherwise the text must be
+/// exactly two finite `f64` bounds separated by one `:`, with
+/// `low <= high` (`low == high` is allowed, an exact-value range),
+/// mirroring CLI `parse_experiment_check_mean_range` (and GUI
+/// [`parse_simulate_yield_spec`]) with this field's name. A missing
+/// or extra `:`, an unparseable bound, a non-finite bound, and
+/// `low > high` are named errors echoing the offending text.
+fn parse_simulate_check_mean_range(text: &str) -> Result<Option<(f64, f64)>, String> {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let invalid = |reason: String| {
+        format!("invalid simulate check mean-range '{text}': {reason}; expected LOW:HIGH")
+    };
+    let finite_arg = |part: &str, what: &str| -> Result<f64, String> {
+        let part = part.trim();
+        part.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| invalid(format!("{what} must be a finite number")))
+    };
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.len() != 2 {
+        return Err(invalid(format!(
+            "expected exactly one ':' separating LOW and HIGH, found {} part(s)",
+            parts.len()
+        )));
+    }
+    let low = finite_arg(parts[0], "low bound")?;
+    let high = finite_arg(parts[1], "high bound")?;
+    if low > high {
+        return Err(invalid(format!(
+            "bounds must satisfy low <= high (low > high), got ({low}, {high})"
+        )));
+    }
+    Ok(Some((low, high)))
+}
+
+/// Parses all three Simulation-section check bound fields, in field
+/// order (min-yield, mean-range, max-objective), so the first bad
+/// field names the error and nothing is evaluated.
+///
+/// At least one bound is required -- giving none (all three fields
+/// blank) is the named error listing the three GUI fields, mirroring
+/// CLI `experiment check`'s at-least-one-spec-bound usage error
+/// (CLI `--min-yield`/`--mean-range`/`--max-objective`). This check
+/// runs before the individual parses, as in the CLI.
+fn parse_simulate_check_bounds(
+    min_yield_text: &str,
+    mean_range_text: &str,
+    max_objective_text: &str,
+) -> Result<SimulateCheckBounds, String> {
+    if min_yield_text.trim().is_empty()
+        && mean_range_text.trim().is_empty()
+        && max_objective_text.trim().is_empty()
+    {
+        return Err(
+            "simulate check requires at least one spec bound: min-yield F64, \
+             mean-range LOW:HIGH, or max-objective F64"
+                .to_string(),
+        );
+    }
+    Ok(SimulateCheckBounds {
+        min_yield: parse_simulate_check_bound(min_yield_text, "min-yield")?,
+        mean_range: parse_simulate_check_mean_range(mean_range_text)?,
+        max_objective: parse_simulate_check_bound(max_objective_text, "max-objective")?,
+    })
+}
+
+/// Last Simulation-section experiment-check readout
+/// (`Workbench::run_experiment_check`): the evaluated/passed/failed/
+/// skipped counts over EVERY history record matching the open
+/// schematic, plus the most recent [`MAX_SIMULATE_CHECK_ENTRIES`]
+/// rendered entry lines (see [`simulate_check_readout`]).
+///
+/// Session-only UI state on the schematic canvas: never persisted,
+/// and the History and other experiment readouts are never touched
+/// by a Check click. A failed check (no bound given, an unparseable
+/// bound, or a corrupt/unreadable history log) keeps the previous
+/// readout untouched, mirroring the History readout's keep-on-failure
+/// choice; only a completed check replaces it.
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateCheckReadout {
+    /// Exact number of matching entries that were evaluated
+    /// (`passed + failed`; skipped entries are not evaluated).
+    evaluated: usize,
+    /// Exact number of matching entries that passed.
+    passed: usize,
+    /// Exact number of matching entries that failed.
+    failed: usize,
+    /// Exact number of matching entries skipped for a missing bound
+    /// (or an unknown kind).
+    skipped: usize,
+    /// Exact number of log records matching the open schematic,
+    /// including any entries beyond the display cap.
+    total: usize,
+    /// `(seq, rendered line)` in `seq` order for the shown entries:
+    /// `seq` is the record's sequence rendered for the element id
+    /// (`inspector-simulate-check-<seq>`) and `line` is
+    /// `#<seq> <kind> <status> <reason>` (see
+    /// [`simulate_check_entry`]).
+    lines: Vec<(String, String)>,
+}
+
+impl SimulateCheckReadout {
+    /// The summary line: the evaluated/passed/failed/skipped counts
+    /// over every matching entry (the display cap never truncates
+    /// the counts).
+    fn summary_line(&self) -> String {
+        format!(
+            "evaluated {} \u{00b7} passed {} \u{00b7} failed {} \u{00b7} skipped {}",
+            self.evaluated, self.passed, self.failed, self.skipped
+        )
+    }
+}
+
+/// Builds the Check readout for `schematic` from every parsed log
+/// record in `records` (the [`ExperimentStore::read_history`]
+/// output), evaluating against `bounds` exactly as CLI
+/// `experiment check` evaluates them (see
+/// [`simulate_check_entry`]): records are sorted into `seq` order
+/// (writer-produced logs already are; the stable sort matters only
+/// for a hand-edited log renumbered out of order), filtered to
+/// records naming `schematic` exactly, and EVERY matching record is
+/// evaluated and counted -- there is no cap on evaluation itself.
+/// Only the rendered lines are capped to the most recent
+/// [`MAX_SIMULATE_CHECK_ENTRIES`] matching entries (the History
+/// readout's cap pattern), in `seq` order.
+fn simulate_check_readout(
+    records: &[JsonValue],
+    schematic: &str,
+    bounds: &SimulateCheckBounds,
+) -> SimulateCheckReadout {
+    let mut matching: Vec<&JsonValue> = records
+        .iter()
+        .filter(|record| record.get("schematic").and_then(JsonValue::as_str) == Some(schematic))
+        .collect();
+    matching.sort_by_key(|record| simulate_check_seq(record));
+    let total = matching.len();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for record in &matching {
+        let kind = record
+            .get("kind")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default();
+        let (status, reason) = simulate_check_entry(record, kind, bounds);
+        match status {
+            "pass" => passed += 1,
+            "fail" => failed += 1,
+            _ => skipped += 1,
+        }
+        let seq = simulate_history_seq(record);
+        entries.push((seq.clone(), format!("#{seq} {kind} {status} {reason}")));
+    }
+    let evaluated = passed + failed;
+    let start = total.saturating_sub(MAX_SIMULATE_CHECK_ENTRIES);
+    SimulateCheckReadout {
+        evaluated,
+        passed,
+        failed,
+        skipped,
+        total,
+        lines: entries[start..].to_vec(),
+    }
+}
+
+/// The positive-integer `seq` of a validated history record as a
+/// number, for the Check readout's `seq`-order sort (the string form
+/// is [`simulate_history_seq`]). [`ExperimentStore::read_history`]
+/// has already validated a positive-integer `seq` on every record it
+/// returns, so the `0` fallback is unreachable through that reader.
+fn simulate_check_seq(record: &JsonValue) -> u64 {
+    simulate_history_seq(record).parse::<u64>().unwrap_or(0)
+}
+
+/// Evaluates one history `record` of the given `kind` against
+/// `bounds`, returning the entry status (`"pass"`, `"fail"`, or
+/// `"skipped"`) and its reason, mirroring CLI `experiment check`'s
+/// per-entry evaluation exactly:
+///
+/// - `yield`: pass iff the recorded `yield` is a finite number and
+///   `>=` the min-yield bound.
+/// - `corners`/`montecarlo`: pass iff the recorded inner `summary`
+///   is present with a finite `mean` inside the inclusive mean-range
+///   bound. A `null` (or mean-less) summary fails with the distinct
+///   reason `no successful corners/samples`.
+/// - `optimize`: pass iff the recorded `objective` is a finite
+///   number and `<=` the max-objective bound.
+/// - `sensitivity`: pass iff the recorded `nominal` lies in the
+///   mean-range bound (the documented CLI reuse of that bound for a
+///   measured output voltage).
+/// - An entry whose kind has no corresponding bound -- the
+///   missing-bound check comes first, so a null-summary corners
+///   entry with no mean-range bound is skipped, not failed -- or
+///   whose kind is none of the five recorded kinds is `skipped`
+///   with a reason naming the missing GUI bound field (the CLI
+///   reasons name its `--option` spellings instead; see
+///   [`SimulateCheckBounds`] for the mapping). A bound that applies
+///   but whose recorded metric is absent, `null`, or non-finite is
+///   a `fail` with a `no recorded ...` reason, never a pass.
+///
+/// Numbers in reasons use [`experiment_json_number`], the GUI mirror
+/// of the CLI's `json_number`, so the reason text is CLI-identical
+/// apart from the bound names.
+fn simulate_check_entry(
+    record: &JsonValue,
+    kind: &str,
+    bounds: &SimulateCheckBounds,
+) -> (&'static str, String) {
+    // The recorded per-kind summary object, if the record carries one
+    // at all; a missing/non-object summary simply yields no metric
+    // below, which is a `fail` (when a bound applies), not a crash.
+    let summary = record.get("summary");
+    let metric = |field: &str| simulate_check_number(summary.and_then(|value| value.get(field)));
+    match kind {
+        "yield" => match bounds.min_yield {
+            None => (
+                "skipped",
+                "no min-yield bound given for yield entries".to_string(),
+            ),
+            Some(min_yield) => match metric("yield") {
+                Some(value) if value >= min_yield => (
+                    "pass",
+                    format!(
+                        "yield {} >= min-yield {}",
+                        experiment_json_number(value),
+                        experiment_json_number(min_yield)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "yield {} below min-yield {}",
+                        experiment_json_number(value),
+                        experiment_json_number(min_yield)
+                    ),
+                ),
+                None => ("fail", "no recorded yield".to_string()),
+            },
+        },
+        "corners" | "montecarlo" => match bounds.mean_range {
+            None => (
+                "skipped",
+                format!("no mean-range bound given for {kind} entries"),
+            ),
+            Some((low, high)) => {
+                let mean = simulate_check_number(
+                    summary
+                        .and_then(|value| value.get("summary"))
+                        .and_then(|value| value.get("mean")),
+                );
+                match mean {
+                    Some(mean) if (low..=high).contains(&mean) => (
+                        "pass",
+                        format!(
+                            "mean {} within mean-range {}:{}",
+                            experiment_json_number(mean),
+                            experiment_json_number(low),
+                            experiment_json_number(high)
+                        ),
+                    ),
+                    Some(mean) => (
+                        "fail",
+                        format!(
+                            "mean {} outside mean-range {}:{}",
+                            experiment_json_number(mean),
+                            experiment_json_number(low),
+                            experiment_json_number(high)
+                        ),
+                    ),
+                    // A null inner summary (no corner/sample
+                    // succeeded) or a mean-less one: distinctly
+                    // named, never an out-of-range verdict on a
+                    // measurement that does not exist.
+                    None => ("fail", "no successful corners/samples".to_string()),
+                }
+            }
+        },
+        "optimize" => match bounds.max_objective {
+            None => (
+                "skipped",
+                "no max-objective bound given for optimize entries".to_string(),
+            ),
+            Some(max_objective) => match metric("objective") {
+                Some(value) if value <= max_objective => (
+                    "pass",
+                    format!(
+                        "objective {} <= max-objective {}",
+                        experiment_json_number(value),
+                        experiment_json_number(max_objective)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "objective {} above max-objective {}",
+                        experiment_json_number(value),
+                        experiment_json_number(max_objective)
+                    ),
+                ),
+                None => ("fail", "no recorded objective".to_string()),
+            },
+        },
+        "sensitivity" => match bounds.mean_range {
+            // The sensitivity `nominal` is a measured output voltage:
+            // the same mean-range bound and inclusive-range semantics
+            // as a corners/montecarlo mean (see the type docs).
+            None => (
+                "skipped",
+                "no mean-range bound given for sensitivity entries".to_string(),
+            ),
+            Some((low, high)) => match metric("nominal") {
+                Some(value) if (low..=high).contains(&value) => (
+                    "pass",
+                    format!(
+                        "nominal {} within mean-range {}:{}",
+                        experiment_json_number(value),
+                        experiment_json_number(low),
+                        experiment_json_number(high)
+                    ),
+                ),
+                Some(value) => (
+                    "fail",
+                    format!(
+                        "nominal {} outside mean-range {}:{}",
+                        experiment_json_number(value),
+                        experiment_json_number(low),
+                        experiment_json_number(high)
+                    ),
+                ),
+                None => ("fail", "no recorded nominal".to_string()),
+            },
+        },
+        other => (
+            "skipped",
+            format!("unknown kind '{other}'; no spec bound applies to this kind"),
+        ),
+    }
+}
+
+/// The finite `f64` a recorded JSON number denotes, if it is a number
+/// at all and finite (JSON parse already rejects non-finite literal
+/// spellings, but a parsed `1e999` is infinite) -- CLI
+/// `experiment_check_number`.
+fn simulate_check_number(value: Option<&JsonValue>) -> Option<f64> {
+    value
+        .and_then(JsonValue::as_f64)
+        .filter(|number| number.is_finite())
+}
+
 /// The montecarlo/yield variations of one GUI run in the primitive
 /// form the shared history descriptor builders in `icstudio-project`
 /// consume, mirroring CLI/MCP `experiment_history_variations`:
@@ -3553,6 +3970,13 @@ struct SchematicCanvas {
     /// History read (a corrupt log line), and replaced only by the
     /// next successful read -- see [`Workbench::show_experiment_history`].
     simulation_history: Option<SimulateHistoryReadout>,
+    /// Last experiment-check readout of the Simulation section;
+    /// `None` until a Check click completes. Kept (not cleared) by a
+    /// later whole-action check failure (no bound given, an
+    /// unparseable bound, or a corrupt/unreadable history log), and
+    /// replaced only by the next completed check -- see
+    /// [`Workbench::run_experiment_check`].
+    simulation_check: Option<SimulateCheckReadout>,
     /// Explicit canvas positions from the UI placement sidecar, persisted
     /// as UI session state. Shadowed per-instance by IR positions.
     placements: BTreeMap<String, ScenePoint>,
@@ -5243,6 +5667,20 @@ struct SchematicForm {
     /// that default (see [`parse_simulate_sensitivity_step_scale`]),
     /// read by every Sensitivity run.
     sensitivity_step_scale: Entity<InputState>,
+    /// Check min-yield bound (a finite number; CLI `--min-yield`),
+    /// read by every Check run. A blank field gives no bound (see
+    /// [`parse_simulate_check_bound`]); at least one of the three
+    /// check bounds must be given (see
+    /// [`parse_simulate_check_bounds`]).
+    check_min_yield: Entity<InputState>,
+    /// Check mean-range bound (`LOW:HIGH`, inclusive; CLI
+    /// `--mean-range`), read by every Check run. A blank field gives
+    /// no bound (see [`parse_simulate_check_mean_range`]).
+    check_mean_range: Entity<InputState>,
+    /// Check max-objective bound (a finite number; CLI
+    /// `--max-objective`), read by every Check run. A blank field
+    /// gives no bound (see [`parse_simulate_check_bound`]).
+    check_max_objective: Entity<InputState>,
 }
 
 /// Per-signal [`Summary`] statistics computed for the waveform
@@ -6536,6 +6974,7 @@ impl Workbench {
             simulation_optimize: None,
             simulation_sensitivity: None,
             simulation_history: None,
+            simulation_check: None,
             placements: BTreeMap::new(),
             selected_label: None,
             selected_pins: Vec::new(),
@@ -6618,6 +7057,7 @@ impl Workbench {
                 simulation_optimize: None,
                 simulation_sensitivity: None,
                 simulation_history: None,
+                simulation_check: None,
                 placements,
                 selected_label: None,
                 selected_pins: Vec::new(),
@@ -11641,6 +12081,106 @@ impl Workbench {
         }
     }
 
+    /// Evaluates the run history of the open schematic against the
+    /// typed spec bounds from its Check button
+    /// (`inspector-simulate-check-button`, in the Simulation
+    /// section's experiment area), mirroring CLI `experiment check`
+    /// over [`ExperimentStore::read_history`] filtered to the OPEN
+    /// schematic -- the GUI analogue of the CLI's `--schematic`
+    /// filter (there is no kind filter here: every recorded kind is
+    /// evaluated, as an unfiltered CLI check does).
+    ///
+    /// Bound semantics (see [`SimulateCheckBounds`] and the parsers):
+    /// a blank field gives no bound; at least one bound is required;
+    /// entries whose kind has no given bound (or whose kind is
+    /// unknown) are `skipped` naming the missing GUI field, with the
+    /// CLI's `--option` spellings mapped to the GUI field names in
+    /// the reasons and every other wording CLI-identical. A missing
+    /// history file is an empty history, not an error: the check
+    /// completes with every count zero.
+    ///
+    /// On a completed check the readout (see
+    /// [`SimulateCheckReadout`]) replaces any previous Check readout:
+    /// the summary line (`inspector-simulate-check-summary`:
+    /// evaluated/passed/failed/skipped counts over EVERY matching
+    /// entry -- display never caps evaluation) plus the most recent
+    /// [`MAX_SIMULATE_CHECK_ENTRIES`] entry rows
+    /// (`inspector-simulate-check-<seq>`: seq, kind, status, reason;
+    /// exact `showing last 16 of N entries` note when truncated),
+    /// and `last_error` is cleared -- a completed check with failing
+    /// entries is still a completed check in the GUI (the CLI's
+    /// exit-1-on-failure has no GUI analogue; failures are rows).
+    ///
+    /// Whole-action failures keep any previous Check readout
+    /// untouched, exactly as a failed History read keeps the History
+    /// readout:
+    ///
+    /// - no editable schematic session (or no created form) is open:
+    ///   the named error `no schematic is open` in `last_error` (the
+    ///   inspector error slot shared with the other experiment
+    ///   actions). The Check controls are rendered only with an
+    ///   editable session, like every other experiment control, so
+    ///   this branch is the defensive named error for a
+    ///   direct/programmatic invocation with no session (ephemeral
+    ///   or no canvas).
+    /// - no bound given (all three fields blank), or a bound that
+    ///   does not parse (a non-finite scalar, or a mean-range that is
+    ///   not `LOW:HIGH` with `low <= high`): the parser's named
+    ///   error in `last_error`.
+    /// - the log cannot be read or a line is corrupt: the store
+    ///   error verbatim in `last_error` (for a corrupt line it names
+    ///   the 1-based physical line).
+    ///
+    /// The History and other experiment readouts are never touched
+    /// by a Check click, and a check records no history line (it is
+    /// a read-only evaluation, as in CLI/MCP).
+    fn run_experiment_check(&mut self, cx: &mut Context<Self>) {
+        let Some((root, name, min_yield_text, mean_range_text, max_objective_text)) =
+            self.schematic.as_ref().and_then(|canvas| {
+                let session = canvas.session.as_ref()?;
+                let form = session.form.as_ref()?;
+                Some((
+                    session.root.clone(),
+                    session.name.clone(),
+                    form.check_min_yield.read(cx).value().to_string(),
+                    form.check_mean_range.read(cx).value().to_string(),
+                    form.check_max_objective.read(cx).value().to_string(),
+                ))
+            })
+        else {
+            self.last_error = Some("no schematic is open".to_string());
+            return;
+        };
+        // Whole-action bound validation, in CLI order (at-least-one
+        // bound, then each bound parses) before the log is read. Any
+        // failure keeps the previous readout (see the docs above).
+        let bounds = match parse_simulate_check_bounds(
+            &min_yield_text,
+            &mean_range_text,
+            &max_objective_text,
+        ) {
+            Ok(bounds) => bounds,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        match ExperimentStore::read_history(&root) {
+            Ok(records) => {
+                let readout = simulate_check_readout(&records, &name, &bounds);
+                if let Some(canvas) = self.schematic.as_mut() {
+                    canvas.simulation_check = Some(readout);
+                }
+                self.last_error = None;
+            }
+            Err(error) => {
+                // The store error verbatim (it names the corrupt
+                // line); the previous readout is kept (see above).
+                self.last_error = Some(error.to_string());
+            }
+        }
+    }
+
     /// Creates the editing form on first render; an [`InputState`] needs a window.
     ///
     /// A queued saved-experiment load (`experiment_panel_load`, from a
@@ -11788,6 +12328,14 @@ impl Workbench {
                     None => SIMULATE_SENSITIVITY_STEP_SCALE.to_string(),
                 })
             }),
+            // The three experiment-check bound fields start blank:
+            // a blank field gives no bound, and a check with all
+            // three blank is the named at-least-one-bound error (see
+            // `parse_simulate_check_bounds`). They are not saved-setup
+            // fields, so a queued experiment load never names them.
+            check_min_yield: cx.new(|cx| InputState::new(window, cx)),
+            check_mean_range: cx.new(|cx| InputState::new(window, cx)),
+            check_max_objective: cx.new(|cx| InputState::new(window, cx)),
         });
         self.experiment_panel_load = None;
         // Applying the queued load as the new fields' defaults is a
@@ -31119,7 +31667,15 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             // (see the measured joining failures above). The history
             // readout itself renders only after a History click,
             // below the yield readout, so the untouched panel does
-            // not grow either.
+            // not grow either. The experiment-check controls were
+            // measured against joining this row too and do not fit:
+            // with the three bound fields and the Check button added
+            // here, the Check button fell outside the 288 px
+            // inspector at the fields' min-content widths and was
+            // not visible/clickable in the headless tests (while
+            // History, earlier in the row, stayed clickable), so the
+            // check fields and button take their own row below the
+            // yield row (see the render-site note there).
             simulation = simulation.child(
                 div()
                     .flex()
@@ -31216,6 +31772,67 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  window: &mut Window,
                                  cx: &mut Context<Workbench>| {
                                     this.apply_experiment_save("yield", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
+            // Experiment-check bounds row (measured, not assumed):
+            // joining the three bound fields and the Check button
+            // onto the History micro-row above pushed the Check
+            // button outside the 288 px inspector at the fields'
+            // min-content widths (it was not visible/clickable in
+            // the headless check tests, while History stayed
+            // clickable), and every other experiment row is already
+            // full (see the measured joining failures above), so
+            // this row stands alone. It is appended last among the
+            // control rows, displacing nothing above it; the check
+            // tests use the taller window helper (like the yield,
+            // sensitivity, optimize, Monte Carlo, and history tests
+            // above), assertions unchanged. Blank semantics ride on
+            // the Check button tooltip and are documented in full
+            // on `parse_simulate_check_bounds`; the readout renders
+            // below the History readout, only after a completed
+            // check, so the untouched panel grows by this one row.
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(text_field(
+                        "inspector-simulate-check-min-yield-input",
+                        "min-yield",
+                        &form.check_min_yield,
+                    ))
+                    .child(text_field(
+                        "inspector-simulate-check-mean-range-input",
+                        "mean-range",
+                        &form.check_mean_range,
+                    ))
+                    .child(text_field(
+                        "inspector-simulate-check-max-objective-input",
+                        "max-objective",
+                        &form.check_max_objective,
+                    ))
+                    .child(
+                        Button::new("inspector-simulate-check-button")
+                            .label("Check")
+                            .compact()
+                            .tooltip(
+                                "Check the open schematic's recorded experiment history \
+                                 against the spec bounds typed here (blank field: no \
+                                 bound; at least one bound required): min-yield is a \
+                                 finite minimum yield fraction, mean-range is \
+                                 LOW:HIGH inclusive, max-objective is a finite maximum \
+                                 objective",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 _: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.run_experiment_check(cx);
                                     cx.notify();
                                 },
                             )),
@@ -31404,6 +32021,47 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                         ),
                     ));
                 }
+            }
+            simulation = simulation.child(readout);
+        }
+        // Experiment-check readout: the summary line
+        // (`inspector-simulate-check-summary`: evaluated/passed/
+        // failed/skipped counts over every matching entry) plus one
+        // row per shown entry (`inspector-simulate-check-<seq>`:
+        // seq, kind, status, reason -- see `simulate_check_entry`),
+        // display-capped at the most recent
+        // [`MAX_SIMULATE_CHECK_ENTRIES`] matching entries with the
+        // exact `showing last 16 of N entries` note when truncated
+        // (evaluation itself is uncapped; the counts stay exact).
+        // Rendered only after a completed check; a whole-action
+        // failure keeps it untouched. It renders last, after the
+        // History readout, so appending it moves nothing above it.
+        if let Some(check) = canvas.simulation_check.as_ref() {
+            let mut readout = div()
+                .id("inspector-simulate-check-readout")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap(gpui_kit::px(space.hairline))
+                .child(info_row(
+                    "inspector-simulate-check-summary",
+                    check.summary_line(),
+                ));
+            for (seq, line) in &check.lines {
+                readout = readout.child(info_row(
+                    format!("inspector-simulate-check-{seq}"),
+                    line.clone(),
+                ));
+            }
+            if check.total > check.lines.len() {
+                readout = readout.child(info_row(
+                    "inspector-simulate-check-truncation-note",
+                    format!(
+                        "showing last {} of {} entries",
+                        check.lines.len(),
+                        check.total
+                    ),
+                ));
             }
             simulation = simulation.child(readout);
         }
@@ -36517,6 +37175,15 @@ mod tests {
     }
 
     /// Temp project holding the stored inverter, opened in a workbench.
+    ///
+    /// The taller window rationale: the experiment-check bound row
+    /// below the yield row (it does not fit the History row at
+    /// 288 px; see the render-site note there) makes the inspector
+    /// content one row taller, so in the sparse-solver test the
+    /// second Simulate click (after the first run's readout rows
+    /// appear) fell below the visible fold at the default height.
+    /// The helper grows rather than the assertions in the tests
+    /// using it changing.
     fn inverter_workbench(
         cx: &mut TestAppContext,
         project: &str,
@@ -36531,7 +37198,7 @@ mod tests {
         .expect("create project");
         SchematicStore::save(root.path(), 0, &inverter_fixture()).expect("save inverter");
         let workbench = Workbench::open_schematic(root.path(), "inverter").expect("open inverter");
-        let (window, _content) = open_workbench(cx, workbench);
+        let (window, _content) = open_tall_workbench(cx, workbench);
         (root, window)
     }
 
@@ -40812,10 +41479,13 @@ mod tests {
     ///
     /// The taller window rationale: the History button joins the
     /// sensitivity Save micro-row below the corners/Monte Carlo/
-    /// optimize/sensitivity rows, and the history readout renders
-    /// below every experiment readout, so at the default height the
-    /// button and the readout lines fall below the visible fold the
-    /// headless harness clicks and reads in (the same reason
+    /// optimize/sensitivity rows, the experiment-check fields and
+    /// button take the row below the yield row (they do not fit the
+    /// History row at 288 px; see the render-site note there), and
+    /// the history and check readouts render below every experiment
+    /// readout, so at the default height the buttons and the
+    /// readout lines fall below the visible fold the headless
+    /// harness clicks and reads in (the same reason
     /// `montecarlo_workbench` is tall). Assertions are unchanged.
     fn history_workbench(
         cx: &mut TestAppContext,
@@ -41594,6 +42264,504 @@ mod tests {
                 .find("inspector-error")
                 .value()
                 .expect("no-schematic history error")
+                .to_string();
+            assert!(error.contains("no schematic is open"), "{error}");
+        })
+        .unwrap();
+    }
+
+    /// The three experiment-check bound field states of the open
+    /// session form, in field order (min-yield, mean-range,
+    /// max-objective).
+    fn check_form_states(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> (Entity<InputState>, Entity<InputState>, Entity<InputState>) {
+        cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.check_min_yield.clone(),
+                form.check_mean_range.clone(),
+                form.check_max_objective.clone(),
+            )
+        })
+    }
+
+    /// Seeds one run-history entry directly through the shared store
+    /// (`summary_json` is the record's `summary` member text).
+    fn append_check_history(root: &Path, kind: &str, schematic: &str, summary_json: &str) {
+        let summary = icstudio_platform::json::parse(summary_json).expect("seed summary");
+        ExperimentStore::append_history(
+            root,
+            &ExperimentHistoryRecord {
+                kind: kind.to_string(),
+                schematic: schematic.to_string(),
+                measure: "out".to_string(),
+                setup: None,
+                summary,
+                input_hash: "00".to_string(),
+            },
+        )
+        .expect("seed divider history");
+    }
+
+    #[test]
+    fn simulate_check_parsers_blank_bounds_and_skipped_precedence() {
+        // No bound given (all fields blank, whitespace included) is
+        // the named error listing the three GUI fields.
+        let error = parse_simulate_check_bounds("", "  ", "").expect_err("no bounds must fail");
+        assert!(error.contains("at least one spec bound"), "{error}");
+        for field in ["min-yield", "mean-range", "max-objective"] {
+            assert!(error.contains(field), "{error}");
+        }
+        // A blank field gives no bound; a given field parses trimmed.
+        let bounds = parse_simulate_check_bounds(" 0.5 ", "", "").expect("min-yield parses");
+        assert_eq!(bounds.min_yield, Some(0.5));
+        assert_eq!(bounds.mean_range, None);
+        assert_eq!(bounds.max_objective, None);
+        // Finite checks name the non-finite/unparseable field.
+        for text in ["abc", "NaN", "inf"] {
+            let error = parse_simulate_check_bound(text, "min-yield")
+                .expect_err("bad scalar bound must fail");
+            assert!(
+                error.contains("simulate check min-yield requires a finite number"),
+                "{error}"
+            );
+            assert!(error.contains(text), "{error}");
+        }
+        // The mean-range grammar: exactly one ':', finite bounds,
+        // low <= high (CLI `experiment check` parity).
+        let bounds = parse_simulate_check_mean_range(" 0.4 : 0.45 ").expect("mean-range parses");
+        assert_eq!(bounds, Some((0.4, 0.45)));
+        for (text, expected) in [
+            ("0.5", "exactly one ':'"),
+            ("inf:1", "must be a finite number"),
+            ("0.6:0.5", "low <= high"),
+        ] {
+            let error =
+                parse_simulate_check_mean_range(text).expect_err("bad mean-range must fail");
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("mean-range"), "{error}");
+        }
+
+        // Skipped precedence (CLI parity): with only a min-yield
+        // bound, a null-summary corners entry and a sensitivity
+        // entry are skipped naming the missing mean-range, never
+        // failed for their (missing) measurements.
+        let parse = |text: &str| icstudio_platform::json::parse(text).expect("history record");
+        let records = vec![
+            parse(
+                r#"{"seq":1,"kind":"corners","schematic":"divider","measure":"out","setup":null,"summary":{"failed":1,"summary":null},"inputHash":"00"}"#,
+            ),
+            parse(
+                r#"{"seq":2,"kind":"sensitivity","schematic":"divider","measure":"out","setup":null,"summary":{"nominal":0.5},"inputHash":"00"}"#,
+            ),
+        ];
+        let bounds = SimulateCheckBounds {
+            min_yield: Some(0.5),
+            mean_range: None,
+            max_objective: None,
+        };
+        let readout = simulate_check_readout(&records, "divider", &bounds);
+        assert_eq!(
+            readout.summary_line(),
+            "evaluated 0 \u{00b7} passed 0 \u{00b7} failed 0 \u{00b7} skipped 2"
+        );
+        assert_eq!(readout.lines.len(), 2);
+        assert_eq!(
+            readout.lines[0].1,
+            "#1 corners skipped no mean-range bound given for corners entries"
+        );
+        assert_eq!(
+            readout.lines[1].1,
+            "#2 sensitivity skipped no mean-range bound given for sensitivity entries"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_check_evaluates_seeded_history_with_gui_bound_names(cx: &mut TestAppContext) {
+        let (root, window, content) = history_workbench(cx, "simulate-check-evaluates");
+        let (min_yield_state, mean_range_state, max_objective_state) =
+            check_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-check-button")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-check-readout")
+                    .is_none(),
+                "no check readout until Check is clicked"
+            );
+
+            // Seed mixed kinds through the shared store (an
+            // optimize entry the given bounds skip, a null-summary
+            // corners entry, an unknown kind, and one record for
+            // another schematic that the open-schematic filter
+            // excludes).
+            append_check_history(
+                root.path(),
+                "corners",
+                "divider",
+                r#"{"failed":0,"summary":{"count":2,"mean":0.42,"stddev":0.1,"min":0.4,"max":0.44,"p05":0.4,"p50":0.42,"p95":0.44}}"#,
+            );
+            append_check_history(
+                root.path(),
+                "yield",
+                "divider",
+                r#"{"passing":4,"samples":4,"yield":1,"failedMeasures":0}"#,
+            );
+            append_check_history(
+                root.path(),
+                "optimize",
+                "divider",
+                r#"{"objective":0.05,"iterations":3,"converged":true}"#,
+            );
+            append_check_history(
+                root.path(),
+                "sensitivity",
+                "divider",
+                r#"{"nominal":0.5}"#,
+            );
+            append_check_history(
+                root.path(),
+                "corners",
+                "divider",
+                r#"{"failed":2,"summary":null}"#,
+            );
+            append_check_history(
+                root.path(),
+                "yield",
+                "divider",
+                r#"{"passing":0,"samples":4,"yield":0,"failedMeasures":4}"#,
+            );
+            append_check_history(
+                root.path(),
+                "montecarlo",
+                "divider",
+                r#"{"failed":0,"summary":{"count":4,"mean":0.44,"stddev":0.1,"min":0.4,"max":0.48,"p05":0.4,"p50":0.44,"p95":0.48}}"#,
+            );
+            append_check_history(
+                root.path(),
+                "mystery",
+                "divider",
+                r#"{}"#,
+            );
+            append_check_history(
+                root.path(),
+                "corners",
+                "other",
+                r#"{"failed":0,"summary":{"count":2,"mean":0.99}}"#,
+            );
+
+            // CLI `--min-yield 0.5 --mean-range 0.4:0.45` in GUI
+            // field form (max-objective left blank).
+            set_input_value(window, cx, &min_yield_state, "0.5");
+            set_input_value(window, cx, &mean_range_state, "0.4:0.45");
+            set_input_value(window, cx, &max_objective_state, "");
+            window.click("inspector-simulate-check-button", cx);
+
+            // A completed check clears the inspector error even
+            // though entries failed (failures are rows, not an
+            // error), and the counts cover every matching entry:
+            // the other schematic's record is filtered out.
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-simulate-check-summary").value(),
+                Some("evaluated 6 \u{00b7} passed 3 \u{00b7} failed 3 \u{00b7} skipped 2")
+            );
+            let line = |seq: u64| {
+                window
+                    .find(format!("inspector-simulate-check-{seq}"))
+                    .value()
+                    .expect("check entry line")
+                    .to_string()
+            };
+            assert_eq!(
+                line(1),
+                "#1 corners pass mean 0.42 within mean-range 0.4:0.45"
+            );
+            assert_eq!(line(2), "#2 yield pass yield 1 >= min-yield 0.5");
+            assert_eq!(
+                line(3),
+                "#3 optimize skipped no max-objective bound given for optimize entries"
+            );
+            assert_eq!(
+                line(4),
+                "#4 sensitivity fail nominal 0.5 outside mean-range 0.4:0.45"
+            );
+            assert_eq!(line(5), "#5 corners fail no successful corners/samples");
+            assert_eq!(line(6), "#6 yield fail yield 0 below min-yield 0.5");
+            assert_eq!(
+                line(7),
+                "#7 montecarlo pass mean 0.44 within mean-range 0.4:0.45"
+            );
+            assert_eq!(
+                line(8),
+                "#8 mystery skipped unknown kind 'mystery'; no spec bound applies to this kind"
+            );
+            assert!(
+                window.try_find("inspector-simulate-check-9").is_none(),
+                "another schematic's entry is filtered out"
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-check-truncation-note")
+                    .is_none(),
+                "no truncation note at or under the display cap"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_check_failures_keep_the_previous_readout(cx: &mut TestAppContext) {
+        let (root, window, content) = history_workbench(cx, "simulate-check-keep-readout");
+        let (min_yield_state, mean_range_state, max_objective_state) =
+            check_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            append_check_history(
+                root.path(),
+                "yield",
+                "divider",
+                r#"{"passing":4,"samples":4,"yield":1,"failedMeasures":0}"#,
+            );
+            append_check_history(
+                root.path(),
+                "corners",
+                "divider",
+                r#"{"failed":0,"summary":{"count":2,"mean":0.42}}"#,
+            );
+
+            // No bounds: the named error listing the three fields,
+            // and no readout (nothing completed yet).
+            window.click("inspector-simulate-check-button", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("no-bounds check error")
+                .to_string();
+            assert!(error.contains("at least one spec bound"), "{error}");
+            for field in ["min-yield", "mean-range", "max-objective"] {
+                assert!(error.contains(field), "{error}");
+            }
+            assert!(
+                window
+                    .try_find("inspector-simulate-check-readout")
+                    .is_none(),
+                "a failed check renders no readout"
+            );
+
+            // A completed check replaces the readout and clears the
+            // error.
+            set_input_value(window, cx, &min_yield_state, "0.5");
+            set_input_value(window, cx, &mean_range_state, "0.4:0.45");
+            window.click("inspector-simulate-check-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let good_summary = window
+                .find("inspector-simulate-check-summary")
+                .value()
+                .expect("check summary")
+                .to_string();
+            assert_eq!(
+                good_summary,
+                "evaluated 2 \u{00b7} passed 2 \u{00b7} failed 0 \u{00b7} skipped 0"
+            );
+            let good_line = window
+                .find("inspector-simulate-check-1")
+                .value()
+                .expect("check entry line")
+                .to_string();
+
+            let kept = |window: &Window| {
+                assert_eq!(
+                    window.find("inspector-simulate-check-summary").value(),
+                    Some(good_summary.as_str()),
+                    "the previous check readout is kept"
+                );
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-check-1")
+                        .value()
+                        .map(|v| v.to_string()),
+                    Some(good_line.clone())
+                );
+            };
+            let error_text = |window: &Window| {
+                window
+                    .find("inspector-error")
+                    .value()
+                    .expect("check error")
+                    .to_string()
+            };
+
+            // All bounds blank again: named error, readout kept.
+            set_input_value(window, cx, &min_yield_state, "");
+            set_input_value(window, cx, &mean_range_state, "");
+            set_input_value(window, cx, &max_objective_state, "");
+            window.click("inspector-simulate-check-button", cx);
+            assert!(
+                error_text(window).contains("at least one spec bound"),
+                "{}",
+                error_text(window)
+            );
+            kept(window);
+
+            // A non-finite scalar bound: named parse error, kept.
+            set_input_value(window, cx, &min_yield_state, "abc");
+            window.click("inspector-simulate-check-button", cx);
+            let error = error_text(window);
+            assert!(
+                error.contains("simulate check min-yield requires a finite number"),
+                "{error}"
+            );
+            assert!(error.contains("abc"), "{error}");
+            kept(window);
+
+            // An inverted mean-range: named parse error, kept.
+            set_input_value(window, cx, &min_yield_state, "");
+            set_input_value(window, cx, &mean_range_state, "0.6:0.5");
+            window.click("inspector-simulate-check-button", cx);
+            let error = error_text(window);
+            assert!(
+                error.contains("invalid simulate check mean-range '0.6:0.5'"),
+                "{error}"
+            );
+            assert!(error.contains("low <= high"), "{error}");
+            kept(window);
+
+            // A corrupt history line: the store's named error
+            // verbatim, readout kept (the History choice).
+            set_input_value(window, cx, &mean_range_state, "0.4:0.45");
+            let history_path = ExperimentStore::history_path(root.path());
+            let mut text = std::fs::read_to_string(&history_path).expect("history log text");
+            text.push_str("not json\n");
+            std::fs::write(&history_path, text).expect("corrupt history log");
+            window.click("inspector-simulate-check-button", cx);
+            let error = error_text(window);
+            assert!(
+                error.contains("invalid experiment history line 3"),
+                "{error}"
+            );
+            assert!(error.contains("history.jsonl"), "{error}");
+            kept(window);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_check_display_caps_at_16_with_exact_counts(cx: &mut TestAppContext) {
+        let (root, window, content) = history_workbench(cx, "simulate-check-capped");
+        let (min_yield_state, _mean_range_state, _max_objective_state) =
+            check_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // 20 matching entries (all passing the min-yield bound)
+            // plus one for another schematic (filtered out). Every
+            // matching entry is evaluated and counted; only the
+            // display is capped at the last 16.
+            for _ in 0..20 {
+                append_check_history(
+                    root.path(),
+                    "yield",
+                    "divider",
+                    r#"{"passing":4,"samples":4,"yield":1,"failedMeasures":0}"#,
+                );
+            }
+            append_check_history(
+                root.path(),
+                "yield",
+                "other",
+                r#"{"passing":4,"samples":4,"yield":1,"failedMeasures":0}"#,
+            );
+            set_input_value(window, cx, &min_yield_state, "0.5");
+            window.click("inspector-simulate-check-button", cx);
+
+            assert!(window.try_find("inspector-error").is_none());
+            assert_eq!(
+                window.find("inspector-simulate-check-summary").value(),
+                Some("evaluated 20 \u{00b7} passed 20 \u{00b7} failed 0 \u{00b7} skipped 0")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-check-truncation-note")
+                    .value(),
+                Some("showing last 16 of 20 entries")
+            );
+            for seq in [1, 4] {
+                assert!(
+                    window
+                        .try_find(format!("inspector-simulate-check-{seq}"))
+                        .is_none(),
+                    "seq {seq} is beyond the display cap"
+                );
+            }
+            assert!(window.try_find("inspector-simulate-check-5").is_some());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-check-20")
+                    .value()
+                    .map(|v| v.to_string()),
+                Some("#20 yield pass yield 1 >= min-yield 0.5".to_string())
+            );
+            assert!(
+                window.try_find("inspector-simulate-check-21").is_none(),
+                "another schematic's entry is filtered out"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_check_without_a_schematic_is_a_named_error(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // No schematic (and no project) open. The taller window is
+        // used like the other history/check tests so the helper
+        // choice is uniform; the assertions do not depend on the
+        // height.
+        let workbench = Workbench::new(None, None);
+        let (window, content) = open_tall_workbench(cx, workbench);
+        // The Check controls are rendered only with an editable
+        // session (like every other experiment control), so the
+        // no-schematic branch is exercised by invoking the action
+        // directly, as documented on `run_experiment_check`.
+        content.update(cx, |workbench, cx| {
+            workbench.run_experiment_check(cx);
+        });
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("inspector-simulate-check-button").is_none());
+            assert!(
+                window
+                    .try_find("inspector-simulate-check-readout")
+                    .is_none()
+            );
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("no-schematic check error")
                 .to_string();
             assert!(error.contains("no schematic is open"), "{error}");
         })
@@ -51836,13 +53004,14 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     /// Like [`schematic_window`] in the taller window, for the
     /// pending-via drag tests only: the Simulation section's Monte
     /// Carlo row (one added inspector row below the corners rows; the
-    /// optimize and sensitivity rows have since landed below it)
-    /// shifts the headless canvas fit at the default window height
-    /// enough that the drag preview dot stops following the pointer,
-    /// failing those tests' exact coordinate assertions. The taller
-    /// window keeps the fit stable without touching those assertions;
-    /// every other `schematic_window` test still runs at the default
-    /// height (see also `editable_tall_window`).
+    /// optimize, sensitivity, and experiment-check bound rows have
+    /// since landed below it) shifts the headless canvas fit at the
+    /// default window height enough that the drag preview dot stops
+    /// following the pointer, failing those tests' exact coordinate
+    /// assertions. The taller window keeps the fit stable without
+    /// touching those assertions; every other `schematic_window`
+    /// test still runs at the default height (see also
+    /// `editable_tall_window`).
     fn schematic_tall_window(
         cx: &mut TestAppContext,
         schematic: Schematic,
@@ -53717,7 +54886,11 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
 
     #[gpui_kit::test]
     fn delete_after_pending_via_drag_pops_last_placed_via(cx: &mut TestAppContext) {
-        let (root, window) = schematic_window(cx, wire_creation_fixture());
+        // The taller window: see `schematic_tall_window` (the added
+        // Simulation-section experiment rows, most recently the
+        // experiment-check bound row, shift the canvas fit at the
+        // default height).
+        let (root, window) = schematic_tall_window(cx, wire_creation_fixture());
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.render_frame(cx);
