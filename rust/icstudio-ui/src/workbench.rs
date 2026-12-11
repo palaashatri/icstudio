@@ -33,11 +33,11 @@ use icstudio_lvs::LvsReport;
 use icstudio_models::{PcellCache, PcellRegistry};
 use icstudio_pdk::{DevicePackage, DisplayCodec, DisplayResources};
 use icstudio_project::{
-    DefDesign, Geometry, Layout, LayoutCell, LayoutError, LayoutShape, LayoutStore,
-    LayoutStoreError, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
-    RoutingLayer, TechnologyStore, Transform as LayoutTransform, ViaSpec, ViewLink, ViewLinks,
-    parse_def, parse_lef, read_gds, read_oasis, route_nets as route_layout_nets, write_def,
-    write_gds, write_lef, write_oasis,
+    DefDesign, ExperimentStore, Geometry, Layout, LayoutCell, LayoutError, LayoutShape,
+    LayoutStore, LayoutStoreError, LinkKind, PreferredDirection, Rect as LayoutRect, RouterOptions,
+    RoutingLayer, StoredExperiment, TechnologyStore, Transform as LayoutTransform, ViaSpec,
+    ViewLink, ViewLinks, parse_def, parse_lef, read_gds, read_oasis,
+    route_nets as route_layout_nets, write_def, write_gds, write_lef, write_oasis,
 };
 use icstudio_results::{
     ResultSet, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst, read_vcd,
@@ -1087,6 +1087,24 @@ struct StoredDesigns {
     /// beside the designs but excluded from [`StoredDesigns::is_empty`] and
     /// [`StoredDesigns::total`]: a stored technology is not a design file.
     technologies: Vec<String>,
+    /// Saved experiment names (`ExperimentStore::list`, sorted by
+    /// name), mirroring `technologies` above: only names are kept
+    /// here, and Show re-opens the setup from the store. Listed
+    /// beside the designs but excluded from
+    /// [`StoredDesigns::is_empty`] and [`StoredDesigns::total`] for
+    /// the same reason as technologies: a saved setup is not a
+    /// design file. `list` validates every stored file, so a corrupt
+    /// file leaves this empty (whole-list failure, mirroring CLI
+    /// `experiment list`) and records its named error in
+    /// `experiment_list_error` instead.
+    experiments: Vec<String>,
+    /// First saved-experiment listing failure, shown as
+    /// `error: <message>` in the shared `experiment-error` label (the
+    /// same slot show/delete failures use; see
+    /// [`Workbench::show_experiment`]). Kept out of `error` above so the
+    /// experiment controls own their whole-list failure, as the
+    /// technology operation errors own theirs in `technology-error`.
+    experiment_list_error: Option<String>,
     /// First listing error, shown in the Hierarchy panel.
     error: Option<String>,
 }
@@ -5199,6 +5217,30 @@ pub struct Workbench {
     /// failures leave it unchanged, so a stale revision stays stale
     /// (and keeps conflicting) until the technology is shown again.
     technology_selected_revision: Option<u64>,
+    /// Last successful saved-experiment show confirmation, rendered in
+    /// the `experiment-show-confirmation` label; cleared by the next
+    /// saved-experiment failure or by a delete success.
+    experiment_show_confirmation: Option<String>,
+    /// Last successful saved-experiment delete confirmation, rendered
+    /// in the `experiment-delete-confirmation` label; cleared by the
+    /// next saved-experiment failure or by a show success.
+    experiment_delete_confirmation: Option<String>,
+    /// Last saved-experiment show/delete failure, rendered as
+    /// `error: <message>` in the shared `experiment-error` label;
+    /// cleared by the next saved-experiment success. This one shared
+    /// error is deliberate (the two confirmations above stay
+    /// distinct): the controls are one compact block, so a single
+    /// error line is the latest outcome of whichever operation just
+    /// ran — the same convention as `technology_error`. A whole-list
+    /// failure from `refresh_stored` shares this slot through
+    /// [`StoredDesigns::experiment_list_error`] when no operation
+    /// error is current.
+    ///
+    /// Run-from-GUI is out of scope for this slice: saved setups run
+    /// via CLI/MCP (`experiment run` / `experiment.run`), and loading
+    /// a shown spec into the panel fields is a future slice, so no
+    /// shown-experiment selection is remembered here.
+    experiment_error: Option<String>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -5655,6 +5697,9 @@ impl Workbench {
             technology_selected: None,
             technology_selected_library: None,
             technology_selected_revision: None,
+            experiment_show_confirmation: None,
+            experiment_delete_confirmation: None,
+            experiment_error: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -5868,6 +5913,22 @@ impl Workbench {
         match TechnologyStore::list(&root) {
             Ok(names) => stored.technologies = names,
             Err(error) => stored.error = Some(error.to_string()),
+        }
+        // Saved experiments share this refresh hook (the technologies
+        // above): `ExperimentStore::list` is sorted and validates every
+        // stored file, so one corrupt file fails the whole list with
+        // its named error (`invalid experiment '<name>': ...`, as CLI
+        // `experiment list`/`show` do) and leaves `experiments` empty —
+        // no partial list is rendered. The named error lands in
+        // `experiment_list_error`, shown in the shared `experiment-error`
+        // slot beside the controls. With no project root (the early
+        // return above) `stored` stays the default, so the experiment
+        // controls render nothing, mirroring the empty store.
+        match ExperimentStore::list(&root) {
+            Ok(listed) => {
+                stored.experiments = listed.into_iter().map(|stored| stored.name).collect();
+            }
+            Err(error) => stored.experiment_list_error = Some(error.to_string()),
         }
         self.stored = stored;
     }
@@ -16483,6 +16544,133 @@ impl Workbench {
         cx.notify();
     }
 
+    /// Opens the saved experiment `name` and shows its one-line
+    /// summary, mirroring CLI `experiment show` (the stored document
+    /// `{"kind":KIND,"spec":{...}}` through the shared
+    /// [`ExperimentStore`], as MCP `experiment.show` does).
+    ///
+    /// Bounds: display only. Run-from-GUI is out of scope for this
+    /// slice — saved setups run via CLI/MCP (`experiment run`), and
+    /// loading the shown spec into the panel fields is a future
+    /// slice — so nothing is remembered as a selection and nothing
+    /// is written. The summary (`showed experiment '<name>': kind
+    /// <kind>, schematic <schematic>, measure <measure>`) takes
+    /// `schematic` and `measure` from the spec fields of the same
+    /// names, present for every kind in the store's shallow
+    /// validation; see [`experiment_summary`] for the extraction and
+    /// its `?` fallback.
+    ///
+    /// With no project root open this is the named error
+    /// `no project root is open`. A missing setup is the store's
+    /// named `unknown experiment '<name>'`; a corrupt stored file is
+    /// its named `invalid experiment '<name>': ...` (names are
+    /// trimmed, then validated by [`ExperimentStore::open`]). On
+    /// success the confirmation is recorded in
+    /// `experiment_show_confirmation` — rendered in the
+    /// `experiment-show-confirmation` label — the shared
+    /// `experiment_error` and the delete confirmation are cleared,
+    /// and the summary is returned. On failure the message is
+    /// recorded in `experiment_error`, both confirmations are
+    /// cleared, and nothing is written.
+    pub fn show_experiment(&mut self, name: &str) -> Result<String, String> {
+        match self.show_experiment_inner(name) {
+            Ok(confirmation) => {
+                self.experiment_error = None;
+                self.experiment_show_confirmation = Some(confirmation.clone());
+                self.experiment_delete_confirmation = None;
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.experiment_show_confirmation = None;
+                self.experiment_delete_confirmation = None;
+                self.experiment_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Opens `name` from the store and formats its summary, in CLI
+    /// order (see [`Workbench::show_experiment`]).
+    fn show_experiment_inner(&self, name: &str) -> Result<String, String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let stored =
+            ExperimentStore::open(&root, name.trim()).map_err(|error| error.to_string())?;
+        Ok(experiment_summary(&stored))
+    }
+
+    /// Deletes the saved experiment `name`, mirroring CLI
+    /// `experiment delete` (and MCP `experiment.delete`) through the
+    /// shared [`ExperimentStore`].
+    ///
+    /// Bounds: the store removes the named file without reading or
+    /// validating it, so a corrupt stored file can still be deleted
+    /// by name exactly as through the CLI (in the GUI a corrupt file
+    /// never reaches a Delete button, because the whole-list failure
+    /// renders no buttons; a file corrupted after listing still
+    /// deletes). A missing setup is the named error
+    /// `unknown experiment '<name>'`; with no project root open this
+    /// is `no project root is open`.
+    ///
+    /// On success the confirmation (`deleted experiment '<name>'`,
+    /// the name as validated by the store) is recorded in
+    /// `experiment_delete_confirmation` — rendered in the
+    /// `experiment-delete-confirmation` label — the shared
+    /// `experiment_error` and the show confirmation are cleared, the
+    /// stored listing is refreshed so the deleted setup's buttons
+    /// disappear, and the confirmation is returned. On failure the
+    /// message is recorded in `experiment_error`, both confirmations
+    /// are cleared, and nothing is removed.
+    pub fn delete_experiment(&mut self, name: &str) -> Result<String, String> {
+        match self.delete_experiment_inner(name) {
+            Ok(confirmation) => {
+                self.experiment_error = None;
+                self.experiment_show_confirmation = None;
+                self.experiment_delete_confirmation = Some(confirmation.clone());
+                self.refresh_stored();
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.experiment_show_confirmation = None;
+                self.experiment_delete_confirmation = None;
+                self.experiment_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Removes `name` from the store and formats the delete
+    /// confirmation, in CLI order (see
+    /// [`Workbench::delete_experiment`]).
+    fn delete_experiment_inner(&self, name: &str) -> Result<String, String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let checked =
+            ExperimentStore::delete(&root, name.trim()).map_err(|error| error.to_string())?;
+        Ok(format!("deleted experiment '{checked}'"))
+    }
+
+    /// Applies a saved-experiment list button click to Show. The
+    /// outcome lands in `experiment_show_confirmation` /
+    /// `experiment_error` (see [`Workbench::show_experiment`]).
+    fn apply_experiment_show(&mut self, name: &str, cx: &mut Context<Self>) {
+        let _ = self.show_experiment(name);
+        cx.notify();
+    }
+
+    /// Applies a saved-experiment delete button click to Delete. The
+    /// outcome lands in `experiment_delete_confirmation` /
+    /// `experiment_error` and the refreshed listing (see
+    /// [`Workbench::delete_experiment`]).
+    fn apply_experiment_delete(&mut self, name: &str, cx: &mut Context<Self>) {
+        let _ = self.delete_experiment(name);
+        cx.notify();
+    }
+
     /// Name currently typed into the workspace field.
     fn workspace_name_value(&self, cx: &Context<Self>) -> String {
         self.workspace_name
@@ -18315,6 +18503,9 @@ struct HierarchyPanels<'a> {
     /// Stored-technology import/show/update/export controls of the
     /// Stored designs section (after the LEF file controls).
     technology_controls: StoredTechnologyControls<'a>,
+    /// Saved-experiment show/delete controls of the Stored designs
+    /// section (after the stored-technology controls).
+    experiment_controls: StoredExperimentControls<'a>,
     /// Explicitly loaded display resources naming and colouring the LSW.
     display_resources: Option<&'a DisplayResources>,
     /// Last display-resources load or restore error, shown in the LSW.
@@ -18345,6 +18536,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         schematic_file,
         lef_file,
         technology_controls,
+        experiment_controls,
         display_resources,
         display_error,
         probed_net,
@@ -18386,6 +18578,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_file,
                 lef_file,
                 technology_controls,
+                experiment_controls,
                 cx,
             ));
 
@@ -18461,6 +18654,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
                 schematic_file,
                 lef_file,
                 technology_controls,
+                experiment_controls,
                 cx,
             ));
             content = content.child(empty_state(
@@ -18638,6 +18832,47 @@ struct StoredTechnologyControls<'a> {
     error: Option<&'a str>,
 }
 
+/// Borrowed state the saved-experiment show/delete controls render
+/// (see [`Workbench::show_experiment`] and
+/// [`Workbench::delete_experiment`]). Display/storage only: running a
+/// saved setup from the GUI is out of scope for this slice (CLI/MCP
+/// `experiment run` only), so nothing here remembers a selection.
+struct StoredExperimentControls<'a> {
+    /// Saved experiment names, sorted (`ExperimentStore::list` via
+    /// [`Workbench::refresh_stored`]); the render bounds how many
+    /// become rows (see `stored_experiment_controls`).
+    experiments: &'a [String],
+    /// Whole-list listing failure from `refresh_stored`, shown as
+    /// `error: <message>` in the shared `experiment-error` label when
+    /// no show/delete failure is current (see `experiment_error` on
+    /// [`Workbench`]).
+    list_error: Option<&'a str>,
+    /// Last show confirmation, shown in `experiment-show-confirmation`.
+    show_confirmation: Option<&'a str>,
+    /// Last delete confirmation, shown in
+    /// `experiment-delete-confirmation`.
+    delete_confirmation: Option<&'a str>,
+    /// Last show/delete failure, shown as `error: <message>` in the
+    /// shared `experiment-error` label.
+    error: Option<&'a str>,
+}
+
+impl StoredExperimentControls<'_> {
+    /// Whether the render would show anything: any experiments, any
+    /// confirmation, or any error (operation or list). An empty store
+    /// in a project-less or experiment-less workbench has none of
+    /// these, so the section does not attach the controls at all —
+    /// no element and not even a flex gap — keeping the panel
+    /// byte-for-byte as tall as before this surface existed.
+    fn has_content(&self) -> bool {
+        !self.experiments.is_empty()
+            || self.show_confirmation.is_some()
+            || self.delete_confirmation.is_some()
+            || self.error.is_some()
+            || self.list_error.is_some()
+    }
+}
+
 /// Stored design files beside the project DB: listed by name, opened on click.
 ///
 /// This Hierarchy section is the workbench's single surface that lists and
@@ -18649,7 +18884,9 @@ struct StoredTechnologyControls<'a> {
 /// beside those create forms under the same list. The "Schematic file" CDL/Spectre
 /// export/import controls sit beside the layout file controls, and the
 /// "LEF file" inspect/emit controls sit beside those, and the
-/// stored-technology import/show/update/export controls sit beside those.
+/// stored-technology import/show/update/export controls sit beside those,
+/// and the saved-experiment show/delete controls sit beside those (only
+/// when they have content; see [`StoredExperimentControls::has_content`]).
 #[allow(clippy::too_many_arguments)]
 fn stored_designs_section(
     stored: &StoredDesigns,
@@ -18661,6 +18898,7 @@ fn stored_designs_section(
     schematic_file: SchematicFileControls<'_>,
     lef_file: LefFileControls<'_>,
     technology_controls: StoredTechnologyControls<'_>,
+    experiment_controls: StoredExperimentControls<'_>,
     cx: &mut Context<Workbench>,
 ) -> gpui_kit::Div {
     let mut section = div()
@@ -18696,7 +18934,7 @@ fn stored_designs_section(
                 .text_color(ink(palette.error)),
         );
     }
-    section
+    let section = section
         .child(layout_create_controls(
             layout_create_name,
             layout_create_error,
@@ -18710,7 +18948,16 @@ fn stored_designs_section(
         .child(layout_file_controls(layout_file, cx))
         .child(schematic_file_controls(schematic_file, cx))
         .child(lef_file_controls(lef_file, cx))
-        .child(stored_technology_controls(technology_controls, cx))
+        .child(stored_technology_controls(technology_controls, cx));
+    // Saved experiments attach only with content (see
+    // `StoredExperimentControls::has_content`): an empty store — the
+    // common case, and every project-less workbench — adds no element
+    // and no flex gap, so fold-sensitive rows below do not move.
+    if experiment_controls.has_content() {
+        section.child(stored_experiment_controls(experiment_controls, cx))
+    } else {
+        section
+    }
 }
 
 /// Typed name plus Create button for a new empty layout, under the stored
@@ -19816,6 +20063,183 @@ fn stored_technology_controls(
         controls = controls.child(
             Label::new(format!("error: {error}"))
                 .id("technology-error")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.error)),
+        );
+    }
+    controls
+}
+
+/// Maximum saved-experiment rows rendered in the saved-experiment
+/// list: the same bound as the stored-technology list
+/// ([`MAX_STORED_TECHNOLOGIES_SHOWN`]). The store list itself is
+/// unbounded and sorted ([`ExperimentStore::list`]); only the
+/// rendering is bounded, and a truncation is always visible in the
+/// exact-count `experiment-list-count` note (see
+/// `stored_experiment_controls`).
+const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
+
+/// One-line summary of a shown saved experiment:
+/// `showed experiment '<name>': kind <kind>, schematic <schematic>,
+/// measure <measure>`.
+///
+/// Extraction: `schematic` and `measure` are read from the spec fields
+/// of the same names — present as strings for every kind (`corners`,
+/// `montecarlo`, `optimize`, `sensitivity`, `yield`) under the
+/// store's shallow validation, which `open`/`list` have already
+/// applied before a stored setup can reach this helper. The `?`
+/// fallback is therefore defensive only: it keeps the helper total
+/// (no panic, no second error path) if a spec shape ever slipped
+/// past validation, while a corrupt stored file itself never gets
+/// here — it fails earlier as the named `invalid experiment
+/// '<name>': ...` error. `kind` is the validated stored kind.
+fn experiment_summary(stored: &StoredExperiment) -> String {
+    let schematic = stored
+        .spec
+        .get("schematic")
+        .and_then(|value| value.as_str())
+        .unwrap_or("?");
+    let measure = stored
+        .spec
+        .get("measure")
+        .and_then(|value| value.as_str())
+        .unwrap_or("?");
+    format!(
+        "showed experiment '{}': kind {}, schematic {schematic}, measure {measure}",
+        stored.name, stored.kind
+    )
+}
+
+/// Saved-experiment show/delete controls under the stored-technology
+/// controls (see [`Workbench::show_experiment`] and
+/// [`Workbench::delete_experiment`] for the CLI/MCP-mirroring
+/// semantics).
+///
+/// Element ids: one Show button per rendered experiment,
+/// `experiment-show-<name>` (labelled with the name), plus one
+/// compact delete button beside it on the same row,
+/// `experiment-delete-<name>` (labelled `\u{00d7}`); show
+/// confirmation `experiment-show-confirmation`; delete confirmation
+/// `experiment-delete-confirmation`; the one shared failure label
+/// `experiment-error` (`error: <message>`) for show, delete, and a
+/// whole-list listing failure; and, when truncated, the exact-count
+/// `experiment-list-count` note. The delete label is a single
+/// multiplication-sign glyph so name + delete fit the narrow panel
+/// on one row (width measured by the tests using ordinary short
+/// setup names; a very long name still gets its own row).
+///
+/// Run-from-GUI is out of scope for this slice: saved setups run via
+/// CLI/MCP (`experiment run` / `experiment.run`); loading a shown
+/// spec into the panel fields is a future slice.
+///
+/// List bound: at most the first [`MAX_STORED_EXPERIMENTS_SHOWN`]
+/// setups of the sorted store list become rows (no header row, like
+/// the neighbouring technology list); when the store holds more, an
+/// `experiment-list-count` note gives the exact total (`showing
+/// first 8 of <n> experiments`), so the bound is never silent.
+///
+/// An empty store renders no rows and no placeholder (and the
+/// section does not attach these controls at all — see
+/// [`StoredExperimentControls::has_content`]); a whole-list failure
+/// (one corrupt stored file) likewise renders no rows, with its
+/// named error in `experiment-error`. Confirmations and errors
+/// render even when the list is empty (a delete of the last setup
+/// leaves its confirmation behind).
+///
+/// Compactness: rows stack one per experiment (each row height is
+/// one compact button), conditional on content — the common empty
+/// case adds nothing to the panel, so fold-sensitive rows elsewhere
+/// do not move; the new tests use the tall window (see
+/// `open_tall_workbench`) because with experiments present these
+/// rows sit below every other Stored designs control.
+fn stored_experiment_controls(
+    controls_state: StoredExperimentControls<'_>,
+    cx: &mut Context<Workbench>,
+) -> gpui_kit::Div {
+    let StoredExperimentControls {
+        experiments,
+        list_error,
+        show_confirmation,
+        delete_confirmation,
+        error,
+    } = controls_state;
+    let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
+
+    for experiment in experiments.iter().take(MAX_STORED_EXPERIMENTS_SHOWN) {
+        let experiment_name = experiment.clone();
+        let delete_name = experiment.clone();
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(gpui_kit::px(space.xs));
+        row = row.child(
+            Button::new(format!("experiment-show-{experiment}"))
+                .label(experiment.clone())
+                .compact()
+                .tooltip(format!("Show saved experiment '{experiment}'"))
+                .accessibility_label(format!("Show saved experiment {experiment}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.apply_experiment_show(&experiment_name, cx);
+                        cx.notify();
+                    },
+                )),
+        );
+        row = row.child(
+            Button::new(format!("experiment-delete-{experiment}"))
+                .label("\u{00d7}")
+                .compact()
+                .tooltip(format!("Delete saved experiment '{experiment}'"))
+                .accessibility_label(format!("Delete saved experiment {experiment}"))
+                .on_click(cx.listener(
+                    move |this: &mut Workbench,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Workbench>| {
+                        this.apply_experiment_delete(&delete_name, cx);
+                        cx.notify();
+                    },
+                )),
+        );
+        controls = controls.child(row);
+    }
+    if experiments.len() > MAX_STORED_EXPERIMENTS_SHOWN {
+        controls = controls.child(
+            Label::new(format!(
+                "showing first {MAX_STORED_EXPERIMENTS_SHOWN} of {} experiments",
+                experiments.len()
+            ))
+            .id("experiment-list-count")
+            .text_size(gpui_kit::px(type_.caption))
+            .text_color(ink(palette.muted)),
+        );
+    }
+    if let Some(confirmation) = show_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("experiment-show-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(confirmation) = delete_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("experiment-delete-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    // One shared error slot: a show/delete failure wins; otherwise a
+    // whole-list listing failure (named, with no rows rendered above).
+    if let Some(error) = error.or(list_error) {
+        controls = controls.child(
+            Label::new(format!("error: {error}"))
+                .id("experiment-error")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.error)),
         );
@@ -22247,6 +22671,15 @@ fn dock_content(
                                 .technology_update_confirmation
                                 .as_deref(),
                             error: workbench.technology_error.as_deref(),
+                        },
+                        experiment_controls: StoredExperimentControls {
+                            experiments: &workbench.stored.experiments,
+                            list_error: workbench.stored.experiment_list_error.as_deref(),
+                            show_confirmation: workbench.experiment_show_confirmation.as_deref(),
+                            delete_confirmation: workbench
+                                .experiment_delete_confirmation
+                                .as_deref(),
+                            error: workbench.experiment_error.as_deref(),
                         },
                         display_resources: workbench.display_resources.as_ref(),
                         display_error: workbench.display_error.as_deref(),
@@ -41661,6 +42094,325 @@ END LIBRARY
                 .expect("list technologies")
                 .len(),
             10
+        );
+    }
+
+    /// Seeds one saved experiment through the shared store (the same
+    /// `ExperimentStore::save_new` the CLI/MCP save paths use).
+    fn save_saved_experiment(root: &Path, name: &str, kind: &str, spec_text: &str) {
+        let spec = icstudio_platform::json::parse(spec_text).expect("parse experiment spec");
+        icstudio_project::ExperimentStore::save_new(root, name, kind, &spec)
+            .expect("store saved experiment");
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiments_show_and_delete_round_trip(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        save_saved_experiment(
+            root.path(),
+            "corner-setup",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        );
+        save_saved_experiment(
+            root.path(),
+            "mc-setup",
+            "montecarlo",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the saved-experiment controls sit below
+        // the stored-designs list, both create forms, the layout
+        // file controls, the schematic file controls, the LEF file
+        // controls, and the stored-technology controls in the
+        // Hierarchy panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Both seeded setups are listed, each with its Show name
+            // button and its compact `×` delete button on the row.
+            assert!(window.try_find("experiment-show-corner-setup").is_some());
+            assert!(window.try_find("experiment-delete-corner-setup").is_some());
+            assert!(window.try_find("experiment-show-mc-setup").is_some());
+            assert!(window.try_find("experiment-delete-mc-setup").is_some());
+            assert!(window.try_find("experiment-list-count").is_none());
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            assert!(window.try_find("experiment-delete-confirmation").is_none());
+            assert!(window.try_find("experiment-error").is_none());
+
+            // Show: one-line summary with name, kind, schematic, and
+            // measure extracted from the stored spec.
+            window.click("experiment-show-mc-setup", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert!(window.try_find("experiment-delete-confirmation").is_none());
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "showed experiment 'mc-setup': kind montecarlo, schematic divider, \
+                 measure out"
+            );
+
+            // Showing the other kind replaces the summary line.
+            window.click("experiment-show-corner-setup", cx);
+            window.render_frame(cx);
+            let confirmation = window
+                .find("experiment-show-confirmation")
+                .value()
+                .expect("experiment-show confirmation label")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                "showed experiment 'corner-setup': kind corners, schematic divider, \
+                 measure out"
+            );
+
+            // Delete: confirmation, the row is gone from the refreshed
+            // list, and the other setup remains.
+            window.click("experiment-delete-mc-setup", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            let confirmation = window
+                .find("experiment-delete-confirmation")
+                .value()
+                .expect("experiment-delete confirmation label")
+                .to_string();
+            assert_eq!(confirmation, "deleted experiment 'mc-setup'");
+            assert!(window.try_find("experiment-show-mc-setup").is_none());
+            assert!(window.try_find("experiment-delete-mc-setup").is_none());
+            assert!(window.try_find("experiment-show-corner-setup").is_some());
+            assert!(window.try_find("experiment-delete-corner-setup").is_some());
+            assert!(
+                !icstudio_project::ExperimentStore::path(root.path(), "mc-setup")
+                    .expect("deleted experiment path")
+                    .exists()
+            );
+        })
+        .unwrap();
+
+        // On disk: only the surviving setup remains in the store.
+        let listed: Vec<String> = icstudio_project::ExperimentStore::list(root.path())
+            .expect("list experiments")
+            .into_iter()
+            .map(|stored| stored.name)
+            .collect();
+        assert_eq!(listed, ["corner-setup"]);
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiments_corrupt_file_fails_whole_list_with_named_error(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        save_saved_experiment(
+            root.path(),
+            "good-setup",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+        );
+        // A corrupt stored file beside the valid one: `list` validates
+        // every file, so the whole list fails (mirroring CLI list/show).
+        std::fs::create_dir_all(icstudio_project::ExperimentStore::root(root.path()))
+            .expect("create experiments directory");
+        std::fs::write(
+            icstudio_project::ExperimentStore::root(root.path()).join("broken.json"),
+            "not json",
+        )
+        .expect("write corrupt experiment");
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the saved-experiment controls (here, only
+        // their shared error slot) sit below every other Stored
+        // designs control in the Hierarchy panel, outside the default
+        // window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // No partial list: even the valid setup gets no buttons.
+            assert!(window.try_find("experiment-show-good-setup").is_none());
+            assert!(window.try_find("experiment-delete-good-setup").is_none());
+            assert!(window.try_find("experiment-list-count").is_none());
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            assert!(window.try_find("experiment-delete-confirmation").is_none());
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: invalid experiment 'broken':"),
+                "{error}"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiments_list_is_bounded_with_an_exact_count_note(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        for index in 0..9 {
+            save_saved_experiment(
+                root.path(),
+                &format!("exp{index:02}"),
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"}"#,
+            );
+        }
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: the saved-experiment list sits below the
+        // stored-designs list, both create forms, the layout file
+        // controls, the schematic file controls, the LEF file
+        // controls, and the stored-technology controls in the
+        // Hierarchy panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The first 8 sorted names become rows; the rest do not.
+            assert!(window.try_find("experiment-show-exp00").is_some());
+            assert!(window.try_find("experiment-delete-exp00").is_some());
+            assert!(window.try_find("experiment-show-exp07").is_some());
+            assert!(window.try_find("experiment-delete-exp07").is_some());
+            assert!(window.try_find("experiment-show-exp08").is_none());
+            assert!(window.try_find("experiment-delete-exp08").is_none());
+            let note = window
+                .find("experiment-list-count")
+                .value()
+                .expect("experiment list count label")
+                .to_string();
+            assert_eq!(note, "showing first 8 of 9 experiments");
+        })
+        .unwrap();
+
+        assert_eq!(
+            icstudio_project::ExperimentStore::list(root.path())
+                .expect("list experiments")
+                .len(),
+            9
+        );
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiments_empty_store_renders_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        // The taller window: where the saved-experiment controls
+        // would sit (below every other Stored designs control) is
+        // outside the default window's visible fold, so absence is
+        // asserted at the tall height the populated tests use.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Empty store: no rows, no placeholder, no count note.
+            assert!(window.try_find("experiment-show-anything").is_none());
+            assert!(window.try_find("experiment-delete-anything").is_none());
+            assert!(window.try_find("experiment-list-count").is_none());
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            assert!(window.try_find("experiment-delete-confirmation").is_none());
+            assert!(window.try_find("experiment-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiments_without_a_project_render_nothing(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let workbench = Workbench::new(None, None);
+        // The taller window: same rationale as the empty-store test —
+        // the controls' would-be position is below the fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Project-less: the stored listing is empty, so (like the
+            // empty store) the experiment controls render nothing.
+            assert!(window.try_find("experiment-show-anything").is_none());
+            assert!(window.try_find("experiment-delete-anything").is_none());
+            assert!(window.try_find("experiment-list-count").is_none());
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            assert!(window.try_find("experiment-delete-confirmation").is_none());
+            assert!(window.try_find("experiment-error").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn saved_experiment_show_and_delete_of_missing_or_projectless_are_named_errors() {
+        // No project root open: both operations are the named error
+        // and land in the shared experiment error slot.
+        let mut projectless = Workbench::new(None, None);
+        for error in [
+            projectless.show_experiment("setup1").unwrap_err(),
+            projectless.delete_experiment("setup1").unwrap_err(),
+        ] {
+            assert_eq!(error, "no project root is open");
+            assert_eq!(
+                projectless.experiment_error.as_deref(),
+                Some("no project root is open")
+            );
+            assert!(projectless.experiment_show_confirmation.is_none());
+            assert!(projectless.experiment_delete_confirmation.is_none());
+        }
+
+        // With a project open, a missing setup is the store's named
+        // `unknown experiment '<name>'` for both operations.
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        assert_eq!(
+            workbench.show_experiment("missing").unwrap_err(),
+            "unknown experiment 'missing'"
+        );
+        assert_eq!(
+            workbench.experiment_error.as_deref(),
+            Some("unknown experiment 'missing'")
+        );
+        assert!(workbench.experiment_show_confirmation.is_none());
+        assert!(workbench.experiment_delete_confirmation.is_none());
+        assert_eq!(
+            workbench.delete_experiment("missing").unwrap_err(),
+            "unknown experiment 'missing'"
+        );
+        assert_eq!(
+            workbench.experiment_error.as_deref(),
+            Some("unknown experiment 'missing'")
+        );
+        assert!(workbench.experiment_show_confirmation.is_none());
+        assert!(workbench.experiment_delete_confirmation.is_none());
+    }
+
+    #[test]
+    fn experiment_summary_renders_question_mark_for_missing_spec_fields() {
+        // Defensive fallback only: `open`/`list` validation guarantees
+        // string `schematic`/`measure` for every kind, so a spec
+        // missing them cannot reach the GUI summary; the helper still
+        // renders `?` instead of panicking (see `experiment_summary`).
+        let stored = StoredExperiment {
+            name: "partial".to_string(),
+            kind: "corners".to_string(),
+            spec: icstudio_platform::json::parse(r#"{"param":"rval"}"#).expect("parse spec"),
+            document: icstudio_platform::json::parse("{}").expect("parse document"),
+        };
+        assert_eq!(
+            experiment_summary(&stored),
+            "showed experiment 'partial': kind corners, schematic ?, measure ?"
         );
     }
 
