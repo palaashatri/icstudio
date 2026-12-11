@@ -394,7 +394,8 @@ impl WaveformImportFormat {
 /// import format, and vice versa. With VCD selected the export behaves
 /// byte-identically to the pre-FST controls (same typed-path resolution,
 /// threshold parsing, and confirmation wording); only the FST arm below
-/// is new.
+/// is new. The FST-A (analog) arm below is likewise new and leaves the
+/// VCD/digital-FST behaviour byte-identical when it is not selected.
 ///
 /// FST export route and bound (the documented bound for this GUI export,
 /// mirroring CLI `results_export_fst_bytes` and MCP
@@ -425,25 +426,71 @@ impl WaveformImportFormat {
 ///   `exported FST '<path>' (N signals, B bytes)`, where `N` is the
 ///   signal count and `B` the serialized/written byte count (the VCD
 ///   confirmation stays `exported VCD '<path>' (N signals)`).
+/// - Analog FST-A route (`FstAnalog`, chip ids
+///   `waveform-export-format-fst-analog` on the centre panel and
+///   `vcd-export-format-fst-analog` in the Signals panel, label
+///   `FST-A`): the current view's result set is passed to
+///   [`write_fst`](icstudio_results::write_fst) DIRECTLY — no
+///   digitization and no `write_vcd`/`read_vcd` round trip —
+///   mirroring MCP `waveform.export_fst` with `analog: true` (its
+///   `fst-analog` format). Stored signal names survive verbatim and
+///   the writer classifies each signal scalar/vector/real, so
+///   fractional and negative values ride as reals; the same writer
+///   bound applies (the axis must still be integer-valued: a
+///   fractional axis is refused with the same
+///   `cannot export run '<runId>' as fst: ...` wording as the
+///   digital route).
+/// - Threshold decision for analog (documented at the FST-A chip
+///   tooltip, the threshold-field hint, and here): a non-blank typed
+///   threshold — or `Some(threshold)` passed to
+///   [`Workbench::export_fst_analog`] — is the named error
+///   [`FST_ANALOG_THRESHOLD_ERROR`] and writes nothing. This mirrors
+///   MCP's rejection of the `analog`+`threshold` combination and the
+///   GUI's malformed-threshold precedent ([`parse_export_threshold`]
+///   names a bad threshold before anything is written rather than
+///   silently ignoring typed text); a silent ignore would misreport
+///   the export. A blank field / `None` proceeds with no threshold.
+/// - Analog ordering and wording mirror the digital route with the
+///   `FST-A` distinction: bytes are fully serialized BEFORE parent
+///   creation/write (a refusal creates nothing and leaves an existing
+///   destination untouched), filesystem failures read
+///   `cannot export FST-A '<path>': ...`, and success confirms
+///   `exported FST-A '<path>' (N signals, B bytes)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WaveformExportFormat {
     #[default]
     Vcd,
     Fst,
+    /// Analog FST: stored values written directly with `write_fst`,
+    /// no threshold digitization (see the type docs).
+    FstAnalog,
 }
 
 impl WaveformExportFormat {
     /// Formats offered by the export chips, VCD first (the default).
-    const ALL: [WaveformExportFormat; 2] = [WaveformExportFormat::Vcd, WaveformExportFormat::Fst];
+    const ALL: [WaveformExportFormat; 3] = [
+        WaveformExportFormat::Vcd,
+        WaveformExportFormat::Fst,
+        WaveformExportFormat::FstAnalog,
+    ];
 
     /// Uppercase chip/button label.
     fn label(self) -> &'static str {
         match self {
             WaveformExportFormat::Vcd => "VCD",
             WaveformExportFormat::Fst => "FST",
+            WaveformExportFormat::FstAnalog => "FST-A",
         }
     }
 }
+
+/// Named error when a threshold is combined with analog FST-A export,
+/// shared by the typed-field route and [`Workbench::export_fst_analog`]
+/// so the wording cannot drift (see [`WaveformExportFormat`] for why
+/// this is a named error rather than a silent ignore).
+const FST_ANALOG_THRESHOLD_ERROR: &str = "export threshold cannot be combined with FST-A \
+                                         (analog) export; analog export writes stored values \
+                                         directly with no threshold digitization";
 
 /// Default routing grid for the layout editor's "Route net" action, in
 /// database units: the draw tools' snap step ([`ds::draw::SNAP_DBU`]), so
@@ -7786,6 +7833,99 @@ impl Workbench {
             .map_err(|error| format!("cannot export FST '{}': {error}", path.display()))?;
         Ok(format!(
             "exported FST '{}' ({signals} signals, {byte_count} bytes)",
+            path.display()
+        ))
+    }
+
+    /// Exports the current waveform result set as an analog FST file,
+    /// mirroring MCP `waveform.export_fst` with `analog: true` (format
+    /// `fst-analog` there, the `FST-A` chip/confirmation here).
+    ///
+    /// Route and bound: see [`WaveformExportFormat`] — the current
+    /// view's result set goes to [`write_fst`](icstudio_results::write_fst)
+    /// DIRECTLY (no digitization, no VCD round trip), fully serialized
+    /// BEFORE parent directories are created or the output is written,
+    /// so a refused export (for example a fractional axis) writes
+    /// nothing and leaves any existing destination untouched. Parent
+    /// directories are then created as needed and an existing file is
+    /// truncated and replaced, exactly like the digital FST export.
+    ///
+    /// Threshold decision: `threshold` must be `None`. Any `Some(_)`
+    /// (finite or not) is [`FST_ANALOG_THRESHOLD_ERROR`], checked
+    /// before the results lookup, mirroring MCP's rejection of the
+    /// `analog`+`threshold` combination and the GUI's named-error
+    /// malformed-threshold precedent (see [`WaveformExportFormat`]).
+    ///
+    /// On success the confirmation text
+    /// (`exported FST-A '<path>' (N signals, B bytes)`) is recorded in
+    /// the shared `waveform_export_confirmation` slot, shown in both
+    /// export controls, and returned. On any failure (empty path, a
+    /// supplied threshold, no waveform results, a serialization
+    /// refusal named `cannot export run '<runId>' as fst: ...` — the
+    /// same prefix as the digital route — or an unwritable path named
+    /// `cannot export FST-A '<path>': ...`) the message is recorded in
+    /// the shared `waveform_export_error` slot — rendered as
+    /// `error: <message>` — returned as `Err`, and the waveform view
+    /// is left unchanged.
+    pub fn export_fst_analog(
+        &mut self,
+        path: &Path,
+        threshold: Option<f64>,
+    ) -> Result<String, String> {
+        match self.write_fst_analog_export(path, threshold) {
+            Ok(confirmation) => {
+                self.waveform_export_error = None;
+                self.waveform_export_confirmation = Some(confirmation.clone());
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.waveform_export_confirmation = None;
+                self.waveform_export_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Serializes the current result set directly with `write_fst`,
+    /// then writes the bytes to `path`. The serialization completes
+    /// before any parent creation or write, so a refused export
+    /// touches nothing on disk (see [`WaveformExportFormat`] for the
+    /// bound and wording).
+    fn write_fst_analog_export(
+        &self,
+        path: &Path,
+        threshold: Option<f64>,
+    ) -> Result<String, String> {
+        if path.as_os_str().is_empty() {
+            return Err("FST-A export path is empty".to_string());
+        }
+        if threshold.is_some() {
+            return Err(FST_ANALOG_THRESHOLD_ERROR.to_string());
+        }
+        let Some(view) = self.waveform.as_ref() else {
+            return Err("no waveform results to export".to_string());
+        };
+        let signals = view.signals().len();
+        let run_id = view.results().manifest().run_id.clone();
+        let named = |error: icstudio_results::ResultError| {
+            format!("cannot export run '{run_id}' as fst: {error}")
+        };
+        // Direct write_fst on the current results: no threshold
+        // digitization and no VCD round trip, so stored fractional/
+        // negative values ride as writer-classified reals and the
+        // stored signal names survive verbatim.
+        let bytes = write_fst(view.results()).map_err(named)?;
+        let byte_count = bytes.len();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("cannot export FST-A '{}': {error}", path.display()))?;
+        }
+        std::fs::write(path, &bytes)
+            .map_err(|error| format!("cannot export FST-A '{}': {error}", path.display()))?;
+        Ok(format!(
+            "exported FST-A '{}' ({signals} signals, {byte_count} bytes)",
             path.display()
         ))
     }
@@ -15668,15 +15808,21 @@ impl Workbench {
     /// in `waveform_export_error` (shown as `error: <message>`) and
     /// success in `waveform_export_confirmation`, both leaving the view
     /// unchanged. An empty threshold field means the per-signal midpoint
-    /// default, parsed by the shared [`parse_export_threshold`] in both
-    /// formats (a malformed threshold is rejected before anything is
-    /// written, with the same wording in either format).
+    /// default, parsed by the shared [`parse_export_threshold`] in the
+    /// VCD/digital-FST formats (a malformed threshold is rejected
+    /// before anything is written, with the same wording in either
+    /// format).
     ///
     /// VCD keeps its original behaviour and wording byte-for-byte
     /// (`enter a VCD export path`); FST uses the parallel
     /// `enter an FST export path` and otherwise routes through
-    /// [`Self::export_fst`] into the same slots (see
-    /// [`WaveformExportFormat`]).
+    /// [`Self::export_fst`] into the same slots. FST-A uses
+    /// `enter an FST-A export path` and routes through
+    /// [`Self::export_fst_analog`]; a non-blank threshold field in
+    /// FST-A mode is [`FST_ANALOG_THRESHOLD_ERROR`] before any parsing
+    /// or writing (the named-error decision in
+    /// [`WaveformExportFormat`]), while a blank field reaches the
+    /// analog route with `None`. See [`WaveformExportFormat`].
     fn export_typed_waveform_export(
         &mut self,
         path_text: &str,
@@ -15690,7 +15836,20 @@ impl Workbench {
             self.waveform_export_error = Some(match format {
                 WaveformExportFormat::Vcd => "enter a VCD export path".to_string(),
                 WaveformExportFormat::Fst => "enter an FST export path".to_string(),
+                WaveformExportFormat::FstAnalog => "enter an FST-A export path".to_string(),
             });
+            cx.notify();
+            return;
+        }
+        // Analog mode has no threshold by definition: any non-blank
+        // typed text is the named combination error, before parsing
+        // or writing (see [`WaveformExportFormat`]). The `Some(_)`
+        // check in `export_fst_analog` is the same guard for direct
+        // callers; here the field is loose text, so non-blank is the
+        // analogue of `Some(_)`.
+        if format == WaveformExportFormat::FstAnalog && !threshold_text.trim().is_empty() {
+            self.waveform_export_confirmation = None;
+            self.waveform_export_error = Some(FST_ANALOG_THRESHOLD_ERROR.to_string());
             cx.notify();
             return;
         }
@@ -15701,6 +15860,9 @@ impl Workbench {
                 }
                 WaveformExportFormat::Fst => {
                     let _ = self.export_fst(Path::new(path), threshold);
+                }
+                WaveformExportFormat::FstAnalog => {
+                    let _ = self.export_fst_analog(Path::new(path), threshold);
                 }
             },
             Err(message) => {
@@ -23865,24 +24027,31 @@ impl VcdExportSource {
     }
 
     /// Stable id of one format chip (`waveform-export-format-vcd` /
-    /// `waveform-export-format-fst` on the centre waveform panel,
-    /// `vcd-export-format-vcd` / `vcd-export-format-fst` in the Signals
-    /// panel).
+    /// `waveform-export-format-fst` / `waveform-export-format-fst-analog`
+    /// on the centre waveform panel, `vcd-export-format-vcd` /
+    /// `vcd-export-format-fst` / `vcd-export-format-fst-analog` in the
+    /// Signals panel).
     fn format_chip_id(self, format: WaveformExportFormat) -> &'static str {
         match (self, format) {
             (VcdExportSource::Signals, WaveformExportFormat::Vcd) => "vcd-export-format-vcd",
             (VcdExportSource::Signals, WaveformExportFormat::Fst) => "vcd-export-format-fst",
+            (VcdExportSource::Signals, WaveformExportFormat::FstAnalog) => {
+                "vcd-export-format-fst-analog"
+            }
             (VcdExportSource::WaveformPanel, WaveformExportFormat::Vcd) => {
                 "waveform-export-format-vcd"
             }
             (VcdExportSource::WaveformPanel, WaveformExportFormat::Fst) => {
                 "waveform-export-format-fst"
             }
+            (VcdExportSource::WaveformPanel, WaveformExportFormat::FstAnalog) => {
+                "waveform-export-format-fst-analog"
+            }
         }
     }
 }
 
-/// One VCD/FST format chip of a waveform export control.
+/// One VCD/FST/FST-A format chip of a waveform export control.
 ///
 /// Responsible for one format of one surface: clicking sets that
 /// surface's own [`Workbench`] export-format field
@@ -23890,19 +24059,29 @@ impl VcdExportSource {
 /// [`Workbench::waveform_export_format`] for the centre waveform panel —
 /// the two are separate state, both defaulting to VCD, and both separate
 /// from the import formats); the active chip carries the accent styling
-/// of the import/layout format chips. See [`WaveformExportFormat`] for
-/// the FST export route and bound.
+/// of the import/layout format chips. The FST-A chip alone carries a
+/// tooltip (`FST-A (analog): write stored values directly with
+/// write_fst, no threshold digitization`) and the expanded accessible
+/// label, documenting the analog route and its threshold decision;
+/// the VCD/FST chips are unchanged. See [`WaveformExportFormat`] for
+/// the FST export routes and bounds.
 fn waveform_export_format_chip(
     format: WaveformExportFormat,
     active: bool,
     source: VcdExportSource,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
+    let aria_label = match format {
+        WaveformExportFormat::FstAnalog => {
+            "FST-A waveform export format (analog: direct write_fst, no threshold)".to_string()
+        }
+        _ => format!("{} waveform export format", format.label()),
+    };
     let item = div()
         .id(source.format_chip_id(format))
         .test_support()
         .role(Role::Button)
-        .aria_label(format!("{} waveform export format", format.label()))
+        .aria_label(aria_label)
         .aria_selected(active)
         .tab_index(0)
         .flex()
@@ -23926,6 +24105,20 @@ fn waveform_export_format_chip(
             },
         ))
         .child(format.label());
+    // Only the analog chip carries a tooltip, documenting the direct
+    // `write_fst` route and that no threshold is used in this mode;
+    // the VCD/FST chips keep their existing (tooltip-free) rendering.
+    let item = if format == WaveformExportFormat::FstAnalog {
+        item.tooltip(|window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(
+                "FST-A (analog): write stored values directly with write_fst, \
+                 no threshold digitization",
+            )
+            .build(window, cx)
+        })
+    } else {
+        item
+    };
     if active {
         item.bg(ink(palette.accent_soft))
             .border_color(ink(palette.accent))
@@ -23940,25 +24133,34 @@ fn waveform_export_format_chip(
 
 /// Typed waveform export path (plus optional threshold) and Export
 /// button for one waveform surface, in the format chosen by that
-/// surface's chips (VCD or FST, per [`WaveformExportFormat`]).
+/// surface's chips (VCD, FST, or FST-A, per [`WaveformExportFormat`]).
 ///
-/// Digitization follows [`float_signals_to_vcd_trace`](icstudio_results::float_signals_to_vcd_trace):
-/// a blank threshold field uses each signal's midpoint, a typed value
-/// applies to every signal. A successful export shows its path and signal
-/// count as a confirmation (FST adds its byte count); a failure renders
+/// Digitization follows [`float_signals_to_vcd_trace`](icstudio_results::float_signals_to_vcd_trace)
+/// for VCD/digital-FST: a blank threshold field uses each signal's
+/// midpoint, a typed value applies to every signal. FST-A instead
+/// writes the stored values directly (see [`WaveformExportFormat`]);
+/// in that mode the threshold field's accessible label and the hints
+/// below say it must be left blank, and a non-blank value is a named
+/// error. A successful export shows its path and signal count as a
+/// confirmation (FST/FST-A add their byte count); a failure renders
 /// `error: <message>` here and leaves the waveform view unchanged.
 ///
 /// The format chips (`waveform-export-format-vcd` /
-/// `waveform-export-format-fst` on the centre panel,
-/// `vcd-export-format-vcd` / `vcd-export-format-fst` in the Signals
-/// panel; VCD is the default) sit in the existing button row beside the
-/// Export button, so selecting FST adds no panel row — the row wraps in
-/// a narrow sidebar instead of growing the panel below the fold. The
+/// `waveform-export-format-fst` / `waveform-export-format-fst-analog`
+/// on the centre panel, `vcd-export-format-vcd` /
+/// `vcd-export-format-fst` / `vcd-export-format-fst-analog` in the
+/// Signals panel; VCD is the default) sit in the existing button row
+/// beside the Export button, so selecting FST or FST-A adds no panel
+/// row and needs no dedicated row: the row already wraps
+/// (`flex_wrap`) in a narrow sidebar instead of growing the panel
+/// below the fold, and the third chip simply joins that wrap (the
+/// gpui tests click it in both the sidebar and centre surfaces). The
 /// path/threshold/button/confirmation/error element ids are unchanged
-/// in either format, so the existing export slots render both formats'
+/// in every format, so the existing export slots render all formats'
 /// outcomes. With VCD selected every label and behaviour here is the
 /// pre-FST wording byte-for-byte; FST changes only the header/button
-/// text to `Export FST` (mirroring the import chips' `Import FST`).
+/// text to `Export FST` (mirroring the import chips' `Import FST`),
+/// and FST-A changes the header/button/hints to their `FST-A` forms.
 #[allow(clippy::too_many_arguments)]
 fn vcd_export_controls(
     path: Option<&Entity<InputState>>,
@@ -23973,6 +24175,21 @@ fn vcd_export_controls(
     let export_label = match export_format {
         WaveformExportFormat::Vcd => "Export VCD",
         WaveformExportFormat::Fst => "Export FST",
+        WaveformExportFormat::FstAnalog => "Export FST-A",
+    };
+    // Only the analog tooltip expands on the direct `write_fst`
+    // route; VCD/digital-FST keep their existing tooltip wording.
+    let export_tooltip = match export_format {
+        WaveformExportFormat::FstAnalog => {
+            "Export the current results to the typed FST-A path (analog: \
+             stored values written directly with write_fst, no threshold \
+             digitization)"
+                .to_string()
+        }
+        _ => format!(
+            "Export the current results to the typed {} path",
+            export_format.label()
+        ),
     };
     let mut controls = div()
         .flex()
@@ -23989,16 +24206,19 @@ fn vcd_export_controls(
         );
     }
     if let Some(state) = threshold {
-        controls = controls.child(
-            div().h(gpui_kit::px(metrics.field_height)).child(
-                Input::new(state)
-                    .id(source.threshold_id())
-                    .aria_label(format!(
+        controls = controls.child(div().h(gpui_kit::px(metrics.field_height)).child(
+            Input::new(state).id(source.threshold_id()).aria_label(
+                if export_format == WaveformExportFormat::FstAnalog {
+                    "FST-A export threshold (leave blank; analog export uses no threshold)"
+                        .to_string()
+                } else {
+                    format!(
                         "{} export threshold (blank for per-signal midpoint)",
                         export_format.label()
-                    )),
+                    )
+                },
             ),
-        );
+        ));
     }
     let mut export_row = div()
         .flex()
@@ -24020,10 +24240,7 @@ fn vcd_export_controls(
                 Button::new(source.button_id())
                     .label(export_label)
                     .compact()
-                    .tooltip(format!(
-                        "Export the current results to the typed {} path",
-                        export_format.label()
-                    ))
+                    .tooltip(export_tooltip)
                     .accessibility_label(export_label)
                     .disabled(!has_results)
                     .on_click(cx.listener(
@@ -24041,17 +24258,28 @@ fn vcd_export_controls(
                     )),
             )
             .child(
-                Label::new("typed path \u{00b7} threshold optional")
-                    .id(source.hint_id())
-                    .text_size(gpui_kit::px(type_.caption))
-                    .text_color(ink(palette.faint)),
+                Label::new(if export_format == WaveformExportFormat::FstAnalog {
+                    "typed path \u{00b7} threshold must be blank"
+                } else {
+                    "typed path \u{00b7} threshold optional"
+                })
+                .id(source.hint_id())
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.faint)),
             ),
     );
+    // The threshold hint documents the analog decision at the field
+    // itself (see [`WaveformExportFormat`]); VCD/digital-FST keep
+    // their existing hint wording byte-for-byte.
     controls = controls.child(
-        Label::new("blank threshold: per-signal min/max midpoint; NaN becomes x")
-            .id(format!("{}-threshold-hint", source.hint_id()))
-            .text_size(gpui_kit::px(type_.caption))
-            .text_color(ink(palette.faint)),
+        Label::new(if export_format == WaveformExportFormat::FstAnalog {
+            "analog FST-A: stored values written directly; threshold must be blank"
+        } else {
+            "blank threshold: per-signal min/max midpoint; NaN becomes x"
+        })
+        .id(format!("{}-threshold-hint", source.hint_id()))
+        .text_size(gpui_kit::px(type_.caption))
+        .text_color(ink(palette.faint)),
     );
     if let Some(confirmation) = confirmation {
         controls = controls.child(
@@ -36499,6 +36727,109 @@ mod tests {
         .expect("fractional fixture")
     }
 
+    /// Mixed scalar/vector/real run on an integer axis for analog
+    /// FST-A export: a fractional/negative real, a NaN-bearing real,
+    /// an integer vector with a NaN sample, and a scalar with a NaN
+    /// sample — the stored values `write_fst` must classify per
+    /// signal and carry directly, with no digitization.
+    fn analog_mixed_results() -> icstudio_results::ResultSet {
+        let manifest = icstudio_results::RunManifest {
+            run_id: "analog-export".to_string(),
+            project_id: "0123456789abcdef0123456789abcdef".to_string(),
+            project_revision: 2,
+            analysis: "transient".to_string(),
+            input_hash: "wave".to_string(),
+            solver: "icstudio-reference".to_string(),
+            solver_version: "0.1.0".to_string(),
+        };
+        let axis = vec![0.0, 10.0, 20.0, 30.0];
+        icstudio_results::ResultSet::new(
+            manifest,
+            [
+                icstudio_results::Signal {
+                    name: "top.v(in)".to_string(),
+                    unit: "V".to_string(),
+                    axis: axis.clone(),
+                    values: vec![-1.0, -0.25, 0.25, 1.0],
+                },
+                icstudio_results::Signal {
+                    name: "top.v(out)".to_string(),
+                    unit: "V".to_string(),
+                    axis: axis.clone(),
+                    values: vec![0.0, f64::NAN, -0.75, 2.5],
+                },
+                icstudio_results::Signal {
+                    name: "top.bus".to_string(),
+                    unit: "V".to_string(),
+                    axis: axis.clone(),
+                    values: vec![0.0, 3.0, f64::NAN, 15.0],
+                },
+                icstudio_results::Signal {
+                    name: "top.clk".to_string(),
+                    unit: "V".to_string(),
+                    axis,
+                    values: vec![0.0, 1.0, 1.0, f64::NAN],
+                },
+            ],
+        )
+        .expect("analog mixed fixture")
+    }
+
+    /// Bit-equal signal comparison for analog readback: same names,
+    /// bit-identical axis times, and bit-identical values — except
+    /// NaN positions, which compare by `is_nan` (the reader produces
+    /// its canonical NaN for scalar/vector `x` samples). Units are
+    /// not compared: `read_fst` assigns `logic` to every signal.
+    fn assert_signals_bit_equal(
+        expected: &icstudio_results::ResultSet,
+        actual: &icstudio_results::ResultSet,
+    ) {
+        assert_eq!(
+            actual.signals().keys().collect::<Vec<_>>(),
+            expected.signals().keys().collect::<Vec<_>>()
+        );
+        for (name, expected_signal) in expected.signals() {
+            let actual_signal = &actual.signals()[name];
+            assert_eq!(
+                actual_signal
+                    .axis
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                expected_signal
+                    .axis
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "axis of {name}"
+            );
+            assert_eq!(
+                actual_signal.values.len(),
+                expected_signal.values.len(),
+                "{name}"
+            );
+            for (index, (actual_value, expected_value)) in actual_signal
+                .values
+                .iter()
+                .zip(&expected_signal.values)
+                .enumerate()
+            {
+                if expected_value.is_nan() {
+                    assert!(
+                        actual_value.is_nan(),
+                        "{name} at index {index}: expected NaN, got {actual_value}"
+                    );
+                } else {
+                    assert_eq!(
+                        actual_value.to_bits(),
+                        expected_value.to_bits(),
+                        "{name} at index {index}"
+                    );
+                }
+            }
+        }
+    }
+
     fn exported_at(set: &icstudio_results::ResultSet, name: &str, time: f64) -> f64 {
         let signal = &set.signals()[name];
         let index = signal
@@ -36710,6 +37041,139 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("no waveform results"), "{error}");
         assert!(empty.waveform.is_none());
+    }
+
+    #[test]
+    fn export_fst_analog_writes_stored_values_directly_and_confirms() {
+        let root = TempRoot::new();
+        let expected = analog_mixed_results();
+        let mut workbench = Workbench::new(None, None).with_results(analog_mixed_results());
+
+        // Direct write_fst on the current results: stored names and
+        // values survive (no digitization, no `top.` re-materialization
+        // beyond the stored names themselves).
+        let path = root.path().join("waves").join("analog.fst");
+        let confirmation = workbench
+            .export_fst_analog(&path, None)
+            .expect("export analog FST");
+        let bytes = std::fs::read(&path).expect("written analog FST");
+        // Documented analog confirmation (mirrors the digital FST one
+        // with the FST-A distinction).
+        assert_eq!(
+            confirmation,
+            format!(
+                "exported FST-A '{}' (4 signals, {} bytes)",
+                path.display(),
+                bytes.len()
+            )
+        );
+        assert_eq!(
+            workbench.waveform_export_confirmation.as_deref(),
+            Some(confirmation.as_str())
+        );
+        assert_eq!(workbench.waveform_export_error, None);
+        assert!(workbench.waveform.is_some());
+
+        let decoded = icstudio_results::read_fst(&bytes).expect("analog FST parses");
+        assert_signals_bit_equal(&expected, &decoded);
+        // Spot-check the classification round trip: fractional/negative
+        // reals are not digitized, the vector maximum survives, and
+        // every NaN position (real, vector, and scalar) reads back NaN.
+        assert_eq!(exported_at(&decoded, "top.v(in)", 10.0), -0.25);
+        assert_eq!(exported_at(&decoded, "top.bus", 30.0), 15.0);
+        assert!(exported_at(&decoded, "top.v(out)", 10.0).is_nan());
+        assert!(exported_at(&decoded, "top.bus", 20.0).is_nan());
+        assert!(exported_at(&decoded, "top.clk", 30.0).is_nan());
+    }
+
+    #[test]
+    fn export_fst_analog_refuses_a_fractional_axis_and_writes_nothing() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(fractional_results());
+
+        // Serialization (direct write_fst) happens before parent
+        // creation or opening the output, so a refusal creates
+        // neither the parent nor the file — the same GUI wording as
+        // the digital FST route.
+        let out_path = root.path().join("nested").join("frac.fst");
+        let error = workbench.export_fst_analog(&out_path, None).unwrap_err();
+        assert!(
+            error.contains("cannot export run 'frac-export' as fst:"),
+            "{error}"
+        );
+        assert!(error.contains("fractional"), "{error}");
+        assert_eq!(
+            workbench.waveform_export_error.as_deref(),
+            Some(error.as_str())
+        );
+        assert_eq!(workbench.waveform_export_confirmation, None);
+        assert!(!out_path.exists());
+        assert!(!root.path().join("nested").exists());
+        assert!(workbench.waveform.is_some());
+
+        // A pre-existing destination is left untouched (sentinel
+        // preserved), proving the output is never opened on refusal.
+        let sentinel_path = root.path().join("sentinel.fst");
+        std::fs::write(&sentinel_path, b"sentinel").expect("write sentinel");
+        let error = workbench
+            .export_fst_analog(&sentinel_path, None)
+            .unwrap_err();
+        assert!(
+            error.contains("cannot export run 'frac-export' as fst:"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&sentinel_path).expect("read sentinel"),
+            b"sentinel"
+        );
+
+        // The shared preconditions use the parallel FST-A wording.
+        let error = workbench
+            .export_fst_analog(Path::new(""), None)
+            .unwrap_err();
+        assert!(error.contains("FST-A export path is empty"), "{error}");
+        let mut empty = Workbench::new(None, None);
+        let error = empty
+            .export_fst_analog(&root.path().join("x.fst"), None)
+            .unwrap_err();
+        assert!(error.contains("no waveform results"), "{error}");
+        assert!(empty.waveform.is_none());
+    }
+
+    #[test]
+    fn export_fst_analog_rejects_a_threshold_and_writes_nothing() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, None).with_results(analog_mixed_results());
+
+        // Documented decision (see [`WaveformExportFormat`]): a
+        // supplied threshold is the named combination error, never a
+        // silent ignore — mirroring MCP's `analog`+`threshold`
+        // rejection and the GUI malformed-threshold precedent.
+        let sentinel_path = root.path().join("sentinel.fst");
+        std::fs::write(&sentinel_path, b"sentinel").expect("write sentinel");
+        let error = workbench
+            .export_fst_analog(&sentinel_path, Some(0.5))
+            .unwrap_err();
+        assert_eq!(error, FST_ANALOG_THRESHOLD_ERROR);
+        assert_eq!(
+            workbench.waveform_export_error.as_deref(),
+            Some(FST_ANALOG_THRESHOLD_ERROR)
+        );
+        assert_eq!(workbench.waveform_export_confirmation, None);
+        assert_eq!(
+            std::fs::read(&sentinel_path).expect("read sentinel"),
+            b"sentinel"
+        );
+        assert!(workbench.waveform.is_some());
+
+        // Any `Some(_)` is the combination error, finite or not: the
+        // combination check precedes any finite-threshold check.
+        let out_path = root.path().join("x.fst");
+        let error = workbench
+            .export_fst_analog(&out_path, Some(f64::NAN))
+            .unwrap_err();
+        assert_eq!(error, FST_ANALOG_THRESHOLD_ERROR);
+        assert!(!out_path.exists());
     }
 
     #[test]
@@ -37062,6 +37526,273 @@ mod tests {
             ))
             .expect("VCD route parses");
             assert_eq!(fst_set.signals(), expected.signals());
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn signals_panel_exports_a_typed_fst_analog_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let fst_path = root.path().join("ui-analog-export.fst");
+        let fst_text = fst_path.to_str().expect("UTF-8 temp path").to_string();
+        let expected = analog_mixed_results();
+        let workbench = Workbench::new(None, None).with_results(analog_mixed_results());
+        // The taller window: the third (FST-A) chip joins the existing
+        // wrapping export row on this surface, and the centre panel's
+        // export controls sit below the plot and its cursor/family/
+        // expression/CSV-PNG/import sections, outside the default
+        // window's fold (the same reason the digital FST tests use
+        // it) — the tall window keeps both surfaces' chip rows in the
+        // clickable area without changing any assertion.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Both export surfaces carry the FST-A chip, unselected by
+            // default alongside the other non-default formats.
+            assert_eq!(window.find("vcd-export-format-vcd").selected(), Some(true));
+            assert_eq!(window.find("vcd-export-format-fst").selected(), Some(false));
+            assert_eq!(
+                window.find("vcd-export-format-fst-analog").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst-analog").selected(),
+                Some(false)
+            );
+
+            // Selecting FST-A on this surface switches only this
+            // surface; the centre panel keeps its default VCD chip.
+            window.click("vcd-export-format-fst-analog", cx);
+            window.render_frame(cx);
+            assert_eq!(window.find("vcd-export-format-vcd").selected(), Some(false));
+            assert_eq!(window.find("vcd-export-format-fst").selected(), Some(false));
+            assert_eq!(
+                window.find("vcd-export-format-fst-analog").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst-analog").selected(),
+                Some(false)
+            );
+
+            type_into(window, cx, "vcd-export-path-input", &fst_text);
+            window.click("vcd-export-button", cx);
+            window.render_frame(cx);
+
+            let bytes = std::fs::read(&fst_path).expect("written analog FST");
+            let confirmation = window
+                .find("vcd-export-confirmation")
+                .value()
+                .expect("analog FST export confirmation")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                format!(
+                    "exported FST-A '{fst_text}' (4 signals, {} bytes)",
+                    bytes.len()
+                )
+            );
+            assert!(window.try_find("vcd-export-error").is_none());
+
+            // Direct write_fst: readback is bit-equal to the stored
+            // mixed scalar/vector/real fixture (NaN via is_nan).
+            let decoded = icstudio_results::read_fst(&bytes).expect("analog FST parses");
+            assert_signals_bit_equal(&expected, &decoded);
+
+            // Documented threshold decision, through the typed field:
+            // a non-blank threshold in FST-A mode is the named
+            // combination error, and nothing is rewritten.
+            type_into(window, cx, "vcd-export-threshold-input", "0.5");
+            window.click("vcd-export-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("vcd-export-error")
+                .value()
+                .expect("analog threshold error label")
+                .to_string();
+            assert_eq!(error, format!("error: {FST_ANALOG_THRESHOLD_ERROR}"));
+            assert!(window.try_find("vcd-export-confirmation").is_none());
+            assert_eq!(std::fs::read(&fst_path).expect("written analog FST"), bytes);
+            assert_eq!(
+                window.find("waveform-signal-top.clk").value(),
+                Some("top.clk")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_panel_exports_a_typed_fst_analog_path(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let fst_path = root.path().join("ui-centre-analog-export.fst");
+        let fst_text = fst_path.to_str().expect("UTF-8 temp path").to_string();
+        let expected = analog_mixed_results();
+        let workbench = Workbench::new(None, None).with_results(analog_mixed_results());
+        // The taller window: the centre export controls (with the new
+        // third chip in their wrapping row) sit below the plot and
+        // the cursor, family, expression, CSV/PNG, and import
+        // sections, outside the default window's fold (the same
+        // reason the centre digital-FST test uses it).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // VCD is the documented default of the centre chips; the
+            // FST-A chip is present and unselected on both surfaces.
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst-analog").selected(),
+                Some(false)
+            );
+            assert_eq!(window.find("vcd-export-format-vcd").selected(), Some(true));
+            assert_eq!(
+                window.find("vcd-export-format-fst-analog").selected(),
+                Some(false)
+            );
+
+            window.click("waveform-export-format-fst-analog", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("waveform-export-format-vcd").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("waveform-export-format-fst-analog").selected(),
+                Some(true)
+            );
+            // The Signals panel keeps its own (default VCD) state.
+            assert_eq!(window.find("vcd-export-format-vcd").selected(), Some(true));
+            assert_eq!(
+                window.find("vcd-export-format-fst-analog").selected(),
+                Some(false)
+            );
+
+            type_into(window, cx, "waveform-vcd-export-path-input", &fst_text);
+            window.click("waveform-vcd-export-button", cx);
+            window.render_frame(cx);
+
+            let bytes = std::fs::read(&fst_path).expect("written analog FST");
+            let confirmation = window
+                .find("waveform-vcd-export-confirmation")
+                .value()
+                .expect("analog FST export confirmation")
+                .to_string();
+            assert_eq!(
+                confirmation,
+                format!(
+                    "exported FST-A '{fst_text}' (4 signals, {} bytes)",
+                    bytes.len()
+                )
+            );
+            assert!(window.try_find("waveform-vcd-export-error").is_none());
+
+            let decoded = icstudio_results::read_fst(&bytes).expect("analog FST parses");
+            assert_signals_bit_equal(&expected, &decoded);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn waveform_panel_fst_analog_refuses_fractional_axis(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let out_path = root.path().join("nested").join("frac.fst");
+        let out_text = out_path.to_str().expect("UTF-8 temp path").to_string();
+        let workbench = Workbench::new(None, None).with_results(fractional_results());
+        // The taller window: the centre export controls sit below the
+        // plot and the cursor, family, expression, CSV/PNG, and
+        // import sections, outside the default window's fold (the
+        // same reason the other centre export tests use it).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            window.click("waveform-export-format-fst-analog", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("waveform-export-format-fst-analog").selected(),
+                Some(true)
+            );
+
+            type_into(window, cx, "waveform-vcd-export-path-input", &out_text);
+            window.click("waveform-vcd-export-button", cx);
+            window.render_frame(cx);
+
+            // The writer validation failure is named in the export
+            // error slot with the digital route's GUI wording, and
+            // serialization-before-write means no file and no parent
+            // directory were created (sentinel preservation through
+            // the same route is covered by the headless test above).
+            let error = window
+                .find("waveform-vcd-export-error")
+                .value()
+                .expect("analog fractional-axis error label")
+                .to_string();
+            assert!(
+                error.starts_with("error: cannot export run 'frac-export' as fst:"),
+                "{error}"
+            );
+            assert!(error.contains("fractional"), "{error}");
+            assert!(
+                window
+                    .try_find("waveform-vcd-export-confirmation")
+                    .is_none()
+            );
+            assert!(!out_path.exists());
+            assert!(!root.path().join("nested").exists());
+
+            // A non-blank typed threshold in analog mode is the named
+            // combination error, checked before serialization, so the
+            // fractional refusal is not even reached and still
+            // nothing is written.
+            type_into(window, cx, "waveform-vcd-export-threshold-input", "0.5");
+            window.click("waveform-vcd-export-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("waveform-vcd-export-error")
+                .value()
+                .expect("analog threshold error label")
+                .to_string();
+            assert_eq!(error, format!("error: {FST_ANALOG_THRESHOLD_ERROR}"));
+            assert!(
+                window
+                    .try_find("waveform-vcd-export-confirmation")
+                    .is_none()
+            );
+            assert!(!out_path.exists());
+            assert!(!root.path().join("nested").exists());
         })
         .unwrap();
     }
