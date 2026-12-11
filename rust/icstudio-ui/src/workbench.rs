@@ -140,8 +140,10 @@ const NEW_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 /// [`DefDesign::to_layout`] takes one), so it is bound to a LEF path:
 /// selecting the DEF import chip reveals the LEF input, and
 /// [`Workbench::import_layout`] requires a `lef` with `def` and refuses
-/// one with `oasis|gds`, exactly as CLI `layout import --lef` does. The
-/// GUI default is GDS for both export and import.
+/// one with `oasis|gds`, exactly as CLI `layout import --lef` does --
+/// with one fallback: a blank LEF field falls back to the canvas
+/// attached technology (explicit typed path wins; `oasis|gds` ignore
+/// the attachment). The GUI default is GDS for both export and import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayoutFileFormat {
     Oasis,
@@ -160,7 +162,8 @@ impl LayoutFileFormat {
 
     /// Formats offered by the import chips, GDS first (the default):
     /// DEF import is offered with its bound LEF path input (required
-    /// with `def`, refused otherwise; see the type docs).
+    /// with `def` unless a technology is attached, refused otherwise;
+    /// see the type docs).
     const IMPORT_ALL: [LayoutFileFormat; 3] = [
         LayoutFileFormat::Gds,
         LayoutFileFormat::Oasis,
@@ -205,7 +208,8 @@ impl LayoutFileFormat {
     /// Parses layout bytes through the project kernel reader for the format.
     /// DEF is refused here as a backstop: DEF import needs the parsed LEF
     /// library, so `import_layout` handles `def` from DEF/LEF text (with
-    /// its `lef` path) and never routes it through this bytes reader,
+    /// its `lef` path, or the attached technology when the field is
+    /// blank) and never routes it through this bytes reader,
     /// mirroring the CLI/MCP bytes-reader backstop.
     fn read(self, bytes: &[u8]) -> Result<Layout, LayoutError> {
         match self {
@@ -7542,8 +7546,11 @@ pub struct Workbench {
     /// Project/workspace-session record only: attaching records the
     /// shown technology's name here and persists it through the
     /// existing workspace save flow; it is NOT a per-library or
-    /// per-cell attachment (that remains #29), and no engine or
-    /// library consumes it yet. Seeded on workspace restore; cleared
+    /// per-cell attachment (that remains #29). Its one consumer is
+    /// DEF layout import with a blank LEF field, which opens this
+    /// stored technology in place of a typed LEF path (see
+    /// [`Workbench::import_layout`]); no engine consumes it, and
+    /// `oasis|gds` import ignores it. Seeded on workspace restore; cleared
     /// only by attaching toggling the same shown technology off (see
     /// [`Workbench::attach_technology`]) or by attaching a different
     /// shown technology in its place -- a name that later disappears
@@ -18801,19 +18808,35 @@ impl Workbench {
     /// Imports the layout file at `path` in `format` under `name`,
     /// mirroring CLI `layout import` exactly. `lef` is the LEF library
     /// path bound to `def` (CLI/MCP `--lef`/`"lef"`); `None` (or an
-    /// empty/blank string) means no LEF was given.
+    /// empty/blank string) means no LEF was given in the typed field.
     ///
     /// Semantics (validated before anything is written): the `lef`
-    /// discipline mirrors CLI/MCP before any file is read — `def`
-    /// without `lef` is the named error `layout import --format def
-    /// requires --lef: ...` (the CLI wording, rendered under the GUI
-    /// `layout-import-error` label), and `lef` with `oasis|gds` is the
-    /// named refusal `layout import --lef requires --format def: ...`
-    /// rather than a silent ignore. The typed name is trimmed; an empty
+    /// discipline mirrors CLI/MCP before any file is read — for `def`
+    /// the LEF library resolves by precedence, explicit typed path
+    /// first (byte-identical to before), then the canvas attached
+    /// technology when the typed field is blank, then the named error
+    /// `layout import --format def requires --lef: ...` (the CLI
+    /// wording, rendered under the GUI `layout-import-error` label).
+    /// The attached fallback opens the session attachment
+    /// (`technology_attached`, restored from the workspace file at
+    /// load and toggle-set in session — the workspace file is not
+    /// re-read here, so toggle changes take effect immediately,
+    /// consistent with the attached indicator) with
+    /// [`TechnologyStore::open`] and converts through the same
+    /// [`DefDesign::to_layout`] path, so the result is identical to
+    /// an explicit-path import of the same stored file; an attached
+    /// name missing from the store is the store's named
+    /// `unknown technology '<name>'` error, with nothing stored.
+    /// `lef` with `oasis|gds` is the named refusal
+    /// `layout import --lef requires --format def: ...` rather than
+    /// a silent ignore, and the attachment is never consulted for
+    /// `oasis|gds`. The typed name is trimmed; an empty
     /// name is a named error. For `oasis|gds` the file bytes are parsed
     /// per `format`; for `def` the DEF text is read first (`cannot read
-    /// layout '<path>': ...`), then the LEF text (`cannot read lef
-    /// library '<lef>': ...`), then parsed/converted
+    /// layout '<path>': ...`), then the LEF library (the typed LEF
+    /// text, `cannot read lef library '<lef>': ...`, or the attached
+    /// technology opened from the store when the field is blank),
+    /// then parsed/converted
     /// ([`parse_def`]/[`parse_lef`]/[`DefDesign::to_layout`], named
     /// per-input as `invalid def layout '<path>': ...` / `invalid lef
     /// library '<lef>': ...`, conversion failures naming both files).
@@ -18872,20 +18895,34 @@ impl Workbench {
         format: LayoutFileFormat,
         lef: Option<&str>,
     ) -> Result<(String, u64), String> {
+        // The named requires-LEF error, byte-identical to the CLI/MCP
+        // wording, used when DEF import has neither a typed LEF path
+        // nor an attached technology to fall back to.
+        const REQUIRES_LEF: &str = "layout import --format def requires --lef: DEF import needs a LEF library path (the LEF library DefDesign::to_layout converts against)";
         // `lef` discipline, checked before any file is read or anything
         // is stored, mirroring CLI/MCP `layout import --lef`: DEF import
-        // REQUIRES a LEF path (the library `DefDesign::to_layout`
-        // converts against), and a LEF path with `oasis|gds` is a named
-        // refusal rather than a silent ignore. An empty/blank string
-        // counts as no LEF given (the typed field cleared/untouched).
+        // REQUIRES a LEF library (the library `DefDesign::to_layout`
+        // converts against) -- a non-blank typed LEF path wins
+        // unchanged, and only a blank LEF field with `def` falls back
+        // to the canvas attached technology (session state restored
+        // from the workspace file at load and toggle-set in session;
+        // the workspace file is not re-read here). With neither, the
+        // named requires-LEF error above fires. A LEF path with
+        // `oasis|gds` is a named refusal rather than a silent ignore,
+        // and the attachment is never consulted for `oasis|gds`. An
+        // empty/blank string counts as no LEF given (the typed field
+        // cleared/untouched).
         let lef = lef.map(str::trim).filter(|text| !text.is_empty());
+        let attached = match format {
+            LayoutFileFormat::Def if lef.is_none() => self
+                .technology_attached
+                .clone()
+                .filter(|name| !name.trim().is_empty()),
+            _ => None,
+        };
         match (format, lef) {
-            (LayoutFileFormat::Def, None) => {
-                return Err(
-                    "layout import --format def requires --lef: DEF import needs a LEF \
-                     library path (the LEF library DefDesign::to_layout converts against)"
-                        .to_string(),
-                );
+            (LayoutFileFormat::Def, None) if attached.is_none() => {
+                return Err(REQUIRES_LEF.to_string());
             }
             (LayoutFileFormat::Oasis | LayoutFileFormat::Gds, Some(_)) => {
                 return Err(
@@ -18909,36 +18946,65 @@ impl Workbench {
         }
         let mut layout = match format {
             LayoutFileFormat::Def => {
-                // The discipline check above guarantees `lef` is `Some`
-                // here; keep the named error (not a panic) as the guard.
-                let lef_text = lef.ok_or_else(|| {
-                    "layout import --format def requires --lef: DEF import needs a LEF \
-                     library path (the LEF library DefDesign::to_layout converts against)"
-                        .to_string()
-                })?;
-                let lef_path = Path::new(lef_text);
                 // Read order per the CLI/MCP contract: DEF first
                 // (`cannot read layout '<path>': ...`), then the LEF
-                // (`cannot read lef library '<lef>': ...`), then
-                // parse/convert with named per-input errors
+                // library, then parse/convert with named per-input errors
                 // (`invalid def layout '<path>': ...` / `invalid lef
                 // library '<lef>': ...`; conversion failures name both
                 // files). Nothing is written by this conversion.
+                //
+                // The LEF library is staged at the LEF-read step by one
+                // of two beside paths sharing the parse/convert tail
+                // below: the explicit typed path (read now, parsed
+                // after the DEF parse, exactly as before), or -- only
+                // with a blank LEF field -- the attached technology
+                // opened from the store, whose deleted/missing name is
+                // the store's named `unknown technology '<name>'`
+                // error. The typed LEF text is staged unparsed here
+                // so the explicit path keeps its read/parse order.
                 let def_text = std::fs::read_to_string(path)
                     .map_err(|error| format!("cannot read layout '{}': {error}", path.display()))?;
-                let lef_content = std::fs::read_to_string(lef_path).map_err(|error| {
-                    format!("cannot read lef library '{}': {error}", lef_path.display())
-                })?;
+                let mut lef_file: Option<(PathBuf, String)> = None;
+                let mut attached_library: Option<icstudio_project::LefLibrary> = None;
+                let conversion_source = match lef {
+                    Some(lef_text) => {
+                        let lef_path = Path::new(lef_text);
+                        let lef_content = std::fs::read_to_string(lef_path).map_err(|error| {
+                            format!("cannot read lef library '{}': {error}", lef_path.display())
+                        })?;
+                        lef_file = Some((lef_path.to_path_buf(), lef_content));
+                        format!("lef library '{}'", lef_path.display())
+                    }
+                    None => {
+                        // The discipline check above guarantees an
+                        // attachment here; keep the named requires-LEF
+                        // error (not a panic) as the guard.
+                        let attached_name =
+                            attached.clone().ok_or_else(|| REQUIRES_LEF.to_string())?;
+                        attached_library = Some(
+                            TechnologyStore::open(&root, &attached_name)
+                                .map_err(|error| error.to_string())?,
+                        );
+                        format!("technology '{attached_name}'")
+                    }
+                };
                 let design = parse_def(&def_text)
                     .map_err(|error| format!("invalid def layout '{}': {error}", path.display()))?;
-                let library = parse_lef(&lef_content).map_err(|error| {
-                    format!("invalid lef library '{}': {error}", lef_path.display())
-                })?;
+                let library = match (lef_file, attached_library) {
+                    (Some((lef_path, lef_content)), _) => {
+                        parse_lef(&lef_content).map_err(|error| {
+                            format!("invalid lef library '{}': {error}", lef_path.display())
+                        })?
+                    }
+                    (None, Some(library)) => library,
+                    (None, None) => {
+                        return Err(REQUIRES_LEF.to_string());
+                    }
+                };
                 design.to_layout(&library).map_err(|error| {
                     format!(
-                        "invalid def layout '{}': cannot convert using lef library '{}': {error}",
-                        path.display(),
-                        lef_path.display()
+                        "invalid def layout '{}': cannot convert using {conversion_source}: {error}",
+                        path.display()
                     )
                 })?
             }
@@ -18989,7 +19055,10 @@ impl Workbench {
     /// non-blank, `None` when blank) so the `lef` discipline in
     /// [`Workbench::import_layout`] refuses a leftover LEF path typed
     /// in DEF mode and then switched to `oasis|gds`, rather than
-    /// silently ignoring it. All inputs are cleared only on success
+    /// silently ignoring it; a blank LEF field in DEF mode likewise
+    /// passes `None`, and the attached-technology fallback (if any)
+    /// is resolved inside `import_layout` from session state. All
+    /// inputs are cleared only on success
     /// (so a second click cannot retry the same import by accident);
     /// failures keep the typed text beside the `error: <message>` label
     /// for correction.
@@ -20030,8 +20099,11 @@ impl Workbench {
     /// project/workspace-session record only -- explicitly NOT a
     /// per-library/per-cell attachment (that remains #29), it never
     /// enters the authoritative project model, and no engine
-    /// (DRC/LVS/SPICE/PEX/router) or library consumes it yet. The
-    /// stored technology itself is not read again here: the name is
+    /// (DRC/LVS/SPICE/PEX/router) consumes it. Its one consumer is
+    /// DEF layout import with a blank LEF field, which opens this
+    /// stored technology in place of a typed LEF path (see
+    /// [`Workbench::import_layout`]); `oasis|gds` import ignores it.
+    /// The stored technology itself is not read again here: the name is
     /// the selection [`Workbench::show_technology`] remembered (as
     /// export/update trust their selection), so attaching a
     /// technology deleted externally since it was shown records the
@@ -20105,7 +20177,9 @@ impl Workbench {
     /// session, when one is attached (see
     /// [`Workbench::attach_technology`]). Session state only: the
     /// name is restored from the workspace file and persisted back
-    /// through the workspace save flow; nothing consumes it yet.
+    /// through the workspace save flow. DEF layout import with a
+    /// blank LEF field falls back to this name (see
+    /// [`Workbench::import_layout`]); nothing else consumes it.
     pub fn attached_technology(&self) -> Option<&str> {
         self.technology_attached.as_deref()
     }
@@ -23956,8 +24030,11 @@ fn lef_file_controls(
 /// (deleted externally; the store has no delete). The attachment is
 /// kept either way -- no auto-detach -- so a missing name stays
 /// visible as missing until a shown technology is attached in its
-/// place. Shared by the controls render and
-/// [`Workbench::attached_technology_label`].
+/// place. The name shown is the session attachment DEF layout
+/// import falls back to when its LEF field is blank (see
+/// [`Workbench::import_layout`]), so a `(missing)` name imports as
+/// the store's `unknown technology '<name>'` error. Shared by the
+/// controls render and [`Workbench::attached_technology_label`].
 fn technology_attached_label_text(name: &str, technologies: &[String]) -> String {
     if technologies.iter().any(|listed| listed == name) {
         format!("attached: {name}")
@@ -23983,10 +24060,12 @@ const MAX_STORED_TECHNOLOGIES_SHOWN: usize = 8;
 /// Show (with the store's no-journal `.lef`-then-`.rev` crash
 /// window), and the stored bytes are canonical. Attachment is bound
 /// precisely to a workspace-session record: Attach records the shown
-/// technology's name in the workspace file (`attachedTechnology`)
-/// and nothing more today -- it is NOT a per-library/per-cell
-/// attachment (that remains #29), it never enters the project model,
-/// and no engine or library consumes it yet.
+/// technology's name in the workspace file (`attachedTechnology`),
+/// and that record's one consumer is DEF layout import with a blank
+/// LEF field, which opens the attached stored technology in place of
+/// a typed LEF path (see [`Workbench::import_layout`]). It is NOT a
+/// per-library/per-cell attachment (that remains #29), it never
+/// enters the project model, and no engine consumes it.
 ///
 /// Element ids: name input `technology-name-input`, Import button
 /// `technology-import-button` (imports the LEF library named in the
@@ -24222,8 +24301,9 @@ fn stored_technology_controls(
                 .tooltip(
                     "Attach the shown stored technology to this workspace \
                      session (click again while it is attached to detach); \
-                     workspace-session record only -- no library, cell, or \
-                     engine uses it yet",
+                     workspace-session record only -- used only as the LEF \
+                     fallback for DEF layout import with a blank LEF field; \
+                     no library, cell, or engine uses it",
                 )
                 .accessibility_label("Attach shown stored technology")
                 .on_click(cx.listener(
@@ -51767,6 +51847,305 @@ END DESIGN
         assert_eq!(
             LayoutStore::list(root.path()).expect("list layouts"),
             vec!["chip".to_string(), "importeddef".to_string()]
+        );
+    }
+
+    /// Imports `design.lef` (already written under the project root)
+    /// as stored technology `tech1`, shows it, and attaches it --
+    /// the only route to a session attachment (import alone does
+    /// not select, and attach toggles the shown selection).
+    fn store_show_and_attach_tech1(workbench: &mut Workbench) {
+        workbench
+            .import_technology(Path::new("design.lef"), "tech1")
+            .expect("import fixture technology");
+        workbench
+            .show_technology("tech1")
+            .expect("show fixture technology");
+        workbench
+            .attach_technology()
+            .expect("attach fixture technology");
+        assert_eq!(workbench.attached_technology(), Some("tech1"));
+    }
+
+    /// DEF import with a blank LEF field falls back to the attached
+    /// stored technology: the result is identical (modulo the typed
+    /// destination name) to an explicit-path import of the same LEF
+    /// file, stored at revision 1, listed, and opened.
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_def_blank_lef_falls_back_to_attached_technology(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(root.path().join("design.lef"), UI_DEF_IMPORT_LEF)
+            .expect("write LEF fixture");
+        std::fs::write(root.path().join("design.def"), UI_DEF_IMPORT_DEF)
+            .expect("write DEF fixture");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        store_show_and_attach_tech1(&mut workbench);
+
+        // Explicit-path import of the same LEF file, for comparison.
+        let lef_path = root.path().join("design.lef");
+        let explicit_revision = workbench
+            .import_layout(
+                &root.path().join("design.def"),
+                "explicitdef",
+                LayoutFileFormat::Def,
+                Some(lef_path.to_str().expect("LEF path is UTF-8")),
+            )
+            .expect("explicit LEF DEF import");
+        assert_eq!(explicit_revision, 1);
+
+        // Blank LEF field (`None`, as the controls pass a blank
+        // field): the attached `tech1` (stored from the same LEF
+        // file) supplies the library instead.
+        let attached_revision = workbench
+            .import_layout(
+                &root.path().join("design.def"),
+                "attacheddef",
+                LayoutFileFormat::Def,
+                None,
+            )
+            .expect("attached fallback DEF import");
+        assert_eq!(attached_revision, 1);
+        assert!(workbench.layout_import_error.is_none());
+        assert_eq!(workbench.attached_technology(), Some("tech1"));
+
+        let (mut explicit_layout, explicit_stored_revision) =
+            LayoutStore::open(root.path(), "explicitdef").expect("reopen explicit DEF layout");
+        let (attached_layout, attached_stored_revision) =
+            LayoutStore::open(root.path(), "attacheddef").expect("reopen attached DEF layout");
+        assert_eq!(explicit_stored_revision, 1);
+        assert_eq!(attached_stored_revision, 1);
+        assert_eq!(attached_layout.top, "top");
+        explicit_layout.name = "attacheddef".to_string();
+        assert_eq!(
+            attached_layout, explicit_layout,
+            "attached fallback must match the explicit-path import of the same stored LEF"
+        );
+
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.try_find("layout-import-error").is_none());
+            assert_eq!(
+                window.find("hierarchy-layout-attacheddef-label").value(),
+                Some("layout attacheddef")
+            );
+            assert_eq!(
+                window.find("inspector-layout-store").value(),
+                Some("store: attacheddef")
+            );
+            assert_eq!(
+                window.find("technology-attached-label").value(),
+                Some("attached: tech1")
+            );
+        })
+        .unwrap();
+
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec![
+                "attacheddef".to_string(),
+                "chip".to_string(),
+                "explicitdef".to_string()
+            ]
+        );
+    }
+
+    /// A non-blank typed LEF path beats a different attached
+    /// technology: the converted layout carries the typed file's
+    /// macro geometry, not the attached library's.
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_def_typed_lef_path_beats_attached_technology(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(root.path().join("design.lef"), UI_DEF_IMPORT_LEF)
+            .expect("write LEF fixture");
+        std::fs::write(root.path().join("design.def"), UI_DEF_IMPORT_DEF)
+            .expect("write DEF fixture");
+        // A different explicit LEF: same macro/layers, but the OBS
+        // rectangle ends at x=0.80um instead of 0.90um.
+        let alternate_lef =
+            UI_DEF_IMPORT_LEF.replace("RECT 0.10 0.10 0.90 0.30 ;", "RECT 0.10 0.10 0.80 0.40 ;");
+        assert_ne!(alternate_lef, UI_DEF_IMPORT_LEF);
+        std::fs::write(root.path().join("alternate.lef"), alternate_lef)
+            .expect("write alternate LEF fixture");
+
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        store_show_and_attach_tech1(&mut workbench);
+
+        let alternate_path = root.path().join("alternate.lef");
+        let revision = workbench
+            .import_layout(
+                &root.path().join("design.def"),
+                "typedwins",
+                LayoutFileFormat::Def,
+                Some(alternate_path.to_str().expect("LEF path is UTF-8")),
+            )
+            .expect("typed LEF DEF import with an attachment");
+        assert_eq!(revision, 1);
+        assert!(workbench.layout_import_error.is_none());
+        assert_eq!(workbench.attached_technology(), Some("tech1"));
+
+        let (layout, stored_revision) =
+            LayoutStore::open(root.path(), "typedwins").expect("reopen typed-wins DEF layout");
+        assert_eq!(stored_revision, 1);
+        let macro_cell = &layout.cells["INVX1"];
+        assert_eq!(macro_cell.shapes.len(), 1);
+        // The typed file's rectangle (100,100)-(800,400), not the
+        // attached library's (100,100)-(900,300).
+        assert_eq!(
+            macro_cell.shapes[0].geometry,
+            Geometry::Rectangle(icstudio_project::Rect::new(100, 100, 800, 400).unwrap())
+        );
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string(), "typedwins".to_string()]
+        );
+    }
+
+    /// DEF import with a blank LEF field and an attached technology
+    /// deleted from the store is the store's named
+    /// `unknown technology '<name>'` error in the layout-import
+    /// error slot: nothing is stored, and the previous layout
+    /// readout (and the `(missing)` attachment) is kept.
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_def_attached_missing_is_named_error_and_keeps_readout(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(root.path().join("design.lef"), UI_DEF_IMPORT_LEF)
+            .expect("write LEF fixture");
+        std::fs::write(root.path().join("design.def"), UI_DEF_IMPORT_DEF)
+            .expect("write DEF fixture");
+        let mut workbench = Workbench::open_layout(root.path(), "chip").expect("open layout");
+        store_show_and_attach_tech1(&mut workbench);
+
+        // Externally delete the stored technology (the store has no
+        // delete; only filesystem tamper removes one) and refresh:
+        // the attachment is kept and renders `(missing)`.
+        let stored_path = icstudio_project::TechnologyStore::path(root.path(), "tech1").unwrap();
+        std::fs::remove_file(&stored_path).expect("delete stored technology externally");
+        workbench.refresh_stored();
+        assert_eq!(
+            workbench.attached_technology_label().as_deref(),
+            Some("attached: tech1 (missing)")
+        );
+
+        // A whitespace-only LEF field is blank, so the missing
+        // attachment is the fallback source -- and fails by name.
+        let error = workbench
+            .import_layout(
+                &root.path().join("design.def"),
+                "attacheddef",
+                LayoutFileFormat::Def,
+                Some("   "),
+            )
+            .expect_err("DEF import with a missing attachment must be refused");
+        assert_eq!(error, "unknown technology 'tech1'");
+        assert_eq!(
+            workbench.layout_import_error.as_deref(),
+            Some("unknown technology 'tech1'")
+        );
+        let expected_label = format!("error: {error}");
+
+        // The taller window: the export/import controls sit below the
+        // stored-designs list and both create forms in the Hierarchy
+        // panel, outside the default window's visible fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The previous readout (the open `chip` layout) and the
+            // missing attachment indicator are kept; nothing was
+            // listed for the refused import.
+            assert_eq!(
+                window.find("inspector-layout-store").value(),
+                Some("store: chip")
+            );
+            assert_eq!(
+                window.find("technology-attached-label").value(),
+                Some("attached: tech1 (missing)")
+            );
+            assert!(
+                window
+                    .try_find("hierarchy-layout-attacheddef-label")
+                    .is_none()
+            );
+            let label = window
+                .find("layout-import-error")
+                .value()
+                .expect("layout-import error label")
+                .to_string();
+            assert_eq!(label, expected_label);
+        })
+        .unwrap();
+
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string()],
+            "a missing-attachment DEF import must store nothing"
+        );
+        stored_layout(root.path(), 1);
+    }
+
+    /// `gds` import never consults the attachment: a blank LEF
+    /// field behaves exactly as before the fallback existed (a
+    /// missing file is the read error, a valid file imports), and
+    /// the attachment is left untouched.
+    #[gpui_kit::test]
+    fn hierarchy_layout_import_gds_blank_lef_ignores_attached_technology(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = root_with_layout_fixture();
+        std::fs::write(root.path().join("design.lef"), UI_DEF_IMPORT_LEF)
+            .expect("write LEF fixture");
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        store_show_and_attach_tech1(&mut workbench);
+
+        // A missing GDS file is the unchanged read error -- not a
+        // fallback conversion and not `unknown technology`.
+        let missing = root.path().join("missing.gds");
+        let error = workbench
+            .import_layout(&missing, "gdsimport", LayoutFileFormat::Gds, None)
+            .expect_err("missing GDS import must be refused");
+        assert!(error.starts_with("cannot read gds layout '"), "{error}");
+        assert!(error.contains("missing.gds"), "{error}");
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string()],
+            "a refused GDS import must store nothing"
+        );
+
+        // A valid GDS file imports exactly as before, attachment
+        // notwithstanding.
+        let gds_bytes =
+            icstudio_project::write_gds(&stored_layout(root.path(), 1)).expect("write GDS fixture");
+        let gds_path = root.path().join("import.gds");
+        std::fs::write(&gds_path, gds_bytes).expect("write GDS fixture file");
+        let revision = workbench
+            .import_layout(&gds_path, "gdsimport", LayoutFileFormat::Gds, None)
+            .expect("GDS import with an attachment");
+        assert_eq!(revision, 1);
+        assert!(workbench.layout_import_error.is_none());
+        assert_eq!(workbench.attached_technology(), Some("tech1"));
+
+        let (layout, stored_revision) =
+            LayoutStore::open(root.path(), "gdsimport").expect("reopen imported GDS layout");
+        assert_eq!(stored_revision, 1);
+        let mut expected = stored_layout(root.path(), 1);
+        expected.name = "gdsimport".to_string();
+        assert_eq!(layout, expected);
+        assert_eq!(
+            LayoutStore::list(root.path()).expect("list layouts"),
+            vec!["chip".to_string(), "gdsimport".to_string()]
         );
     }
 

@@ -645,10 +645,13 @@ pub struct WorkspaceFile {
     /// Session state only, like the fields above: this is a
     /// project/workspace-session attachment record only. It is NOT a
     /// per-library or per-cell attachment (that remains the #29
-    /// design), it never enters the authoritative project model, and
-    /// no engine or library consumes it yet -- it only records which
-    /// stored technology the user attached in the workbench session
-    /// and drives the attached/(missing) indicator there. `None`
+    /// design), and it never enters the authoritative project model.
+    /// It records which stored technology the user attached in the
+    /// workbench session, drives the attached/(missing) indicator
+    /// there, and is consumed by exactly one path: DEF layout import
+    /// with a blank LEF field opens this stored technology in place
+    /// of a typed LEF path (a non-blank typed path wins, `oasis|gds`
+    /// import ignores it, and no engine consumes it). `None`
     /// (the field is absent or null in older files) means nothing is
     /// attached.
     pub attached_technology: Option<String>,
