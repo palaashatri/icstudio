@@ -1907,6 +1907,22 @@ fn simulate_yield_outcome(passing: usize, samples: usize) -> YieldResult {
 /// per-sample values, only the counts, the yield fraction, and the
 /// interval. The readout is therefore the one summary line
 /// ([`Self::line`]) only.
+///
+/// Persist: `persisted_runs` mirrors the CLI `--persist` `persistedRuns`
+/// positions one entry per draw (the GUI renders no per-sample rows, so
+/// only their count reaches the summary line): `Some(runId)` exactly
+/// when the yield Persist toggle was on and that sample was measured
+/// *and* persisted, `None` otherwise (toggle off, a failed probe, or a
+/// failed persisted re-run, which -- exactly as the equivalent Monte
+/// Carlo sample error -- makes that sample a failed measure; see
+/// [`run_simulate_yield`]). Every successfully measured sample is
+/// persisted, passing or out-of-spec alike; failed measures store
+/// nothing. `persist_enabled` records whether the toggle was on for
+/// this run so the summary can carry the ` \u{00b7} persisted N` token
+/// even when `N` is 0; with the toggle off it is `false`, every entry
+/// is `None`, and the rendered line is byte-identical to the legacy
+/// one. History recording is unchanged either way (counts only, never
+/// run ids).
 #[derive(Debug, Clone, PartialEq)]
 struct SimulateYieldReadout {
     /// Wilson outcome over `(passing, samples)` (see
@@ -1916,6 +1932,12 @@ struct SimulateYieldReadout {
     /// any other per-sample operating-point failure), counted
     /// separately from measured out-of-spec values.
     failed_measures: usize,
+    /// Persisted run id per draw, aligned with the draws by position
+    /// (see the type docs); all `None` when persistence was off.
+    persisted_runs: Vec<Option<String>>,
+    /// Whether the yield Persist toggle was on for this run (see the
+    /// type docs): drives the ` \u{00b7} persisted N` summary token.
+    persist_enabled: bool,
 }
 
 impl SimulateYieldReadout {
@@ -1924,8 +1946,18 @@ impl SimulateYieldReadout {
     /// where `Y`, `lo`, and `hi` go through the GUI's [`metric`]
     /// formatting like the other experiment readouts (so a pinned end
     /// renders as the literal `0` or `1`).
+    ///
+    /// Persisted rendering (the one documented choice, mirroring the
+    /// Monte Carlo `null` positions through a summary-only readout):
+    /// when the yield Persist toggle was on for this run the line
+    /// appends ` \u{00b7} persisted N`, where `N` is the number of
+    /// draws with a persisted run (including `0` when every measure
+    /// failed) -- e.g. the legacy line for a 3-of-4 run gains the
+    /// suffix ` \u{00b7} persisted 4`. There are no per-sample rows,
+    /// so no per-sample run ids
+    /// render. With the toggle off the line is exactly the legacy one.
     fn line(&self) -> String {
-        format!(
+        let base = format!(
             "passing {}/{} \u{00b7} failedMeasures {} \u{00b7} yield {} \
              \u{00b7} CI95 [{}, {}]",
             self.outcome.passing,
@@ -1934,7 +1966,17 @@ impl SimulateYieldReadout {
             metric(self.outcome.yield_fraction),
             metric(self.outcome.confidence_interval_95.0),
             metric(self.outcome.confidence_interval_95.1)
-        )
+        );
+        if self.persist_enabled {
+            let persisted = self
+                .persisted_runs
+                .iter()
+                .filter(|run| run.is_some())
+                .count();
+            format!("{base} \u{00b7} persisted {persisted}")
+        } else {
+            base
+        }
     }
 }
 
@@ -2371,6 +2413,21 @@ fn parse_simulate_sensitivity_params(text: &str) -> Result<Vec<String>, String> 
 /// that one case as the literal `non-finite` marker (see
 /// [`Self::line`]), the GUI analogue of the CLI's `null` +
 /// `"nonFinite":true`.
+///
+/// Persist (nominal only, mirroring the CLI `--persist` semantics):
+/// after the nominal and every perturbed evaluation has succeeded, the
+/// identical nominal operating point (no overrides: the declared
+/// parameter values) is re-run once through the persisted measure path
+/// and its run id captured in `persisted_run`; the perturbed
+/// evaluations that produced the gradients never persist. A failed
+/// persisted re-run stores its reason (without the `persist failed: `
+/// prefix, which the rendering adds) in `persist_error` while the
+/// nominal output and every sensitivity remain exactly as computed --
+/// the optimize readout's choice (see [`SimulateOptimizeReadout::line`]),
+/// applied here to the nominal line. With the toggle off both fields
+/// stay `None` and the rendered readout is byte-identical to the legacy
+/// one. History recording is unchanged either way (the nominal output
+/// only, never run ids).
 #[derive(Debug, Clone, PartialEq)]
 struct SimulateSensitivityReadout {
     /// Measure node the nominal output and gradients were taken at.
@@ -2392,14 +2449,38 @@ struct SimulateSensitivityReadout {
     /// parameter, from [`icstudio_experiment::optimize::sensitivity`];
     /// may be non-finite when `nominal_output` is zero.
     sensitivities: BTreeMap<String, f64>,
+    /// Persisted run id of the nominal point's re-run: `Some` exactly
+    /// when the Persist toggle was on and the persisted re-run
+    /// succeeded (see the type docs); `None` otherwise (toggle off, or
+    /// a failed re-run, which sets `persist_error` instead).
+    persisted_run: Option<String>,
+    /// Persisted re-run failure reason, without the `persist failed: `
+    /// prefix the rendering adds: `Some` exactly when the toggle was
+    /// on and the persisted re-run failed (see the type docs);
+    /// mutually exclusive with `persisted_run`.
+    persist_error: Option<String>,
 }
 
 impl SimulateSensitivityReadout {
     /// The nominal readout line: `nominal <measure> = <output>`, the
     /// output through the GUI's [`metric`] formatting like the corners
     /// rows.
+    ///
+    /// Persisted rendering (exactly two suffixes, the optimize
+    /// readout's choice in [`SimulateOptimizeReadout::line`], applied
+    /// to this one line so the per-parameter sensitivity rows stay
+    /// byte-identical): a persisted nominal point appends
+    /// ` \u{00b7} run <runId>`; a failed persisted re-run appends
+    /// ` \u{00b7} persist failed: <reason>` while the nominal output
+    /// and every sensitivity row remain. Neither field set (toggle
+    /// off) renders exactly the legacy line with no suffix.
     fn nominal_line(&self) -> String {
-        format!("nominal {} = {}", self.measure, metric(self.nominal_output))
+        let base = format!("nominal {} = {}", self.measure, metric(self.nominal_output));
+        match (&self.persisted_run, &self.persist_error) {
+            (Some(run_id), _) => format!("{base} \u{00b7} run {run_id}"),
+            (None, Some(error)) => format!("{base} \u{00b7} persist failed: {error}"),
+            (None, None) => base,
+        }
     }
 
     /// One compact readout line for a parameter, in CLI JSON field
@@ -3429,9 +3510,11 @@ fn run_simulate_corners(
 ///
 /// This is the non-persisting form: the probe run never persists and the
 /// returned voltage is all the caller gets, exactly the historical
-/// behaviour every caller above (yield, optimize, sensitivity included)
-/// keeps. Corners and Monte Carlo, when their Persist toggle is on, call
-/// [`measure_op_with_overrides_persisted`] instead.
+/// behaviour the optimize objective evaluations and the sensitivity
+/// nominal/perturbed probes keep. Corners, Monte Carlo, and yield --
+/// and the sensitivity nominal point's single persisted re-run after a
+/// successful computation -- call [`measure_op_with_overrides_persisted`]
+/// instead (with `persist=false` it is this probe alone).
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides(
     root: &Path,
@@ -3469,8 +3552,11 @@ fn measure_op_with_overrides(
 /// and keeps its own error; a failed persisted re-run (or a persisted
 /// run that reports no run id) fails this corner/sample with a
 /// `persist failed: ...` error rather than reporting an unstored value,
-/// exactly as the CLI fails that corner. With `persist=false` this is
-/// the probe alone and the returned run id is always `None`.
+/// exactly as the CLI fails that corner. (The sensitivity nominal
+/// re-run is the one caller that catches this error instead of
+/// failing its readout -- see [`run_simulate_sensitivity`].) With
+/// `persist=false` this is the probe alone and the returned run id is
+/// always `None`.
 #[allow(clippy::too_many_arguments)]
 fn measure_op_with_overrides_persisted(
     root: &Path,
@@ -3745,10 +3831,22 @@ fn run_simulate_montecarlo(
 /// parameter overrides the session copy by its [`std::fmt::Display`]
 /// text in ABSOLUTE base units -- no suffix scaling -- the copy is
 /// flattened and measured at an operating point through
-/// [`measure_op_with_overrides`] (Moderate accuracy, dense solver, no
-/// persistence, the GUI exposing no accuracy/solver choice for a run,
-/// documented like the CLI). The stored schematic file/revision are
-/// never modified and no result set is persisted.
+/// [`measure_op_with_overrides_persisted`] (Moderate accuracy, dense
+/// solver, the GUI exposing no accuracy/solver choice for a run,
+/// documented like the CLI). With `persist` off (the default) there is
+/// no persistence and no result set is stored, the legacy behaviour;
+/// with it on, each successfully measured sample -- passing or
+/// out-of-spec alike -- is re-run persisted through the same entry
+/// point and its run id captured in the readout's `persisted_runs`
+/// (see [`measure_op_with_overrides_persisted`] for the measure-first
+/// design and the failure rules: a failed probe stores nothing, and a
+/// failed persisted re-run turns that sample into a failed measure,
+/// exactly as the equivalent Monte Carlo sample becomes an error --
+/// the summary-only yield readout shows it in `failed_measures` and
+/// the ` \u{00b7} persisted N` count, with no per-sample reason, like
+/// every failed measure in this readout). The stored schematic
+/// file/revision are never modified; with `persist` on, only result
+/// runs are stored.
 ///
 /// # Counting and the Wilson mirror
 ///
@@ -3786,6 +3884,7 @@ fn run_simulate_yield(
     samples: usize,
     spec: (f64, f64),
     measure: &str,
+    persist: bool,
 ) -> Result<SimulateYieldReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for variation in variations {
@@ -3830,6 +3929,10 @@ fn run_simulate_yield(
     let (spec_low, spec_high) = spec;
     let mut passing = 0usize;
     let mut failed_measures = 0usize;
+    // Persisted run id per draw, in draw order, aligned with `draws`
+    // by position (see [`SimulateYieldReadout`]); all `None` when
+    // `persist` is off.
+    let mut persisted_runs: Vec<Option<String>> = Vec::with_capacity(draws.len());
     for draw in &draws {
         // Drawn values are absolute base units: the `{}` Display text is
         // the override string (no suffix scaling).
@@ -3837,7 +3940,7 @@ fn run_simulate_yield(
             .iter()
             .map(|(name, value)| (name.clone(), format!("{value}")))
             .collect();
-        let result = measure_op_with_overrides(
+        let (result, persisted_run) = match measure_op_with_overrides_persisted(
             root,
             schematic_name,
             session_schematic,
@@ -3846,7 +3949,12 @@ fn run_simulate_yield(
             &models,
             &overrides,
             measure,
-        );
+            persist,
+        ) {
+            Ok((value, run_id)) => (Ok(value), run_id),
+            Err(error) => (Err(error), None),
+        };
+        persisted_runs.push(persisted_run);
         match result {
             Ok(value) if value.is_finite() && (spec_low..=spec_high).contains(&value) => {
                 passing += 1;
@@ -3860,6 +3968,8 @@ fn run_simulate_yield(
     Ok(SimulateYieldReadout {
         outcome: simulate_yield_outcome(passing, draws.len()),
         failed_measures,
+        persisted_runs,
+        persist_enabled: persist,
     })
 }
 
@@ -4104,8 +4214,8 @@ fn run_simulate_optimize(
 /// CENTRAL finite difference `(f(x+h) - f(x-h)) / (2h)` with
 /// `h = step_scale * 1e-6 * (1 + |x|)` and `step_scale` the typed GUI
 /// step-scale field (`--step-scale` in the CLI; a blank field means the
-/// documented default [`SIMULATE_SENSITIVITY_STEP_SCALE`], 1.0). Every
-/// evaluation goes
+/// documented default [`SIMULATE_SENSITIVITY_STEP_SCALE`], 1.0). The
+/// nominal and perturbed evaluations go
 /// through the shared [`measure_op_with_overrides`] helper --
 /// operating point, Moderate accuracy, dense solver, no persistence,
 /// the GUI exposing no accuracy/solver choice for a run, documented
@@ -4114,7 +4224,9 @@ fn run_simulate_optimize(
 /// scaling). Sensitivities come from
 /// [`icstudio_experiment::optimize::sensitivity`], iterated in sorted
 /// parameter order, and the stored schematic file/revision are never
-/// modified and no result set is persisted.
+/// modified. With `persist` off (the default) no result set is stored
+/// either, the legacy behaviour; with it on, see the Persist paragraph
+/// below.
 ///
 /// Unlike corners/Monte Carlo/optimize there is deliberately no
 /// structured-partial contract: ANY nominal or perturbed evaluation
@@ -4126,6 +4238,28 @@ fn run_simulate_optimize(
 /// library produces, a non-finite sensitivity from a zero nominal
 /// output, is not an error: it is stored as computed and rendered as
 /// the `non-finite` marker (see [`SimulateSensitivityReadout::line`]).
+///
+/// # Persist (nominal only)
+///
+/// Only the nominal point persists, mirroring the CLI `--persist`
+/// semantics: the nominal output and every perturbed evaluation stay
+/// probes (perturbed runs never persist), and only after the nominal
+/// output *and* every gradient have been computed successfully is the
+/// identical nominal operating point -- no overrides, i.e. the
+/// declared parameter values, exactly the run that produced
+/// `nominal_output` -- re-run once through
+/// [`measure_op_with_overrides_persisted`] (its measure-first form: a
+/// probe, then the persisted re-run of the same flattened netlist) and
+/// the stored run id captured in the readout's `persisted_run`. A
+/// failed persisted re-run does not discard the result: it is captured
+/// in `persist_error` (the `persist failed: ` prefix stripped; the
+/// nominal-line rendering adds it back -- see
+/// [`SimulateSensitivityReadout::nominal_line`]) while the nominal
+/// output and sensitivities remain exactly as computed, and this
+/// function still returns `Ok` -- the optimize readout's choice for a
+/// summary-style readout, rather than corners/Monte Carlo's
+/// error-row turn. With `persist` off nothing is re-run and the
+/// readout is byte-identical to the legacy one.
 fn run_simulate_sensitivity(
     root: &Path,
     schematic_name: &str,
@@ -4133,6 +4267,7 @@ fn run_simulate_sensitivity(
     parameters: &[String],
     measure: &str,
     step_scale: f64,
+    persist: bool,
 ) -> Result<SimulateSensitivityReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for parameter in parameters {
@@ -4249,6 +4384,50 @@ fn run_simulate_sensitivity(
     }
     let sensitivities =
         icstudio_experiment::optimize::sensitivity(&gradient, &nominal_parameters, nominal_output);
+    // Persist the nominal point only (see the Persist paragraph
+    // above): one re-run of the identical nominal operating point (no
+    // overrides) through the persisted measure path, only when the
+    // toggle is on and the whole nominal+gradient computation above
+    // succeeded. The perturbed evaluations never persist. A failed
+    // re-run is captured beside the result, never replacing it.
+    let (persisted_run, persist_error) = if persist {
+        match measure_op_with_overrides_persisted(
+            root,
+            schematic_name,
+            session_schematic,
+            &base_library,
+            &devices,
+            &models,
+            &BTreeMap::new(),
+            measure,
+            true,
+        ) {
+            Ok((_, Some(run_id))) => (Some(run_id), None),
+            // Unreachable through the helper today (it errors when a
+            // persisted run reports no id); kept as the failure token
+            // rather than silently reporting an unstored nominal point.
+            Ok((_, None)) => (
+                None,
+                Some("simulation produced no persisted run".to_string()),
+            ),
+            Err(error) => (
+                None,
+                // The helper prefixes persisted-store failures with
+                // `persist failed: `; the nominal-line rendering adds
+                // that prefix, so strip one copy here to avoid
+                // doubling it. Probe failures carry no prefix and
+                // pass through.
+                Some(
+                    error
+                        .strip_prefix("persist failed: ")
+                        .unwrap_or(&error)
+                        .to_string(),
+                ),
+            ),
+        }
+    } else {
+        (None, None)
+    };
     Ok(SimulateSensitivityReadout {
         measure: measure.to_string(),
         nominal_output,
@@ -4256,6 +4435,8 @@ fn run_simulate_sensitivity(
         nominal_parameters,
         gradient,
         sensitivities,
+        persisted_run,
+        persist_error,
     })
 }
 
@@ -4320,6 +4501,20 @@ struct SchematicCanvas {
     /// failure, and replaced only by the next completed run -- see
     /// [`Workbench::run_yield`].
     simulation_yield: Option<SimulateYieldReadout>,
+    /// Whether the next yield run stores each successfully measured
+    /// sample as a result run (CLI `experiment yield --persist`), via
+    /// the Persist toggle chip on the yield row
+    /// (`inspector-simulate-yield-persist-toggle`). Default off, which
+    /// is the byte-identical legacy behaviour: nothing is stored and
+    /// the summary line carries no persisted count. Session-only UI
+    /// state like `simulation_corners_persist` above, and independent
+    /// of every other toggle: turning one on never turns another on.
+    /// Like the optimize toggle it never leaves the session -- it is
+    /// not stored in a saved-experiment spec either, because the
+    /// experiment store rejects a `persist` key on yield specs (see
+    /// [`SimulateYieldReadout`]). History recording is unchanged
+    /// either way (counts only, never run ids).
+    simulation_yield_persist: bool,
     /// Last optimize readout of the Simulation section; `None` until a
     /// run completes. Kept (not cleared) by a later whole-action input
     /// failure, and replaced only by the next completed run -- see
@@ -4346,6 +4541,21 @@ struct SchematicCanvas {
     /// nominal/perturbed evaluation failure), and replaced only by the
     /// next completed run -- see [`Workbench::run_sensitivity`].
     simulation_sensitivity: Option<SimulateSensitivityReadout>,
+    /// Whether the next sensitivity run stores its nominal point as a
+    /// result run (CLI `experiment sensitivity --persist`, nominal
+    /// only), via the Persist toggle chip on the sensitivity Save
+    /// micro-row (`inspector-simulate-sensitivity-persist-toggle`).
+    /// Default off, which is the byte-identical legacy behaviour: the
+    /// nominal and perturbed evaluations store nothing and the readout
+    /// carries no run id. Session-only UI state like
+    /// `simulation_corners_persist` above, and independent of every
+    /// other toggle. Like the optimize and yield toggles it never
+    /// leaves the session -- it is not stored in a saved-experiment
+    /// spec either, because the experiment store rejects a `persist`
+    /// key on sensitivity specs (see
+    /// [`SimulateSensitivityReadout`]). History recording is unchanged
+    /// either way (the nominal output only, never run ids).
+    simulation_sensitivity_persist: bool,
     /// Last History readout of the Simulation section; `None` until a
     /// History click succeeds. Kept (not cleared) by a later failed
     /// History read (a corrupt log line), and replaced only by the
@@ -7354,9 +7564,11 @@ impl Workbench {
             simulation_monte_carlo: None,
             simulation_monte_carlo_persist: false,
             simulation_yield: None,
+            simulation_yield_persist: false,
             simulation_optimize: None,
             simulation_optimize_persist: false,
             simulation_sensitivity: None,
+            simulation_sensitivity_persist: false,
             simulation_history: None,
             simulation_check: None,
             placements: BTreeMap::new(),
@@ -7440,9 +7652,11 @@ impl Workbench {
                 simulation_monte_carlo: None,
                 simulation_monte_carlo_persist: false,
                 simulation_yield: None,
+                simulation_yield_persist: false,
                 simulation_optimize: None,
                 simulation_optimize_persist: false,
                 simulation_sensitivity: None,
+                simulation_sensitivity_persist: false,
                 simulation_history: None,
                 simulation_check: None,
                 placements,
@@ -11644,6 +11858,35 @@ impl Workbench {
         }
     }
 
+    /// Toggles whether the next yield run persists each successfully
+    /// measured sample (the Persist chip on the yield row,
+    /// `inspector-simulate-yield-persist-toggle`). Default off;
+    /// session-only, and independent of the corners, Monte Carlo, and
+    /// optimize toggles (see
+    /// [`Workbench::toggle_simulation_corners_persist`]). Like the
+    /// optimize toggle it never rides an experiment save (the store
+    /// rejects `persist` on yield specs; see
+    /// `simulation_yield_persist`).
+    fn toggle_simulation_yield_persist(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_yield_persist = !canvas.simulation_yield_persist;
+        }
+    }
+
+    /// Toggles whether the next sensitivity run persists its nominal
+    /// point (the Persist chip on the sensitivity Save micro-row,
+    /// `inspector-simulate-sensitivity-persist-toggle`). Default off;
+    /// session-only, and independent of every other Persist toggle
+    /// (see [`Workbench::toggle_simulation_corners_persist`]). Like
+    /// the optimize toggle it never rides an experiment save (the
+    /// store rejects `persist` on sensitivity specs; see
+    /// `simulation_sensitivity_persist`).
+    fn toggle_simulation_sensitivity_persist(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_sensitivity_persist = !canvas.simulation_sensitivity_persist;
+        }
+    }
+
     /// Runs the opened schematic with the analysis, solver, and adaptive
     /// choices of the Simulation section.
     ///
@@ -12074,9 +12317,19 @@ impl Workbench {
     /// Simulate sees them); without one it reports the same
     /// `no editable schematic is open` named error. Ephemeral/read-only
     /// canvases have no Simulation yield controls at all. The run is
-    /// operating-point only (dense, Moderate, no persistence -- see
+    /// operating-point only (dense, Moderate -- see
     /// [`run_simulate_yield`]); the analysis/solver chips of the
-    /// single-run controls do not apply to it.
+    /// single-run controls do not apply to it. The yield Persist toggle
+    /// chip on the yield row (`inspector-simulate-yield-persist-toggle`,
+    /// default off, independent of the corners/Monte Carlo/optimize
+    /// toggles) is session-only like the optimize toggle (the store
+    /// rejects `persist` on yield specs, so it never rides a save):
+    /// when on, each successfully measured sample also stores its
+    /// result run and the summary line appends ` \u{00b7} persisted N`
+    /// (exactly that token, `N` the persisted count, even `0` -- see
+    /// [`SimulateYieldReadout::line`]); off stores nothing and the
+    /// readout is byte-identical to the legacy one. History recording
+    /// is unchanged either way (counts only, never run ids).
     ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// seed (not a `u64`), a samples count outside
@@ -12112,6 +12365,7 @@ impl Workbench {
             variations_text,
             measure_text,
             spec_text,
+            persist,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -12126,6 +12380,7 @@ impl Workbench {
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
                 form.yield_spec.read(cx).value().to_string(),
+                canvas.simulation_yield_persist,
             ))
         })
         else {
@@ -12179,6 +12434,7 @@ impl Workbench {
             samples_count,
             spec,
             measure,
+            persist,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -12189,7 +12445,10 @@ impl Workbench {
                 // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
-                // `record_simulate_history`).
+                // `record_simulate_history`). The payload below is the
+                // legacy passing/samples/yield/failedMeasures summary
+                // only: a persisted sample's run id (or the persisted
+                // count) is never recorded.
                 let yield_json = if readout.outcome.yield_fraction.is_finite() {
                     experiment_json_number(readout.outcome.yield_fraction)
                 } else {
@@ -12466,9 +12725,24 @@ impl Workbench {
     /// Simulate sees them); without one it reports the same
     /// `no editable schematic is open` named error. Ephemeral/read-only
     /// canvases have no Simulation sensitivity controls at all. The run
-    /// is operating-point only (dense, Moderate, no persistence -- see
+    /// is operating-point only (dense, Moderate -- see
     /// [`run_simulate_sensitivity`]); the analysis/solver chips of the
-    /// single-run controls do not apply to it.
+    /// single-run controls do not apply to it. The sensitivity Persist
+    /// toggle chip on the sensitivity Save micro-row
+    /// (`inspector-simulate-sensitivity-persist-toggle`, default off,
+    /// independent of every other toggle) is session-only like the
+    /// optimize toggle (the store rejects `persist` on sensitivity
+    /// specs, so it never rides a save): the nominal and perturbed
+    /// evaluations themselves never persist, and when it is on the
+    /// nominal point alone is re-run persisted once after a successful
+    /// computation, its run id appended to the nominal line as
+    /// ` \u{00b7} run <runId>` (a failed re-run appends
+    /// ` \u{00b7} persist failed: <reason>` instead, sensitivities
+    /// intact -- see [`run_simulate_sensitivity`] and
+    /// [`SimulateSensitivityReadout::nominal_line`]). Off stores
+    /// nothing and the readout is byte-identical to the legacy one.
+    /// History recording is unchanged either way (the nominal output
+    /// only, never run ids).
     ///
     /// Whole-action failures -- an empty measure field, a bad params
     /// field ([`parse_simulate_sensitivity_params`]), a bad step-scale
@@ -12493,20 +12767,28 @@ impl Workbench {
     /// corners, Monte Carlo, and optimize readouts are never touched,
     /// and the stored schematic is never modified.
     fn run_sensitivity(&mut self, cx: &mut Context<Self>) {
-        let Some((root, name, session_schematic, params_text, step_scale_text, measure_text)) =
-            self.schematic.as_ref().and_then(|canvas| {
-                let session = canvas.session.as_ref()?;
-                let form = session.form.as_ref()?;
-                Some((
-                    session.root.clone(),
-                    session.name.clone(),
-                    session.schematic.clone(),
-                    form.sensitivity_params.read(cx).value().to_string(),
-                    form.sensitivity_step_scale.read(cx).value().to_string(),
-                    // The shared corners measure field (see the docs above).
-                    form.corners_measure.read(cx).value().to_string(),
-                ))
-            })
+        let Some((
+            root,
+            name,
+            session_schematic,
+            params_text,
+            step_scale_text,
+            measure_text,
+            persist,
+        )) = self.schematic.as_ref().and_then(|canvas| {
+            let session = canvas.session.as_ref()?;
+            let form = session.form.as_ref()?;
+            Some((
+                session.root.clone(),
+                session.name.clone(),
+                session.schematic.clone(),
+                form.sensitivity_params.read(cx).value().to_string(),
+                form.sensitivity_step_scale.read(cx).value().to_string(),
+                // The shared corners measure field (see the docs above).
+                form.corners_measure.read(cx).value().to_string(),
+                canvas.simulation_sensitivity_persist,
+            ))
+        })
         else {
             self.last_error = Some("no editable schematic is open".to_string());
             return;
@@ -12544,6 +12826,7 @@ impl Workbench {
             &parameters,
             measure,
             step_scale,
+            persist,
         ) {
             Ok(readout) => {
                 // Exactly one history line, only on success (unlike
@@ -12557,7 +12840,9 @@ impl Workbench {
                 // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
-                // `record_simulate_history`).
+                // `record_simulate_history`). The payload below is the
+                // legacy `{"nominal":...}` summary only: a persisted
+                // nominal run's id is never recorded.
                 let setup = self.loaded_experiment_setup(cx, &name);
                 let recording = record_simulate_history(
                     &root,
@@ -18881,7 +19166,8 @@ impl Workbench {
     /// [`LoadedExperimentProvenance::persist_toggle`] and
     /// [`experiment_persist_toggle`]) on the open canvas: `true`
     /// turns that toggle on, `false` off. `None` (the spec carried no
-    /// `persist` value, or its kind has no toggle) leaves both
+    /// `persist` value, or its kind's Persist toggle is session-only
+    /// and never restored -- optimize/sensitivity/yield) leaves both
     /// toggles untouched, and the other toggle is never disturbed --
     /// the same untouched rule the field loads apply to absent
     /// optionals. A no-op with no schematic canvas open (the queued
@@ -22806,9 +23092,10 @@ struct LoadedExperimentProvenance {
 
 /// Which Simulation-panel Persist toggle a saved corners/montecarlo
 /// spec's `persist` value restores on load (see
-/// [`LoadedExperimentProvenance::persist_toggle`]). Optimize,
-/// sensitivity, and yield specs have no toggle (and the store refuses
-/// a `persist` key on them), so no variant names them.
+/// [`LoadedExperimentProvenance::persist_toggle`]). The optimize,
+/// sensitivity, and yield Persist toggles are session-only -- the
+/// store refuses a `persist` key on those specs, so nothing is ever
+/// carried for them -- so no variant names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExperimentPersistToggle {
     /// The corners Persist toggle (`simulation_corners_persist`).
@@ -23003,8 +23290,10 @@ struct ExperimentSaveTexts {
     corners_persist: bool,
     /// Monte Carlo Persist toggle state at save time: a montecarlo save
     /// stores `"persist":true` iff this is on. Irrelevant to every
-    /// other kind (yield shares the Monte Carlo fields but persists
-    /// nothing, so it never stores the key).
+    /// other kind (yield shares the Monte Carlo fields, but its GUI
+    /// Persist toggle is session-only -- the store rejects a
+    /// `persist` key on yield specs -- so a yield save never stores
+    /// the key).
     monte_carlo_persist: bool,
     /// Monte Carlo seed field text (shared with yield).
     monte_carlo_seed: String,
@@ -23114,7 +23403,10 @@ fn experiment_variation_json(variation: &Variation) -> String {
 /// the toggle off is byte-identical to a pre-persist GUI save and runs
 /// at the CLI/MCP `false`-or-absent synthesis (no `--persist`). The
 /// optimize/sensitivity/yield arms never emit the key whatever the
-/// toggle states hold -- by construction, matching the store's
+/// toggle states hold -- those GUI Persist toggles are session-only
+/// (the optimize/yield/sensitivity panel runs can persist result runs
+/// in-session, but no saved spec carries the choice) -- by
+/// construction, matching the store's
 /// shallow validation, which accepts absent-or-boolean `persist` on
 /// corners/montecarlo and rejects the key entirely on the other
 /// kinds. A GUI-saved corners/montecarlo setup with the toggle on
@@ -23189,8 +23481,8 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             // stored iff the Monte Carlo toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
             // The yield arm below shares these fields but never emits
-            // the key: yield persists nothing and the store rejects
-            // `persist` on it.
+            // the key: the GUI yield Persist toggle is session-only
+            // and the store rejects `persist` on yield specs.
             if texts.monte_carlo_persist {
                 text.push_str(",\"persist\":true");
             }
@@ -23504,7 +23796,8 @@ fn experiment_panel_load(
 /// The Persist-toggle restoration one stored experiment's spec
 /// carries: `Some((toggle, value))` for a corners/montecarlo spec
 /// with a boolean `persist` member, `None` when the member is absent
-/// or the kind has no Persist toggle (optimize/sensitivity/yield).
+/// or the kind's Persist toggle is session-only and never restored
+/// (optimize/sensitivity/yield).
 ///
 /// Decision (the coherent round-trip, mirroring the absent-optionals
 /// rule of [`experiment_panel_load`]): a present `persist` value is
@@ -32587,7 +32880,16 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             // keeps the Simulation section's height byte-identical
             // and no fold-sensitive test moves; every other row is
             // already full at the inspector's min-content widths
-            // (see the measured joining failures above). The history
+            // (see the measured joining failures above). The
+            // sensitivity Persist chip joins this same micro-row for
+            // the measured reason: joining it onto the sensitivity
+            // row itself was tried first and the headless persist
+            // test found the chip not visible there (the same
+            // overflow as the Save button above: two labelled fields
+            // plus the long Sensitivity button already fill the
+            // 288 px row), while Save + History + Persist fit this
+            // row -- so joining here adds no height and no
+            // fold-sensitive test moves. The history
             // readout itself renders only after a History click,
             // below the yield readout, so the untouched panel does
             // not grow either. The experiment-check controls were
@@ -32644,8 +32946,24 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                     cx.notify();
                                 },
                             )),
-                    ),
+                    )
+                    .child(simulation_chip(
+                        "inspector-simulate-sensitivity-persist-toggle",
+                        "Persist",
+                        canvas.simulation_sensitivity_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_sensitivity_persist(),
+                    )),
             );
+            // Yield Persist chip joins this row beside the Yield and
+            // Save buttons (measured, not assumed): unlike the
+            // corners/Monte Carlo/optimize rows, this row's single
+            // labelled field leaves room at the 288 px inspector
+            // width, and the headless yield persist test finds and
+            // clicks the chip here -- so joining it adds no height
+            // and no fold-sensitive test moves.
             simulation = simulation.child(
                 div()
                     .flex()
@@ -32698,7 +33016,16 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                     cx.notify();
                                 },
                             )),
-                    ),
+                    )
+                    .child(simulation_chip(
+                        "inspector-simulate-yield-persist-toggle",
+                        "Persist",
+                        canvas.simulation_yield_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_yield_persist(),
+                    )),
             );
             // Experiment-check bounds row (measured, not assumed):
             // joining the three bound fields and the Check button
@@ -41423,6 +41750,336 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn simulate_yield_persist_toggle_stores_one_run_per_successful_sample(cx: &mut TestAppContext) {
+        // Tall-window rationale: this test uses `yield_workbench` like
+        // every yield test (the yield row and its readout sit below
+        // the sensitivity row, toward the fold at the default height);
+        // the taller window keeps the Persist chip on the yield row
+        // and the summary line in view with no assertion changes.
+        let (root, window, content) = yield_workbench(cx, "simulate-yield-persist");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The Persist toggle chip sits on the yield row, default
+            // off, independent of the other toggles.
+            assert!(
+                window
+                    .try_find("inspector-simulate-yield-persist-toggle")
+                    .is_some()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+
+            // Spec 0.2:0.6 covers the whole analytic range [0.25, 0.5]
+            // of the divider draws, so every sample passes.
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "3",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.2:0.6",
+            );
+
+            // Persist off (the default): the legacy summary line
+            // carries no persisted token and nothing is stored.
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let off_line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (passing, samples, failed, _, _, _) = parse_yield_summary_line(&off_line);
+            assert_eq!((passing, samples, failed), (3, 3, 0), "{off_line}");
+            assert!(!off_line.contains("persisted"), "{off_line}");
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: the summary line appends ` \u{00b7} persisted 3`
+            // and each successful sample stores its own run.
+            window.click("inspector-simulate-yield-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the yield toggle does not turn on the corners toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the yield toggle does not turn on the Monte Carlo toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the yield toggle does not turn on the optimize toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the yield toggle does not turn on the sensitivity toggle"
+            );
+            window.click("inspector-simulate-yield-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (base_line, persisted_text) = line
+                .split_once(" \u{00b7} persisted ")
+                .unwrap_or_else(|| panic!("persist-on line carries the persisted count: {line}"));
+            assert_eq!(persisted_text, "3", "{line}");
+            let (passing, samples, failed, _, _, _) = parse_yield_summary_line(base_line);
+            assert_eq!((passing, samples, failed), (3, 3, 0), "{line}");
+        })
+        .unwrap();
+
+        // One distinct stored run per successful (passing) sample, in
+        // draw order, and the store holds exactly those runs.
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_yield
+                    .clone()
+            })
+            .expect("yield readout");
+        assert!(readout.persist_enabled, "readout: {readout:?}");
+        assert_eq!(readout.outcome.passing, 3);
+        assert_eq!(readout.failed_measures, 0);
+        let stored_ids: Vec<String> = readout
+            .persisted_runs
+            .iter()
+            .map(|run| run.clone().expect("persisted run id per sample"))
+            .collect();
+        assert_eq!(stored_ids.len(), 3);
+        let distinct: std::collections::BTreeSet<&str> =
+            stored_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "distinct run ids: {stored_ids:?}");
+        let mut listed = ResultStore::list(&results_dir).expect("list result runs");
+        listed.sort();
+        let mut expected_listed = stored_ids.clone();
+        expected_listed.sort();
+        assert_eq!(listed, expected_listed);
+
+        // Every stored run is a passing divider sample: its `out`
+        // voltage lies in the analytic range of the draws.
+        for run_id in &stored_ids {
+            assert!(run_id.starts_with("divider-op-"), "run id: {run_id}");
+            let set = ResultStore::open(&results_dir.join(run_id)).expect("open persisted run");
+            let out_signal = set.signals().get("out").expect("`out` signal");
+            for value in &out_signal.values {
+                assert!(
+                    (0.2..=0.6).contains(value),
+                    "stored out {value} within the passing spec"
+                );
+            }
+        }
+
+        // History records the counts summary only, never run ids,
+        // exactly as persisted corners/Monte Carlo runs are recorded.
+        let history =
+            std::fs::read_to_string(root.path().join(".icstudio/experiments/history.jsonl"))
+                .expect("history log");
+        assert!(history.contains("\"passing\""), "{history}");
+        for run_id in &stored_ids {
+            assert!(
+                !history.contains(run_id),
+                "history must not carry persisted run id {run_id}: {history}"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_persist_on_failed_measures_stores_no_run(cx: &mut TestAppContext) {
+        // Tall window via `yield_workbench`, as above.
+        let (root, window, content) = yield_workbench(cx, "simulate-yield-persist-missing-node");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "3",
+                "rval=uniform(1000,3000)",
+                "missing-node",
+                "0.2:0.6",
+            );
+            window.click("inspector-simulate-yield-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-yield-button", cx);
+
+            // Failed probes store nothing: with the toggle on the
+            // summary carries the exact ` \u{00b7} persisted 0` token
+            // and every measure counts failed, as without persist.
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (base_line, persisted_text) = line
+                .split_once(" \u{00b7} persisted ")
+                .unwrap_or_else(|| panic!("persist-on line carries the persisted count: {line}"));
+            assert_eq!(persisted_text, "0", "{line}");
+            let (passing, samples, failed, _, _, _) = parse_yield_summary_line(base_line);
+            assert_eq!((passing, samples, failed), (0, 3, 3), "{line}");
+        })
+        .unwrap();
+
+        assert!(!results_dir.exists(), "no run stored for failed measures");
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_yield
+                    .clone()
+            })
+            .expect("yield readout");
+        assert!(readout.persist_enabled, "readout: {readout:?}");
+        assert_eq!(
+            readout.persisted_runs,
+            vec![None, None, None],
+            "failed measures carry no persisted run"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_yield_persist_failure_counts_failed_measures_and_shows_persisted_zero(
+        cx: &mut TestAppContext,
+    ) {
+        // Tall window via `yield_workbench`, as above.
+        let (root, window, content) = yield_workbench(cx, "simulate-yield-persist-failed");
+        let (seed_state, samples_state, variations_state, measure_state, spec_state) =
+            yield_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+        // Fixture for the failed persisted re-runs: the results store
+        // path is a regular file, so the probes measure fine but the
+        // persisted re-runs cannot store their runs -- the analogue
+        // of a Monte Carlo sample error, counted here as failed
+        // measures with a ` \u{00b7} persisted 0` token (see
+        // `run_simulate_yield`).
+        std::fs::create_dir_all(root.path().join(".icstudio")).expect("create .icstudio dir");
+        std::fs::write(&results_dir, b"not a directory").expect("block the results store");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                &spec_state,
+                "42",
+                "2",
+                "rval=uniform(1000,3000)",
+                "out",
+                "0.2:0.6",
+            );
+            window.click("inspector-simulate-yield-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-yield-button", cx);
+
+            // The run still completes with no inspector error: every
+            // sample's persisted re-run failed, so passing is 0,
+            // failedMeasures counts both samples, and the token
+            // reads `persisted 0`.
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-yield-summary")
+                .value()
+                .expect("yield summary line")
+                .to_string();
+            let (base_line, persisted_text) = line
+                .split_once(" \u{00b7} persisted ")
+                .unwrap_or_else(|| panic!("persist-on line carries the persisted count: {line}"));
+            assert_eq!(persisted_text, "0", "{line}");
+            let (passing, samples, failed, _, _, _) = parse_yield_summary_line(base_line);
+            assert_eq!((passing, samples, failed), (0, 2, 2), "{line}");
+        })
+        .unwrap();
+
+        assert!(results_dir.is_file(), "no run was stored");
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_yield
+                    .clone()
+            })
+            .expect("yield readout");
+        assert!(readout.persist_enabled, "readout: {readout:?}");
+        assert_eq!(readout.persisted_runs, vec![None, None]);
+        assert_eq!(readout.failed_measures, 2);
+    }
+
+    #[gpui_kit::test]
     fn simulate_yield_bad_specs_are_named_errors_and_keep_previous_readout(
         cx: &mut TestAppContext,
     ) {
@@ -43599,6 +44256,301 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_persist_toggle_stores_the_nominal_run(cx: &mut TestAppContext) {
+        // Tall-window rationale: this test uses
+        // `sensitivity_workbench` like every sensitivity test (the
+        // sensitivity row sits below the optimize row, toward the
+        // fold at the default height); the taller window keeps the
+        // Persist chip and the nominal line in view with no assertion
+        // changes.
+        let (root, window, content) = sensitivity_workbench(cx, "simulate-sensitivity-persist");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The Persist toggle chip sits on the sensitivity Save
+            // micro-row (joining the sensitivity row itself was
+            // measured to push it outside the 288 px inspector; see
+            // the render-site comment), default off, independent of
+            // the other toggles.
+            assert!(
+                window
+                    .try_find("inspector-simulate-sensitivity-persist-toggle")
+                    .is_some()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+
+            set_sensitivity_fields(
+                window,
+                cx,
+                &params_state,
+                &measure_state,
+                "rval,r2val",
+                "out",
+            );
+
+            // Persist off (the default): the legacy nominal line
+            // carries no run token and nothing is stored.
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let off_line = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("sensitivity nominal line")
+                .to_string();
+            let off_nominal: f64 = off_line
+                .strip_prefix("nominal out = ")
+                .unwrap_or_else(|| panic!("nominal line names its measure: {off_line}"))
+                .parse()
+                .unwrap_or_else(|_| panic!("nominal line shows a number: {off_line}"));
+            assert!(
+                (off_nominal - 0.5).abs() < 1e-6,
+                "nominal {off_nominal} vs analytic 0.5: {off_line}"
+            );
+            assert!(!off_line.contains('\u{00b7}'), "{off_line}");
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: the nominal line appends ` \u{00b7} run
+            // <runId>`; the sensitivity rows are unchanged.
+            window.click("inspector-simulate-sensitivity-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the sensitivity toggle does not turn on the corners toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the sensitivity toggle does not turn on the Monte Carlo toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the sensitivity toggle does not turn on the optimize toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the sensitivity toggle does not turn on the yield toggle"
+            );
+            window.click("inspector-simulate-sensitivity-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("sensitivity nominal line")
+                .to_string();
+            let (nominal_part, run_id) = line
+                .split_once(" \u{00b7} run ")
+                .unwrap_or_else(|| panic!("persist-on nominal line carries a run id: {line}"));
+            let nominal: f64 = nominal_part
+                .strip_prefix("nominal out = ")
+                .unwrap_or_else(|| panic!("nominal line names its measure: {line}"))
+                .parse()
+                .unwrap_or_else(|_| panic!("nominal line shows a number: {line}"));
+            assert!(
+                (nominal - 0.5).abs() < 1e-6,
+                "nominal {nominal} vs analytic 0.5: {line}"
+            );
+            assert!(
+                run_id.starts_with("divider-op-"),
+                "persisted run id: {run_id}"
+            );
+            assert!(
+                !run_id.contains('\u{00b7}'),
+                "the run id is the line's final token: {line}"
+            );
+            assert!(!line.contains("persist failed"), "{line}");
+            let rval_line = window
+                .find("inspector-simulate-sensitivity-rval")
+                .value()
+                .expect("rval sensitivity row")
+                .to_string();
+            assert!(
+                rval_line.starts_with("rval = -0.5"),
+                "sensitivity row unchanged by persist: {rval_line}"
+            );
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_sensitivity
+                    .clone()
+            })
+            .expect("sensitivity readout");
+        assert!(readout.persist_error.is_none(), "{readout:?}");
+        let run_id = readout
+            .persisted_run
+            .clone()
+            .expect("persisted run id of the nominal point");
+        assert!(
+            (readout.nominal_output - 0.5).abs() < 1e-6,
+            "nominal output {}",
+            readout.nominal_output
+        );
+        assert_eq!(
+            ResultStore::list(&results_dir).expect("list result runs"),
+            vec![run_id.clone()],
+            "exactly the nominal point's run is stored (never a perturbed run)"
+        );
+
+        // The stored run is the nominal point: its `out` voltage is
+        // the nominal output (the 1k/1k divider's 0.5 V).
+        let set = ResultStore::open(&results_dir.join(&run_id)).expect("open persisted run");
+        let out_signal = set.signals().get("out").expect("`out` signal");
+        for value in &out_signal.values {
+            assert!(
+                (value - readout.nominal_output).abs() < 1e-9,
+                "stored out {value} reproduces the nominal output {}",
+                readout.nominal_output
+            );
+            assert!(
+                (value - 0.5).abs() < 1e-6,
+                "stored out {value} vs analytic nominal 0.5"
+            );
+        }
+
+        // History records the nominal summary only, never run ids,
+        // exactly as persisted corners/Monte Carlo runs are recorded.
+        let history =
+            std::fs::read_to_string(root.path().join(".icstudio/experiments/history.jsonl"))
+                .expect("history log");
+        assert!(history.contains("\"nominal\""), "{history}");
+        assert!(
+            !history.contains(&run_id),
+            "history must not carry the persisted run id: {history}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_sensitivity_persist_failure_keeps_sensitivities_and_shows_the_token(
+        cx: &mut TestAppContext,
+    ) {
+        // Tall window via `sensitivity_workbench`, as above.
+        let (root, window, content) =
+            sensitivity_workbench(cx, "simulate-sensitivity-persist-failed");
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+        // Fixture for the failed persisted re-run: the results store
+        // path is a regular file, so the probes measure fine but the
+        // persisted nominal re-run cannot store its run.
+        std::fs::create_dir_all(root.path().join(".icstudio")).expect("create .icstudio dir");
+        std::fs::write(&results_dir, b"not a directory").expect("block the results store");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_sensitivity_fields(window, cx, &params_state, &measure_state, "rval", "out");
+            window.click("inspector-simulate-sensitivity-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-sensitivity-button", cx);
+
+            // The run still completes: the nominal output and the
+            // sensitivities remain, the failure rides the nominal
+            // line as the `persist failed:` token (the optimize
+            // readout's choice), and nothing lands in the inspector
+            // error slot.
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-sensitivity-nominal")
+                .value()
+                .expect("sensitivity nominal line")
+                .to_string();
+            let (nominal_part, _) = line
+                .split_once(" \u{00b7} persist failed: ")
+                .unwrap_or_else(|| panic!("persist-failed token appended: {line}"));
+            let nominal: f64 = nominal_part
+                .strip_prefix("nominal out = ")
+                .unwrap_or_else(|| panic!("nominal line names its measure: {line}"))
+                .parse()
+                .unwrap_or_else(|_| panic!("nominal line shows a number: {line}"));
+            assert!(
+                (nominal - 0.5).abs() < 1e-6,
+                "nominal {nominal} vs analytic 0.5: {line}"
+            );
+            assert!(!line.contains(" \u{00b7} run "), "{line}");
+            let rval_line = window
+                .find("inspector-simulate-sensitivity-rval")
+                .value()
+                .expect("rval sensitivity row")
+                .to_string();
+            assert!(
+                rval_line.starts_with("rval = -0.5"),
+                "sensitivities kept after a failed persisted re-run: {rval_line}"
+            );
+        })
+        .unwrap();
+
+        assert!(results_dir.is_file(), "no run was stored");
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_sensitivity
+                    .clone()
+            })
+            .expect("sensitivity readout");
+        assert!(
+            (readout.nominal_output - 0.5).abs() < 1e-6,
+            "nominal output {}",
+            readout.nominal_output
+        );
+        assert!(
+            (readout.sensitivities["rval"] + 0.5).abs() < 1e-6,
+            "sensitivity kept: {}",
+            readout.sensitivities["rval"]
+        );
+        assert_eq!(readout.persisted_run, None);
+        let error = readout.persist_error.expect("persist failure reason");
+        assert!(!error.is_empty(), "failure reason: {error:?}");
+        assert!(
+            !error.starts_with("persist failed:"),
+            "the stored reason omits the rendering prefix: {error:?}"
+        );
     }
 
     #[gpui_kit::test]
