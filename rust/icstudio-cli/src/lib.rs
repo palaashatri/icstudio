@@ -6094,13 +6094,17 @@ const DEFAULT_LAYOUT_DBU_IN_METERS: f64 = 1e-9;
 /// with [`icstudio_project::DefDesign::from_layout`] and writes it with
 /// [`icstudio_project::write_def`].
 ///
-/// DEF import: `layout import --format def --lef FILE` (the `--lef`
-/// option is required for `def` and rejected for `oasis|gds` in the
-/// `layout import` arm) parses the DEF with
-/// [`icstudio_project::parse_def`], the LEF with
+/// DEF import: `layout import --format def --lef FILE` parses the DEF
+/// with [`icstudio_project::parse_def`], the LEF with
 /// [`icstudio_project::parse_lef`], and converts with
 /// [`icstudio_project::DefDesign::to_layout`], which needs the LEF
-/// library. See the `layout import` arm for exactly what `to_layout`
+/// library. The LEF library source resolves as: explicit `--lef` >
+/// the workspace-attached technology (via
+/// [`icstudio_project::TechnologyStore::open`] on the name from
+/// `attached_technology_name`, the same helper `technology attached`
+/// uses) > the `layout import --format def requires --lef` usage
+/// error. `oasis|gds` never consult the attachment (and still reject
+/// `--lef`). See the `layout import` arm for exactly what `to_layout`
 /// produces and what renaming the layout to `--name` changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LayoutFormat {
@@ -6132,7 +6136,10 @@ impl LayoutFormat {
 
     /// Parse a `layout import --format` value: `oasis|gds|def`. `def`
     /// is accepted here; the `layout import` arm additionally requires
-    /// `--lef` for it (and rejects `--lef` for the other formats).
+    /// `--lef` for it unless a technology is attached in the workspace
+    /// (explicit `--lef` > attached technology > requires-`--lef`
+    /// error), and rejects `--lef` for the other formats, which never
+    /// consult the attachment.
     fn parse_import(text: &str) -> Result<Self, CliError> {
         match text {
             "oasis" => Ok(LayoutFormat::Oasis),
@@ -6188,9 +6195,11 @@ impl LayoutFormat {
 
     /// Bytes-only reader for `oasis|gds` import. DEF import does not go
     /// through this reader: it needs the parsed LEF library, so the
-    /// `layout import` arm handles `def` via [`def_layout_from_texts`].
-    /// The `Def` arm is therefore unreachable from CLI dispatch and
-    /// stays an error rather than a silent mis-read.
+    /// `layout import` arm handles `def` via [`def_layout_from_texts`]
+    /// (explicit `--lef`) or [`def_layout_from_library`] (attached
+    /// technology fallback). The `Def` arm is therefore unreachable
+    /// from CLI dispatch and stays an error rather than a silent
+    /// mis-read.
     fn read(self, bytes: &[u8]) -> Result<icstudio_project::Layout, icstudio_project::LayoutError> {
         match self {
             LayoutFormat::Oasis => icstudio_project::read_oasis(bytes),
@@ -6222,9 +6231,53 @@ fn def_layout_from_texts(
         .map_err(|error| CliError::Failure(format!("invalid def layout '{input}': {error}")))?;
     let library = icstudio_project::parse_lef(lef_text)
         .map_err(|error| CliError::Failure(format!("invalid lef library '{lef}': {error}")))?;
-    design.to_layout(&library).map_err(|error| {
+    def_layout_from_design(&design, &library, input, &format!("lef library '{lef}'"))
+}
+
+/// Converts DEF text against an already-parsed LEF library for
+/// `layout import --format def` without `--lef`, where `library` is
+/// the workspace-attached technology opened from the technology
+/// store and `technology` is its stored name.
+///
+/// This is the attached-technology sibling of
+/// [`def_layout_from_texts`]: it shares the parse-DEF error and the
+/// [`icstudio_project::DefDesign::to_layout`] conversion (via
+/// `def_layout_from_design`) rather than duplicating either, so a
+/// layout converted here is identical to importing with an explicit
+/// `--lef` pointing at the same stored file (whose text
+/// `TechnologyStore::open` parsed). A conversion failure names the
+/// DEF file as given and the attached technology by its stored name.
+fn def_layout_from_library(
+    def_text: &str,
+    library: &icstudio_project::LefLibrary,
+    input: &str,
+    technology: &str,
+) -> Result<icstudio_project::Layout, CliError> {
+    let design = icstudio_project::parse_def(def_text)
+        .map_err(|error| CliError::Failure(format!("invalid def layout '{input}': {error}")))?;
+    def_layout_from_design(
+        &design,
+        library,
+        input,
+        &format!("attached technology '{technology}'"),
+    )
+}
+
+/// The shared `DefDesign::to_layout` conversion of
+/// [`def_layout_from_texts`] and [`def_layout_from_library`]:
+/// `source` names the LEF library in the conversion error
+/// (`lef library '<lef>'` for an explicit `--lef` file, `attached
+/// technology '<name>'` for the fallback), so the explicit path's
+/// error wording is unchanged.
+fn def_layout_from_design(
+    design: &icstudio_project::DefDesign,
+    library: &icstudio_project::LefLibrary,
+    input: &str,
+    source: &str,
+) -> Result<icstudio_project::Layout, CliError> {
+    design.to_layout(library).map_err(|error| {
         CliError::Failure(format!(
-            "invalid def layout '{input}': cannot convert using lef library '{lef}': {error}"
+            "invalid def layout '{input}': cannot convert using {source}: {error}"
         ))
     })
 }
@@ -6402,36 +6455,70 @@ fn layout_command(
             let lef = take_option(args, "--lef")?;
             require_empty(args)?;
             // `--lef` discipline, checked before any input is read or
-            // anything is stored: DEF import REQUIRES `--lef` (the LEF
-            // library `DefDesign::to_layout` converts against), and
-            // `--lef` with `oasis|gds` is a usage error rather than a
-            // silent ignore.
-            match (layout_format, &lef) {
-                (LayoutFormat::Def, None) => {
-                    return Err(usage("layout import --format def requires --lef"));
-                }
+            // anything is stored. The LEF library
+            // `DefDesign::to_layout` converts against resolves, for
+            // `--format def` without `--lef`, as: explicit `--lef` >
+            // the workspace-attached technology > the
+            // `layout import --format def requires --lef` usage
+            // error. `--lef` with `oasis|gds` is a usage error rather
+            // than a silent ignore, and `oasis|gds` never consult the
+            // attachment at all; an explicit `--lef` likewise wins
+            // without consulting it, so neither path is affected by a
+            // malformed workspace session file.
+            //
+            // Attached-name resolution reuses `attached_technology_name`
+            // exactly as `technology attached` does -- no new
+            // malformed handling is invented here: a missing
+            // `<path>/.icstudio/workspace.json`, or an absent, null,
+            // or empty/whitespace-only `attachedTechnology`, is
+            // `None` (the unchanged requires-`--lef` usage error,
+            // byte-identical); a file that cannot be read, is not
+            // valid JSON, is not an object, or carries a non-string
+            // `attachedTechnology` surfaces that helper's same named
+            // error. A recorded name is opened from the technology
+            // store here, at the discipline stage, so a
+            // deleted/missing technology is the store's named
+            // `unknown technology '<name>'` error (via the
+            // `TechnologyStoreError` conversion) and nothing is read
+            // or stored on any of these failure paths.
+            let attached_library = match (layout_format, &lef) {
+                (LayoutFormat::Def, None) => match attached_technology_name(&path)? {
+                    Some(attached_name) => {
+                        let library =
+                            icstudio_project::TechnologyStore::open(&path, &attached_name)?;
+                        Some((attached_name, library))
+                    }
+                    None => {
+                        return Err(usage("layout import --format def requires --lef"));
+                    }
+                },
                 (LayoutFormat::Oasis | LayoutFormat::Gds, Some(_)) => {
                     return Err(usage("layout import --lef requires --format def"));
                 }
-                _ => {}
-            }
+                _ => None,
+            };
             let mut layout = match layout_format {
                 LayoutFormat::Def => {
-                    // The discipline check above guarantees `lef` is
-                    // `Some` here; keep the usage error (not a panic)
-                    // as the guard.
-                    let lef_display = lef
-                        .as_deref()
-                        .ok_or_else(|| usage("layout import --format def requires --lef"))?;
                     // Read order per the command contract: DEF first
                     // (`cannot read layout '<input>': ...`), then the
-                    // LEF (`cannot read lef library '<lef>': ...`),
+                    // explicit LEF (`cannot read lef library '<lef>':
+                    // ...`) or the already-opened attached library,
                     // then parse/convert in `def_layout_from_texts`
                     // (`invalid def layout '<input>': ...` /
-                    // `invalid lef library '<lef>': ...`).
+                    // `invalid lef library '<lef>': ...`) or
+                    // `def_layout_from_library`. The discipline check
+                    // above guarantees exactly one of `lef` and
+                    // `attached_library` is present here; keep the
+                    // usage error (not a panic) as the guard.
                     let def_text = read_input_text(root, &path, &input, "layout")?;
-                    let lef_text = read_input_text(root, &path, lef_display, "lef library")?;
-                    def_layout_from_texts(&def_text, &lef_text, &input, lef_display)?
+                    if let Some(lef_display) = lef.as_deref() {
+                        let lef_text = read_input_text(root, &path, lef_display, "lef library")?;
+                        def_layout_from_texts(&def_text, &lef_text, &input, lef_display)?
+                    } else if let Some((attached_name, library)) = &attached_library {
+                        def_layout_from_library(&def_text, library, &input, attached_name)?
+                    } else {
+                        return Err(usage("layout import --format def requires --lef"));
+                    }
                 }
                 LayoutFormat::Oasis | LayoutFormat::Gds => {
                     let bytes = read_input_bytes(root, &path, &input, "layout")?;
@@ -8335,9 +8422,12 @@ fn lef_optional_string_json(value: Option<&str>) -> String {
 /// `icstudio-ui`'s workspace module) -- and resolves existence with
 /// [`icstudio_project::TechnologyStore::list`]. Bounds: this is a
 /// project/workspace-session attachment record only. It is NOT a
-/// per-library or per-cell attachment, it never enters the
-/// authoritative project model, and no engine or library consumes
-/// it. Nothing is modified or written.
+/// per-library or per-cell attachment and it never enters the
+/// authoritative project model. This command itself is read-only
+/// and modifies or writes nothing; the one consumer of the record
+/// is `layout import --format def` without `--lef`, which opens
+/// the attached technology as its LEF library (see the `layout
+/// import` arm).
 ///
 /// Only the `attachedTechnology` key is extracted, mirroring the MCP
 /// deviation: the dock layout, `schemaVersion`, and the other
@@ -8517,6 +8607,11 @@ fn technology_command(
 /// the MCP/GUI loader wording (`cannot read '<path>': ...`,
 /// `<path>: invalid workspace JSON: ...`, `<path>: workspace is not
 /// an object`, `<path>: attachedTechnology is not a string`).
+///
+/// Reused verbatim by `technology attached` and by the
+/// `layout import --format def` attached-technology fallback, so
+/// both surfaces share exactly these missing/malformed semantics
+/// and error wordings.
 fn attached_technology_name(project: &Path) -> Result<Option<String>, CliError> {
     let path = project.join(".icstudio").join("workspace.json");
     let text = match std::fs::read_to_string(&path) {
@@ -22492,6 +22587,456 @@ END DESIGN
         assert!(err.contains("unknown macro 'GHOST'"), "{err}");
         assert!(err.contains("component 'U9'"), "{err}");
         nothing_stored(&err);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Writes `<root>/.icstudio/workspace.json` (creating `.icstudio`),
+    /// the session file `technology attached` and the DEF-import
+    /// attached-technology fallback both resolve the attachment from.
+    fn write_attached_workspace(root: &Path, text: &str) {
+        let workspace_path = root.join(".icstudio").join("workspace.json");
+        std::fs::create_dir_all(workspace_path.parent().unwrap()).unwrap();
+        std::fs::write(&workspace_path, text).unwrap();
+    }
+
+    /// Stores `lef_text` as technology `name` through
+    /// `TechnologyStore::save_new`, exactly as `technology import`
+    /// stores a parsed LEF (canonical re-emission included).
+    fn store_def_import_technology(root: &Path, name: &str, lef_text: &str) {
+        let library = icstudio_project::parse_lef(lef_text).expect("parse LEF fixture");
+        icstudio_project::TechnologyStore::save_new(root, name, &library)
+            .expect("store technology fixture");
+    }
+
+    #[test]
+    fn layout_import_def_falls_back_to_attached_technology() {
+        // (i) Stored + attached, no `--lef`: success, and the stored
+        // layout (shapes, revision, summary output) is identical to
+        // importing with an explicit `--lef` pointing at the same
+        // stored technology file.
+        let attached_root = new_commands_project("layoutdefattached");
+        let attached_path = attached_root.to_string_lossy().to_string();
+        let attached_def = write_text_file(&attached_root, "design.def", DEF_IMPORT_DEF);
+        store_def_import_technology(&attached_root, "tech1", DEF_IMPORT_LEF);
+        write_attached_workspace(&attached_root, r#"{"attachedTechnology":"tech1"}"#);
+
+        let (status, attached_out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &attached_path,
+            "--name",
+            "imported-def",
+            "--input",
+            &attached_def,
+            "--format",
+            "def",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(attached_out.lines().count(), 1);
+        let attached_summary = summary(&attached_out);
+        assert_eq!(
+            attached_summary
+                .get("name")
+                .and_then(|value| value.as_str()),
+            Some("imported-def")
+        );
+        assert_eq!(
+            attached_summary.get("top").and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            attached_summary
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let attached_cells = attached_summary
+            .get("cells")
+            .and_then(|value| value.as_array())
+            .unwrap();
+        assert_eq!(attached_cells.len(), 2);
+        assert_eq!(
+            attached_cells[0]
+                .get("name")
+                .and_then(|value| value.as_str()),
+            Some("INVX1")
+        );
+        assert_eq!(
+            attached_cells[0]
+                .get("shapes")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            attached_cells[1]
+                .get("name")
+                .and_then(|value| value.as_str()),
+            Some("top")
+        );
+        assert_eq!(
+            attached_cells[1]
+                .get("shapes")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            attached_cells[1]
+                .get("instances")
+                .and_then(|value| value.as_i64()),
+            Some(1)
+        );
+
+        let (attached_layout, attached_revision) =
+            icstudio_project::LayoutStore::open(&attached_root, "imported-def")
+                .expect("reopen attached import");
+        assert_eq!(attached_revision, 1);
+        assert_eq!(attached_layout.name, "imported-def");
+        assert_eq!(attached_layout.top, "top");
+        assert_eq!(attached_layout.cells["INVX1"].shapes.len(), 1);
+        assert_eq!(
+            attached_layout.cells["INVX1"].shapes[0].geometry,
+            icstudio_project::Geometry::Rectangle(
+                icstudio_project::Rect::new(100, 100, 900, 300).unwrap()
+            )
+        );
+        assert_eq!(attached_layout.cells["top"].instances.len(), 1);
+        assert_eq!(attached_layout.cells["top"].instances[0].cell, "INVX1");
+        assert_eq!(attached_layout.cells["top"].shapes.len(), 2);
+
+        // The same import in a fresh project, but with an explicit
+        // `--lef` pointing at the stored technology file. The
+        // summary carries no path, so byte-identical output plus an
+        // equal reopened layout prove the fallback converted through
+        // the same library.
+        let explicit_root = new_commands_project("layoutdefexplicit");
+        let explicit_path = explicit_root.to_string_lossy().to_string();
+        let explicit_def = write_text_file(&explicit_root, "design.def", DEF_IMPORT_DEF);
+        store_def_import_technology(&explicit_root, "tech1", DEF_IMPORT_LEF);
+        let stored_lef = icstudio_project::TechnologyStore::path(&explicit_root, "tech1")
+            .expect("stored technology path");
+        let stored_lef_text = stored_lef.to_string_lossy().to_string();
+        let (status, explicit_out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &explicit_path,
+            "--name",
+            "imported-def",
+            "--input",
+            &explicit_def,
+            "--format",
+            "def",
+            "--lef",
+            &stored_lef_text,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(explicit_out, attached_out);
+        let (explicit_layout, explicit_revision) =
+            icstudio_project::LayoutStore::open(&explicit_root, "imported-def")
+                .expect("reopen explicit import");
+        assert_eq!(explicit_revision, attached_revision);
+        assert_eq!(explicit_layout, attached_layout);
+
+        // Both summaries are the `layout show` summary, as for the
+        // explicit-LEF import.
+        for (root_path, out) in [
+            (&attached_path, &attached_out),
+            (&explicit_path, &explicit_out),
+        ] {
+            let (status, show_out, err) = run_capture(&[
+                "layout",
+                "show",
+                "--path",
+                root_path,
+                "--name",
+                "imported-def",
+            ]);
+            assert_eq!(status, 0, "{err}");
+            assert_eq!(&show_out, out);
+        }
+        let _ = std::fs::remove_dir_all(attached_root);
+        let _ = std::fs::remove_dir_all(explicit_root);
+    }
+
+    #[test]
+    fn layout_import_def_explicit_lef_beats_attached_technology() {
+        // (ii) An explicit `--lef` wins over a different attached
+        // technology, and is not affected by the workspace session
+        // file at all (the attachment is never consulted).
+        let root = new_commands_project("layoutdefexplicitwins");
+        let path = root.to_string_lossy().to_string();
+        let def_text = write_text_file(&root, "design.def", DEF_IMPORT_DEF);
+        let lef_text = write_text_file(&root, "design.lef", DEF_IMPORT_LEF);
+        // The attached technology differs only in INVX1's OBS width,
+        // so using it instead of the explicit LEF would change the
+        // stored macro shape from 900 to 400.
+        let other_lef =
+            DEF_IMPORT_LEF.replace("RECT 0.10 0.10 0.90 0.30", "RECT 0.10 0.10 0.40 0.30");
+        assert_ne!(other_lef, DEF_IMPORT_LEF);
+        store_def_import_technology(&root, "othertech", &other_lef);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"othertech"}"#);
+
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.lines().count(), 1);
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&root, "imported-def").expect("reopen import");
+        assert_eq!(revision, 1);
+        assert_eq!(
+            layout.cells["INVX1"].shapes[0].geometry,
+            icstudio_project::Geometry::Rectangle(
+                icstudio_project::Rect::new(100, 100, 900, 300).unwrap()
+            ),
+            "explicit --lef must win over the attached technology"
+        );
+
+        // A malformed workspace session file is likewise never
+        // consulted on the explicit path.
+        write_attached_workspace(&root, "{ broken");
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-def-2",
+            "--input",
+            &def_text,
+            "--format",
+            "def",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.lines().count(), 1);
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&root, "imported-def-2").expect("reopen import");
+        assert_eq!(revision, 1);
+        assert_eq!(
+            layout.cells["INVX1"].shapes[0].geometry,
+            icstudio_project::Geometry::Rectangle(
+                icstudio_project::Rect::new(100, 100, 900, 300).unwrap()
+            )
+        );
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            vec!["imported-def".to_string(), "imported-def-2".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_def_attached_missing_or_malformed_stores_nothing() {
+        // (iii) Attached but deleted/missing from the store: the
+        // store's named `unknown technology '<name>'` error, and
+        // nothing is stored. (iv) Nothing attached: the unchanged
+        // requires-`--lef` usage error (also pinned, with no
+        // workspace file at all, by the pre-existing DEF tests).
+        // Malformed workspace sessions surface `attached_technology_name`'s
+        // same named errors as `technology attached`.
+        let root = new_commands_project("layoutdefattachedmissing");
+        let path = root.to_string_lossy().to_string();
+        let def_text = write_text_file(&root, "design.def", DEF_IMPORT_DEF);
+        let workspace_path = root.join(".icstudio").join("workspace.json");
+        let nothing_stored = |err: &str| {
+            assert!(
+                icstudio_project::LayoutStore::list(&root)
+                    .unwrap()
+                    .is_empty(),
+                "failure stored a layout: {err}"
+            );
+        };
+        let import_without_lef = |name: &str| {
+            run_capture(&[
+                "layout", "import", "--path", &path, "--name", name, "--input", &def_text,
+                "--format", "def",
+            ])
+        };
+
+        // Nothing attached (absent key, null, and blank strings all
+        // resolve to `None` in the reused helper): today's exact
+        // requires-`--lef` usage error.
+        for text in [
+            "{}",
+            r#"{"attachedTechnology":null}"#,
+            r#"{"attachedTechnology":""}"#,
+            r#"{"attachedTechnology":"  "}"#,
+        ] {
+            write_attached_workspace(&root, text);
+            let (status, out, err) = import_without_lef("imported-def");
+            assert_eq!(status, 1, "{text}");
+            assert!(out.is_empty(), "{text}");
+            assert!(
+                err.starts_with("icstudio: layout import --format def requires --lef\n"),
+                "{text}: {err}"
+            );
+            nothing_stored(&err);
+        }
+
+        // Attached name set but nothing stored under it.
+        write_attached_workspace(&root, r#"{"attachedTechnology":"ghost-tech"}"#);
+        let (status, out, err) = import_without_lef("imported-def");
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert_eq!(
+            err.trim(),
+            "icstudio: unknown technology 'ghost-tech'",
+            "{err}"
+        );
+        nothing_stored(&err);
+        assert!(
+            icstudio_project::TechnologyStore::list(&root)
+                .unwrap()
+                .is_empty(),
+            "failure stored a technology: {err}"
+        );
+
+        // Malformed workspace sessions: the helper's named errors,
+        // verbatim, and nothing stored.
+        for (text, needle) in [
+            ("{ broken", "invalid workspace JSON:"),
+            ("[]", "workspace is not an object"),
+            (
+                r#"{"attachedTechnology":7}"#,
+                "attachedTechnology is not a string",
+            ),
+        ] {
+            write_attached_workspace(&root, text);
+            let (status, out, err) = import_without_lef("imported-def");
+            assert_eq!(status, 1, "{text}");
+            assert!(out.is_empty(), "{text}");
+            assert!(err.contains(needle), "{text}: {err}");
+            assert!(
+                err.contains(&workspace_path.display().to_string()),
+                "{text}: {err}"
+            );
+            nothing_stored(&err);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_import_gds_ignores_attached_technology() {
+        // (v) `--format gds` never consults the attachment: with an
+        // attached (but unstored) technology set, GDS import behaves
+        // exactly as before -- `--lef` is still rejected, and a plain
+        // GDS import still succeeds. A malformed workspace session
+        // file is likewise not consulted.
+        let root = new_commands_project("layoutgdsattached");
+        let path = root.to_string_lossy().to_string();
+        let gds_bytes =
+            icstudio_project::write_gds(&sample_layout()).expect("serialize GDS fixture");
+        let gds_file = root.join("alpha.gds");
+        std::fs::write(&gds_file, &gds_bytes).expect("write GDS fixture");
+        let gds_text = gds_file.to_string_lossy().to_string();
+        let lef_text = write_text_file(&root, "design.lef", DEF_IMPORT_LEF);
+        write_attached_workspace(&root, r#"{"attachedTechnology":"ghost-tech"}"#);
+
+        // `--lef` with `gds` is still the usage error, attached or not.
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-gds",
+            "--input",
+            &gds_text,
+            "--format",
+            "gds",
+            "--lef",
+            &lef_text,
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: layout import --lef requires --format def\n"),
+            "{err}"
+        );
+        assert!(
+            icstudio_project::LayoutStore::list(&root)
+                .unwrap()
+                .is_empty(),
+            "failure stored a layout: {err}"
+        );
+
+        // Plain GDS import succeeds without consulting the attached
+        // name (which names no stored technology).
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-gds",
+            "--input",
+            &gds_text,
+            "--format",
+            "gds",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.lines().count(), 1);
+        let imported = summary(&out);
+        assert_eq!(
+            imported.get("name").and_then(|value| value.as_str()),
+            Some("imported-gds")
+        );
+        assert_eq!(
+            imported.get("top").and_then(|value| value.as_str()),
+            Some("TOP")
+        );
+        assert_eq!(
+            imported.get("revision").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        let (layout, revision) =
+            icstudio_project::LayoutStore::open(&root, "imported-gds").expect("reopen import");
+        assert_eq!(revision, 1);
+        assert_eq!(layout.name, "imported-gds");
+        assert_eq!(layout.top, "TOP");
+        assert_eq!(layout.cells["TOP"].shapes.len(), 1);
+        assert!(layout.cells.contains_key("SUB"));
+
+        // A malformed workspace session file is not consulted either.
+        write_attached_workspace(&root, "{ broken");
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "import",
+            "--path",
+            &path,
+            "--name",
+            "imported-gds-2",
+            "--input",
+            &gds_text,
+            "--format",
+            "gds",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(err.is_empty());
+        assert_eq!(out.lines().count(), 1);
+        assert_eq!(
+            icstudio_project::LayoutStore::list(&root).unwrap(),
+            vec!["imported-gds".to_string(), "imported-gds-2".to_string()]
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
