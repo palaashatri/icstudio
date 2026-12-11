@@ -5440,13 +5440,41 @@ const ROUTE_MAX_STACK_LAYERS: usize = 4;
 /// Maximum cell nesting depth flattened by `layout route` (the top
 /// cell is depth 0): the GUI layout scene cap (`MAX_DEPTH` in
 /// `layout_scene`), mirrored so CLI and GUI associate the same shapes.
-/// 16 (raised from 8 for deep XL hierarchies, issue #35); like the GUI
-/// cap it bounds depth only — `flatten_route_shapes` has no total-shape
-/// cap, so its output is exponential in depth in the worst case (branching
-/// factor `b`, `s` shapes per cell: at most `s * (b^17 - 1) / (b - 1)`
-/// shapes for `b > 1`). Shapes below the cap are silently not descended
+/// 16 (raised from 8 for deep XL hierarchies, issue #35). Depth alone
+/// leaves the flattened output exponential in depth in the worst case
+/// (branching factor `b`, `s` shapes per cell: at most
+/// `s * (b^17 - 1) / (b - 1)` shapes for `b > 1`); that residual
+/// blow-up risk is now bounded by [`ROUTE_FLATTEN_MAX_SHAPES`], so the
+/// shape visits emitted by `flatten_route_shapes` are at most the
+/// shape cap. Shapes below the depth cap are silently not descended
 /// into (no truncated signal on this surface), exactly as at depth 8.
 const ROUTE_FLATTEN_MAX_DEPTH: usize = 16;
+/// Maximum total number of flattened shapes emitted by one
+/// `layout route` flatten walk: 1_000_000, the same cap value
+/// coordinated for the MCP `layout.route` flatten walk
+/// (`ROUTE_FLATTEN_MAX_SHAPES` in `icstudio-mcp`) and the GUI
+/// layout-scene walker (`MAX_FLATTENED_SHAPES` in `icstudio-ui`'s
+/// `layout_scene`), so the CLI, MCP and GUI flatten bounds stay
+/// numerically aligned. The walker visits shapes in the usual
+/// deterministic order (source order, then instances depth-first)
+/// and silently stops emitting/pushing once this many shapes have
+/// been emitted, and stops descending further: shapes at or beyond
+/// the cap are simply absent, with no truncated signal on this
+/// surface, mirroring the depth cap.
+///
+/// Counting basis / divergence from the GUI: this walker has no
+/// viewport, so no shape is clipped away and every shape considered
+/// is emitted — the cap counts emitted shapes (`out.len()`), which
+/// here coincides with shapes considered. The GUI builder counts
+/// shape occurrences considered *before* clipping (clipped-away
+/// shapes still consume its budget) and separately caps cell visits
+/// (instance rows) at the same value; neither applies here. In
+/// particular, cell visits to shape-less cells are not counted
+/// against this cap on either the CLI or the MCP walker (they are
+/// bounded only by nesting via [`ROUTE_FLATTEN_MAX_DEPTH`]), whereas
+/// the GUI caps visits too — an all-empty branching hierarchy is
+/// therefore depth-limited only here, not shape-budget-limited.
+const ROUTE_FLATTEN_MAX_SHAPES: usize = 1_000_000;
 /// Maximum failed net names spelled out in the zero-success
 /// `layout route --all` error summary: the rest are counted as
 /// `+N more`, mirroring the GUI "Route all nets" summary bound
@@ -6122,10 +6150,12 @@ struct LayoutRouteEnumeration {
 /// `STRANS` transforms exactly (signed-permutation affine, no
 /// floating point), and the walk stops descending at
 /// [`ROUTE_FLATTEN_MAX_DEPTH`] (top cell depth 0) just as the scene
-/// caps its depth. Unlike the scene there is no viewport, so no
-/// shape is clipped away and no canvas mapping is applied; only each
-/// shape's unclipped top-cell centre is kept, which is what GUI
-/// routing reads from `ShapeRef::layout_center`.
+/// caps its depth, and stops emitting at
+/// [`ROUTE_FLATTEN_MAX_SHAPES`] emitted shapes. Unlike the scene
+/// there is no viewport, so no shape is clipped away and no canvas
+/// mapping is applied; only each shape's unclipped top-cell centre is
+/// kept, which is what GUI routing reads from
+/// `ShapeRef::layout_center`.
 ///
 /// A shape's centre is the midpoint of its transformed bounds
 /// (`min + (max - min) / 2` per axis), where the bounds are the
@@ -6134,18 +6164,43 @@ struct LayoutRouteEnumeration {
 /// (ceil) — the GUI `layout_bbox`/`layout_center` semantics for all
 /// three geometry kinds.
 fn flatten_route_shapes(layout: &icstudio_project::Layout) -> Vec<FlatRouteShape> {
+    flatten_route_shapes_with_cap(layout, ROUTE_FLATTEN_MAX_SHAPES)
+}
+
+/// [`flatten_route_shapes`] with an explicit total-shape cap, so unit
+/// tests can exercise the cap with a small value instead of building
+/// a >1_000_000-shape fixture. The visit order is unchanged: shapes
+/// are emitted in deterministic source/depth-first order until
+/// `max_shapes` shapes have been emitted, after which the walk
+/// silently stops emitting/pushing and stops descending (shapes at
+/// or beyond the cap are simply absent, with no truncated signal,
+/// mirroring the depth cap). A cap of 0 emits nothing. The cap counts
+/// emitted shapes (see [`ROUTE_FLATTEN_MAX_SHAPES`] for the counting
+/// basis and its divergence from the GUI's considered-counting and
+/// cell-visit cap).
+fn flatten_route_shapes_with_cap(
+    layout: &icstudio_project::Layout,
+    max_shapes: usize,
+) -> Vec<FlatRouteShape> {
     fn walk(
         layout: &icstudio_project::Layout,
         cell_name: &str,
         instance_path: &mut Vec<String>,
         transform: RouteAffine,
         depth: usize,
+        max_shapes: usize,
         out: &mut Vec<FlatRouteShape>,
     ) {
+        if out.len() >= max_shapes {
+            return;
+        }
         let Some(cell) = layout.cells.get(cell_name) else {
             return;
         };
         for (shape_index, shape) in cell.shapes.iter().enumerate() {
+            if out.len() >= max_shapes {
+                return;
+            }
             out.push(FlatRouteShape {
                 instance_path: instance_path.clone(),
                 shape_index,
@@ -6159,6 +6214,9 @@ fn flatten_route_shapes(layout: &icstudio_project::Layout) -> Vec<FlatRouteShape
             return;
         }
         for instance in &cell.instances {
+            if out.len() >= max_shapes {
+                return;
+            }
             instance_path.push(instance.name.clone());
             walk(
                 layout,
@@ -6166,6 +6224,7 @@ fn flatten_route_shapes(layout: &icstudio_project::Layout) -> Vec<FlatRouteShape
                 instance_path,
                 transform.then(&RouteAffine::from_instance(instance)),
                 depth + 1,
+                max_shapes,
                 out,
             );
             instance_path.pop();
@@ -6179,6 +6238,7 @@ fn flatten_route_shapes(layout: &icstudio_project::Layout) -> Vec<FlatRouteShape
         &mut instance_path,
         RouteAffine::IDENTITY,
         0,
+        max_shapes,
         &mut flat,
     );
     flat
@@ -21595,6 +21655,86 @@ END LIBRARY
             16
         );
         assert!(flat.iter().all(|shape| shape.instance_path.len() <= 16));
+    }
+
+    #[test]
+    fn layout_route_flatten_shape_cap_emits_exact_prefix_and_stops() {
+        use icstudio_project::{Instance as LayoutInstance, Transform};
+        assert_eq!(ROUTE_FLATTEN_MAX_SHAPES, 1_000_000);
+        fn instance(name: &str, cell: &str) -> LayoutInstance {
+            LayoutInstance {
+                name: name.to_string(),
+                cell: cell.to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }
+        }
+        fn leaf(name: &str, xs: [i64; 2]) -> icstudio_project::LayoutCell {
+            icstudio_project::LayoutCell {
+                name: name.to_string(),
+                shapes: xs
+                    .iter()
+                    .map(|&x| route_rectangle(1, 0, x, 0, x + 10, 10))
+                    .collect(),
+                instances: Vec::new(),
+            }
+        }
+        fn flattened_keys(flat: &[FlatRouteShape]) -> Vec<(Vec<String>, usize, (i64, i64))> {
+            flat.iter()
+                .map(|shape| (shape.instance_path.clone(), shape.shape_index, shape.center))
+                .collect()
+        }
+        // Deterministic visit order: TOP shapes first, then instance
+        // `a`'s leaf shapes, then instance `b`'s leaf shapes.
+        let mut cells = std::collections::BTreeMap::new();
+        cells.insert("LEAF_A".to_string(), leaf("LEAF_A", [200, 300]));
+        cells.insert("LEAF_B".to_string(), leaf("LEAF_B", [400, 500]));
+        cells.insert(
+            "TOP".to_string(),
+            icstudio_project::LayoutCell {
+                name: "TOP".to_string(),
+                shapes: vec![
+                    route_rectangle(1, 0, 0, 0, 10, 10),
+                    route_rectangle(1, 0, 100, 0, 110, 10),
+                ],
+                instances: vec![instance("a", "LEAF_A"), instance("b", "LEAF_B")],
+            },
+        );
+        let layout = icstudio_project::Layout {
+            name: "capped".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        };
+        let all: Vec<(Vec<String>, usize, (i64, i64))> = vec![
+            (Vec::new(), 0, (5, 5)),
+            (Vec::new(), 1, (105, 5)),
+            (vec!["a".to_string()], 0, (205, 5)),
+            (vec!["a".to_string()], 1, (305, 5)),
+            (vec!["b".to_string()], 0, (405, 5)),
+            (vec!["b".to_string()], 1, (505, 5)),
+        ];
+        assert_eq!(
+            flattened_keys(&flatten_route_shapes(&layout)),
+            all,
+            "uncapped (default-cap) walk emits every shape in visit order"
+        );
+        assert_eq!(
+            flattened_keys(&flatten_route_shapes_with_cap(&layout, 100)),
+            all,
+            "a cap above the shape count emits every shape"
+        );
+        for cap in [1_usize, 3, 4, 5] {
+            assert_eq!(
+                flattened_keys(&flatten_route_shapes_with_cap(&layout, cap)),
+                all[..cap],
+                "cap {cap} emits exactly the first {cap} shapes in visit order and stops"
+            );
+        }
+        assert!(
+            flatten_route_shapes_with_cap(&layout, 0).is_empty(),
+            "cap 0 emits nothing"
+        );
     }
 
     #[test]
