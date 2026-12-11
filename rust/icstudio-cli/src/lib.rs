@@ -24,9 +24,9 @@ use icstudio_project::{
     experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
     experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
     experiment_integer_value, experiment_number_value, experiment_optional_bool,
-    experiment_ordered_json, experiment_persist_unsupported_reason, experiment_required,
-    experiment_spec_array, experiment_spec_integer, experiment_spec_number, experiment_spec_string,
-    experiment_string_value, experiment_validate_spec,
+    experiment_ordered_json, experiment_required, experiment_spec_array, experiment_spec_integer,
+    experiment_spec_number, experiment_spec_string, experiment_string_value,
+    experiment_validate_spec,
 };
 
 pub mod tapeout;
@@ -1785,10 +1785,9 @@ fn experiment_montecarlo_json(
 /// `persist=true`, so a failed measure stores no run and a persistence
 /// failure fails that sample (counted in `failedMeasures`). Run identity
 /// is the verified `icstudio-spice` one (see `experiment corners`).
-/// Without the flag this command stores nothing. The flag exists only on
-/// this direct one-shot surface: a saved `yield` spec carrying a
-/// `persist` key remains refused by the store validator and by
-/// `experiment_setup_argv`, unchanged (see there).
+/// Without the flag this command stores nothing. A saved `yield` spec
+/// with `"persist":true` synthesizes this flag through
+/// `experiment_setup_argv` (see there).
 ///
 /// # Spec and adaptation of the library yield estimate
 ///
@@ -2285,10 +2284,8 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// unlike `experiment corners` (where a persistence failure fails that
 /// corner): discarding a valid optimum for a storage failure would lose
 /// the result, so the optimum is reported and the storage failure is
-/// named beside it. The flag exists only on this direct one-shot
-/// surface: a saved `optimize` spec carrying a `persist` key remains
-/// refused by the store validator and by `experiment_setup_argv`,
-/// unchanged (see there).
+/// named beside it. A saved `optimize` spec with `"persist":true`
+/// synthesizes this flag through `experiment_setup_argv` (see there).
 ///
 /// # Normalized coordinates
 ///
@@ -2887,10 +2884,9 @@ fn experiment_optimize_json(
 /// are the result, and discarding them for a storage failure would lose
 /// the answer (the optimization result is deliberately unlike the
 /// per-corner semantics of `experiment corners`, where each corner is
-/// only its own slot). The flag exists only on this direct one-shot
-/// surface: a saved `sensitivity` spec carrying a `persist` key remains
-/// refused by the store validator and by `experiment_setup_argv`,
-/// unchanged (see there).
+/// only its own slot). A saved `sensitivity` spec with
+/// `"persist":true` synthesizes this flag through
+/// `experiment_setup_argv` (see there).
 ///
 /// `--param` is repeatable and required at least once; a duplicate
 /// parameter is a usage error naming it, because reporting one parameter
@@ -3532,16 +3528,17 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// `--variation PARAM=normal(MU,SIGMA)|uniform(LO,HI)` grammar, optimize
 /// parameters become `--param NAME=LOW:HIGH[:START]`, sensitivity
 /// parameters become repeated `--param`, and a yield spec becomes
-/// `--spec LOW:HIGH`. A corners/montecarlo spec with `"persist":true`
-/// synthesizes `--persist` (so a saved run reports `persistedRuns` and
-/// stores runs exactly as the direct `--persist` arm does); `false` or
-/// absent synthesizes no flag and the output is byte-identical to today.
-/// A `persist` key on an `optimize`, `sensitivity`, or `yield` spec is
-/// refused by name, unchanged: the direct one-shot `--persist` flag now
-/// exists for those kinds too, but it is a direct-run-only surface and
-/// no saved setup synthesizes it (the store's shallow validation
-/// already refuses the key at save and at read; this is the same named
-/// refusal if a spec ever reaches synthesis unvalidated).
+/// `--spec LOW:HIGH`. A spec of any kind with `"persist":true`
+/// synthesizes `--persist` (so a saved run reports its persisted
+/// run(s) and stores runs exactly as the direct `--persist` arm does);
+/// `false` or absent synthesizes no flag and the output is
+/// byte-identical to a direct run without the flag. A wrong-typed
+/// `persist` is refused by name here too (`'persist' must be a
+/// boolean`, mirroring the store validator): the store's shallow
+/// validation already refuses it at save and at read, and
+/// `experiment run` opens (validates) the stored setup before
+/// synthesis, so this is the same named refusal if a spec ever reaches
+/// synthesis unvalidated.
 fn experiment_setup_argv(
     project: &Path,
     name: &str,
@@ -3600,9 +3597,6 @@ fn experiment_setup_argv(
             }
         }
         "montecarlo" | "yield" => {
-            if stored.kind == "yield" && spec.get("persist").is_some() {
-                return Err(invalid(experiment_persist_unsupported_reason("yield")));
-            }
             let seed = experiment_spec_integer(spec, "seed").map_err(invalid)?;
             let samples = experiment_spec_integer(spec, "samples").map_err(invalid)?;
             let variations = experiment_spec_array(spec, "variations").map_err(invalid)?;
@@ -3617,11 +3611,7 @@ fn experiment_setup_argv(
             for variation in variation_args {
                 experiment_push_arg(&mut argv, "--variation", variation);
             }
-            if stored.kind == "montecarlo"
-                && experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true)
-            {
-                argv.push("--persist".to_string());
-            }
+            let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec").map_err(invalid)?;
                 let low = experiment_number_value(
@@ -3636,11 +3626,11 @@ fn experiment_setup_argv(
                 .map_err(invalid)?;
                 experiment_push_arg(&mut argv, "--spec", format!("{low}:{high}"));
             }
+            if persist == Some(true) {
+                argv.push("--persist".to_string());
+            }
         }
         "optimize" => {
-            if spec.get("persist").is_some() {
-                return Err(invalid(experiment_persist_unsupported_reason("optimize")));
-            }
             let target = experiment_spec_number(spec, "target")
                 .map(str::to_string)
                 .map_err(invalid)?;
@@ -3688,13 +3678,11 @@ fn experiment_setup_argv(
                 let value = experiment_number_value(tolerance, "tolerance").map_err(invalid)?;
                 experiment_push_arg(&mut argv, "--tolerance", value.to_string());
             }
+            if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
+                argv.push("--persist".to_string());
+            }
         }
         "sensitivity" => {
-            if spec.get("persist").is_some() {
-                return Err(invalid(experiment_persist_unsupported_reason(
-                    "sensitivity",
-                )));
-            }
             let parameters = experiment_spec_array(spec, "parameters").map_err(invalid)?;
             let mut parameter_args = Vec::with_capacity(parameters.len());
             for (index, value) in parameters.iter().enumerate() {
@@ -3712,6 +3700,9 @@ fn experiment_setup_argv(
             if let Some(step_scale) = spec.get("stepScale") {
                 let value = experiment_number_value(step_scale, "stepScale").map_err(invalid)?;
                 experiment_push_arg(&mut argv, "--step-scale", value.to_string());
+            }
+            if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
+                argv.push("--persist".to_string());
             }
         }
         _ => {
@@ -13999,28 +13990,329 @@ mod tests {
     }
 
     #[test]
-    fn saved_persist_is_refused_for_non_persisting_kinds_and_wrong_types() {
+    fn saved_persist_true_optimize_sensitivity_and_yield_specs_persist_like_direct_runs() {
+        // Optimize: a saved spec with `"persist":true` stores exactly the
+        // one best-point run and reports `persistedRun`, byte-identical
+        // to the direct `experiment optimize --persist` invocation.
         let root = simulate_param_project();
         let path = root.to_string_lossy().to_string();
-        // (name, kind, spec text, expected stderr fragment)
+        let spec = experiment_setup_spec_file(
+            &root,
+            "optimize-persist-spec.json",
+            r#"{"schematic":"divider","measure":"out","target":0.3333333333333333,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"persist":true}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "optimize-persist-setup",
+            "optimize",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "optimize-persist-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&saved_out);
+        let run_id = parsed
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persistedRun id");
+        assert!(run_id.starts_with("divider-op-"), "{run_id}");
+        assert!(parsed.get("persistError").is_none(), "{saved_out}");
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let listed_ids = listed
+            .get("runIds")
+            .and_then(|value| value.as_array())
+            .expect("runIds array");
+        assert_eq!(listed_ids.len(), 1, "{out}");
+        assert_eq!(
+            listed_ids.first().and_then(|value| value.as_str()),
+            Some(run_id),
+            "{out}"
+        );
+        let direct_args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.3333333333333333",
+            &["rval=500:3000:1000"],
+            &["--persist"],
+        );
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+
+        // Sensitivity: a saved spec with `"persist":true` stores exactly
+        // the one nominal run and reports `persistedRun`.
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "sensitivity-persist-spec.json",
+            r#"{"schematic":"divider","measure":"out","parameters":["rval","r2val"],"persist":true}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "sensitivity-persist-setup",
+            "sensitivity",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "sensitivity-persist-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&saved_out);
+        let run_id = parsed
+            .get("persistedRun")
+            .and_then(|value| value.as_str())
+            .expect("persistedRun id");
+        assert!(run_id.starts_with("divider-op-"), "{run_id}");
+        assert!(parsed.get("persistError").is_none(), "{saved_out}");
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        let listed = summary(&out);
+        let listed_ids = listed
+            .get("runIds")
+            .and_then(|value| value.as_array())
+            .expect("runIds array");
+        assert_eq!(listed_ids.len(), 1, "{out}");
+        assert_eq!(
+            listed_ids.first().and_then(|value| value.as_str()),
+            Some(run_id),
+            "{out}"
+        );
+        let direct_args = experiment_sensitivity_args(
+            &path,
+            "divider",
+            "out",
+            &["rval", "r2val"],
+            &["--persist"],
+        );
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+
+        // Yield: a saved spec with `"persist":true` stores one run per
+        // sample and reports `persistedRuns`.
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "yield-persist-spec.json",
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "yield-persist-setup",
+            "yield",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "yield-persist-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&saved_out);
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        assert!(
+            persisted.iter().all(|run| run.as_str().is_some()),
+            "{saved_out}"
+        );
+        let (status, out, err) = run_capture(&["results", "list", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("runIds")
+                .and_then(|value| value.as_array())
+                .map(|ids| ids.len()),
+            Some(2),
+            "{out}"
+        );
+        let mut direct_args = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        );
+        direct_args.push("--persist");
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_persist_false_optimize_sensitivity_and_yield_specs_match_direct_runs() {
+        // `"persist":false` synthesizes no flag on these kinds either:
+        // no persisted key, nothing stored, and byte-identical output
+        // to the direct invocation without `--persist` (absent persist
+        // is covered by the saved-run equivalence tests).
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        let spec = experiment_setup_spec_file(
+            &root,
+            "yield-false-spec.json",
+            r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":false}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "yield-false-setup",
+            "yield",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "yield-false-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            summary(&saved_out).get("persistedRuns").is_none(),
+            "{saved_out}"
+        );
+        let (status, direct_out, err) = run_capture(&experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "7",
+            "3",
+            &["rval=uniform(1000,3000)"],
+            "0.25:0.5",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+
+        let spec = experiment_setup_spec_file(
+            &root,
+            "sensitivity-false-spec.json",
+            r#"{"schematic":"divider","measure":"out","parameters":["rval","r2val"],"persist":false}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "sensitivity-false-setup",
+            "sensitivity",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "sensitivity-false-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            summary(&saved_out).get("persistedRun").is_none(),
+            "{saved_out}"
+        );
+        let (status, direct_out, err) = run_capture(&experiment_sensitivity_args(
+            &path,
+            "divider",
+            "out",
+            &["rval", "r2val"],
+            &[],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+
+        let spec = experiment_setup_spec_file(
+            &root,
+            "optimize-false-spec.json",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"maxIterations":5,"tolerance":1e-8,"persist":false}"#,
+        );
+        let (status, _, err) = run_capture(&experiment_save_args(
+            &path,
+            "optimize-false-setup",
+            "optimize",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "optimize-false-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert!(
+            summary(&saved_out).get("persistedRun").is_none(),
+            "{saved_out}"
+        );
+        let (status, direct_out, err) = run_capture(&experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.5",
+            &["rval=500:3000:1000"],
+            &["--max-iterations", "5", "--tolerance", "1e-8"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_persist_wrong_type_is_refused_for_all_kinds() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // (name, kind, spec text, expected stderr fragment). A boolean
+        // `persist` is accepted on every kind; a wrong-typed one is the
+        // named boolean error at save and stores nothing.
         let cases: [(&str, &str, &str, &str); 5] = [
             (
-                "optimize-persist",
+                "optimize-bad-persist",
                 "optimize",
-                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":true}"#,
-                "'persist' is not supported for kind 'optimize'",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":"yes"}"#,
+                "'persist' must be a boolean",
             ),
             (
-                "sensitivity-persist",
+                "sensitivity-bad-persist",
                 "sensitivity",
-                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":false}"#,
-                "'persist' is not supported for kind 'sensitivity'",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":1}"#,
+                "'persist' must be a boolean",
             ),
             (
-                "yield-persist",
+                "yield-bad-persist",
                 "yield",
-                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":true}"#,
-                "'persist' is not supported for kind 'yield'",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":"yes"}"#,
+                "'persist' must be a boolean",
             ),
             (
                 "corners-bad-persist",

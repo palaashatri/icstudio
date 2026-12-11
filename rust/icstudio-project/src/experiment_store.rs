@@ -8,18 +8,21 @@
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], persist?}`
 //! - optimize: `{schematic, measure, target,
-//!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?}`
-//! - sensitivity: `{schematic, measure, parameters:[names], stepScale?}`
+//!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
+//!   persist?}`
+//! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
+//!   persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
-//!   spec:{low,high}}` (variations in the montecarlo shape)
+//!   spec:{low,high}, persist?}` (variations in the montecarlo shape)
 //!
-//! Only corners and montecarlo specs may carry the optional boolean
-//! `persist`: when true, a run through either stores one result-store run
-//! per successfully measured corner/sample (exactly as the direct
-//! `--persist` / `persist:true` one-shot arms do) and reports their ids.
-//! Optimize, sensitivity, and yield persist nothing, so a `persist` key in
-//! one of their specs is refused at save (and at read) with a named error
-//! rather than stored and silently dropped at run time.
+//! Every kind may carry the optional boolean `persist`: when true, a run
+//! stores its result through the direct one-shot arm's `--persist` /
+//! `persist:true` semantics (corners/montecarlo/yield: one run per
+//! successfully measured corner/sample; optimize: the best point only;
+//! sensitivity: the nominal point only) and reports their ids. A
+//! wrong-typed `persist` is refused at save (and at read) with the named
+//! `'persist' must be a boolean` error rather than stored and silently
+//! dropped at run time.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -38,9 +41,8 @@
 //! right JSON types (strings where strings belong, finite numbers where
 //! numbers belong, unsigned integers for `seed`/`samples`/`maxIterations`,
 //! arrays of the right element type, exactly one of `uniform`/`normal`
-//! per variation, an optional boolean `persist` on corners/montecarlo, and
-//! no `persist` key at all on optimize/sensitivity/yield). Full semantic
-//! validation (declared parameters, bounds
+//! per variation, and an optional boolean `persist` on every kind). Full
+//! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
 //! invocation would. One encoding constraint is checked at save (and again
@@ -996,8 +998,8 @@ pub fn experiment_bool_value(value: &JsonValue, label: &str) -> Result<bool, Str
     }
 }
 
-/// Optional boolean spec field (`persist` on corners/montecarlo): absent is
-/// `None`, a boolean is its value, and any other JSON type is the named
+/// Optional boolean spec field (`persist`, accepted on every kind): absent
+/// is `None`, a boolean is its value, and any other JSON type is the named
 /// `'persist' must be a boolean` error (mirroring the other spec fields'
 /// wording in this validator).
 pub fn experiment_optional_bool(spec: &JsonValue, field: &str) -> Result<Option<bool>, String> {
@@ -1005,15 +1007,6 @@ pub fn experiment_optional_bool(spec: &JsonValue, field: &str) -> Result<Option<
         Some(value) => experiment_bool_value(value, field).map(Some),
         None => Ok(None),
     }
-}
-
-/// Refusal of a `persist` key in a spec kind that persists nothing
-/// (optimize/sensitivity/yield): the named reason shared by the shallow
-/// validator and the CLI/MCP run syntheses.
-pub fn experiment_persist_unsupported_reason(kind: &str) -> String {
-    format!(
-        "'persist' is not supported for kind '{kind}'; only 'corners' and 'montecarlo' specs may set it"
-    )
 }
 
 /// Finite JSON number, returned as its exact source text (full precision).
@@ -1154,20 +1147,12 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             Ok(())
         }
         "montecarlo" | "yield" => {
-            // `persist` is a montecarlo-only option here: yield persists
-            // nothing, so the key is refused by name rather than stored
-            // and dropped at run time.
-            if kind == "yield" && spec.get("persist").is_some() {
-                return Err(experiment_persist_unsupported_reason(kind));
-            }
             experiment_spec_string(spec, "schematic")?;
             experiment_spec_string(spec, "measure")?;
             experiment_spec_integer(spec, "seed")?;
             experiment_spec_integer(spec, "samples")?;
             experiment_validate_variations(spec)?;
-            if kind == "montecarlo" {
-                experiment_optional_bool(spec, "persist")?;
-            }
+            experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
                 if !matches!(yield_spec, JsonValue::Object(_)) {
@@ -1185,9 +1170,6 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             Ok(())
         }
         "optimize" => {
-            if spec.get("persist").is_some() {
-                return Err(experiment_persist_unsupported_reason(kind));
-            }
             experiment_spec_string(spec, "schematic")?;
             experiment_spec_string(spec, "measure")?;
             experiment_spec_number(spec, "target")?;
@@ -1220,12 +1202,10 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             if let Some(tolerance) = spec.get("tolerance") {
                 experiment_number_value(tolerance, "tolerance")?;
             }
+            experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
         "sensitivity" => {
-            if spec.get("persist").is_some() {
-                return Err(experiment_persist_unsupported_reason(kind));
-            }
             experiment_spec_string(spec, "schematic")?;
             experiment_spec_string(spec, "measure")?;
             let parameters = experiment_spec_array(spec, "parameters")?;
@@ -1235,6 +1215,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             if let Some(step_scale) = spec.get("stepScale") {
                 experiment_number_value(step_scale, "stepScale")?;
             }
+            experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
         other => Err(format!(
@@ -1656,8 +1637,8 @@ mod tests {
     }
 
     #[test]
-    fn persist_is_validated_only_on_corners_and_montecarlo_specs() {
-        // corners/montecarlo accept a boolean `persist` (true or false) and
+    fn persist_is_accepted_on_all_kinds_and_wrong_type_refused() {
+        // Every kind accepts a boolean `persist` (true or false) and
         // the canonical stored bytes carry it like any other key.
         let root = temporary("persist-ok");
         let corners = parse(
@@ -1698,8 +1679,9 @@ mod tests {
         assert!(!ExperimentStore::root(&directory).exists());
         std::fs::remove_dir_all(directory).unwrap();
 
-        // optimize/sensitivity/yield persist nothing: any `persist` key
-        // (even false) is refused by name, never stored-and-dropped.
+        // optimize/sensitivity/yield likewise accept a boolean `persist`
+        // (true or false) and round-trip it through save/open.
+        let root = temporary("persist-ok-all");
         for (kind, text) in [
             (
                 "optimize",
@@ -1715,33 +1697,75 @@ mod tests {
             ),
         ] {
             let spec = parse(text).unwrap();
-            let expected = experiment_persist_unsupported_reason(kind);
+            assert!(experiment_validate_spec(kind, &spec).is_ok(), "{kind}");
+            let name = format!("p-{kind}");
+            let stored = ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+            assert_eq!(stored.kind, kind);
+            let opened = ExperimentStore::open(&root, &name).unwrap();
+            assert_eq!(opened.kind, kind);
             assert_eq!(
-                experiment_validate_spec(kind, &spec).unwrap_err(),
-                expected,
+                experiment_canonical_json(&opened.spec),
+                experiment_canonical_json(&spec),
                 "{kind}"
             );
-            let directory = temporary("persist-unsupported");
+            assert!(
+                experiment_canonical_json(&opened.spec).contains("\"persist\":"),
+                "{kind}: {}",
+                experiment_canonical_json(&opened.spec)
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // A wrong-typed `persist` on optimize/sensitivity/yield is the
+        // same named boolean error at save, and stores nothing.
+        for (kind, text) in [
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":"yes"}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":1}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5},"persist":"yes"}"#,
+            ),
+        ] {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec(kind, &spec).unwrap_err(),
+                "'persist' must be a boolean",
+                "{kind}"
+            );
+            let directory = temporary("persist-wrong-type-all");
             let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
-            assert_eq!(error.to_string(), expected, "{kind}");
+            assert_eq!(error.to_string(), "'persist' must be a boolean", "{kind}");
             assert!(!ExperimentStore::root(&directory).exists());
             std::fs::remove_dir_all(directory).unwrap();
         }
 
-        // A hand-written stored optimize spec carrying `persist` is a
-        // named corrupt-file error at open, through the same validator.
+        // A hand-written stored optimize spec carrying a boolean
+        // `persist` opens through the same validator; a wrong-typed one
+        // is a named corrupt-file error at open.
         let root = temporary("persist-corrupt");
         std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
         std::fs::write(
-            ExperimentStore::root(&root).join("bad.json"),
+            ExperimentStore::root(&root).join("good.json"),
             r#"{"kind":"optimize","spec":{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":true}}"#,
+        )
+        .unwrap();
+        assert!(ExperimentStore::open(&root, "good").is_ok());
+        std::fs::write(
+            ExperimentStore::root(&root).join("bad.json"),
+            r#"{"kind":"optimize","spec":{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":"yes"}}"#,
         )
         .unwrap();
         let error = ExperimentStore::open(&root, "bad").unwrap_err();
         assert!(
             error
                 .to_string()
-                .contains("invalid spec for kind 'optimize': 'persist' is not supported"),
+                .contains("invalid spec for kind 'optimize': 'persist' must be a boolean"),
             "{error}"
         );
         std::fs::remove_dir_all(root).unwrap();
