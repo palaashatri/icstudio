@@ -721,6 +721,7 @@ fn simulate_command(
                 persist,
                 solver,
                 adaptive,
+                temperature_k: None,
             };
             icstudio_spice::run_simulation(&path, &request)
         }
@@ -5850,6 +5851,10 @@ fn parse_layout_route_layer(text: &str) -> Result<LayoutRouteLayerSelection, ()>
 /// same coupling). Defaults are the GUI defaults above, so an option
 /// block with nothing typed routes exactly as the GUI's untouched
 /// fields do.
+///
+/// Resolution order, per option (see [`layout_route_command`]): an
+/// explicit CLI flag wins, then the workspace session's persisted
+/// `routerOptions`, then these built-in defaults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LayoutRouteOptions {
     width: i64,
@@ -5901,6 +5906,39 @@ struct LayoutRouteOutcome {
 /// rip-up value reaches the only code that reads it; for a single net
 /// it is inert (no routed victim net exists to rip up).
 ///
+/// # Workspace-session defaults
+///
+/// Each of the five consumed options (`width`, `clearance`, `grid`,
+/// `viaCost`, `maxRipupIterations`) resolves independently in this
+/// order: an explicit CLI flag wins, then the `routerOptions` record
+/// of the project workspace session file
+/// `<path>/.icstudio/workspace.json` (the GUI's persisted routing
+/// options), then the built-in default above. The session file is
+/// read before any routing; a missing file, or an absent/null
+/// `routerOptions`, silently yields the built-in defaults. Only the
+/// `routerOptions` key is extracted -- mirroring the
+/// `technology attached` reader, no `schemaVersion`, dock layout, or
+/// other session field is validated here (the GUI workspace parser
+/// validates all of them) -- but a present `routerOptions` is
+/// validated atomically with that parser's semantics and exact error
+/// suffixes (prefixed with the session file path, as its loader
+/// does): a non-object value, a missing key, a non-integer or
+/// negative value, or a zero width/clearance/grid is a named
+/// [`CliError::Failure`] and nothing is routed or stored, even for a
+/// field an explicit flag would override (flags override values, not
+/// validation). The one backward-compatible case is an absent `grid`
+/// key inside an otherwise-present object, which loads as 50 (the
+/// documented routing-grid default), exactly as in the workspace
+/// parser. Two deliberate deviations from that parser: only this
+/// key is extracted here (above), and its error suffixes are reused
+/// verbatim except that a stored value above the CLI/router `i64`
+/// range (or the `usize` range for rip-up) names
+/// `routerOptions.<key> exceeds the supported integer range`, a case
+/// the `u64`-based workspace types cannot express downstream here.
+/// Stack selection is unaffected by the session file: the workspace
+/// has no layer concept, so `stack[0]` still comes only from
+/// `--layer` or the terminal-shape fallback.
+///
 /// # Output
 ///
 /// On success (including partial success under `--all`, whose failures
@@ -5915,6 +5953,12 @@ struct LayoutRouteOutcome {
 /// the top cell. A zero-success run (no associated net, only skipped
 /// nets, or every attempted net failing in the router) is a named
 /// error and commits nothing.
+///
+/// The output gains no member for the option source (there is no
+/// `optionsSource` field): that keeps the legacy output
+/// byte-identical when no workspace session file supplies defaults,
+/// and when workspace defaults do apply the routed shapes committed
+/// to disk carry the effective values instead.
 fn layout_route_command(
     path: &Path,
     args: &mut Vec<String>,
@@ -5926,17 +5970,15 @@ fn layout_route_command(
         .ok_or_else(|| usage("layout route requires --schematic"))?;
     let net = take_option(args, "--net")?;
     let all = take_flag(args, "--all");
-    let options = LayoutRouteOptions {
-        width: layout_route_positive_option(args, "--width", ROUTE_DEFAULT_WIDTH_DBU)?,
-        clearance: layout_route_positive_option(args, "--clearance", ROUTE_DEFAULT_CLEARANCE_DBU)?,
-        grid: layout_route_positive_option(args, "--grid", ROUTE_DEFAULT_GRID_DBU)?,
-        via_cost: layout_route_non_negative_option(args, "--via-cost", ROUTE_DEFAULT_VIA_COST)?,
-        ripup_iterations: layout_route_ripup_option(
-            args,
-            "--ripup",
-            ROUTE_DEFAULT_RIPUP_ITERATIONS,
-        )?,
-    };
+    // Explicit flags only (`None` when absent): the effective values
+    // are resolved below, after the usage checks, against the
+    // workspace session's `routerOptions` and then the built-in
+    // defaults (see `resolve_layout_route_options`).
+    let width = layout_route_positive_option(args, "--width")?;
+    let clearance = layout_route_positive_option(args, "--clearance")?;
+    let grid = layout_route_positive_option(args, "--grid")?;
+    let via_cost = layout_route_non_negative_option(args, "--via-cost")?;
+    let ripup_iterations = layout_route_ripup_option(args, "--ripup")?;
     let layer = layout_route_layer_option(args)?;
     match (net.is_some(), all) {
         (true, true) => {
@@ -5950,6 +5992,8 @@ fn layout_route_command(
         _ => {}
     }
     require_empty(args)?;
+    let options =
+        resolve_layout_route_options(path, width, clearance, grid, via_cost, ripup_iterations)?;
     let outcome = execute_layout_route(
         path,
         &layout_name,
@@ -5967,15 +6011,15 @@ fn layout_route_command(
 }
 
 /// Parses one optional positive-integer routing option (`--width`,
-/// `--clearance`, `--grid`): the default when absent, a usage error
+/// `--clearance`, `--grid`): `None` when absent (the caller resolves
+/// the workspace-session and built-in defaults), a usage error
 /// echoing the option when the text is not an integer or not positive.
 fn layout_route_positive_option(
     args: &mut Vec<String>,
     name: &str,
-    default: i64,
-) -> Result<i64, CliError> {
+) -> Result<Option<i64>, CliError> {
     match take_option(args, name)? {
-        None => Ok(default),
+        None => Ok(None),
         Some(text) => {
             let value: i64 = text.parse().map_err(|_| {
                 usage(format!(
@@ -5985,21 +6029,20 @@ fn layout_route_positive_option(
             if value <= 0 {
                 return Err(usage(format!("{name} must be positive, found {value}")));
             }
-            Ok(value)
+            Ok(Some(value))
         }
     }
 }
 
 /// Parses one optional non-negative-integer routing option
-/// (`--via-cost`): the default when absent, a usage error echoing the
+/// (`--via-cost`): `None` when absent, a usage error echoing the
 /// option when the text is not an integer or is negative.
 fn layout_route_non_negative_option(
     args: &mut Vec<String>,
     name: &str,
-    default: i64,
-) -> Result<i64, CliError> {
+) -> Result<Option<i64>, CliError> {
     match take_option(args, name)? {
-        None => Ok(default),
+        None => Ok(None),
         Some(text) => {
             let value: i64 = text.parse().map_err(|_| {
                 usage(format!(
@@ -6009,22 +6052,21 @@ fn layout_route_non_negative_option(
             if value < 0 {
                 return Err(usage(format!("{name} must be non-negative, found {value}")));
             }
-            Ok(value)
+            Ok(Some(value))
         }
     }
 }
 
-/// Parses the optional `--ripup` iteration count: the default when
-/// absent, a usage error echoing the option when the text is not a
+/// Parses the optional `--ripup` iteration count: `None` when absent,
+/// a usage error echoing the option when the text is not a
 /// non-negative integer.
 fn layout_route_ripup_option(
     args: &mut Vec<String>,
     name: &str,
-    default: usize,
-) -> Result<usize, CliError> {
+) -> Result<Option<usize>, CliError> {
     match take_option(args, name)? {
-        None => Ok(default),
-        Some(text) => text.parse::<usize>().map_err(|_| {
+        None => Ok(None),
+        Some(text) => text.parse::<usize>().map(Some).map_err(|_| {
             usage(format!(
                 "{name} requires a non-negative integer, found '{text}'"
             ))
@@ -6047,6 +6089,211 @@ fn layout_route_layer_option(
             ))
         }),
     }
+}
+
+/// Routing options persisted in the workspace session file
+/// (`routerOptions`): the extraction-only mirror of the GUI's
+/// `StoredRouterOptions`, as plain `u64`s before conversion into the
+/// CLI's [`LayoutRouteOptions`] (`i64`/`usize`, see
+/// [`resolve_layout_route_options`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkspaceRouterOptions {
+    width: u64,
+    clearance: u64,
+    grid: u64,
+    via_cost: u64,
+    max_ripup_iterations: u64,
+}
+
+/// Path of the workspace session file under a project root: the same
+/// `.icstudio/workspace.json` convention the `technology attached`
+/// reader and the GUI workbench resolve.
+fn workspace_session_path(project: &Path) -> PathBuf {
+    project.join(".icstudio").join("workspace.json")
+}
+
+/// Resolves the effective options of one `layout route` invocation
+/// from its explicit flags: explicit flag > workspace session
+/// `routerOptions` > built-in default, independently for each of the
+/// five consumed options. The session file is consulted (and a
+/// present `routerOptions` validated atomically) even when every flag
+/// is explicit, so a malformed record fails before routing instead
+/// of being silently ignored; explicit flags override the stored
+/// *values*, not their validation.
+fn resolve_layout_route_options(
+    project: &Path,
+    width: Option<i64>,
+    clearance: Option<i64>,
+    grid: Option<i64>,
+    via_cost: Option<i64>,
+    ripup_iterations: Option<usize>,
+) -> Result<LayoutRouteOptions, CliError> {
+    let workspace_path = workspace_session_path(project);
+    let stored = workspace_router_options(project)?;
+    Ok(LayoutRouteOptions {
+        width: resolve_workspace_i64_option(
+            &workspace_path,
+            width,
+            stored.map(|options| options.width),
+            "width",
+            ROUTE_DEFAULT_WIDTH_DBU,
+        )?,
+        clearance: resolve_workspace_i64_option(
+            &workspace_path,
+            clearance,
+            stored.map(|options| options.clearance),
+            "clearance",
+            ROUTE_DEFAULT_CLEARANCE_DBU,
+        )?,
+        grid: resolve_workspace_i64_option(
+            &workspace_path,
+            grid,
+            stored.map(|options| options.grid),
+            "grid",
+            ROUTE_DEFAULT_GRID_DBU,
+        )?,
+        via_cost: resolve_workspace_i64_option(
+            &workspace_path,
+            via_cost,
+            stored.map(|options| options.via_cost),
+            "viaCost",
+            ROUTE_DEFAULT_VIA_COST,
+        )?,
+        ripup_iterations: match (ripup_iterations, stored) {
+            (Some(value), _) => value,
+            (None, Some(options)) => {
+                usize::try_from(options.max_ripup_iterations).map_err(|_| {
+                    CliError::Failure(format!(
+                        "{}: routerOptions.maxRipupIterations exceeds the supported \
+                         integer range",
+                        workspace_path.display()
+                    ))
+                })?
+            }
+            (None, None) => ROUTE_DEFAULT_RIPUP_ITERATIONS,
+        },
+    })
+}
+
+/// One `i64` routing option under the explicit > workspace > default
+/// order: a stored value the CLI's `i64` options cannot represent is
+/// the documented range deviation named in
+/// [`workspace_router_options`].
+fn resolve_workspace_i64_option(
+    workspace_path: &Path,
+    explicit: Option<i64>,
+    stored: Option<u64>,
+    key: &str,
+    default: i64,
+) -> Result<i64, CliError> {
+    match (explicit, stored) {
+        (Some(value), _) => Ok(value),
+        (None, Some(value)) => i64::try_from(value).map_err(|_| {
+            CliError::Failure(format!(
+                "{}: routerOptions.{key} exceeds the supported integer range",
+                workspace_path.display()
+            ))
+        }),
+        (None, None) => Ok(default),
+    }
+}
+
+/// The `routerOptions` recorded in the workspace session of
+/// `project`, read from `<project>/.icstudio/workspace.json` (the GUI
+/// workbench's `workspace_path` convention).
+///
+/// `None` when the workspace file is missing, or its `routerOptions`
+/// key is absent or null. Only that key is extracted -- mirroring
+/// the `technology attached` reader, no `schemaVersion`, dock, or
+/// other session-field validation (see [`layout_route_command`] for
+/// the full semantics and the deliberate deviations). A present
+/// record is parsed by [`parse_workspace_router_options`], whose
+/// error suffixes are the GUI workspace parser's own, prefixed here
+/// with the session file path as the GUI loader and the attached
+/// reader do; file read/parse failures reuse the attached reader's
+/// wording (`cannot read '<path>': ...`, `<path>: invalid workspace
+/// JSON: ...`, `<path>: workspace is not an object`).
+fn workspace_router_options(project: &Path) -> Result<Option<WorkspaceRouterOptions>, CliError> {
+    let path = workspace_session_path(project);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(CliError::Failure(format!(
+                "cannot read '{}': {error}",
+                path.display()
+            )));
+        }
+    };
+    let value = icstudio_platform::json::parse(&text).map_err(|error| {
+        CliError::Failure(format!(
+            "{}: invalid workspace JSON: {error}",
+            path.display()
+        ))
+    })?;
+    if !matches!(value, JsonValue::Object(_)) {
+        return Err(CliError::Failure(format!(
+            "{}: workspace is not an object",
+            path.display()
+        )));
+    }
+    match value.get("routerOptions") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(other) => parse_workspace_router_options(other)
+            .map(Some)
+            .map_err(|message| CliError::Failure(format!("{}: {message}", path.display()))),
+    }
+}
+
+/// Parses one `routerOptions` object, mirroring the GUI workspace
+/// parser's `StoredRouterOptions::from_json` exactly: a missing key
+/// (other than `grid`), a non-integer or negative value, or a zero
+/// width/clearance/grid is a named error; via cost and rip-up
+/// iterations may be zero. An absent `grid` key loads as
+/// [`ROUTE_DEFAULT_GRID_DBU`] (50, the workspace parser's
+/// `DEFAULT_ROUTER_GRID` -- the same documented routing-grid default
+/// this crate cannot import from the UI crate), while a
+/// present-but-invalid `grid` errors like its siblings.
+fn parse_workspace_router_options(value: &JsonValue) -> Result<WorkspaceRouterOptions, String> {
+    if !matches!(value, JsonValue::Object(_)) {
+        return Err("routerOptions is not an object".to_string());
+    }
+    let width = workspace_router_option_u64(value, "width")?;
+    let clearance = workspace_router_option_u64(value, "clearance")?;
+    let grid = match value.get("grid") {
+        None => ROUTE_DEFAULT_GRID_DBU as u64,
+        Some(_) => workspace_router_option_u64(value, "grid")?,
+    };
+    let via_cost = workspace_router_option_u64(value, "viaCost")?;
+    let max_ripup_iterations = workspace_router_option_u64(value, "maxRipupIterations")?;
+    if width == 0 {
+        return Err("routerOptions.width must be positive".to_string());
+    }
+    if clearance == 0 {
+        return Err("routerOptions.clearance must be positive".to_string());
+    }
+    if grid == 0 {
+        return Err("routerOptions.grid must be positive".to_string());
+    }
+    Ok(WorkspaceRouterOptions {
+        width,
+        clearance,
+        grid,
+        via_cost,
+        max_ripup_iterations,
+    })
+}
+
+/// One non-negative integer field of a `routerOptions` object, with
+/// the GUI workspace parser's error wordings.
+fn workspace_router_option_u64(value: &JsonValue, key: &str) -> Result<u64, String> {
+    let field = value
+        .get(key)
+        .ok_or_else(|| format!("routerOptions is missing {key}"))?;
+    field
+        .as_i64()
+        .and_then(|number| u64::try_from(number).ok())
+        .ok_or_else(|| format!("routerOptions.{key} is not a non-negative integer"))
 }
 
 /// Routes and commits one `layout route` invocation (see
@@ -24104,6 +24351,376 @@ END LIBRARY
             icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
         assert_eq!(revision, 1, "no revision change on usage errors");
         assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn write_route_workspace_session(root: &Path, text: &str) {
+        let workspace_path = root.join(".icstudio").join("workspace.json");
+        std::fs::create_dir_all(workspace_path.parent().expect("workspace parent")).unwrap();
+        std::fs::write(&workspace_path, text).unwrap();
+    }
+
+    #[test]
+    fn layout_route_workspace_router_options_parser_mirrors_workspace_semantics() {
+        fn parse_object(text: &str) -> Result<WorkspaceRouterOptions, String> {
+            let value = icstudio_platform::json::parse(text).expect("JSON fixture");
+            parse_workspace_router_options(&value)
+        }
+        // Absent `grid` in an otherwise-present object loads as the
+        // documented default 50 (the workspace parser's backward-
+        // compatible case); via cost and rip-up iterations may be zero.
+        assert_eq!(
+            parse_object(r#"{"width":40,"clearance":30,"viaCost":0,"maxRipupIterations":0}"#)
+                .unwrap(),
+            WorkspaceRouterOptions {
+                width: 40,
+                clearance: 30,
+                grid: 50,
+                via_cost: 0,
+                max_ripup_iterations: 0,
+            }
+        );
+        assert_eq!(ROUTE_DEFAULT_GRID_DBU, 50);
+        assert_eq!(
+            parse_object(
+                r#"{"width":40,"clearance":30,"grid":25,"viaCost":7,"maxRipupIterations":3}"#
+            )
+            .unwrap()
+            .grid,
+            25,
+            "a present grid is preserved"
+        );
+        // The workspace parser's exact error wordings for shared cases.
+        for (text, expected) in [
+            ("7", "routerOptions is not an object"),
+            (
+                r#"{"clearance":30,"grid":25,"viaCost":7,"maxRipupIterations":3}"#,
+                "routerOptions is missing width",
+            ),
+            (
+                r#"{"width":"40","clearance":30,"grid":25,"viaCost":7,"maxRipupIterations":3}"#,
+                "routerOptions.width is not a non-negative integer",
+            ),
+            (
+                r#"{"width":-1,"clearance":30,"grid":25,"viaCost":7,"maxRipupIterations":3}"#,
+                "routerOptions.width is not a non-negative integer",
+            ),
+            (
+                r#"{"width":0,"clearance":30,"grid":25,"viaCost":7,"maxRipupIterations":3}"#,
+                "routerOptions.width must be positive",
+            ),
+            (
+                r#"{"width":40,"clearance":0,"grid":25,"viaCost":7,"maxRipupIterations":3}"#,
+                "routerOptions.clearance must be positive",
+            ),
+            (
+                r#"{"width":40,"clearance":30,"grid":0,"viaCost":7,"maxRipupIterations":3}"#,
+                "routerOptions.grid must be positive",
+            ),
+            (
+                r#"{"width":40,"clearance":30,"grid":"25","viaCost":7,"maxRipupIterations":3}"#,
+                "routerOptions.grid is not a non-negative integer",
+            ),
+            (
+                r#"{"width":40,"clearance":30,"grid":25,"maxRipupIterations":3}"#,
+                "routerOptions is missing viaCost",
+            ),
+        ] {
+            assert_eq!(parse_object(text).unwrap_err(), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn layout_route_defaults_from_workspace_router_options_and_flag_overrides() {
+        // Workspace width 40 with no flags: the routed shapes
+        // committed to disk carry width 40.
+        let root = layout_route_project(
+            "clirouteworkspace",
+            &route_single_layout(),
+            &route_single_schematic(),
+        );
+        write_route_workspace_session(
+            &root,
+            r#"{"routerOptions":{"width":40,"clearance":20,"grid":50,"viaCost":50,"maxRipupIterations":0}}"#,
+        );
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let reported = summary(&out);
+        assert_eq!(
+            layout_route_string_array(reported.get("routed").expect("routed")),
+            ["out"]
+        );
+        assert_eq!(
+            reported.get("revision").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        // The output is unchanged by design: no `optionsSource` member,
+        // keeping legacy byte-identity when no session file applies.
+        assert!(
+            reported.get("optionsSource").is_none(),
+            "no optionsSource member: {out}"
+        );
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let segments = layout_route_path_segments(&on_disk.cells["TOP"].shapes[1..]);
+        assert!(!segments.is_empty(), "route segments committed");
+        assert!(
+            segments.iter().all(|(_, width)| *width == 40),
+            "workspace width 40 on disk: {segments:?}"
+        );
+        let points: Vec<(i64, i64)> = segments
+            .iter()
+            .flat_map(|(segment, _)| segment.iter().copied())
+            .collect();
+        assert!(
+            points.contains(&(50, 50)) && points.contains(&(450, 50)),
+            "both terminals routed: {points:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+
+        // An explicit --width overrides the workspace width.
+        let root = layout_route_project(
+            "clirouteworkspaceexplicit",
+            &route_single_layout(),
+            &route_single_schematic(),
+        );
+        write_route_workspace_session(
+            &root,
+            r#"{"routerOptions":{"width":40,"clearance":20,"grid":50,"viaCost":50,"maxRipupIterations":0}}"#,
+        );
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--width",
+            "30",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let (on_disk, _) = icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        let segments = layout_route_path_segments(&on_disk.cells["TOP"].shapes[1..]);
+        assert!(!segments.is_empty(), "route segments committed");
+        assert!(
+            segments.iter().all(|(_, width)| *width == 30),
+            "explicit width 30 wins over workspace 40: {segments:?}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_workspace_absent_or_null_router_options_use_defaults() {
+        // `{}` also pins the extraction-only deviation: no
+        // schemaVersion or dock validation, only the one key. (The
+        // missing-file case is the existing default-width test above,
+        // which creates no workspace file at all.)
+        for (label, text) in [
+            ("cliroutewoabsent", "{}"),
+            ("cliroutewoanull", r#"{"routerOptions":null}"#),
+        ] {
+            let root =
+                layout_route_project(label, &route_single_layout(), &route_single_schematic());
+            write_route_workspace_session(&root, text);
+            let path = root.to_string_lossy().to_string();
+            let (status, out, err) = run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+            ]);
+            assert_eq!(status, 0, "{text}: {err}");
+            assert_eq!(
+                summary(&out)
+                    .get("revision")
+                    .and_then(|value| value.as_i64()),
+                Some(2),
+                "{text}: {out}"
+            );
+            let (on_disk, _) = icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+            let segments = layout_route_path_segments(&on_disk.cells["TOP"].shapes[1..]);
+            assert!(!segments.is_empty(), "{text}: route segments committed");
+            assert!(
+                segments.iter().all(|(_, width)| *width == 20),
+                "{text}: built-in default width 20: {segments:?}"
+            );
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn layout_route_malformed_workspace_router_options_fail_without_a_revision() {
+        let root = layout_route_project(
+            "clirouteworkspacebad",
+            &route_single_layout(),
+            &route_single_schematic(),
+        );
+        let path = root.to_string_lossy().to_string();
+        let workspace_path = root.join(".icstudio").join("workspace.json");
+        let cases: [(&str, &str); 8] = [
+            (
+                r#"{"routerOptions":{"width":0,"clearance":20,"grid":50,"viaCost":50,"maxRipupIterations":0}}"#,
+                "routerOptions.width must be positive",
+            ),
+            (
+                r#"{"routerOptions":{"width":"40","clearance":20,"grid":50,"viaCost":50,"maxRipupIterations":0}}"#,
+                "routerOptions.width is not a non-negative integer",
+            ),
+            (
+                r#"{"routerOptions":{"width":40,"clearance":20,"grid":50,"maxRipupIterations":0}}"#,
+                "routerOptions is missing viaCost",
+            ),
+            (
+                r#"{"routerOptions":{"width":40,"clearance":0,"grid":50,"viaCost":50,"maxRipupIterations":0}}"#,
+                "routerOptions.clearance must be positive",
+            ),
+            (
+                r#"{"routerOptions":{"width":40,"clearance":20,"grid":0,"viaCost":50,"maxRipupIterations":0}}"#,
+                "routerOptions.grid must be positive",
+            ),
+            (r#"{"routerOptions":7}"#, "routerOptions is not an object"),
+            ("{ broken", "invalid workspace JSON:"),
+            ("[]", "workspace is not an object"),
+        ];
+        for (text, expected) in &cases {
+            write_route_workspace_session(&root, text);
+            let (status, out, err) = run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+            ]);
+            assert_eq!(status, 1, "{text}: unexpectedly succeeded: {out}");
+            assert!(out.is_empty(), "{text}: {out}");
+            assert!(
+                err.contains(expected),
+                "{text}: expected '{expected}': {err}"
+            );
+            assert!(
+                err.contains(&workspace_path.display().to_string()),
+                "{text}: session path not named: {err}"
+            );
+        }
+        // Explicit flags override stored values, not the atomic
+        // validation of a present record: an explicit --width does
+        // not bypass a zero stored width.
+        write_route_workspace_session(
+            &root,
+            r#"{"routerOptions":{"width":0,"clearance":20,"grid":50,"viaCost":50,"maxRipupIterations":0}}"#,
+        );
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+            "--width",
+            "40",
+        ]);
+        assert_eq!(status, 1, "explicit --width unexpectedly bypassed: {out}");
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("routerOptions.width must be positive"),
+            "{err}"
+        );
+        // Nothing was routed or stored by any malformed record.
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 1, "no revision change on malformed records");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_workspace_grid_absent_key_routes_with_grid_50() {
+        let root = layout_route_project(
+            "clirouteworkspacegrid",
+            &route_single_layout(),
+            &route_single_schematic(),
+        );
+        // No `grid` key inside the present object: loads as 50 (see
+        // the parser unit test for the exact value), so the terminals
+        // snap to the 50-grid centres (50, 50) and (450, 50).
+        write_route_workspace_session(
+            &root,
+            r#"{"routerOptions":{"width":40,"clearance":20,"viaCost":50,"maxRipupIterations":0}}"#,
+        );
+        let path = root.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "layout",
+            "route",
+            "--path",
+            &path,
+            "--name",
+            "route",
+            "--schematic",
+            "probe",
+            "--net",
+            "out",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("revision")
+                .and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let (on_disk, _) = icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        let segments = layout_route_path_segments(&on_disk.cells["TOP"].shapes[1..]);
+        assert!(!segments.is_empty(), "route segments committed");
+        assert!(
+            segments.iter().all(|(_, width)| *width == 40),
+            "workspace width 40 on disk: {segments:?}"
+        );
+        let points: Vec<(i64, i64)> = segments
+            .iter()
+            .flat_map(|(segment, _)| segment.iter().copied())
+            .collect();
+        assert!(
+            points.contains(&(50, 50)) && points.contains(&(450, 50)),
+            "50-grid terminals routed: {points:?}"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
