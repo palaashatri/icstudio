@@ -500,7 +500,11 @@ const ROUTE_DEFAULT_RIPUP_ITERATIONS: usize = 0;
 /// cell is an obstacle from the cell shapes, not a batch route, so
 /// it is never a victim either. The value is plumbed through
 /// honestly (and shown in the status line); it does not fake an
-/// effect on the single probed net.
+/// effect on the single probed net. "Route all nets" is the batch
+/// action where the same typed value does engage: victims are nets
+/// already routed earlier in that one `route_nets` call, which the
+/// router rips up and reroutes around the failed net (see
+/// [`Workbench::route_all_nets`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RouteNetOptions {
     /// Wire width in database units (positive).
@@ -586,6 +590,195 @@ fn parse_route_net_options(
         via_cost: parse_route_via_cost(via_cost)?,
         max_ripup_iterations: parse_route_ripup_iterations(ripup)?,
     })
+}
+
+/// Maximum failed net names spelled out in one "Route all nets"
+/// summary (`route_all_summary`): the rest are counted as `+N more`,
+/// so a large failing batch cannot produce an unbounded status line.
+const MAX_ROUTE_ALL_FAILED_NAMES: usize = 3;
+
+/// One net "Route all nets" would attempt: its name, the distinct
+/// snapped shape centres routing uses as terminals, and the scene
+/// shape keys those centres came from (for terminal-shape obstacle
+/// exclusion in the editing cell; see [`Workbench::route_all_nets`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssociatedRouteNet {
+    name: String,
+    terminals: Vec<(i64, i64)>,
+    keys: Vec<ShapeKey>,
+}
+
+/// Prepared "Route all nets" batch, ready to commit: the editing
+/// cell name, every successful segment flattened in attempted
+/// order, the routed net names, the summary line, and whether the
+/// summary must be announced (something failed or was skipped).
+type RouteAllPrepared = (String, Vec<LayoutShape>, Vec<String>, String, bool);
+
+/// Partition of the candidate nets into the ones "Route all nets"
+/// attempts (`attempted`, ascending net-name order) and the
+/// associated nets it skips (`skipped`: named, counted, never
+/// attempted). See [`enumerate_associated_route_nets`] for the exact
+/// membership rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct RouteNetEnumeration {
+    attempted: Vec<AssociatedRouteNet>,
+    skipped: Vec<String>,
+}
+
+/// Every net name the open schematic knows: instance pin terminals,
+/// routed and graphical wire nets, and net labels, minus empty
+/// names. These are the names a layout shape can be associated
+/// with through the cross-probe label predicate
+/// (`crate::cross_probe::net_labels` over `shape_labels`).
+fn schematic_net_names(scene: &SchematicScene) -> BTreeSet<String> {
+    fn insert(names: &mut BTreeSet<String>, name: &str) {
+        if !name.is_empty() {
+            names.insert(name.to_string());
+        }
+    }
+    let mut names = BTreeSet::new();
+    for instance in scene.instances() {
+        for pin in instance.pins() {
+            insert(&mut names, pin.terminal());
+        }
+    }
+    for wire in scene.wires() {
+        insert(&mut names, wire.net());
+    }
+    for wire in scene.graphical_wires() {
+        insert(&mut names, wire.net());
+    }
+    for label in scene.labels() {
+        insert(&mut names, label.net());
+    }
+    names
+}
+
+/// Candidate net names for "Route all nets": every schematic net
+/// name (see [`schematic_net_names`]), plus the currently probed net
+/// when one is held (it was probed from the schematic, so it is
+/// normally already in the set; keeping it also covers a probed net
+/// whose schematic has since closed).
+///
+/// Hierarchy names that are not schematic nets -- leaf cell names,
+/// instance names such as `R1` -- are deliberately *not* candidates,
+/// even when two or more shapes share them: admitting them would
+/// route the same pads twice under two labels (for example a leaf
+/// cell `LEAF_A` instanced as net `aaa` would appear as both `aaa`
+/// and `LEAF_A` with identical terminals). The layout carries no
+/// net names of its own, so the schematic is the only authority on
+/// which labels are nets; with no schematic open and no net probed
+/// there are no candidates and the batch action is a named error.
+fn route_candidate_net_names(
+    schematic: Option<&SchematicScene>,
+    probed_net: Option<&str>,
+) -> BTreeSet<String> {
+    let mut names = schematic.map_or_else(BTreeSet::new, schematic_net_names);
+    if let Some(net) = probed_net
+        && !net.is_empty()
+    {
+        names.insert(net.to_string());
+    }
+    names
+}
+
+/// Enumerates the candidate nets associated with shapes in the
+/// current layout scene (`scene` is the canvas scene rooted at the
+/// cell being edited, so at the top cell it is the whole flattened
+/// layout and descended it is that cell's local subtree, exactly
+/// the scene single-net routing reads).
+///
+/// Association is the existing cross-probe predicate: the shapes
+/// `matching_shapes(scene, net_labels(net))` returns for the net,
+/// in `ShapeKey` order. Terminals are the distinct centres
+/// (`ShapeRef::layout_center`) of those shapes snapped to
+/// [`ROUTE_GRID_DBU`], deduplicated in first-seen order exactly as
+/// single-net routing does them; the router then projects each
+/// terminal onto `stack[0]` (see `route_selected_net`).
+///
+/// Excluded cases, by design:
+///
+/// - a candidate with no matching shape is not associated at all:
+///   it is neither attempted nor counted as skipped;
+/// - a candidate with matching shapes but fewer than two *distinct*
+///   snapped centres is `skipped` (named and counted, never
+///   attempted; its shapes stay ordinary obstacles in the cell);
+/// - bare instance occurrences named after the net take no part:
+///   flight lines anchor on them, but routing terminals are shape
+///   centres only, as in single-net routing;
+/// - labels that are not candidate nets never appear here (see
+///   [`route_candidate_net_names`]).
+fn enumerate_associated_route_nets(
+    scene: &LayoutScene,
+    candidates: &BTreeSet<String>,
+) -> RouteNetEnumeration {
+    let mut enumeration = RouteNetEnumeration::default();
+    for name in candidates {
+        let keys =
+            crate::cross_probe::matching_shapes(scene, &crate::cross_probe::net_labels(name));
+        if keys.is_empty() {
+            continue;
+        }
+        let mut terminals: Vec<(i64, i64)> = Vec::new();
+        let mut net_keys: Vec<ShapeKey> = Vec::new();
+        for key in &keys {
+            // `matching_shapes` only returns keys present in the
+            // scene, so the lookup cannot miss; a miss would be a
+            // scene-consistency bug, and the shape is simply not a
+            // terminal of this net.
+            let Some(shape) = scene.shape(key) else {
+                continue;
+            };
+            net_keys.push(key.clone());
+            let terminal = snap_point(shape.layout_center(), ROUTE_GRID_DBU);
+            if !terminals.contains(&terminal) {
+                terminals.push(terminal);
+            }
+        }
+        if terminals.len() < 2 {
+            enumeration.skipped.push(name.clone());
+        } else {
+            enumeration.attempted.push(AssociatedRouteNet {
+                name: name.clone(),
+                terminals,
+                keys: net_keys,
+            });
+        }
+    }
+    enumeration
+}
+
+/// "Route all nets" status/error summary: routed/attempted counts,
+/// the failed nets bounded to [`MAX_ROUTE_ALL_FAILED_NAMES`] entries
+/// (`name (reason)`, plus a `+N more` count), and the skipped-net
+/// count when any were skipped. `failed` is in attempted order, so
+/// its first entry is the first failure the batch call met.
+fn route_all_summary(
+    routed: usize,
+    attempted: usize,
+    failed: &[(String, String)],
+    skipped: usize,
+) -> String {
+    let mut summary = format!("route all nets: routed {routed} of {attempted} nets");
+    if !failed.is_empty() {
+        let shown = failed
+            .iter()
+            .take(MAX_ROUTE_ALL_FAILED_NAMES)
+            .map(|(name, reason)| format!("{name} ({reason})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        summary.push_str(&format!("; failed: {shown}"));
+        let extra = failed.len().saturating_sub(MAX_ROUTE_ALL_FAILED_NAMES);
+        if extra > 0 {
+            summary.push_str(&format!(", +{extra} more"));
+        }
+    }
+    if skipped > 0 {
+        summary.push_str(&format!(
+            "; skipped {skipped} net(s) with fewer than two distinct associated shape centres"
+        ));
+    }
+    summary
 }
 
 /// Builds the "Route net" routing stack for the open `layout`.
@@ -8694,6 +8887,239 @@ impl Workbench {
         }
         if self.probed_net.as_deref() == Some(net.as_str()) {
             self.probed_net = None;
+        }
+        Ok(())
+    }
+
+    /// Routes every associated net in one batch and commits all
+    /// successful segments as exactly one revision.
+    ///
+    /// # Enumeration and gate
+    ///
+    /// Candidate net names come from [`route_candidate_net_names`]
+    /// (the open schematic's nets, plus the probed net when held);
+    /// [`enumerate_associated_route_nets`] then partitions them
+    /// against the current scene by the existing cross-probe
+    /// association. Nets with at least two distinct snapped shape
+    /// centres are attempted, in ascending net-name order; nets
+    /// associated with shapes but with fewer than two distinct
+    /// centres are skipped and counted. Attempted nets are passed
+    /// to `route_nets` in that order, so a lower index (earlier
+    /// name) has higher routing priority in the router, exactly as
+    /// its index-order semantics prescribe. With no candidate, no
+    /// associated net, or only skipped nets this is a named error
+    /// (`no associated nets...`) and nothing is committed; the
+    /// "Route all nets" button mirrors this as its enable gate (see
+    /// the Routing section in `layout_tree`).
+    ///
+    /// # Obstacles and rip-up honesty
+    ///
+    /// The router's copy of the editing cell excludes the terminal
+    /// shapes of *all* attempted nets (`terminal_indices` is the
+    /// union over the batch): `route_nets` routes every net against
+    /// the same cell, so a pad of any net must not block its own
+    /// net's terminals (`BlockedTerminal`) or a later net's. Every
+    /// other shape in the editing cell stays an obstacle on its
+    /// layer, including previously routed geometry committed there
+    /// and geometry of skipped nets. Segments routed earlier in
+    /// this same batch become obstacles for later nets inside
+    /// `route_nets`, and those batch routes are the only possible
+    /// rip-up victims: when a net fails `Unroutable`, the router
+    /// rips up the lowest-priority routed net intersecting its
+    /// search region, retries it, then reroutes the victim -- which
+    /// is where the typed Routing rip-up value engages (it is inert
+    /// for the one-net "Route net" call; see [`RouteNetOptions`]).
+    /// Previously committed geometry is a cell obstacle, never a
+    /// victim. Terminals are projected onto `stack[0]` exactly as
+    /// in single-net routing (see `route_selected_net`).
+    ///
+    /// # Commit and reporting
+    ///
+    /// One `route_nets` call attempts every enumerated net with the
+    /// typed Routing options (`self.route_net_options`; the button
+    /// click re-parses the fields first). All successful nets'
+    /// segments, flattened in attempted order, go into one
+    /// [`LayoutOperation::AddShapes`] through
+    /// [`Self::commit_layout_operation`]: partial success still
+    /// advances the store by exactly one revision total, and a
+    /// failed commit (stale revision, invalid shape) leaves memory
+    /// and disk untouched. Per-net failures never block successes.
+    /// Each routed net's flight lines are replaced as in single-net
+    /// routing: the net leaves its highlight group, and the probed
+    /// net is released when it was among the routed. Failed nets
+    /// keep their flight lines and probe state.
+    ///
+    /// The summary (`routed X of Y nets` plus the bounded failed
+    /// list, see [`route_all_summary`]) is recorded in the error
+    /// slot whenever anything failed or was skipped; a clean batch
+    /// leaves the slot cleared, exactly like a single-net success.
+    /// When zero nets succeed there is no commit and the returned
+    /// error is that summary, whose first failed entry names the
+    /// first failed net and its router reason.
+    fn route_all_nets(&mut self) -> Result<(), String> {
+        let prepared = (|| -> Result<RouteAllPrepared, String> {
+            let canvas = self
+                .layout
+                .as_ref()
+                .ok_or_else(|| "route all nets: no layout is open".to_string())?;
+            let session = canvas
+                .session
+                .as_ref()
+                .ok_or_else(|| "route all nets: no editable layout is open".to_string())?;
+            let (layer, datatype) = canvas.active_layer.ok_or_else(|| {
+                "route all nets: no active layer is picked in the LSW; pick a layer first"
+                    .to_string()
+            })?;
+            let cell_name = self
+                .layout_current_cell()
+                .ok_or_else(|| "route all nets: no editable layout is open".to_string())?;
+            let layout = &session.layout;
+            let routing_cell = layout.cells.get(&cell_name).ok_or_else(|| {
+                format!(
+                    "route all nets: cell '{cell_name}' does not exist in layout '{}'",
+                    layout.name
+                )
+            })?;
+
+            let candidates = route_candidate_net_names(
+                self.schematic.as_ref().map(|canvas| &canvas.scene),
+                self.probed_net.as_deref(),
+            );
+            if candidates.is_empty() {
+                return Err(
+                    "route all nets: no schematic net is known; open a schematic (or \
+                         probe a net) whose net names match layout shapes first"
+                        .to_string(),
+                );
+            }
+            let enumeration = enumerate_associated_route_nets(&canvas.scene, &candidates);
+            if enumeration.attempted.is_empty() {
+                if enumeration.skipped.is_empty() {
+                    return Err(format!(
+                        "route all nets: no associated nets in cell '{cell_name}' in the \
+                             current editing view (no candidate net names a layout shape)"
+                    ));
+                }
+                let shown = enumeration
+                    .skipped
+                    .iter()
+                    .take(MAX_ROUTE_ALL_FAILED_NAMES)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let extra = enumeration.skipped.len()
+                    - MAX_ROUTE_ALL_FAILED_NAMES.min(enumeration.skipped.len());
+                let more = if extra > 0 {
+                    format!(", +{extra} more")
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "route all nets: no associated nets with at least two distinct shape \
+                         centres in cell '{cell_name}' (skipped {}: {shown}{more})",
+                    enumeration.skipped.len()
+                ));
+            }
+
+            // The router's copy of the editing cell without the
+            // terminal shapes of every attempted net (see the
+            // method docs); every other shape in the cell,
+            // including previously routed geometry and skipped
+            // nets' shapes, stays an obstacle on its layer.
+            // Only shapes defined directly in the editing cell
+            // can be indices into this copy.
+            let mut terminal_indices: Vec<usize> = Vec::new();
+            for net in &enumeration.attempted {
+                for key in &net.keys {
+                    if crate::layout_edit::cell_name_at(layout, key.instance_path()).as_deref()
+                        == Some(cell_name.as_str())
+                    {
+                        terminal_indices.push(key.shape_index());
+                    }
+                }
+            }
+            let mut router_cell = routing_cell.clone();
+            terminal_indices.sort_unstable();
+            terminal_indices.dedup();
+            for index in terminal_indices.iter().rev() {
+                if *index < router_cell.shapes.len() {
+                    router_cell.shapes.remove(*index);
+                }
+            }
+
+            let stack = routing_stack(layout, (layer, datatype))?;
+            let options =
+                route_options_for_stack_with((layer, datatype), &stack, &self.route_net_options);
+            let nets: Vec<Vec<(i64, i64)>> = enumeration
+                .attempted
+                .iter()
+                .map(|net| net.terminals.clone())
+                .collect();
+            let batch = route_layout_nets(&router_cell, &nets, &options);
+
+            let mut succeeded_names: Vec<String> = Vec::new();
+            let mut shapes: Vec<LayoutShape> = Vec::new();
+            let mut failed: Vec<(String, String)> = Vec::new();
+            for (index, net) in enumeration.attempted.iter().enumerate() {
+                match batch.routes.get(&index) {
+                    Some(result) if !result.segments.is_empty() => {
+                        succeeded_names.push(net.name.clone());
+                        shapes.extend(result.segments.iter().cloned());
+                    }
+                    Some(_) => {
+                        failed.push((net.name.clone(), "router produced no segments".to_string()))
+                    }
+                    None => {
+                        let reason = batch
+                            .unrouted
+                            .iter()
+                            .find(|unrouted| unrouted.net_index == index)
+                            .map_or_else(
+                                || "router produced no route".to_string(),
+                                |unrouted| unrouted.reason.to_string(),
+                            );
+                        failed.push((net.name.clone(), reason));
+                    }
+                }
+            }
+            let summary = route_all_summary(
+                succeeded_names.len(),
+                enumeration.attempted.len(),
+                &failed,
+                enumeration.skipped.len(),
+            );
+            if succeeded_names.is_empty() {
+                // No commit: the summary names the first failure
+                // (failed is in attempted order) with its reason.
+                return Err(summary);
+            }
+            let announce = !failed.is_empty() || !enumeration.skipped.is_empty();
+            Ok((cell_name, shapes, succeeded_names, summary, announce))
+        })();
+        let (cell, shapes, succeeded_names, summary, announce) = match prepared {
+            Ok(prepared) => prepared,
+            Err(message) => {
+                self.last_error = Some(message.clone());
+                return Err(message);
+            }
+        };
+        self.commit_layout_operation(LayoutOperation::AddShapes { cell, shapes })?;
+        // Each routed net's flight lines are replaced by its
+        // committed route (the single-net hiding rule, per routed
+        // net); failed nets are untouched and keep theirs.
+        for net in &succeeded_names {
+            if let Some(group) = self.highlights.group_of(net) {
+                self.highlights.clear(group);
+            }
+        }
+        if succeeded_names
+            .iter()
+            .any(|net| self.probed_net.as_deref() == Some(net.as_str()))
+        {
+            self.probed_net = None;
+        }
+        if announce {
+            self.last_error = Some(summary);
         }
         Ok(())
     }
@@ -17496,6 +17922,10 @@ struct HierarchyPanels<'a> {
     snapshot: Option<&'a ProjectSnapshot>,
     selection: Option<&'a Selection>,
     layout: Option<&'a LayoutCanvas>,
+    /// Open schematic canvas, if any: its net names are the
+    /// candidates "Route all nets" enumerates layout associations
+    /// for (see `route_candidate_net_names`).
+    schematic: Option<&'a SchematicCanvas>,
     stored: &'a StoredDesigns,
     view_links: &'a ViewLinks,
     view_link_error: Option<&'a str>,
@@ -17536,6 +17966,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
         snapshot,
         selection,
         layout,
+        schematic,
         stored,
         view_links,
         view_link_error,
@@ -17681,6 +18112,7 @@ fn hierarchy_panel(panels: HierarchyPanels<'_>, cx: &mut Context<Workbench>) -> 
             display_resources,
             display_error,
             probed_net,
+            schematic,
             cx,
         ));
     }
@@ -21382,6 +21814,7 @@ fn dock_content(
                         snapshot: workbench.snapshot.as_ref(),
                         selection: workbench.selection.as_ref(),
                         layout: workbench.layout.as_ref(),
+                        schematic: workbench.schematic.as_ref(),
                         stored: &workbench.stored,
                         view_links: &workbench.view_links,
                         view_link_error: workbench.view_link_error.as_deref(),
@@ -21836,6 +22269,7 @@ fn layout_tree(
     display_resources: Option<&DisplayResources>,
     display_error: Option<&str>,
     probed_net: Option<&str>,
+    schematic: Option<&SchematicCanvas>,
     cx: &mut Context<Workbench>,
 ) -> impl IntoElement {
     let mut panel = div()
@@ -22213,6 +22647,21 @@ fn layout_tree(
         || probed_net.is_none()
         || canvas.active_layer.is_none()
         || route_stack_error.is_some();
+    // "Route all nets" gate: exactly the Route-net preconditions
+    // above (editable session, active layer picked and present so
+    // the stack builds), with the probed-net precondition replaced
+    // by "at least one candidate net is associated with shapes in
+    // the current editing scene at two or more distinct centres"
+    // (`enumerate_associated_route_nets` over the schematic/probed
+    // candidate names). No net needs to be probed for the batch.
+    let route_candidate_nets =
+        route_candidate_net_names(schematic.map(|canvas| &canvas.scene), probed_net);
+    let route_all_enumeration =
+        enumerate_associated_route_nets(&canvas.scene, &route_candidate_nets);
+    let route_all_disabled = canvas.session.is_none()
+        || canvas.active_layer.is_none()
+        || route_stack_error.is_some()
+        || route_all_enumeration.attempted.is_empty();
     let route_status = match probed_net {
         None => "route net: no net probed".to_string(),
         Some(net) => match &route_stack_outcome {
@@ -22255,6 +22704,37 @@ fn layout_tree(
                                 Ok(options) => {
                                     this.route_net_options = options;
                                     let _ = this.route_selected_net();
+                                }
+                                Err(message) => {
+                                    this.last_error = Some(message);
+                                }
+                            }
+                            cx.notify();
+                        },
+                    )),
+            )
+            .child(
+                Button::new("layout-route-all-button")
+                    .label("Route all nets")
+                    .compact()
+                    .tooltip(format!(
+                        "Route every schematic net associated with shapes in this cell in one batch (ascending net-name order; rip-up from the Routing field reroutes earlier batch nets around a failed net) and commit all successes as one revision (grid {ROUTE_GRID_DBU} dbu fixed)"
+                    ))
+                    .disabled(route_all_disabled)
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         window: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.focus_shell(window, cx);
+                            // Re-parse the Routing fields on click,
+                            // mirroring Route net: a bad field is the
+                            // named error and nothing routes; a good
+                            // parse becomes the stored session options.
+                            match this.route_options_from_form(cx) {
+                                Ok(options) => {
+                                    this.route_net_options = options;
+                                    let _ = this.route_all_nets();
                                 }
                                 Err(message) => {
                                     this.last_error = Some(message);
@@ -43994,6 +44474,397 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         assert!(saw_path, "the route carries wire shapes: {routed:?}");
         assert!(points.contains(&(50, 50)), "first terminal: {points:?}");
         assert!(points.contains(&(450, 50)), "second terminal: {points:?}");
+    }
+
+    /// Batch-routing fixture, scaled from the boxed-cell semantics
+    /// verified in `icstudio-project`'s router tests
+    /// (`rip_up_reroutes_an_earlier_net`, where rip-up 0 leaves the
+    /// crossing net unrouted and rip-up > 0 routes both): four walls
+    /// on 1/0 in TOP box in two nets whose terminals cross -- `aaa`
+    /// horizontally from (-200, 0) to (700, 0), `bbb` vertically
+    /// from (250, -400) to (250, 400). Routing is single-layer (every
+    /// shape is 1/0, so no via can hop the crossing). With rip-up 0
+    /// `aaa` routes straight and `bbb` cannot get around either end
+    /// of that wire inside the box, so it is unroutable; with a
+    /// positive rip-up cap the router rips `aaa` up, routes `bbb` straight, and
+    /// reroutes `aaa` around `bbb`'s ends (a detour lane at
+    /// |y| = 450, 50 DBU clear of the walls at |y| >= 500). The pads
+    /// live in leaf cells instanced under the net names (the
+    /// cross-probe association), plus one single-pad `solo` leaf
+    /// whose net is skipped for having one centre. Pad centres are
+    /// exact multiples of the 50-DBU routing grid.
+    fn route_all_layout() -> Layout {
+        let leaf_a = LayoutCell {
+            name: "LEAF_A".to_string(),
+            shapes: vec![
+                rectangle(1, 0, -250, -50, -150, 50),
+                rectangle(1, 0, 650, -50, 750, 50),
+            ],
+            instances: Vec::new(),
+        };
+        let leaf_b = LayoutCell {
+            name: "LEAF_B".to_string(),
+            shapes: vec![
+                rectangle(1, 0, 200, -450, 300, -350),
+                rectangle(1, 0, 200, 350, 300, 450),
+            ],
+            instances: Vec::new(),
+        };
+        let leaf_solo = LayoutCell {
+            name: "LEAF_SOLO".to_string(),
+            shapes: vec![rectangle(1, 0, 950, -450, 1050, -350)],
+            instances: Vec::new(),
+        };
+        let top = LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![
+                rectangle(1, 0, -300, -550, -250, 550),
+                rectangle(1, 0, 750, -550, 800, 550),
+                rectangle(1, 0, -300, -550, 800, -500),
+                rectangle(1, 0, -300, 500, 800, 550),
+            ],
+            instances: vec![
+                LayoutInstance {
+                    name: "aaa".to_string(),
+                    cell: "LEAF_A".to_string(),
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                },
+                LayoutInstance {
+                    name: "bbb".to_string(),
+                    cell: "LEAF_B".to_string(),
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                },
+                LayoutInstance {
+                    name: "solo".to_string(),
+                    cell: "LEAF_SOLO".to_string(),
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                },
+            ],
+        };
+        let mut cells = BTreeMap::new();
+        cells.insert("LEAF_A".to_string(), leaf_a);
+        cells.insert("LEAF_B".to_string(), leaf_b);
+        cells.insert("LEAF_SOLO".to_string(), leaf_solo);
+        cells.insert("TOP".to_string(), top);
+        Layout {
+            name: "routeall".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    /// Schematic naming exactly the nets of [`route_all_layout`]
+    /// (`aaa`, `bbb`, and the single-pad `solo`), so the batch
+    /// enumeration associates all three and skips `solo`.
+    fn route_all_schematic() -> Schematic {
+        use icstudio_schematic::DeviceKind;
+        let r1 = Instance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["aaa".into(), "bbb".into()],
+            "10k",
+        )
+        .expect("R1");
+        let r2 = Instance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["bbb".into(), "aaa".into()],
+            "20k",
+        )
+        .expect("R2");
+        let r3 = Instance::primitive(
+            "R3",
+            DeviceKind::Resistor,
+            vec!["solo".into(), "aaa".into()],
+            "30k",
+        )
+        .expect("R3");
+        Schematic::new("routeall")
+            .expect("schematic")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2")
+            .with_instance(r3)
+            .expect("add R3")
+    }
+
+    #[gpui_kit::test]
+    fn route_all_nets_ripup_routes_both_nets_in_one_revision(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = LayoutStore::save_at(root.path(), 0, &route_all_layout()).expect("save");
+        assert_eq!(saved, 1);
+        let mut workbench = Workbench::open_layout(root.path(), "routeall").expect("open layout");
+        workbench.install_schematic(root.path(), "routeall", route_all_schematic());
+        // The taller window: the Route-all click needs the headroom
+        // (see `route_net_commits_one_revision_detouring_the_obstacle`).
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (_width_state, _clearance_state, _via_state, ripup_state) =
+            route_option_states(&content, cx);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Gate: no active layer yet, so Route all nets is
+            // disabled even though two nets are associated.
+            assert_eq!(
+                window.find("layout-route-all-button").disabled(),
+                Some(true)
+            );
+
+            // Picking the layer alone enables the batch (no net
+            // needs probing, unlike Route net, which stays disabled).
+            window.click("layout-layer-1-0", cx);
+            window.render_frame(cx);
+            assert_ne!(
+                window.find("layout-route-all-button").disabled(),
+                Some(true)
+            );
+            assert_eq!(window.find("layout-route-net").disabled(), Some(true));
+
+            // Probe `aaa` so its flight lines show before routing.
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-0", cx);
+            window.render_frame(cx);
+            assert!(window.find("flight-line-0-0").visible());
+
+            // Rip-up > 0: the batch router rips the straight `aaa`
+            // wire up so `bbb` can cross, then reroutes `aaa`.
+            set_input_value(window, cx, &ripup_state, "3");
+            window.click("layout-route-all-button", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2"),
+                "both nets commit as exactly one revision"
+            );
+            let summary = window
+                .find("inspector-error")
+                .value()
+                .expect("skipped-net summary")
+                .to_string();
+            assert!(summary.contains("routed 2 of 2 nets"), "{summary}");
+            assert!(summary.contains("skipped 1 net(s)"), "{summary}");
+            // The routed probed net's flight lines are replaced.
+            assert!(window.try_find("flight-line-0-0").is_none());
+        })
+        .unwrap();
+
+        // Verified from disk: one revision, both nets' shapes.
+        let (on_disk, revision) = LayoutStore::open(root.path(), "routeall").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[4..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut segments: Vec<Vec<(i64, i64)>> = Vec::new();
+        let mut endpoints: BTreeSet<(i64, i64)> = BTreeSet::new();
+        for shape in routed {
+            assert_eq!((shape.layer, shape.datatype), (1, 0));
+            let Geometry::Path { points, width } = &shape.geometry else {
+                panic!("single-layer route segment is not a path: {shape:?}");
+            };
+            assert_eq!(*width, ROUTE_WIDTH_DBU);
+            assert_eq!(points.len(), 2, "one straight run per segment");
+            endpoints.extend(points.iter().copied());
+            segments.push(points.clone());
+        }
+        // `bbb` routed straight -- only possible after rip-up
+        // removed the straight `aaa` wire that blocked it.
+        assert!(
+            segments.iter().any(|points| {
+                (points[0] == (250, -400) && points[1] == (250, 400))
+                    || (points[0] == (250, 400) && points[1] == (250, -400))
+            }),
+            "bbb straight vertical run: {segments:?}"
+        );
+        // `aaa` detoured around `bbb`: both terminals present, no
+        // horizontal run crosses bbb's line at y = 0, and a detour
+        // lane point at |y| = 450 exists.
+        for terminal in [(-200, 0), (700, 0), (250, -400), (250, 400)] {
+            assert!(
+                endpoints.contains(&terminal),
+                "terminal {terminal:?}: {endpoints:?}"
+            );
+        }
+        assert!(
+            endpoints.iter().any(|point| point.1.abs() == 450),
+            "aaa detour lane: {endpoints:?}"
+        );
+        for points in &segments {
+            let crosses = points[0].1 == 0
+                && points[1].1 == 0
+                && points[0].0.min(points[1].0) < 250
+                && points[0].0.max(points[1].0) > 250;
+            assert!(!crosses, "aaa must not cross bbb at y=0: {points:?}");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn route_all_nets_partial_failure_commits_successes_once_and_names_failures(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let saved = LayoutStore::save_at(root.path(), 0, &route_all_layout()).expect("save");
+        assert_eq!(saved, 1);
+        let mut workbench = Workbench::open_layout(root.path(), "routeall").expect("open layout");
+        workbench.install_schematic(root.path(), "routeall", route_all_schematic());
+        // The taller window: the Route-all click needs the headroom
+        // (see `route_net_commits_one_revision_detouring_the_obstacle`).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("layout-layer-1-0", cx);
+            // Probe `bbb`, the net rip-up 0 leaves unrouted.
+            window.click("mode-probe", cx);
+            window.click("schematic-pin-R1-1", cx);
+            window.render_frame(cx);
+            assert!(window.find("flight-line-0-0").visible());
+
+            // Rip-up defaults to 0: `aaa` succeeds, `bbb` fails.
+            window.click("layout-route-all-button", cx);
+            window.render_frame(cx);
+
+            assert_eq!(
+                window.find("inspector-layout-revision").value(),
+                Some("revision: 2"),
+                "the one success still commits exactly one revision"
+            );
+            let summary = window
+                .find("inspector-error")
+                .value()
+                .expect("partial summary")
+                .to_string();
+            assert!(summary.contains("routed 1 of 2 nets"), "{summary}");
+            assert!(summary.contains("bbb"), "{summary}");
+            assert!(summary.contains("no route between terminal"), "{summary}");
+            assert!(summary.contains("skipped 1 net(s)"), "{summary}");
+            // The failed probed net keeps its flight lines.
+            assert!(window.find("flight-line-0-0").visible());
+        })
+        .unwrap();
+
+        // Verified from disk: exactly one revision carrying only
+        // `aaa`'s straight run.
+        let (on_disk, revision) = LayoutStore::open(root.path(), "routeall").expect("reopen");
+        assert_eq!(revision, 2, "partial success commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[4..];
+        assert_eq!(routed.len(), 1, "only the aaa straight run: {routed:?}");
+        let Geometry::Path { points, width } = &routed[0].geometry else {
+            panic!("route segment is not a path: {:?}", routed[0]);
+        };
+        assert_eq!(*width, ROUTE_WIDTH_DBU);
+        let mut endpoints: BTreeSet<(i64, i64)> = points.iter().copied().collect();
+        assert_eq!(endpoints.pop_first(), Some((-200, 0)));
+        assert_eq!(endpoints.pop_first(), Some((700, 0)));
+    }
+
+    #[test]
+    fn route_all_net_enumeration_uses_schematic_nets_and_counts_skipped() {
+        let layout = route_all_layout();
+        // The viewport covers the fixture bounds (layout x -300..1050,
+        // y -550..550 at scale 1 with the origin offset inside the
+        // canvas), so scene building clips nothing away.
+        let scene = LayoutScene::build(
+            &layout,
+            "TOP",
+            Viewport::new(3000.0, 2000.0, 1.0, 400.0, 600.0),
+        );
+        let schematic_scene = SchematicScene::layout(&route_all_schematic());
+
+        // Candidates are exactly the schematic nets: hierarchy
+        // labels that are not nets (leaf cells, instance names)
+        // never become pseudo-nets duplicating the same pads.
+        let candidates = route_candidate_net_names(Some(&schematic_scene), None);
+        assert_eq!(
+            candidates,
+            ["aaa".to_string(), "bbb".to_string(), "solo".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+        );
+
+        let enumeration = enumerate_associated_route_nets(&scene, &candidates);
+        let attempted: Vec<(&str, &[(i64, i64)])> = enumeration
+            .attempted
+            .iter()
+            .map(|net| (net.name.as_str(), net.terminals.as_slice()))
+            .collect();
+        assert_eq!(
+            attempted,
+            vec![
+                ("aaa", [(-200, 0), (700, 0)].as_slice()),
+                ("bbb", [(250, -400), (250, 400)].as_slice()),
+            ]
+        );
+        assert_eq!(enumeration.skipped, vec!["solo".to_string()]);
+    }
+
+    #[test]
+    fn route_all_summary_bounds_the_failed_net_list() {
+        let failed: Vec<(String, String)> = (1..=5)
+            .map(|index| (format!("n{index}"), "reason".to_string()))
+            .collect();
+        let summary = route_all_summary(0, 5, &failed, 0);
+        assert!(
+            summary.starts_with("route all nets: routed 0 of 5 nets; failed: n1 (reason)"),
+            "{summary}"
+        );
+        assert!(summary.contains("n3 (reason)"), "{summary}");
+        assert!(summary.contains("+2 more"), "{summary}");
+        assert!(!summary.contains("n4"), "{summary}");
+    }
+
+    #[test]
+    fn route_all_without_associated_nets_is_a_named_error_without_a_commit() {
+        let root = TempRoot::new();
+        // The single-net fixture names only `out`; the batch
+        // schematic names `aaa`/`bbb`/`solo`, none associated.
+        LayoutStore::save_at(root.path(), 0, &route_layout(false)).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "routeall", route_all_schematic());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+
+        let error = workbench.route_all_nets().unwrap_err();
+        assert!(error.contains("no associated nets"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "no commit without associated nets");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+    }
+
+    #[test]
+    fn route_all_without_a_schematic_or_probed_net_is_a_named_error() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_all_layout()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "routeall").expect("open layout");
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+
+        let error = workbench.route_all_nets().unwrap_err();
+        assert!(error.contains("no schematic net is known"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (_on_disk, revision) = LayoutStore::open(root.path(), "routeall").expect("reopen");
+        assert_eq!(revision, 1, "no commit without candidate nets");
     }
 
     // --- Design system and direct manipulation ---
