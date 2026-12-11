@@ -505,7 +505,7 @@ const ROUTE_DEFAULT_RIPUP_ITERATIONS: usize = 0;
 /// ([`ROUTE_WIDTH_DBU`], [`ROUTE_CLEARANCE_DBU`], [`ROUTE_GRID_DBU`],
 /// [`ROUTE_VIA_COST`], [`ROUTE_DEFAULT_RIPUP_ITERATIONS`]). They apply
 /// to the single probed net "Route net" routes, on the multi-layer
-/// stack from [`routing_stack`] with its one via pair as today.
+/// stack from [`routing_stack`] with a via for each consecutive pair.
 ///
 /// Rip-up semantics, verified against `icstudio-project`'s router:
 /// `max_ripup_iterations` is read only by the batch entry point
@@ -535,7 +535,7 @@ struct RouteNetOptions {
     grid: i64,
     /// A* cost of one via transition in grid steps (non-negative).
     /// Ignored for a one-layer stack, where the builder keeps the
-    /// legacy `via: None, via_cost: 0` options exactly as today.
+    /// legacy `vias: [], via_cost: 0` options exactly as today.
     via_cost: i64,
     /// Maximum rip-up iterations for the batch router (see the type
     /// docs for why this cannot engage for one probed net today).
@@ -963,47 +963,42 @@ fn route_options_for_stack(active: (u16, u16), stack: &[RoutingLayer]) -> Router
 /// as the terminal layer and the typed Routing `options`.
 ///
 /// A one-layer stack takes the legacy options exactly (empty `layers`,
-/// `via: None`, `via_cost: 0`), so single-layer routing is
+/// `vias: []`, `via_cost: 0`), so single-layer routing is
 /// bit-identical to the pre-multi-layer behaviour and the typed via
 /// cost is ignored there (documented on [`RouteNetOptions`]). A
-/// multi-layer stack passes the stack through with one via between
-/// its first two (consecutive) layers: `size` is the typed routing
-/// width and `spacing` is the typed routing clearance; the cost is
-/// the typed via cost. The grid is the typed routing grid, the same
-/// pitch the callers snap terminal centres to.
+/// multi-layer stack passes the stack through with one via for each
+/// pair of consecutive layers, in stack order: `size` is the typed
+/// routing width and `spacing` is the typed routing clearance; the
+/// cost is the typed via cost whenever the via list is non-empty.
+/// The grid is the typed routing grid, the same pitch the callers
+/// snap terminal centres to.
 /// `max_ripup_iterations` is carried into the options verbatim for
 /// the batch router (see [`RouteNetOptions`] on why it cannot engage
 /// for the single probed net).
-///
-/// Deviation forced by the router API: `RouterOptions::via` is a single
-/// `Option<ViaSpec>` ("at most one via pair per configuration"), so only
-/// `stack[0] <-> stack[1]` transitions exist. Layers beyond the second
-/// are carried in the stack (and shown in the status line) but are
-/// unreachable until the router grows multiple via pairs.
 fn route_options_for_stack_with(
     active: (u16, u16),
     stack: &[RoutingLayer],
     options: &RouteNetOptions,
 ) -> RouterOptions {
-    let (via, via_cost, layers) = if stack.len() > 1 {
-        (
-            Some(ViaSpec {
-                from_layer: stack[0].layer,
-                to_layer: stack[1].layer,
-                size: options.width,
-                spacing: options.clearance,
-            }),
-            options.via_cost,
-            stack.to_vec(),
-        )
+    let vias: Vec<ViaSpec> = stack
+        .windows(2)
+        .map(|pair| ViaSpec {
+            from_layer: pair[0].layer,
+            to_layer: pair[1].layer,
+            size: options.width,
+            spacing: options.clearance,
+        })
+        .collect();
+    let (via_cost, layers) = if vias.is_empty() {
+        (0, Vec::new())
     } else {
-        (None, 0, Vec::new())
+        (options.via_cost, stack.to_vec())
     };
     RouterOptions {
         layer: active.0,
         datatype: active.1,
         layers,
-        via,
+        vias,
         via_cost,
         grid: options.grid,
         width: options.width,
@@ -1015,8 +1010,9 @@ fn route_options_for_stack_with(
 }
 
 /// Status-line text naming the stack a route would use, e.g.
-/// `route: layers 68/20 -> 69/20, vias allowed` (with the connected via
-/// pair named when the stack has more than two layers).
+/// `route: layers 68/20 -> 69/20, vias allowed` (with every connected
+/// via pair listed when the stack has more than two layers, e.g.
+/// `vias allowed (68/20 <-> 69/20, 69/20 <-> 70/0)`).
 fn route_stack_status(stack: &[RoutingLayer]) -> String {
     let layers = stack
         .iter()
@@ -1024,12 +1020,18 @@ fn route_stack_status(stack: &[RoutingLayer]) -> String {
         .collect::<Vec<_>>()
         .join(" -> ");
     if stack.len() > 1 {
-        let pair = format!(
-            "{}/{} <-> {}/{}",
-            stack[0].layer, stack[0].datatype, stack[1].layer, stack[1].datatype
-        );
         if stack.len() > 2 {
-            format!("route: layers {layers}, vias allowed ({pair})")
+            let pairs = stack
+                .windows(2)
+                .map(|pair| {
+                    format!(
+                        "{}/{} <-> {}/{}",
+                        pair[0].layer, pair[0].datatype, pair[1].layer, pair[1].datatype
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("route: layers {layers}, vias allowed ({pairs})")
         } else {
             format!("route: layers {layers}, vias allowed")
         }
@@ -8860,8 +8862,8 @@ impl Workbench {
     /// (active layer first, at most [`ROUTE_MAX_STACK_LAYERS`] layers);
     /// [`route_options_for_stack_with`] turns a one-layer stack into
     /// the legacy single-layer options bit-for-bit and a larger stack
-    /// into a layered call whose single via connects the active layer
-    /// to the next layer. Routing goes through the batch entry point
+    /// into a layered call whose vias connect each pair of consecutive
+    /// layers. Routing goes through the batch entry point
     /// (`route_nets`) with this one probed net, because rip-up
     /// iterations are read only there; for a single net that value is
     /// inert (no routed victim net exists to rip up -- see
@@ -8876,7 +8878,7 @@ impl Workbench {
     /// layer the shape itself sits on; that is why the active layer must
     /// be first, and why a terminal centre inside a pad on another layer
     /// still starts life on the active layer. Layers past the second are
-    /// unreachable through the router's single via pair (see
+    /// reached through the consecutive via pairs (see
     /// [`route_options_for_stack`]).
     ///
     /// Every segment is committed by one
@@ -22874,7 +22876,7 @@ fn layout_tree(
                     .label("Route net")
                     .compact()
                     .tooltip(
-                        "Route the probed net on the stack from the open layout, active layer first, vias allowed between its first two layers (grid, width, clearance, via cost and rip-up from the Routing fields)",
+                        "Route the probed net on the stack from the open layout, active layer first, vias allowed between consecutive layers (grid, width, clearance, via cost and rip-up from the Routing fields)",
                     )
                     .disabled(route_disabled)
                     .on_click(cx.listener(
@@ -44020,7 +44022,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
     }
 
     #[test]
-    fn route_options_single_layer_is_legacy_and_multi_layer_carries_one_via() {
+    fn route_options_single_layer_is_legacy_and_multi_layer_carries_vias() {
         let single = vec![RoutingLayer {
             layer: 1,
             datatype: 0,
@@ -44028,7 +44030,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         }];
         let options = route_options_for_stack((1, 0), &single);
         assert!(options.layers.is_empty(), "legacy single-layer stack");
-        assert_eq!(options.via, None);
+        assert_eq!(options.vias, Vec::<ViaSpec>::new());
         assert_eq!(options.via_cost, 0);
         assert_eq!((options.layer, options.datatype), (1, 0));
         assert_eq!(route_stack_status(&single), "route: layers 1/0");
@@ -44048,19 +44050,98 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let options = route_options_for_stack((68, 20), &multi);
         assert_eq!(options.layers, multi);
         assert_eq!(
-            options.via,
-            Some(ViaSpec {
+            options.vias,
+            vec![ViaSpec {
                 from_layer: 68,
                 to_layer: 69,
                 size: ROUTE_WIDTH_DBU,
                 spacing: ROUTE_CLEARANCE_DBU,
-            })
+            }]
         );
         assert_eq!(options.via_cost, ROUTE_VIA_COST);
         assert_eq!(
             route_stack_status(&multi),
             "route: layers 68/20 -> 69/20, vias allowed"
         );
+
+        // Three layers: one via per consecutive pair, in stack order,
+        // and the status line lists every pair.
+        let three = vec![
+            RoutingLayer {
+                layer: 68,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 69,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+            RoutingLayer {
+                layer: 70,
+                datatype: 0,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+        ];
+        let options = route_options_for_stack((68, 20), &three);
+        assert_eq!(options.layers, three);
+        assert_eq!(
+            options.vias,
+            vec![
+                ViaSpec {
+                    from_layer: 68,
+                    to_layer: 69,
+                    size: ROUTE_WIDTH_DBU,
+                    spacing: ROUTE_CLEARANCE_DBU,
+                },
+                ViaSpec {
+                    from_layer: 69,
+                    to_layer: 70,
+                    size: ROUTE_WIDTH_DBU,
+                    spacing: ROUTE_CLEARANCE_DBU,
+                },
+            ]
+        );
+        assert_eq!(options.via_cost, ROUTE_VIA_COST);
+        assert_eq!(
+            route_stack_status(&three),
+            "route: layers 68/20 -> 69/20 -> 70/0, vias allowed \
+             (68/20 <-> 69/20, 69/20 <-> 70/0)"
+        );
+
+        // Four layers: three consecutive via specs in order.
+        let mut four = three.clone();
+        four.push(RoutingLayer {
+            layer: 71,
+            datatype: 0,
+            preferred_direction: PreferredDirection::Vertical,
+        });
+        let options = route_options_for_stack((68, 20), &four);
+        assert_eq!(options.layers, four);
+        assert_eq!(
+            options.vias,
+            vec![
+                ViaSpec {
+                    from_layer: 68,
+                    to_layer: 69,
+                    size: ROUTE_WIDTH_DBU,
+                    spacing: ROUTE_CLEARANCE_DBU,
+                },
+                ViaSpec {
+                    from_layer: 69,
+                    to_layer: 70,
+                    size: ROUTE_WIDTH_DBU,
+                    spacing: ROUTE_CLEARANCE_DBU,
+                },
+                ViaSpec {
+                    from_layer: 70,
+                    to_layer: 71,
+                    size: ROUTE_WIDTH_DBU,
+                    spacing: ROUTE_CLEARANCE_DBU,
+                },
+            ]
+        );
+        assert_eq!(options.via_cost, ROUTE_VIA_COST);
     }
 
     #[test]
@@ -44172,13 +44253,13 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         let options = route_options_for_stack_with((68, 20), &multi, &custom);
         assert_eq!(options.layers, multi);
         assert_eq!(
-            options.via,
-            Some(ViaSpec {
+            options.vias,
+            vec![ViaSpec {
                 from_layer: 68,
                 to_layer: 69,
                 size: 40,
                 spacing: 30,
-            })
+            }]
         );
         assert_eq!(options.via_cost, 7);
         assert_eq!(options.width, 40);
@@ -44191,7 +44272,7 @@ rule\tLEAF.WIDTH\tmin_width\tLEAF\t50\n",
         // are still carried into the options.
         let options = route_options_for_stack_with((1, 0), &single, &custom);
         assert!(options.layers.is_empty(), "legacy single-layer stack");
-        assert_eq!(options.via, None);
+        assert_eq!(options.vias, Vec::<ViaSpec>::new());
         assert_eq!(options.via_cost, 0, "typed via cost ignored on one layer");
         assert_eq!(options.width, 40);
         assert_eq!(options.clearance, 30);

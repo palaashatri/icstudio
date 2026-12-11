@@ -32,8 +32,9 @@
 //!   vias. When `layers` is empty the legacy `layer`/`datatype` pair forms a
 //!   single-layer stack, so old callers keep their exact behaviour.
 //! - A via transition is allowed between two layers that are adjacent in the
-//!   stack and match [`ViaSpec::from_layer`]/[`ViaSpec::to_layer`] in either
-//!   direction. There is at most one via pair per configuration.
+//!   stack and match [`ViaSpec::from_layer`]/[`ViaSpec::to_layer`] of any entry
+//!   in [`RouterOptions::vias`] in either direction. Duplicate unordered
+//!   `(from_layer, to_layer)` pairs are rejected as invalid options.
 //! - A via is the `size x size` square centred on the lattice point,
 //!   `[x - floor(size/2), x - floor(size/2) + size]` on both axes. The site is
 //!   clear when, on both connected layers, the square keeps at least
@@ -90,8 +91,9 @@
 //!
 //! # Bounded scope
 //!
-//! Manhattan moves only, one via pair, no cut/via layer (the via square is
-//! drawn on the entered routing layer), no via arrays, no per-terminal layer
+//! Manhattan moves only, vias only between adjacent stack layers, no
+//! cut/via layer (the via square is drawn on the entered routing layer), no
+//! via arrays, no per-terminal layer
 //! or pin shapes, no congestion or timing costs, no net reordering beyond
 //! index order, and one victim per rip-up iteration. The search is unbounded
 //! in space and stops at [`RouterOptions::max_expansions`] expanded states per
@@ -148,8 +150,10 @@ pub struct RouterOptions {
     /// Layer stack from bottom to top; the first entry is the terminal
     /// layer. Empty means the legacy single `layer`/`datatype` stack.
     pub layers: Vec<RoutingLayer>,
-    /// Optional via connecting two adjacent layers of the stack.
-    pub via: Option<ViaSpec>,
+    /// Vias connecting adjacent layers of the stack; each entry allows a
+    /// transition between its two layers in either direction. Duplicate
+    /// unordered `(from_layer, to_layer)` pairs are rejected.
+    pub vias: Vec<ViaSpec>,
     /// A* cost of one via transition. Must be non-negative.
     pub via_cost: i64,
     /// Routing lattice pitch in database units. Must be positive.
@@ -228,7 +232,8 @@ impl RouterOptions {
                 self.via_cost
             )));
         }
-        if let Some(via) = &self.via {
+        let mut seen_vias: BTreeSet<(u16, u16)> = BTreeSet::new();
+        for via in &self.vias {
             if via.size < 0 {
                 return Err(RouterError::InvalidOptions(format!(
                     "via size must be non-negative, found {}",
@@ -253,6 +258,16 @@ impl RouterOptions {
                         "via layer {layer} is not in the routing stack"
                     )));
                 }
+            }
+            let pair = (
+                via.from_layer.min(via.to_layer),
+                via.from_layer.max(via.to_layer),
+            );
+            if !seen_vias.insert(pair) {
+                return Err(RouterError::InvalidOptions(format!(
+                    "duplicate via pair {} <-> {}",
+                    pair.0, pair.1
+                )));
             }
         }
         Ok(stack)
@@ -655,12 +670,11 @@ fn route_one(
         via_cost: options.via_cost,
         max_expansions: options.max_expansions,
         layers: stack,
-        via: options.via,
+        vias: &options.vias,
         obstacles: &obstacles,
         margin,
         directional_preference: stack.len() > 1,
     };
-    let via_size = options.via.map_or(0, |via| via.size);
     let mut tree: BTreeSet<LayeredPoint> = BTreeSet::new();
     tree.insert((terminals[0].0, terminals[0].1, 0));
     let mut accumulator = RouteAccumulator::new();
@@ -681,7 +695,7 @@ fn route_one(
         tree.extend(points.iter().copied());
         // Emit the leg from the tree connection point to the new terminal.
         points.reverse();
-        accumulator.push_leg(&points, stack, options.width, via_size);
+        accumulator.push_leg(&points, stack, options.width, &options.vias);
     }
     Ok(RouteResult {
         segments: accumulator.segments,
@@ -732,7 +746,7 @@ impl RouteAccumulator {
         points: &[LayeredPoint],
         layers: &[RoutingLayer],
         width: i64,
-        via_size: i64,
+        vias: &[ViaSpec],
     ) {
         if points.len() < 2 {
             return;
@@ -746,6 +760,10 @@ impl RouteAccumulator {
                     self.push_wire(&points[run_start..=index], layers, width);
                 }
                 let entered = layers[b.2];
+                let via_size = vias
+                    .iter()
+                    .find(|via| via_connects(layers, **via, a.2, b.2))
+                    .map_or(0, |via| via.size);
                 self.segments.push(LayoutShape {
                     layer: entered.layer,
                     datatype: entered.datatype,
@@ -1007,7 +1025,7 @@ struct Search<'a> {
     via_cost: i64,
     max_expansions: usize,
     layers: &'a [RoutingLayer],
-    via: Option<ViaSpec>,
+    vias: &'a [ViaSpec],
     obstacles: &'a BTreeMap<u16, Vec<Rect>>,
     margin: i64,
     directional_preference: bool,
@@ -1077,11 +1095,13 @@ impl Search<'_> {
                     heuristic((next_x, next_y), (to.0, to.1), self.grid),
                 );
             }
-            if let Some(via) = self.via {
-                for other in 0..self.layers.len() {
-                    if other == state.layer
-                        || !via_connects(self.layers, via, state.layer, other)
-                        || !self.via_clear((state.x, state.y), state.layer, other)
+            for other in 0..self.layers.len() {
+                if other == state.layer {
+                    continue;
+                }
+                for &via in self.vias {
+                    if !via_connects(self.layers, via, state.layer, other)
+                        || !self.via_clear((state.x, state.y), state.layer, other, via)
                     {
                         continue;
                     }
@@ -1112,11 +1132,9 @@ impl Search<'_> {
         })
     }
 
-    /// Whether the via square at `point` keeps its spacing on both layers.
-    fn via_clear(&self, point: (i64, i64), from: usize, to: usize) -> bool {
-        let Some(via) = self.via else {
-            return false;
-        };
+    /// Whether the via square at `point` keeps `via`'s spacing on both
+    /// connected layers.
+    fn via_clear(&self, point: (i64, i64), from: usize, to: usize, via: ViaSpec) -> bool {
         let square = via_rect(point, via.size);
         [from, to].iter().all(|&index| {
             let layer = self.layers[index].layer;
@@ -1203,7 +1221,7 @@ mod tests {
             layer: 1,
             datatype: 0,
             layers: Vec::new(),
-            via: None,
+            vias: Vec::new(),
             via_cost: 0,
             grid: 10,
             width: 4,
@@ -1229,12 +1247,12 @@ mod tests {
                 preferred_direction: PreferredDirection::Vertical,
             },
         ];
-        options.via = Some(ViaSpec {
+        options.vias = vec![ViaSpec {
             from_layer: 1,
             to_layer: 2,
             size: 20,
             spacing: 5,
-        });
+        }];
         options.via_cost = 50;
         options.max_ripup_iterations = 4;
         options
@@ -1689,17 +1707,153 @@ mod tests {
     #[test]
     fn invalid_via_configuration_is_reported() {
         let mut options = options();
-        options.via = Some(ViaSpec {
+        options.vias = vec![ViaSpec {
             from_layer: 1,
             to_layer: 9,
             size: 10,
             spacing: 2,
-        });
+        }];
         let batch = route_nets(&empty_cell("EMPTY"), &[vec![(0, 0), (10, 0)]], &options);
         assert_eq!(batch.unrouted.len(), 1);
         assert!(matches!(
             batch.unrouted[0].reason,
             RouterError::InvalidOptions(_)
         ));
+    }
+
+    #[test]
+    fn three_layer_route_uses_both_via_pairs() {
+        let mut options = options();
+        options.layers = vec![
+            RoutingLayer {
+                layer: 1,
+                datatype: 10,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+            RoutingLayer {
+                layer: 2,
+                datatype: 20,
+                preferred_direction: PreferredDirection::Vertical,
+            },
+            RoutingLayer {
+                layer: 3,
+                datatype: 30,
+                preferred_direction: PreferredDirection::Horizontal,
+            },
+        ];
+        // Distinct sizes per pair, so the emitted squares identify the
+        // spec that produced each transition.
+        options.vias = vec![
+            ViaSpec {
+                from_layer: 1,
+                to_layer: 2,
+                size: 20,
+                spacing: 5,
+            },
+            ViaSpec {
+                from_layer: 2,
+                to_layer: 3,
+                size: 30,
+                spacing: 5,
+            },
+        ];
+        options.via_cost = 10;
+        // Tall walls on layers 1 and 2 also block any reasonable detour
+        // around their ends; layer 3 is clear, so the only cheap crossing
+        // goes 1 -> 2 -> 3 and back (adjacent pairs only).
+        let wall = Rect::new(40, -1000, 60, 1000).unwrap();
+        let cell = LayoutCell {
+            name: "THREE_LAYER".to_string(),
+            shapes: vec![rectangle(1, wall), rectangle(2, wall)],
+            instances: Vec::new(),
+        };
+        let result = route_net(&cell, &[(0, 0), (100, 0)], &options, &[]).unwrap();
+        assert_eq!(result.vias, 4, "{result:?}");
+        assert_eq!(result.length, 100);
+        assert!(
+            result.segments.iter().any(|shape| {
+                shape.layer == 3 && matches!(shape.geometry, Geometry::Path { .. })
+            })
+        );
+        // Via squares are emitted on the entered layer (with its datatype)
+        // at the size of the spec for that pair, in both directions.
+        let emitted: Vec<(u16, u16, i64)> = result
+            .segments
+            .iter()
+            .filter_map(|shape| match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    Some((shape.layer, shape.datatype, rect.max_x - rect.min_x))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(emitted.len(), 4, "{emitted:?}");
+        assert!(emitted.contains(&(2, 20, 20)), "{emitted:?}");
+        assert!(emitted.contains(&(3, 30, 30)), "{emitted:?}");
+        assert!(emitted.contains(&(2, 20, 30)), "{emitted:?}");
+        assert!(emitted.contains(&(1, 10, 20)), "{emitted:?}");
+    }
+
+    #[test]
+    fn invalid_via_pairs_are_reported() {
+        // Duplicate unordered pair: the reversed second spec names the
+        // same connection as the first and is rejected.
+        let mut bad = two_layer_options();
+        bad.vias = vec![
+            ViaSpec {
+                from_layer: 1,
+                to_layer: 2,
+                size: 20,
+                spacing: 5,
+            },
+            ViaSpec {
+                from_layer: 2,
+                to_layer: 1,
+                size: 20,
+                spacing: 5,
+            },
+        ];
+        let error = route_net(&empty_cell("EMPTY"), &[(0, 0), (10, 0)], &bad, &[]).unwrap_err();
+        assert!(
+            matches!(&error, RouterError::InvalidOptions(message) if message.contains("duplicate via pair 1 <-> 2")),
+            "{error:?}"
+        );
+
+        // A later spec referencing a layer outside the stack is rejected
+        // after the valid first spec.
+        let mut bad = two_layer_options();
+        bad.vias = vec![
+            ViaSpec {
+                from_layer: 1,
+                to_layer: 2,
+                size: 20,
+                spacing: 5,
+            },
+            ViaSpec {
+                from_layer: 2,
+                to_layer: 9,
+                size: 20,
+                spacing: 5,
+            },
+        ];
+        let error = route_net(&empty_cell("EMPTY"), &[(0, 0), (10, 0)], &bad, &[]).unwrap_err();
+        assert!(
+            matches!(&error, RouterError::InvalidOptions(message) if message.contains("via layer 9 is not in the routing stack")),
+            "{error:?}"
+        );
+
+        // A spec connecting a layer to itself is rejected.
+        let mut bad = two_layer_options();
+        bad.vias = vec![ViaSpec {
+            from_layer: 1,
+            to_layer: 1,
+            size: 20,
+            spacing: 5,
+        }];
+        let error = route_net(&empty_cell("EMPTY"), &[(0, 0), (10, 0)], &bad, &[]).unwrap_err();
+        assert!(
+            matches!(&error, RouterError::InvalidOptions(message) if message.contains("via must connect two different layers, found 1 twice")),
+            "{error:?}"
+        );
     }
 }

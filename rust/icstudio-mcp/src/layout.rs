@@ -1285,37 +1285,36 @@ fn layout_route_stack(layout: &Layout, active: (u16, u16)) -> Vec<RoutingLayer> 
 
 /// Router options for one `layout.route` stack with `active` as the
 /// terminal layer and the typed `options`: a one-layer stack takes
-/// the legacy options (empty `layers`, `via: None`, `via_cost: 0`, so
+/// the legacy options (empty `layers`, `vias: []`, `via_cost: 0`, so
 /// the typed via cost is ignored there); a larger stack passes the
-/// stack through with one via between its first two layers (`size`
-/// is the typed width, `spacing` the typed clearance, cost the typed
-/// via cost). Only `stack[0] <-> stack[1]` transitions exist — the
-/// router's single via pair — so layers past the second are carried
-/// but unreachable.
+/// stack through with one via for each pair of consecutive layers,
+/// in stack order (`size` is the typed width, `spacing` the typed
+/// clearance, cost the typed via cost whenever the via list is
+/// non-empty).
 fn layout_route_router_options(
     active: (u16, u16),
     stack: &[RoutingLayer],
     options: &LayoutRouteOptions,
 ) -> RouterOptions {
-    let (via, via_cost, layers) = if stack.len() > 1 {
-        (
-            Some(ViaSpec {
-                from_layer: stack[0].layer,
-                to_layer: stack[1].layer,
-                size: options.width,
-                spacing: options.clearance,
-            }),
-            options.via_cost,
-            stack.to_vec(),
-        )
+    let vias: Vec<ViaSpec> = stack
+        .windows(2)
+        .map(|pair| ViaSpec {
+            from_layer: pair[0].layer,
+            to_layer: pair[1].layer,
+            size: options.width,
+            spacing: options.clearance,
+        })
+        .collect();
+    let (via_cost, layers) = if vias.is_empty() {
+        (0, Vec::new())
     } else {
-        (None, 0, Vec::new())
+        (options.via_cost, stack.to_vec())
     };
     RouterOptions {
         layer: active.0,
         datatype: active.1,
         layers,
-        via,
+        vias,
         via_cost,
         grid: options.grid,
         width: options.width,
@@ -1985,5 +1984,123 @@ impl McpServer {
             Ok(summary) => tool_result(id, &summary),
             Err(message) => error_response(id, -32001, &message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layer(layer: u16, preferred_direction: PreferredDirection) -> RoutingLayer {
+        RoutingLayer {
+            layer,
+            datatype: 0,
+            preferred_direction,
+        }
+    }
+
+    #[test]
+    fn layout_route_builder_emits_consecutive_vias() {
+        let options = LayoutRouteOptions {
+            width: 40,
+            clearance: 30,
+            grid: 25,
+            via_cost: 7,
+            ripup_iterations: 3,
+        };
+
+        // One layer: legacy options (empty layers/vias, zero via cost).
+        let single = vec![layer(1, PreferredDirection::Horizontal)];
+        let built = layout_route_router_options((1, 0), &single, &options);
+        assert!(built.layers.is_empty(), "legacy single-layer stack");
+        assert_eq!(built.vias, Vec::<ViaSpec>::new());
+        assert_eq!(built.via_cost, 0, "typed via cost ignored on one layer");
+        assert_eq!((built.layer, built.datatype), (1, 0));
+
+        // Two layers: exactly one via, unchanged from the historical
+        // single-pair builder.
+        let two = vec![
+            layer(10, PreferredDirection::Horizontal),
+            layer(11, PreferredDirection::Vertical),
+        ];
+        let built = layout_route_router_options((10, 0), &two, &options);
+        assert_eq!(built.layers, two);
+        assert_eq!(
+            built.vias,
+            vec![ViaSpec {
+                from_layer: 10,
+                to_layer: 11,
+                size: 40,
+                spacing: 30,
+            }]
+        );
+        assert_eq!(built.via_cost, 7);
+
+        // Three layers: two specs in stack order.
+        let three = vec![
+            layer(10, PreferredDirection::Horizontal),
+            layer(11, PreferredDirection::Vertical),
+            layer(12, PreferredDirection::Horizontal),
+        ];
+        let built = layout_route_router_options((10, 0), &three, &options);
+        assert_eq!(built.layers, three);
+        assert_eq!(
+            built.vias,
+            vec![
+                ViaSpec {
+                    from_layer: 10,
+                    to_layer: 11,
+                    size: 40,
+                    spacing: 30,
+                },
+                ViaSpec {
+                    from_layer: 11,
+                    to_layer: 12,
+                    size: 40,
+                    spacing: 30,
+                },
+            ]
+        );
+        assert_eq!(built.via_cost, 7);
+
+        // Four layers: three specs in stack order.
+        let four = vec![
+            layer(10, PreferredDirection::Horizontal),
+            layer(11, PreferredDirection::Vertical),
+            layer(12, PreferredDirection::Horizontal),
+            layer(13, PreferredDirection::Vertical),
+        ];
+        let built = layout_route_router_options((10, 0), &four, &options);
+        assert_eq!(built.layers, four);
+        assert_eq!(
+            built.vias,
+            vec![
+                ViaSpec {
+                    from_layer: 10,
+                    to_layer: 11,
+                    size: 40,
+                    spacing: 30,
+                },
+                ViaSpec {
+                    from_layer: 11,
+                    to_layer: 12,
+                    size: 40,
+                    spacing: 30,
+                },
+                ViaSpec {
+                    from_layer: 12,
+                    to_layer: 13,
+                    size: 40,
+                    spacing: 30,
+                },
+            ]
+        );
+        assert_eq!(built.via_cost, 7);
+        assert_eq!(
+            (built.width, built.clearance, built.grid),
+            (40, 30, 25),
+            "typed values carried through"
+        );
+        assert_eq!(built.max_ripup_iterations, 3);
     }
 }
