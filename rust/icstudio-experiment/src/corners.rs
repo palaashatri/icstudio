@@ -14,6 +14,11 @@ use std::collections::BTreeMap;
 pub struct Corner {
     pub name: String,
     pub temperature_celsius: f64,
+    /// Supply voltage in volts: carried metadata with no consumer in the
+    /// spice engine (a supply enters a simulation as a voltage-source
+    /// element's own value, and no source is designated the supply), so a
+    /// real supply corner first needs a decision identifying which
+    /// source(s) it overrides.
     pub supply_volts: f64,
     pub model_overrides: BTreeMap<String, f64>,
 }
