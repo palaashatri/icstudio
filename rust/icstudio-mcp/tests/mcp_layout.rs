@@ -2438,3 +2438,260 @@ fn layout_route_tool_listing_carries_the_patch_annotations_and_defaults() {
         "tool description names the layer selection: {route_description}"
     );
 }
+
+// --- `layout.route` workspace `routerOptions` defaults ---------------------
+//
+// Option resolution is explicit argument > workspace session
+// `routerOptions` (`<active>/.icstudio/workspace.json`) > built-in
+// defaults. The existing tests above cover the missing-file case (no
+// workspace file in their projects routes at the default width 20);
+// these cover a present file.
+
+fn write_workspace_session(root: &std::path::Path, text: &str) {
+    let dir = root.join(".icstudio");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace.json"), text).unwrap();
+}
+
+/// Widths of the routed path shapes appended to TOP (from index 1,
+/// after the single obstacle), read back through the layout store.
+fn route_top_widths(root: &std::path::Path, layout_name: &str) -> Vec<i64> {
+    let (on_disk, _) = LayoutStore::open(root, layout_name).unwrap();
+    route_path_segments(&on_disk.cells["TOP"].shapes[1..])
+        .iter()
+        .map(|(_, width)| *width)
+        .collect()
+}
+
+#[test]
+fn layout_route_uses_workspace_router_options_width_when_no_args() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    write_workspace_session(
+        &root,
+        "{\"schemaVersion\":1,\"routerOptions\":{\"width\":40,\"clearance\":30,\"grid\":25,\"viaCost\":7,\"maxRipupIterations\":3}}",
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            300,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "{reported:?}"
+    );
+    assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+    // The workspace width 40 reached disk (no output keys changed).
+    let widths = route_top_widths(&root, "route");
+    assert!(!widths.is_empty(), "route shapes committed");
+    assert!(
+        widths.iter().all(|width| *width == 40),
+        "workspace width 40 on disk: {widths:?}"
+    );
+}
+
+#[test]
+fn layout_route_explicit_arg_overrides_workspace_router_options() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    write_workspace_session(
+        &root,
+        "{\"routerOptions\":{\"width\":40,\"clearance\":30,\"grid\":25,\"viaCost\":7,\"maxRipupIterations\":3}}",
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            301,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"width\":15}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "{reported:?}"
+    );
+    let widths = route_top_widths(&root, "route");
+    assert!(
+        widths.iter().all(|width| *width == 15),
+        "explicit width 15 overrides workspace 40: {widths:?}"
+    );
+}
+
+#[test]
+fn layout_route_absent_or_null_workspace_router_options_use_defaults() {
+    for (contents, label) in [
+        ("{}", "absent routerOptions key"),
+        ("{\"routerOptions\":null}", "null routerOptions"),
+    ] {
+        let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+        write_workspace_session(&root, contents);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                302,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            )],
+        );
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "{label}: {reported:?}"
+        );
+        let widths = route_top_widths(&root, "route");
+        assert!(
+            widths.iter().all(|width| *width == 20),
+            "{label}: built-in default width 20: {widths:?}"
+        );
+    }
+}
+
+#[test]
+fn layout_route_workspace_router_options_without_grid_uses_grid_50() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    // No `grid` key: the backward-compatible workspace case loads as
+    // grid 50 (the other keys are preserved).
+    write_workspace_session(
+        &root,
+        "{\"routerOptions\":{\"width\":40,\"clearance\":20,\"viaCost\":50,\"maxRipupIterations\":0}}",
+    );
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            303,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+        )],
+    );
+    let reported = structured(&responses[0]).clone();
+    assert_eq!(
+        route_string_array(reported.get("routed").expect("routed")),
+        ["out"],
+        "{reported:?}"
+    );
+    let (on_disk, _) = LayoutStore::open(&root, "route").unwrap();
+    let segments = route_path_segments(&on_disk.cells["TOP"].shapes[1..]);
+    assert!(
+        segments.iter().all(|(_, width)| *width == 40),
+        "workspace width 40 preserved: {segments:?}"
+    );
+    let mut points: Vec<(i64, i64)> = Vec::new();
+    for (segment, _) in &segments {
+        points.extend(segment.iter().copied());
+    }
+    assert!(
+        points
+            .iter()
+            .all(|(x, y)| x.rem_euclid(50) == 0 && y.rem_euclid(50) == 0),
+        "absent grid key routes on the 50-DBU grid: {points:?}"
+    );
+    assert!(
+        points.contains(&(50, 50)) && points.contains(&(450, 50)),
+        "both terminals snapped at grid 50: {points:?}"
+    );
+}
+
+#[test]
+fn layout_route_malformed_workspace_router_options_is_named_error_and_never_writes() {
+    let cases: Vec<(&str, &str)> = vec![
+        ("{\"routerOptions\":7}", "routerOptions is not an object"),
+        (
+            "{\"routerOptions\":{\"width\":\"40\",\"clearance\":20,\"grid\":50,\"viaCost\":50,\"maxRipupIterations\":0}}",
+            "routerOptions.width is not a non-negative integer",
+        ),
+        (
+            "{\"routerOptions\":{\"width\":-1,\"clearance\":20,\"grid\":50,\"viaCost\":50,\"maxRipupIterations\":0}}",
+            "routerOptions.width is not a non-negative integer",
+        ),
+        (
+            "{\"routerOptions\":{\"width\":40,\"clearance\":20,\"grid\":50,\"maxRipupIterations\":0}}",
+            "routerOptions is missing viaCost",
+        ),
+        (
+            "{\"routerOptions\":{\"width\":0,\"clearance\":20,\"grid\":50,\"viaCost\":50,\"maxRipupIterations\":0}}",
+            "routerOptions.width must be positive",
+        ),
+        (
+            "{\"routerOptions\":{\"width\":40,\"clearance\":0,\"grid\":50,\"viaCost\":50,\"maxRipupIterations\":0}}",
+            "routerOptions.clearance must be positive",
+        ),
+        (
+            "{\"routerOptions\":{\"width\":40,\"clearance\":20,\"grid\":0,\"viaCost\":50,\"maxRipupIterations\":0}}",
+            "routerOptions.grid must be positive",
+        ),
+        (
+            "{\"routerOptions\":{\"width\":40,\"clearance\":20,\"grid\":\"50\",\"viaCost\":50,\"maxRipupIterations\":0}}",
+            "routerOptions.grid is not a non-negative integer",
+        ),
+        ("{ broken", "invalid workspace JSON"),
+    ];
+    for (contents, expected) in cases {
+        let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+        write_workspace_session(&root, contents);
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(
+            &server,
+            &[tool_call(
+                304,
+                "layout.route",
+                "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            )],
+        );
+        assert_eq!(
+            error_code(&responses[0]),
+            -32001,
+            "{contents}: {responses:?}"
+        );
+        assert!(
+            error_message(&responses[0]).contains(expected),
+            "{contents}: expected '{expected}' in: {}",
+            error_message(&responses[0])
+        );
+        assert!(
+            error_message(&responses[0]).contains("workspace.json"),
+            "{contents}: the error names the workspace file: {}",
+            error_message(&responses[0])
+        );
+        let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+        assert_eq!(revision, 1, "{contents}: nothing routed or written");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "{contents}");
+    }
+}
+
+#[test]
+fn layout_route_malformed_workspace_options_fail_even_when_all_args_explicit() {
+    // Documented resolution (mirroring the CLI `layout route`):
+    // a present `routerOptions` is validated atomically even when
+    // every option is explicit — explicit arguments override the
+    // stored values, not their validation.
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    write_workspace_session(&root, "{\"routerOptions\":7}");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            305,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"width\":15,\"clearance\":20,\"grid\":50,\"viaCost\":50,\"ripup\":0}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("routerOptions is not an object"),
+        "{}",
+        error_message(&responses[0])
+    );
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "nothing routed or written");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}

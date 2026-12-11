@@ -871,6 +871,7 @@ impl McpServer {
             persist,
             solver,
             adaptive,
+            temperature_k: None,
         };
         match run_simulation_with_accuracy(active, &request, accuracy) {
             Ok(summary) => tool_result(id, &summary.to_json()),
