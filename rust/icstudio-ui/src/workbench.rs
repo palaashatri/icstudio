@@ -1292,6 +1292,24 @@ impl SimulationAnalysisChoice {
 /// is a no-op, and [`Self::request`] never builds an adaptive Op request,
 /// so an adaptive flag can never be silently applied to (or rejected by)
 /// the shared runner from this state.
+///
+/// Temperature is not state on this struct: the Simulation section's
+/// temperature field (`inspector-simulate-temperature-input`, degrees
+/// Celsius) is form text parsed on every Simulate click by
+/// [`parse_simulate_temperature_celsius`] and applied to the request
+/// [`Self::request`] builds via
+/// [`SimulationRequest::with_temperature_k`] (kelvin, `+ 273.15`). A
+/// blank field is absent (`temperature_k: None`): the historical
+/// behaviour and run ids byte-identically. A set temperature folds
+/// into the spice run identity, so the run id changes and never
+/// collides with the nominal run, but the summary shape is unchanged
+/// (the inspector run/analysis/solver/adaptive rows render exactly as
+/// before). Electrically a set temperature reaches only the
+/// evaluators that consume one -- BSIM4-subset cards, Verilog-A
+/// `$temperature`/`$vt`, and noise thermal terms; the Level-1 card
+/// (the GUI Simulate default package), the diode's explicit
+/// `thermal_voltage`, and linear elements are unaffected by
+/// construction (see the parser's docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SimulationControls {
     /// Chosen analysis.
@@ -1418,6 +1436,65 @@ fn parse_simulate_parameter_overrides(text: &str) -> Result<BTreeMap<String, Str
         overrides.insert(name.to_string(), value.to_string());
     }
     Ok(overrides)
+}
+
+/// Parses the Simulation section's temperature field
+/// (`inspector-simulate-temperature-input`): a temperature in degrees
+/// Celsius, converted to kelvin (`+ 273.15`) for the spice
+/// [`SimulationRequest::temperature_k`] hook.
+///
+/// A blank field (empty or all whitespace) is absent: `None`, exactly
+/// the historical behaviour and byte-identical legacy run ids/output.
+/// The field is prefilled blank for the same reason -- it is *not*
+/// prefilled with a nominal 27 degrees, because an absent temperature
+/// keeps each model's own nominal behaviour (see the docs on
+/// [`SimulationRequest::temperature_k`]), while any set value, even a
+/// nominal one, folds into the run identity.
+///
+/// A non-blank field must be a finite number whose kelvin conversion is
+/// positive: anything else (non-numeric text, a non-finite value such
+/// as `inf`/`NaN`, or a Celsius value at or below absolute zero) is a
+/// named error echoing the found text, reported before anything is
+/// simulated (see [`Workbench::simulate_open_schematic`]).
+///
+/// Effect bound, mirroring the spice docs: a set temperature reaches
+/// only the evaluators that consume one -- BSIM4-subset cards,
+/// Verilog-A `$temperature`/`$vt`, and noise thermal terms. The
+/// Level-1 card, the diode's explicit `thermal_voltage`, and linear
+/// elements (resistors, capacitors, sources) define no temperature
+/// dependence and are unaffected by construction, so on those models
+/// a corner changes only the run identity, never a voltage. The GUI
+/// Simulate request uses the default `open_demo_level1` package (the
+/// GUI exposes no model-package choice), so through the Simulate
+/// button a typed temperature is observable as a changed run id; the
+/// electrical BSIM4 effect is exercised through the request's
+/// temperature hook in the spice-level tests and in this crate's
+/// direct override-runner test.
+fn parse_simulate_temperature_celsius(text: &str) -> Result<Option<f64>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let celsius: f64 = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate temperature must be a finite number in degrees Celsius, \
+             found '{trimmed}'"
+        )
+    })?;
+    if !celsius.is_finite() {
+        return Err(format!(
+            "simulate temperature must be a finite number in degrees Celsius, \
+             found '{trimmed}'"
+        ));
+    }
+    let kelvin = celsius + 273.15;
+    if kelvin <= 0.0 {
+        return Err(format!(
+            "simulate temperature must be above absolute zero \
+             (-273.15 degrees Celsius), found '{trimmed}' ({kelvin} K)"
+        ));
+    }
+    Ok(Some(kelvin))
 }
 
 /// Maximum values swept by one Simulation-section corners run: the same
@@ -3268,8 +3345,13 @@ fn record_simulate_history(
 /// overridden copy is flattened over the project library (every stored
 /// schematic, with the named one replaced by its overridden copy), and the
 /// flattened netlist runs through
-/// [`icstudio_spice::run_netlist_simulation_with_solver`] honouring the
-/// request's analysis, solver, and adaptive selections from the GUI chips.
+/// [`icstudio_spice::run_netlist_simulation_with_temperature`] honouring
+/// the request's analysis, solver, adaptive, and temperature selections
+/// from the GUI chips and temperature field. An absent temperature
+/// (`None`) is the historical behaviour and run identity
+/// byte-identically (the solver entry point delegates with `None`); a
+/// set temperature folds into the run identity exactly as on the
+/// stored-schematic path.
 /// Accuracy is [`icstudio_spice::AccuracyMode::Moderate`] -- the GUI
 /// exposes no accuracy choice, documented like the CLI overridden path --
 /// and the run is not persisted, exactly as the stored-schematic GUI path.
@@ -3328,7 +3410,7 @@ fn run_simulation_with_parameter_overrides(
             ));
         }
     }
-    icstudio_spice::run_netlist_simulation_with_solver(
+    icstudio_spice::run_netlist_simulation_with_temperature(
         root,
         &flattened,
         schematic_name,
@@ -3338,6 +3420,7 @@ fn run_simulation_with_parameter_overrides(
         false,
         request.solver,
         request.adaptive,
+        request.temperature_k,
     )
     .map_err(|error| error.message().to_string())
 }
@@ -6184,6 +6267,14 @@ struct SchematicForm {
     /// Run-only simulation parameter overrides (`name=value;name=value`),
     /// read by every Simulate run and never applied to the schematic.
     simulate_params: Entity<InputState>,
+    /// Run-only simulation temperature in degrees Celsius
+    /// (`inspector-simulate-temperature-input`), read by every
+    /// Simulate run (schematic mode and parameter-override mode
+    /// alike) and never applied to the schematic. Prefilled blank:
+    /// a blank field is absent (`temperature_k: None`, the nominal
+    /// legacy behaviour -- see [`parse_simulate_temperature_celsius`]),
+    /// so it is deliberately *not* prefilled with 27.
+    simulate_temperature: Entity<InputState>,
     /// Shared saved-experiment name, read by every Save button in the
     /// Simulation section (`inspector-simulate-experiment-name-input`,
     /// the one name field at the top of the experiment area): each
@@ -11909,13 +12000,33 @@ impl Workbench {
     /// analysis/solver/adaptive selections. The stored schematic
     /// file/revision are never modified and no result set is persisted.
     ///
+    /// Run-only temperature (the Simulation section's
+    /// `inspector-simulate-temperature-input` field, degrees Celsius):
+    /// parsed by [`parse_simulate_temperature_celsius`] before anything
+    /// runs -- a parse error (non-numeric, non-finite, or at/below
+    /// absolute zero) lands in `last_error` naming the found text and
+    /// nothing is simulated, leaving the previous summary and pin
+    /// annotations untouched, exactly like a malformed params field.
+    /// A valid value is converted to kelvin (`+ 273.15`) and applied
+    /// with [`SimulationRequest::with_temperature_k`] to the request
+    /// in both modes (the stored-schematic `run_simulation` path and
+    /// the parameter-override runner, which threads
+    /// `request.temperature_k`). A blank field is absent
+    /// (`temperature_k: None`): historical behaviour and run ids
+    /// byte-identically. A set temperature folds into the spice run
+    /// identity (the run id changes; the summary shape and the
+    /// inspector solver/adaptive rows do not) and reaches only
+    /// BSIM4-subset/Verilog-A/noise evaluators -- the Level-1 default
+    /// package, diodes, and linear elements are unaffected by
+    /// construction (see the parser's docs).
+    ///
     /// Ephemeral schematics are unchanged: the GUI Simulate action never
     /// supported them (there is no Simulate button or Simulation section
     /// for a read-only/ephemeral canvas, and this action has always
     /// required an editable store-backed session), so they still report
     /// `no editable schematic is open` and overrides are not applied.
     fn simulate_open_schematic(&mut self, cx: &mut Context<Self>) {
-        let Some((root, name, controls, session_schematic, params_text)) =
+        let Some((root, name, controls, session_schematic, params_text, temperature_text)) =
             self.schematic.as_ref().and_then(|canvas| {
                 let session = canvas.session.as_ref()?;
                 let params_text = session
@@ -11923,12 +12034,18 @@ impl Workbench {
                     .as_ref()
                     .map(|form| form.simulate_params.read(cx).value().to_string())
                     .unwrap_or_default();
+                let temperature_text = session
+                    .form
+                    .as_ref()
+                    .map(|form| form.simulate_temperature.read(cx).value().to_string())
+                    .unwrap_or_default();
                 Some((
                     session.root.clone(),
                     session.name.clone(),
                     canvas.simulation_controls,
                     session.schematic.clone(),
                     params_text,
+                    temperature_text,
                 ))
             })
         else {
@@ -11942,7 +12059,18 @@ impl Workbench {
                 return;
             }
         };
-        let request = controls.request(&name);
+        // Temperature parses after the params field (the field order
+        // in the section, though the two never interact): a bad
+        // temperature names itself in the same error slot and nothing
+        // is simulated, in either mode.
+        let temperature_k = match parse_simulate_temperature_celsius(&temperature_text) {
+            Ok(temperature_k) => temperature_k,
+            Err(error) => {
+                self.last_error = Some(error);
+                return;
+            }
+        };
+        let request = controls.request(&name).with_temperature_k(temperature_k);
         let result = if overrides.is_empty() {
             icstudio_spice::run_simulation(&root, &request)
                 .map_err(|error| error.message().to_string())
@@ -13101,6 +13229,14 @@ impl Workbench {
             parameter_key: cx.new(|cx| InputState::new(window, cx)),
             parameter_value: cx.new(|cx| InputState::new(window, cx)),
             simulate_params: cx.new(|cx| InputState::new(window, cx)),
+            // The temperature field starts blank: blank means absent
+            // (legacy nominal behaviour and run ids), so it must not
+            // be prefilled with a nominal 27 degrees -- any set value
+            // folds into the run identity even at nominal (see
+            // `parse_simulate_temperature_celsius`). It is not a
+            // saved-setup field, so a queued experiment load never
+            // names it.
+            simulate_temperature: cx.new(|cx| InputState::new(window, cx)),
             // The shared saved-experiment name starts blank: a save
             // with no name typed is the named blank-name error, never
             // an implicit default name (see
@@ -32571,6 +32707,23 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             // Ephemeral/read-only canvases render none of this,
             // exactly like the run buttons (see
             // `save_current_experiment`).
+            // The run-only temperature field
+            // (`inspector-simulate-temperature-input`, degrees
+            // Celsius, blank = absent) joins this first field row
+            // beside the run-only params field it is parsed and
+            // applied with on every Simulate click: the row carries
+            // only equal-share fields (no buttons), so a fourth
+            // field shrinks the existing three instead of pushing
+            // anything out of the 288 px inspector, and adds no
+            // height -- no fold-sensitive test above the Simulate
+            // button moves (verified by the simulate-params and
+            // corners headless tests, which type into this row's
+            // fields). A dedicated row would add height above the
+            // Simulate button; joining a button row was measured
+            // (in the surfaces above) to push the button out. The
+            // blank = absent and Celsius-to-kelvin semantics ride
+            // on the label (degrees C) and are documented in full
+            // on `parse_simulate_temperature_celsius`.
             simulation = simulation.child(field_row([
                 text_field(
                     "inspector-simulate-experiment-name-input",
@@ -32581,6 +32734,11 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                     "inspector-simulate-params-input",
                     "name=value;\u{2026} run-only",
                     &form.simulate_params,
+                ),
+                text_field(
+                    "inspector-simulate-temperature-input",
+                    "temp \u{00b0}C",
+                    &form.simulate_temperature,
                 ),
                 text_field(
                     "inspector-simulate-corners-values-input",
@@ -34473,6 +34631,12 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
         // canvas, not persisted to the store.
         Button::new("simulate-schematic")
             .label("Simulate")
+            .tooltip(
+                "Run the opened schematic with the analysis/solver choices above; \
+                 the temp \u{00b0}C field is a run-only temperature in degrees \
+                 Celsius (blank: no temperature corner; a set value is converted \
+                 to kelvin and folds into the run identity)",
+            )
             .on_click(cx.listener(
                 |this: &mut Workbench,
                  _: &ClickEvent,
@@ -38922,6 +39086,52 @@ mod tests {
             .expect("add R2")
     }
 
+    /// NMOS common-source stage with a resistive load: VDD (1.8 V) feeds
+    /// `out` through RD (the declared parameter `rval`, 10k), M1 (`nmos`)
+    /// pulls `out` down from a 0.6 V gate bias. The `nmos` model name
+    /// exists in both demo model packages, so this one fixture runs
+    /// under the GUI's default Level-1 package (the Simulate button)
+    /// and under an explicit `open_demo_bsim4` request (the direct
+    /// override-runner temperature test): the 0.6 V bias sits near the
+    /// BSIM4 card's threshold, where its KT1 threshold shift dominates
+    /// the mobility exponent (see the direct test for the derivation).
+    fn bsim_amp_fixture() -> Schematic {
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        Schematic::new("bsimamp")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "10k")
+            .expect("rval")
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .expect("VDD"),
+            )
+            .expect("add VDD")
+            .with_instance(
+                Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0.6")
+                    .expect("VIN"),
+            )
+            .expect("add VIN")
+            .with_instance(
+                Instance::primitive("RD", DeviceKind::Resistor, nets(&["vdd", "out"]), "rval")
+                    .expect("RD"),
+            )
+            .expect("add RD")
+            .with_instance(
+                Instance::primitive(
+                    "M1",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "0", "0"]),
+                    "nmos",
+                )
+                .expect("M1"),
+            )
+            .expect("add M1")
+    }
+
     /// The stored CMOS inverter: VDD/VIN sources, a PMOS/NMOS pair driven
     /// together, and a 1 pF load on `out` (the spice solver/adaptive
     /// fixture, at the workbench's documented transient defaults).
@@ -39005,6 +39215,17 @@ mod tests {
         let request = controls.request("inverter");
         assert_eq!(request.solver, SolverKind::Dense);
         assert!(!request.adaptive);
+        // No temperature is part of the controls state: the request
+        // starts absent (historical behaviour) and a click-time
+        // parsed kelvin value applies through `with_temperature_k`.
+        assert_eq!(request.temperature_k, None);
+        assert_eq!(
+            controls
+                .request("inverter")
+                .with_temperature_k(Some(398.15))
+                .temperature_k,
+            Some(398.15)
+        );
         assert_eq!(request.analysis, SimulationRequest::op("inverter").analysis);
         // Toggling adaptive under Op never enables it, in state or request.
         controls.toggle_adaptive();
@@ -39375,6 +39596,59 @@ mod tests {
         assert!(error.contains("'rval=2k'"), "{error}");
     }
 
+    #[test]
+    fn simulate_temperature_parses_celsius_to_kelvin_and_blank_is_absent() {
+        // Blank (empty or all-whitespace) is absent: the historical
+        // `temperature_k: None`, byte-identical legacy run ids.
+        assert_eq!(
+            parse_simulate_temperature_celsius("").expect("empty field"),
+            None
+        );
+        assert_eq!(
+            parse_simulate_temperature_celsius("  \t ").expect("whitespace field"),
+            None
+        );
+        // Celsius converts by +273.15, whitespace trimmed.
+        for (text, expected_kelvin) in [("125", 398.15), (" 27 ", 300.15), ("-40", 233.15)] {
+            let kelvin = parse_simulate_temperature_celsius(text)
+                .unwrap_or_else(|error| panic!("{text}: {error}"))
+                .expect("set temperature");
+            assert!(
+                (kelvin - expected_kelvin).abs() < 1e-9,
+                "{text}: {kelvin} K, expected {expected_kelvin} K"
+            );
+        }
+        // Just above absolute zero is a (tiny positive) kelvin value.
+        let near_zero = parse_simulate_temperature_celsius("-273.14")
+            .expect("above zero")
+            .expect("near-zero kelvin");
+        assert!(
+            near_zero > 0.0 && (near_zero - 0.01).abs() < 1e-9,
+            "{near_zero}"
+        );
+
+        // At or below absolute zero the kelvin conversion is not
+        // positive: named error echoing the text and the bound.
+        for text in ["-273.15", "-300"] {
+            let error =
+                parse_simulate_temperature_celsius(text).expect_err("at/below absolute zero");
+            assert!(error.contains("simulate temperature"), "{text}: {error}");
+            assert!(error.contains("above absolute zero"), "{text}: {error}");
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+        }
+        // Non-numeric and non-finite text name the field, the unit,
+        // and the found text (`inf`/`NaN` parse as f64, so the finite
+        // check is what rejects them).
+        for text in ["abc", "12x", "inf", "-inf", "NaN"] {
+            let error = parse_simulate_temperature_celsius(text).expect_err("not finite/Celsius");
+            assert!(
+                error.contains("finite number in degrees Celsius"),
+                "{text}: {error}"
+            );
+            assert!(error.contains(&format!("'{text}'")), "{text}: {error}");
+        }
+    }
+
     #[gpui_kit::test]
     fn simulate_params_override_is_run_only_and_malformed_specs_do_not_run(
         cx: &mut TestAppContext,
@@ -39580,6 +39854,334 @@ mod tests {
             stored.parameters().get("r2val").map(String::as_str),
             Some("1k")
         );
+    }
+
+    /// Headless Simulate click path for the temperature field on the
+    /// NMOS-load fixture ([`bsim_amp_fixture`]).
+    ///
+    /// Tall-window rationale: the same one as the simulate-params test
+    /// above -- the Simulation section's experiment rows (the
+    /// sensitivity Save micro-row in particular) push the Simulate
+    /// button below the default window's visible fold, so the click
+    /// needs the headroom. The temperature field joins an existing
+    /// field row and adds no height; the helper grows, assertions
+    /// unchanged.
+    ///
+    /// What a typed temperature can show through the button: the GUI
+    /// request builder has no model-package choice and always uses
+    /// the default `open_demo_level1` package, whose card defines no
+    /// temperature dependence -- so electrically the corner voltage
+    /// is unchanged by construction, and the observable change is
+    /// the spice run identity folding the temperature in (a new run
+    /// id, summary shape unchanged). The electrical BSIM4 direction
+    /// itself is asserted in
+    /// `simulate_temperature_moves_bsim4_node_voltage_via_override_runner`
+    /// below, through this crate's own override runner with an
+    /// explicit BSIM4 request -- the same runner the button reaches
+    /// when the params field is non-blank.
+    #[gpui_kit::test]
+    fn simulate_temperature_field_blank_absent_invalid_and_override_combined(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-temperature-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let saved = SchematicStore::save(root.path(), 0, &bsim_amp_fixture()).expect("save amp");
+        let revision_before = saved.revision();
+        let workbench = Workbench::open_schematic(root.path(), "bsimamp").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+
+        // First frames create the form (and its temperature input).
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (params_state, temperature_state) = cx.update(|app| {
+            let form = content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form");
+            (
+                form.simulate_params.clone(),
+                form.simulate_temperature.clone(),
+            )
+        });
+        // Prefilled blank: absent means the nominal legacy behaviour,
+        // never an implicit 27 degrees (see the parser docs).
+        assert_eq!(
+            cx.update(|app| temperature_state.read(app).value().to_string()),
+            ""
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-temperature-input")
+                    .is_some()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-temperature-input-label")
+                    .value(),
+                Some("temp \u{00b0}C")
+            );
+
+            // Blank field: the historical default run.
+            window.click("simulate-schematic", cx);
+            let default_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("default run label")
+                .to_string();
+            assert!(default_run.starts_with("run: bsimamp-op-"), "{default_run}");
+            let default_out = window
+                .find("inspector-net-out")
+                .value()
+                .expect("default out annotation")
+                .to_string();
+            let default_pin = window
+                .find("schematic-pin-annotation-RD-1")
+                .value()
+                .expect("default RD pin annotation")
+                .to_string();
+            assert!(default_pin.starts_with("out "), "{default_pin}");
+            assert!(window.try_find("inspector-error").is_none());
+
+            // 125 degrees Celsius (398.15 K): a new run identity (the
+            // temperature folds in), the summary rows unchanged in
+            // shape, and -- Level-1 card, unaffected by construction
+            // -- the same node/pin annotations.
+            type_into(window, cx, "inspector-simulate-temperature-input", "125");
+            window.click("simulate-schematic", cx);
+            let hot_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("hot run label")
+                .to_string();
+            assert!(hot_run.starts_with("run: bsimamp-op-"), "{hot_run}");
+            assert_ne!(hot_run, default_run, "temperature folds into run identity");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: op")
+            );
+            assert_eq!(
+                window.find("inspector-simulate-solver").value(),
+                Some("solver: dense")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-net-out")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(default_out.clone()),
+                "Level-1 annotations are temperature-unaffected by construction"
+            );
+            assert_eq!(
+                window
+                    .find("schematic-pin-annotation-RD-1")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(default_pin.clone())
+            );
+            assert!(window.try_find("inspector-error").is_none());
+
+            // Invalid values: named errors in the inspector error
+            // slot, nothing simulated -- the hot run and its
+            // annotations stay exactly as they were.
+            for (spec, needle) in [
+                ("-300", "above absolute zero"),
+                ("abc", "finite number in degrees Celsius"),
+            ] {
+                set_input_value(window, cx, &temperature_state, spec);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid-temperature error")
+                    .to_string();
+                assert!(error.contains("simulate temperature"), "{spec}: {error}");
+                assert!(error.contains(needle), "{spec}: {error}");
+                assert!(error.contains(&format!("'{spec}'")), "{spec}: {error}");
+                assert_eq!(
+                    window
+                        .find("inspector-simulate-run")
+                        .value()
+                        .map(|value| value.to_string()),
+                    Some(hot_run.clone()),
+                    "{spec} must not run"
+                );
+                assert_eq!(
+                    window
+                        .find("inspector-net-out")
+                        .value()
+                        .map(|value| value.to_string()),
+                    Some(default_out.clone()),
+                    "{spec} must not re-annotate"
+                );
+            }
+
+            // Override + temperature combined, through the
+            // parameters-override branch: `rval=20k` with 125 degrees
+            // runs (no error), changes the annotation (the load
+            // resistor doubled), and carries a run identity distinct
+            // from both the default and the temperature-only runs --
+            // the temperature is threaded through that branch too.
+            set_input_value(window, cx, &temperature_state, "125");
+            set_input_value(window, cx, &params_state, "rval=20k");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let combined_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("combined run label")
+                .to_string();
+            assert_ne!(combined_run, default_run);
+            assert_ne!(combined_run, hot_run);
+            let combined_out = window
+                .find("inspector-net-out")
+                .value()
+                .expect("combined out annotation")
+                .to_string();
+            assert_ne!(
+                combined_out, default_out,
+                "the rval override must move the annotation"
+            );
+
+            // Clearing both fields restores the default run and
+            // annotation byte-identically, run id included; clearing
+            // only the params field (temperature still 125) restores
+            // the temperature-only run, proving each field's effect
+            // is independent.
+            set_input_value(window, cx, &params_state, "");
+            window.click("simulate-schematic", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(hot_run),
+            );
+            set_input_value(window, cx, &temperature_state, "");
+            window.click("simulate-schematic", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(default_run),
+            );
+            assert_eq!(
+                window
+                    .find("inspector-net-out")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(default_out),
+            );
+            assert!(window.try_find("inspector-error").is_none());
+        })
+        .unwrap();
+
+        // Temperature runs are run-only: the stored schematic, its
+        // revision, and its declared parameter are untouched.
+        let stored = SchematicStore::open(root.path(), "bsimamp").expect("reopen stored amp");
+        assert_eq!(stored.revision(), revision_before);
+        assert_eq!(
+            stored.parameters().get("rval").map(String::as_str),
+            Some("10k")
+        );
+    }
+
+    /// The electrical BSIM4 direction, through this crate's own
+    /// parameter-override runner with an explicit
+    /// `open_demo_bsim4` request (the GUI Simulate button has no
+    /// model-package surface -- see the click test above).
+    ///
+    /// Direction derived from the card equations in `icstudio-models`
+    /// before asserting: the demo BSIM4 card has `KT1 = -1e-3` V/K
+    /// (threshold falls hot: `dVth = KT1 (T - TNOM)`) and `UTE = -1.5`
+    /// (mobility falls hot as `(T/TNOM)^UTE`). At this fixture's
+    /// 0.6 V gate bias (effective overdrive ~0.2 V nominal) the
+    /// threshold drop dominates: the card's own `drain_current` at a
+    /// fixed (0.6 V, 1.0 V) bias is larger at 398.15 K than at
+    /// 300.15 K -- asserted below from the card itself, not assumed.
+    /// A larger drain current through the load resistor RD must pull
+    /// `out` DOWN (`Vout = VDD - Id * RD`), so the hot run's `out`
+    /// voltage must be below the nominal run's.
+    #[test]
+    fn simulate_temperature_moves_bsim4_node_voltage_via_override_runner() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-temperature-bsim-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = bsim_amp_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save amp");
+
+        // The model-predicted premise, computed from the demo card:
+        // at the fixture bias the hot card conducts more, not less.
+        let package = icstudio_models::DeviceModelPackage::open_demo_bsim4();
+        let Some(icstudio_models::DeviceModel::Bsim4(card)) = package.device("nmos") else {
+            panic!("open_demo_bsim4 nmos must be a BSIM4 card");
+        };
+        let hot_card = icstudio_models::Bsim4Subset {
+            temperature_k: 398.15,
+            ..*card
+        };
+        let nominal_id = card.drain_current(0.6, 1.0, 0.0);
+        let hot_id = hot_card.drain_current(0.6, 1.0, 0.0);
+        assert!(
+            hot_id > nominal_id,
+            "KT1 must dominate at this bias: hot {hot_id} vs nominal {nominal_id}"
+        );
+
+        let run_at = |temperature_k: Option<f64>| {
+            let request = SimulationRequest::op("bsimamp")
+                .with_model_package("open_demo_bsim4")
+                .with_temperature_k(temperature_k);
+            let summary = run_simulation_with_parameter_overrides(
+                root.path(),
+                "bsimamp",
+                &fixture,
+                &BTreeMap::new(),
+                &request,
+            )
+            .expect("bsimamp override run");
+            let out = summary
+                .node_voltages()
+                .iter()
+                .find(|(net, _)| net == "out")
+                .map(|(_, voltage)| *voltage)
+                .expect("out node voltage");
+            (summary.run_id().to_string(), out)
+        };
+        let (nominal_run, nominal_out) = run_at(None);
+        let (hot_run, hot_out) = run_at(Some(398.15));
+        assert_ne!(hot_run, nominal_run, "temperature folds into run identity");
+        assert!(
+            hot_out < nominal_out,
+            "hot drain current must pull out down across RD: hot {hot_out} vs nominal {nominal_out}"
+        );
+        // Absent again: the nominal run, identity included.
+        let (again_run, again_out) = run_at(None);
+        assert_eq!(again_run, nominal_run);
+        assert_eq!(again_out, nominal_out);
     }
 
     #[test]
