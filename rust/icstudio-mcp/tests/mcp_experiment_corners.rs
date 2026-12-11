@@ -126,6 +126,84 @@ fn parameterized_divider_project() -> PathBuf {
     root
 }
 
+/// A resistor-load NMOS stage: 1.8 V through `rval` (default 10k, the
+/// swept schematic parameter) to drain `d`, gate biased at 0.6 V, source
+/// grounded. This is the BSIM4 temperature fixture the CLI/MCP `simulate`
+/// temperature tests use; `experiment.corners` itself pins the default
+/// Level-1 model package (see the temperature test below).
+fn bsim_divider() -> Schematic {
+    Schematic::new("bsimnmos")
+        .unwrap()
+        .with_port("d")
+        .unwrap()
+        .with_parameter("rval", "10k")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VG", DeviceKind::VoltageSource, nets(&["g", "0"]), "0.6").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("RD", DeviceKind::Resistor, nets(&["vdd", "d"]), "rval").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MN",
+                DeviceKind::Mosfet,
+                nets(&["d", "g", "0", "0"]),
+                "nmos",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+}
+
+fn bsim_divider_project() -> PathBuf {
+    let root = unique_temp();
+    icstudio_project::ProjectStore::create(
+        &root,
+        "corners-bsim-divider-demo",
+        icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+    )
+    .unwrap();
+    let saved = SchematicStore::save(&root, 0, &bsim_divider()).unwrap();
+    assert_eq!(saved.revision(), 1);
+    root
+}
+
+fn corner_values(body: &JsonValue) -> Vec<f64> {
+    body.get("corners")
+        .and_then(JsonValue::as_array)
+        .expect("corners array")
+        .iter()
+        .map(|corner| {
+            assert_eq!(corner.get("error"), Some(&JsonValue::Null));
+            corner
+                .get("value")
+                .and_then(JsonValue::as_f64)
+                .expect("corner value")
+        })
+        .collect()
+}
+
+fn simulate_node_voltage(summary: &JsonValue, node: &str) -> f64 {
+    summary
+        .get("nodeVoltages")
+        .expect("node voltages")
+        .as_array()
+        .expect("node voltage array")
+        .iter()
+        .find(|entry| entry.get("node").and_then(JsonValue::as_str) == Some(node))
+        .and_then(|entry| entry.get("voltage"))
+        .and_then(JsonValue::as_f64)
+        .unwrap_or_else(|| panic!("node '{node}' has no voltage"))
+}
+
 #[test]
 fn corners_sweep_a_declared_parameter_and_summarize() {
     let root = parameterized_divider_project();
@@ -650,5 +728,233 @@ fn corners_tool_list_entry_mirrors_the_simulate_annotations() {
         .and_then(JsonValue::as_str)
         .expect("description");
     assert!(description.contains("persistedRuns"), "{description}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_temperature_celsius_bsim_card_direction_and_level1_run_identity() {
+    // Direction derived from the BSIM4 demo card fields, as in the
+    // CLI/MCP `simulate` temperature tests: KT1 = -1e-3 V/K lowers Vth
+    // by ~98 mV at 125 C (98 K above the card's 300.15 K nominal), while
+    // UTE = -1.5 scales mobility by (398.15/300.15)^-1.5 ~= 0.65. At
+    // this fixture's bias (Vg = 0.6 V, drain near 1.4 V, nominal
+    // overdrive ~0.22 V) the overdrive growth outweighs the mobility
+    // factor, so under the BSIM4 package the drain current rises and
+    // the drain node, pulled up through RD, falls.
+    let package = icstudio_models::DeviceModelPackage::open_demo_bsim4();
+    let card = match package.device("nmos") {
+        Some(icstudio_models::DeviceModel::Bsim4(card)) => card,
+        other => panic!("open_demo_bsim4 nmos must be a BSIM4 card: {other:?}"),
+    };
+    assert!(card.kt1 < 0.0, "KT1 {} must lower Vth when hot", card.kt1);
+    assert!(
+        card.ute < 0.0,
+        "UTE {} must lower mobility when hot",
+        card.ute
+    );
+    let hot_kelvin = 125.0 + 273.15;
+    let vth_shift = card.kt1 * (hot_kelvin - card.temperature_k);
+    assert!(
+        (vth_shift + 0.098).abs() < 1e-6,
+        "Vth shift at 125 C: {vth_shift}"
+    );
+    let mobility_factor = (hot_kelvin / card.temperature_k).powf(card.ute);
+    assert!(
+        (0.6..0.7).contains(&mobility_factor),
+        "mobility factor at 125 C: {mobility_factor}"
+    );
+
+    let root = bsim_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // The model-predicted direction, exercised through `simulate`,
+    // which (unlike `experiment.corners`) can select the BSIM4 package:
+    // hot drain falls well below the nominal drain.
+    let sim_responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "simulate",
+                "{\"name\":\"bsimnmos\",\"analysis\":\"op\",\
+                 \"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+            tool_call(
+                2,
+                "simulate",
+                "{\"name\":\"bsimnmos\",\"analysis\":\"op\",\
+                 \"modelPackage\":\"open_demo_bsim4\",\"temperatureCelsius\":125}",
+            ),
+        ],
+    );
+    let nominal_drain = simulate_node_voltage(structured(&sim_responses[0]), "d");
+    let hot_drain = simulate_node_voltage(structured(&sim_responses[1]), "d");
+    assert!(
+        hot_drain < nominal_drain - 0.05,
+        "BSIM4 hot drain {hot_drain} should fall well below nominal {nominal_drain}"
+    );
+
+    // Documented deviation for `experiment.corners` itself: the tool
+    // pins the default `open_demo_level1` model package and has no
+    // model-package surface in the shared spec, and the Level-1 card
+    // has no temperature coefficient. So at 125 C the corners values
+    // and summary are unchanged from the absent-temperature run, while
+    // the temperature is still threaded (not dropped): it folds into
+    // each persisted run's identity, exactly as for `simulate`.
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                3,
+                "experiment.corners",
+                "{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+                 \"values\":[\"10k\"],\"measure\":\"d\",\"persist\":true}",
+            ),
+            tool_call(
+                4,
+                "experiment.corners",
+                "{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+                 \"values\":[\"10k\"],\"measure\":\"d\",\"persist\":true,\
+                 \"temperatureCelsius\":125}",
+            ),
+        ],
+    );
+    let default_body = structured(&responses[0]).clone();
+    let hot_body = structured(&responses[1]).clone();
+    for body in [&default_body, &hot_body] {
+        assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+        // No new output field: the shape is the legacy corners shape.
+        assert!(body.get("temperatureCelsius").is_none(), "{body:?}");
+        assert!(body.get("temperatureK").is_none(), "{body:?}");
+        assert!(body.get("temperature").is_none(), "{body:?}");
+    }
+    let default_values = corner_values(&default_body);
+    let hot_values = corner_values(&hot_body);
+    assert_eq!(hot_values, default_values);
+    let drain = default_values[0];
+    assert!(
+        (0.0..1.8).contains(&drain),
+        "Level-1 drain bias {drain} must sit between ground and the 1.8 V rail"
+    );
+    // Summaries are the runs' summaries: count 1 over the single corner,
+    // mean equal to the (unchanged, Level-1) measured value in both.
+    for body in [&default_body, &hot_body] {
+        let summary = body.get("summary").expect("summary object");
+        assert_eq!(summary.get("count").and_then(JsonValue::as_i64), Some(1));
+        assert_eq!(summary.get("mean").and_then(JsonValue::as_f64), Some(drain));
+    }
+    let persisted = |body: &JsonValue| {
+        body.get("persistedRuns")
+            .and_then(JsonValue::as_array)
+            .expect("persistedRuns array")[0]
+            .as_str()
+            .expect("persisted run id")
+            .to_string()
+    };
+    let default_run = persisted(&default_body);
+    let hot_run = persisted(&hot_body);
+    assert!(default_run.starts_with("bsimnmos-op-"), "{default_run}");
+    assert!(hot_run.starts_with("bsimnmos-op-"), "{hot_run}");
+    assert_ne!(
+        hot_run, default_run,
+        "a present temperatureCelsius must fold into the persisted run identity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_temperature_celsius_rejects_bad_values_before_the_active_project_check() {
+    let root = parameterized_divider_project();
+    // No active project: every bad temperature is still `-32602` naming
+    // `temperatureCelsius` (before `-32003`), and a valid one reaches
+    // the `-32003` check.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let bad_temperatures = ["-300", "-273.15", "\"abc\"", "\"hot\"", "1e999", "null"];
+    let mut requests: Vec<String> = bad_temperatures
+        .iter()
+        .enumerate()
+        .map(|(index, temperature)| {
+            tool_call(
+                10 + index as u64,
+                "experiment.corners",
+                &format!(
+                    "{{\"schematic\":\"divider\",\"param\":\"rval\",\
+                     \"values\":[\"1k\"],\"measure\":\"out\",\
+                     \"temperatureCelsius\":{temperature}}}"
+                ),
+            )
+        })
+        .collect();
+    requests.push(tool_call(
+        99,
+        "experiment.corners",
+        "{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+         \"measure\":\"out\",\"temperatureCelsius\":125}",
+    ));
+    let responses = serve(&unconfigured, &requests);
+    assert_eq!(responses.len(), requests.len());
+    for (index, response) in responses[..responses.len() - 1].iter().enumerate() {
+        assert_eq!(
+            error_code(response),
+            -32602,
+            "response {index}: {response:?}"
+        );
+        let message = error_message(response);
+        assert!(
+            message.contains("temperatureCelsius"),
+            "bad temperature {}: {message}",
+            bad_temperatures[index]
+        );
+    }
+    assert_eq!(error_code(&responses[responses.len() - 1]), -32003);
+    assert!(!root.join(".icstudio/results").exists());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corners_tool_list_entry_advertises_temperature_celsius() {
+    let root = unique_temp();
+    let server = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let corners = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("experiment.corners"))
+        .expect("experiment.corners tool");
+    let schema = corners.get("inputSchema").expect("inputSchema");
+    // Optional (not required), a number, described as Celsius converted
+    // to kelvin for the measure runs.
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(JsonValue::as_array)
+        .expect("required array")
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["schematic", "param", "values", "measure"]);
+    let temperature = schema
+        .get("properties")
+        .and_then(|properties| properties.get("temperatureCelsius"))
+        .expect("temperatureCelsius property");
+    assert_eq!(
+        temperature.get("type").and_then(JsonValue::as_str),
+        Some("number")
+    );
+    let description = temperature
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("temperatureCelsius description");
+    assert!(description.contains("Celsius"), "{description}");
+    assert!(description.contains("kelvin"), "{description}");
+    assert!(description.contains("measure"), "{description}");
     let _ = std::fs::remove_dir_all(root);
 }

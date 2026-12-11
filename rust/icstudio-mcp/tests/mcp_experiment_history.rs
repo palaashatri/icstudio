@@ -179,6 +179,54 @@ fn direct_corners_records_seq_one_with_null_setup_and_the_cli_hash() {
 }
 
 #[test]
+fn corners_with_temperature_records_the_extended_descriptor_hash() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                1,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\
+                 \"temperatureCelsius\":125}",
+            ),
+            tool_call(2, "experiment.corners", CORNERS_ARGUMENTS),
+        ],
+    );
+    for response in &responses {
+        structured(response);
+    }
+    let records = history_records(&root);
+    assert_eq!(records.len(), 2);
+    // Present temperature: the legacy descriptor extended with one
+    // trailing `temperatureCelsius` field after `measure`.
+    assert_eq!(
+        records[0].get("inputHash").and_then(JsonValue::as_str),
+        Some(
+            icstudio_platform::evidence::fnv1a64(
+                br#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","temperatureCelsius":125}"#,
+            )
+            .as_str()
+        )
+    );
+    // Absent temperature: the legacy descriptor byte-for-byte (the
+    // pre-existing hash assertion above, unchanged).
+    assert_eq!(
+        records[1].get("inputHash").and_then(JsonValue::as_str),
+        Some(
+            icstudio_platform::evidence::fnv1a64(
+                br#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+            )
+            .as_str()
+        )
+    );
+    assert_ne!(records[0].get("inputHash"), records[1].get("inputHash"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn saved_run_records_the_setup_name_and_hashes_like_the_direct_call() {
     let root = parameterized_divider_project();
     let server = McpServer::new(root.clone(), Some(root.clone()));

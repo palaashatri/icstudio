@@ -1048,3 +1048,78 @@ fn experiment_saved_tools_advertise_the_neighbouring_annotations() {
     assert_eq!(required(run), ["name"]);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn saved_corners_temperature_celsius_threads_through_the_run() {
+    // Validator state at verification time: the store's shallow spec
+    // validation preserves a numeric `temperatureCelsius` extra key in a
+    // corners spec (a parallel `icstudio-project` change may validate
+    // the field explicitly; a valid 125 passes either way), and
+    // `experiment.run` synthesis passes it through to the dispatched
+    // corners handler. The Level-1 corners values cannot show the
+    // temperature, so threading is proven by persisted run identity:
+    // the saved hot run's `persistedRuns` equal the direct hot call's
+    // and differ from the absent-temperature call's.
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"hot-corners-setup\",\"spec\":{\"kind\":\"corners\",\
+             \"spec\":{\"schematic\":\"divider\",\"param\":\"rval\",\
+             \"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\
+             \"temperatureCelsius\":125,\"persist\":true}}}",
+        )],
+    );
+    let saved = structured(&responses[0]).clone();
+    assert_eq!(
+        saved.get("name").and_then(JsonValue::as_str),
+        Some("hot-corners-setup")
+    );
+    // The stored canonical document carries the temperature verbatim.
+    let stored_text =
+        std::fs::read_to_string(ExperimentStore::path(&root, "hot-corners-setup").unwrap())
+            .unwrap();
+    assert!(
+        stored_text.contains("\"temperatureCelsius\":125"),
+        "stored document: {stored_text}"
+    );
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"hot-corners-setup\"}"),
+            tool_call(
+                3,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\
+                 \"temperatureCelsius\":125,\"persist\":true}",
+            ),
+            tool_call(
+                4,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\"persist\":true}",
+            ),
+        ],
+    );
+    let saved_run = structured(&responses[0]).clone();
+    let direct_hot = structured(&responses[1]).clone();
+    let direct_absent = structured(&responses[2]).clone();
+    // Same structured result as the direct hot call, persisted runs
+    // included; the absent-temperature call's runs differ.
+    assert_eq!(saved_run, direct_hot);
+    assert_eq!(
+        saved_run.get("persistedRuns"),
+        direct_hot.get("persistedRuns")
+    );
+    assert_ne!(
+        saved_run.get("persistedRuns"),
+        direct_absent.get("persistedRuns"),
+        "saved temperatureCelsius must reach the dispatched measure runs"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

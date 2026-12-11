@@ -433,7 +433,10 @@ impl McpServer {
     /// `experiment.optimize`, `experiment.sensitivity`, or
     /// `experiment.yield`), returning that tool's structured result
     /// unchanged, mirroring the CLI `experiment run` (which synthesizes
-    /// the one-shot argv instead).
+    /// the one-shot argv instead). A corners spec's optional
+    /// `temperatureCelsius` passes through when present (absent stays
+    /// absent), so a saved hot run measures and records history exactly
+    /// like the direct hot call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -576,7 +579,12 @@ impl From<String> for ExperimentRunArgumentsError {
 /// spec's boolean `persist` passes through when present for every kind
 /// (absent stays absent, `false` stays `false`); a wrong-typed `persist`
 /// is the named `-32602` refusal mirroring the direct handlers (in
-/// practice the store's open-time validation reports it first).
+/// practice the store's open-time validation reports it first). A
+/// corners spec's finite-number `temperatureCelsius` likewise passes
+/// through in its stored source text when present (absent stays absent);
+/// a wrong-typed/non-finite stored value is an invalid-spec synthesis
+/// failure, and an at/below-absolute-zero value is refused by the
+/// dispatched corners handler as `-32602` naming `temperatureCelsius`.
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -595,6 +603,19 @@ fn experiment_run_arguments(
                 experiment_canonical_json(values),
                 json_string(experiment_spec_string(spec, "measure")?)
             );
+            // A stored corners `temperatureCelsius` passes through in its
+            // exact stored source text when present (absent stays absent,
+            // so the dispatched call keeps the legacy byte-identical
+            // shape); the dispatched handler re-validates it (`-32602`
+            // naming `temperatureCelsius`, e.g. at/below absolute zero).
+            // A wrong-typed or non-finite stored value is refused here as
+            // an invalid spec (`-32001`, like every neighbouring synthesis
+            // failure) -- in practice the store's open-time shallow
+            // validation reports it first when it knows the field.
+            if let Some(temperature) = spec.get("temperatureCelsius") {
+                let value = experiment_number_value(temperature, "temperatureCelsius")?;
+                text.push_str(&format!(",\"temperatureCelsius\":{value}"));
+            }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
             {

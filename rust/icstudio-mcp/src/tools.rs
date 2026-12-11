@@ -12,8 +12,9 @@ use icstudio_platform::json::{JsonValue, Members, escape, parse};
 use icstudio_project::{
     ExperimentHistoryRecord, ExperimentHistoryVariation, ExperimentStore,
     experiment_history_corners_descriptor, experiment_history_input_hash,
-    experiment_history_montecarlo_descriptor, experiment_history_optimize_descriptor,
-    experiment_history_sensitivity_descriptor, experiment_history_yield_descriptor,
+    experiment_history_montecarlo_descriptor, experiment_history_number,
+    experiment_history_optimize_descriptor, experiment_history_sensitivity_descriptor,
+    experiment_history_yield_descriptor,
 };
 use icstudio_results::{
     DEFAULT_TRACE_COLORS, ResultStore, float_signals_to_vcd_trace, rasterize_waveform, read_fst,
@@ -936,29 +937,45 @@ impl McpServer {
     /// check, as in `simulate` and its neighbours): `schematic`, `param`,
     /// and `measure` are required non-empty strings, `values` is a
     /// required array of 1 to [`MAX_EXPERIMENT_CORNER_VALUES`] non-empty
-    /// strings, and `persist` is an optional boolean (default `false`; a
-    /// wrong-typed value is a `-32602`). With no active project the tool
-    /// reports `-32003`. An unknown schematic is a named `-32001`
-    /// (`unknown schematic '<name>'; available: ...`, the CLI
-    /// `open_stored_schematic` wording) before any simulation, and an
+    /// strings, `persist` is an optional boolean (default `false`; a
+    /// wrong-typed value is a `-32602`), and `temperatureCelsius` is an
+    /// optional number in degrees Celsius, converted to kelvin (+273.15)
+    /// exactly as `simulate` converts it ([`optional_temperature_celsius_k`]):
+    /// a present value (including `null`) must be finite and convert to a
+    /// positive kelvin temperature, otherwise `-32602` naming
+    /// `temperatureCelsius`, before the active-project check. With no
+    /// active project the tool reports `-32003`. An unknown schematic is a
+    /// named `-32001` (`unknown schematic '<name>'; available: ...`, the
+    /// CLI `open_stored_schematic` wording) before any simulation, and an
     /// undeclared `param` is a `-32602` naming the parameter, the schematic,
     /// and the declared parameters, as the CLI does.
     ///
     /// Each corner is an [`icstudio_experiment::Corner`] named
     /// `format!("{param}={value}")`, in input order. Its
-    /// `temperature_celsius` (27.0) and `supply_volts` (0.0) are carried at
-    /// those documented defaults because the engine has no
-    /// temperature/supply hooks and the swept variable is the named
-    /// schematic parameter, not temperature or supply; `model_overrides`
-    /// is empty. Per value, the measure closure mirrors the CLI exactly:
-    /// overridden copy via
+    /// `temperature_celsius` is the caller's `temperatureCelsius` when
+    /// present and the documented carried default 27.0 when absent;
+    /// `supply_volts` stays at its documented 0.0 default (there is still
+    /// no supply hook) and `model_overrides` is empty. Per value, the
+    /// measure closure mirrors the CLI exactly: overridden copy via
     /// [`Schematic::with_overridden_parameters`], flattened over the
     /// project library with the named schematic replaced by its overridden
     /// copy, MOSFET model checks against the default device and model
-    /// packages, operating point via `run_netlist_simulation_with_solver`
-    /// at [`AccuracyMode::Moderate`] with the dense solver, and
-    /// node-voltage extraction with per-corner errors naming the measure
-    /// node and the available nodes. Corners are measured with
+    /// packages, operating point via
+    /// `run_netlist_simulation_with_temperature` at
+    /// [`AccuracyMode::Moderate`] with the dense solver and this call's
+    /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
+    /// `None` when absent -- `None` is exactly the legacy
+    /// `run_netlist_simulation_with_solver` behaviour and run identity,
+    /// byte-identical output included), and node-voltage extraction with
+    /// per-corner errors naming the measure node and the available nodes.
+    /// A present temperature is electrically real only for models that
+    /// consume one (BSIM4-subset cards, Verilog-A); this tool pins the
+    /// default `open_demo_level1` model package, whose card has no
+    /// temperature coefficient and which the tool does not let callers
+    /// change, so through this tool a present temperature changes the
+    /// corner's carried value, the history descriptor (below), and the
+    /// persisted run identity, but not Level-1 measured values.
+    /// Corners are measured with
     /// [`icstudio_experiment::run_corners_checked`], so a failing corner is
     /// reported in its own slot and does not abort the sweep. The measure
     /// is taken from a first non-persisted run; only when `persist` is
@@ -969,13 +986,14 @@ impl McpServer {
     /// flag. The stored schematic is never modified. Run identity is the
     /// `icstudio-spice` one (`run_bound` hashes the canonical text of the
     /// flattened netlist plus model package, accuracy, solver, adaptive
-    /// flag, and analysis parameters), so distinct referenced corner
-    /// values store distinct runs while duplicates or an unreferenced
-    /// parameter share one id and one identical result set, exactly as
-    /// `simulate --param` and the CLI do. A persistence failure on an
-    /// otherwise measured corner fails that corner (its `error` carries
-    /// the persistence error and its `persistedRuns` entry is `null`)
-    /// rather than reporting an unstored value.
+    /// flag, analysis parameters, and the temperature when `Some`), so
+    /// distinct referenced corner values store distinct runs while
+    /// duplicates or an unreferenced parameter share one id and one
+    /// identical result set, exactly as `simulate --param` and the CLI
+    /// do. A persistence failure on an otherwise measured corner fails
+    /// that corner (its `error` carries the persistence error and its
+    /// `persistedRuns` entry is `null`) rather than reporting an unstored
+    /// value.
     ///
     /// On success (including total per-corner failure, the CLI's exit-0
     /// choice) the structured result has the CLI-identical keys
@@ -992,10 +1010,18 @@ impl McpServer {
     /// `setup` null for a direct call; history recording is unchanged by
     /// `persist` (it still records only the experiment summary, never the
     /// persisted run ids — the persisted runs are ordinary result-store
-    /// runs under `.icstudio/results`, readable like any other run). A
-    /// recording failure is silent best-effort and never fails the call
-    /// (this gateway has no stderr-warning convention, so — unlike the
-    /// CLI — nothing is surfaced and the output shape is unchanged).
+    /// runs under `.icstudio/results`, readable like any other run). The
+    /// history `inputHash` descriptor is the shared store's legacy
+    /// corners descriptor byte-for-byte when `temperatureCelsius` is
+    /// absent; when present, the descriptor is extended with one trailing
+    /// field after `measure`,
+    /// `,"temperatureCelsius":<value>` with the value in the shared
+    /// [`experiment_history_number`] spelling, so exactly the
+    /// temperature-bearing inputs hash differently and legacy hashes are
+    /// untouched. A recording failure is silent best-effort and never
+    /// fails the call (this gateway has no stderr-warning convention, so
+    /// — unlike the CLI — nothing is surfaced and the output shape is
+    /// unchanged).
     pub(crate) fn experiment_corners_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_corners_tool_with_setup(id, arguments, None)
     }
@@ -1025,6 +1051,20 @@ impl McpServer {
         let persist = match optional_bool(arguments, "persist") {
             Ok(persist) => persist,
             Err(message) => return error_response(id, -32602, &message),
+        };
+        // Optional corner temperature: degrees Celsius converted to
+        // kelvin, validated exactly like `simulate`'s `temperatureCelsius`
+        // (`-32602` naming the argument, before the active-project check).
+        // Absent keeps both the carried 27.0 C default and a `None` measure
+        // temperature, so the legacy output, run identity, and history
+        // descriptor are byte-identical.
+        let temperature = match optional_temperature_celsius_k(arguments) {
+            Ok(temperature) => temperature,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (temperature_celsius_argument, temperature_k) = match temperature {
+            Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
+            None => (None, None),
         };
         if schematic_name.is_empty() {
             return error_response(
@@ -1106,15 +1146,17 @@ impl McpServer {
                 ),
             );
         }
-        // One corner per value, in input order. Temperature and supply are
-        // carried at their defaults (27.0 C, 0.0 V) because the engine has
-        // no temperature/supply hooks; the swept variable is the named
-        // schematic parameter, so there are no model overrides either.
+        // One corner per value, in input order. A present
+        // `temperatureCelsius` is the corner's carried
+        // `temperature_celsius`; absent carries the documented 27.0 C
+        // default. Supply stays at its 0.0 V default (no supply hook) and
+        // the swept variable is the named schematic parameter, so there
+        // are no model overrides either.
         let corners: Vec<icstudio_experiment::Corner> = values
             .iter()
             .map(|value| icstudio_experiment::Corner {
                 name: format!("{parameter}={value}"),
-                temperature_celsius: 27.0,
+                temperature_celsius: temperature_celsius_argument.unwrap_or(27.0),
                 supply_volts: 0.0,
                 model_overrides: BTreeMap::new(),
             })
@@ -1187,12 +1229,16 @@ impl McpServer {
                     }
                 }
                 // The same netlist entry point as `simulate` with parameters,
-                // at Moderate accuracy with the dense solver. This first run
-                // never persists: it reproduces the legacy measure exactly,
-                // and only a successful measure is persisted below, so a
-                // failing corner stores no run.
+                // at Moderate accuracy with the dense solver, threaded with
+                // this call's temperature: `Some(kelvin)` when
+                // `temperatureCelsius` was present, `None` (the legacy
+                // `run_netlist_simulation_with_solver` behaviour and run
+                // identity, byte-identical) when absent. This first run
+                // never persists: it reproduces the legacy measure exactly
+                // in the absent case, and only a successful measure is
+                // persisted below, so a failing corner stores no run.
                 let measured = (|| {
-                    let run_summary = run_netlist_simulation_with_solver(
+                    let run_summary = run_netlist_simulation_with_temperature(
                         active,
                         &flattened,
                         &schematic_name,
@@ -1202,6 +1248,7 @@ impl McpServer {
                         false,
                         SolverKind::Dense,
                         false,
+                        temperature_k,
                     )
                     .map_err(|error| error.message().to_string())?;
                     match run_summary
@@ -1235,7 +1282,7 @@ impl McpServer {
                         // docs), so distinct referenced overrides store
                         // distinct runs. A persistence failure fails this
                         // corner rather than reporting an unstored value.
-                        let persisted = run_netlist_simulation_with_solver(
+                        let persisted = run_netlist_simulation_with_temperature(
                             active,
                             &flattened,
                             &schematic_name,
@@ -1245,6 +1292,7 @@ impl McpServer {
                             true,
                             SolverKind::Dense,
                             false,
+                            temperature_k,
                         )
                         .map_err(|error| error.message().to_string())?;
                         let run_id = persisted
@@ -1292,6 +1340,26 @@ impl McpServer {
         // Record exactly one history line after the structured result
         // (including the all-failed one), mirroring the CLI; recording
         // is silent best-effort here (see `record_experiment_history`).
+        // Descriptor format extension: the shared legacy corners
+        // descriptor is byte-identical when `temperatureCelsius` is
+        // absent; when present, one trailing field is appended after
+        // `measure`, `,"temperatureCelsius":<value>` in the shared
+        // history number spelling, before the closing brace.
+        let corners_descriptor =
+            experiment_history_corners_descriptor(&schematic_name, &parameter, &values, &measure);
+        let corners_descriptor = match temperature_celsius_argument {
+            Some(celsius) => {
+                let mut extended = corners_descriptor;
+                debug_assert!(extended.ends_with('}'));
+                extended.pop();
+                extended.push_str(&format!(
+                    ",\"temperatureCelsius\":{}}}",
+                    experiment_history_number(celsius)
+                ));
+                extended
+            }
+            None => corners_descriptor,
+        };
         record_experiment_history(
             active,
             ExperimentHistoryRecord {
@@ -1303,12 +1371,7 @@ impl McpServer {
                     "{{\"failed\":{failed},\"summary\":{}}}",
                     experiment_summary_json(summary.as_ref())
                 )),
-                input_hash: experiment_history_input_hash(&experiment_history_corners_descriptor(
-                    &schematic_name,
-                    &parameter,
-                    &values,
-                    &measure,
-                )),
+                input_hash: experiment_history_input_hash(&corners_descriptor),
             },
         );
         tool_result(id, &body)
@@ -4336,13 +4399,22 @@ fn optional_threshold(object: &JsonValue) -> Result<Option<f64>, String> {
     }
 }
 
-/// Reads the optional `simulate` `temperatureCelsius`, converting degrees
-/// Celsius to kelvin (+273.15) for the spice temperature hook: absent is
-/// `None` (the hook's historical/nominal behaviour, byte-identical legacy
-/// run ids); a present value (including `null`) must be a finite number
-/// converting to a positive kelvin temperature. Every refusal names
-/// `temperatureCelsius` and, where there is a numeric value, that value.
+/// Reads the optional `simulate` `temperatureCelsius` in kelvin: see
+/// [`optional_temperature_celsius_k`].
 fn optional_temperature_k(object: &JsonValue) -> Result<Option<f64>, String> {
+    Ok(optional_temperature_celsius_k(object)?.map(|(_, kelvin)| kelvin))
+}
+
+/// Reads the optional `temperatureCelsius` argument as a
+/// `(celsius, kelvin)` pair, converting degrees Celsius to kelvin
+/// (+273.15) for the spice temperature hook: absent is `None` (the hook's
+/// historical/nominal behaviour, byte-identical legacy run ids); a present
+/// value (including `null`) must be a finite number converting to a
+/// positive kelvin temperature. Every refusal names `temperatureCelsius`
+/// and, where there is a numeric value, that value. The celsius half is
+/// the caller's exact value (not `kelvin - 273.15`), for callers that
+/// carry the corner temperature itself, such as `experiment.corners`.
+fn optional_temperature_celsius_k(object: &JsonValue) -> Result<Option<(f64, f64)>, String> {
     match object.get("temperatureCelsius") {
         Some(value) => match value.as_f64() {
             Some(celsius) if celsius.is_finite() => {
@@ -4352,7 +4424,7 @@ fn optional_temperature_k(object: &JsonValue) -> Result<Option<f64>, String> {
                         "invalid 'temperatureCelsius' {celsius}: converted temperature {kelvin} kelvin must be > 0"
                     ))
                 } else {
-                    Ok(Some(kelvin))
+                    Ok(Some((celsius, kelvin)))
                 }
             }
             Some(celsius) => Err(format!(
