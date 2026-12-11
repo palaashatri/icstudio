@@ -51,7 +51,7 @@ Commands:\n\
 \x20   tran: --stop-time S --time-step S\n\
 \x20   ac|noise: --start-frequency HZ --stop-frequency HZ --points N\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
-\x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive]\n\
+\x20   [--package PACKAGE] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
 \x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--persist]\n\
 \x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--persist]\n\
@@ -546,6 +546,22 @@ fn commit_mutation(
 /// only; using it with any other analysis is a usage error. Both are part of
 /// the shared run identity, so a non-default configuration gets its own id.
 ///
+/// `--temperature-celsius CELSIUS` selects the simulation (device)
+/// temperature for the run, converted to kelvin (`CELSIUS + 273.15`) for the
+/// shared spice hook; the value must be finite and strictly above -273.15
+/// (kelvin > 0), checked before any simulation as a named usage error
+/// echoing the input. Absent is `temperature_k: None` everywhere -- the
+/// schematic request, the netlist entry point, and the `--param` overridden
+/// netlist run alike -- so default run ids and outputs are byte-identical
+/// to the pre-temperature behaviour. When present, the temperature is
+/// folded into the shared run identity (`Some(k)`), so the run id changes;
+/// the summary JSON shape is unchanged and gains no temperature field (the
+/// shared `SimulationSummary` carries no temperature member -- the run id
+/// is the surface record of the corner, as it is for solver/adaptive).
+/// Only evaluators that consume a temperature respond (BSIM4-subset cards,
+/// Verilog-A, noise thermal terms); Level-1 and diode evaluations are
+/// unaffected by construction (see `Circuit::set_temperature_k`).
+///
 /// Analysis parameters: `--source/--start/--stop/--step` (dc; `--source`
 /// accepts either the schematic instance name or the netlisted name),
 /// `--stop-time/--time-step` (tran), `--start-frequency/--stop-frequency/
@@ -598,6 +614,11 @@ fn simulate_command(
         None => icstudio_spice::SolverKind::Dense,
     };
     let adaptive = take_flag(args, "--adaptive");
+    // Parsed (and validated) here, before any analysis construction or
+    // simulation, so an invalid temperature is a usage error that never
+    // starts a run. `None` when absent: every run path below then keeps
+    // its historical `temperature_k: None`.
+    let temperature_k = optional_temperature_k(args)?;
     let persist = take_flag(args, "--persist");
     let param_specs = take_all_options(args, "--param")?;
     let param_overrides = parse_param_overrides(&param_specs)?;
@@ -700,7 +721,7 @@ fn simulate_command(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
-            icstudio_spice::run_netlist_simulation_with_solver(
+            icstudio_spice::run_netlist_simulation_with_temperature(
                 &path,
                 &flattened,
                 name,
@@ -710,6 +731,7 @@ fn simulate_command(
                 persist,
                 solver,
                 adaptive,
+                temperature_k,
             )
         }
         (Some(name), None, None) => {
@@ -722,7 +744,8 @@ fn simulate_command(
                 solver,
                 adaptive,
                 temperature_k: None,
-            };
+            }
+            .with_temperature_k(temperature_k);
             icstudio_spice::run_simulation(&path, &request)
         }
         (None, Some(netlist_file), Some(display)) => {
@@ -733,7 +756,7 @@ fn simulate_command(
                 ))
             })?;
             let top = netlist.top().to_string();
-            icstudio_spice::run_netlist_simulation_with_solver(
+            icstudio_spice::run_netlist_simulation_with_temperature(
                 &path,
                 &netlist,
                 &top,
@@ -743,6 +766,7 @@ fn simulate_command(
                 persist,
                 solver,
                 adaptive,
+                temperature_k,
             )
         }
         _ => {
@@ -9310,6 +9334,39 @@ fn result_json_number(value: f64) -> String {
     }
 }
 
+/// The optional `--temperature-celsius` value in kelvin.
+///
+/// Absent is `None` (the historical behaviour on every run path). When
+/// present the text must parse as a finite number and convert
+/// (`CELSIUS + 273.15`) to a finite, strictly positive kelvin temperature
+/// -- mirroring the spice validation (`finite/positive kelvin`) at the
+/// Celsius surface: `-273.15` itself (0 K) is out of range, as is anything
+/// below it. Every rejection is a usage error echoing the input text, a
+/// missing value included (`take_option` reports it before any parsing).
+fn optional_temperature_k(args: &mut Vec<String>) -> Result<Option<f64>, CliError> {
+    let Some(text) = take_option(args, "--temperature-celsius")? else {
+        return Ok(None);
+    };
+    let celsius = text.parse::<f64>().map_err(|_| {
+        usage(format!(
+            "--temperature-celsius requires a number, found '{text}'"
+        ))
+    })?;
+    if !celsius.is_finite() {
+        return Err(usage(format!(
+            "--temperature-celsius requires a finite number, found '{text}'"
+        )));
+    }
+    let kelvin = celsius + 273.15;
+    if !kelvin.is_finite() || kelvin <= 0.0 {
+        return Err(usage(format!(
+            "--temperature-celsius must be greater than -273.15 degrees Celsius \
+             (kelvin > 0), found '{text}' ({celsius} degrees Celsius = {kelvin} kelvin)"
+        )));
+    }
+    Ok(Some(kelvin))
+}
+
 /// A finite numeric option value.
 fn required_number(args: &mut Vec<String>, name: &str) -> Result<f64, CliError> {
     let text =
@@ -9530,6 +9587,7 @@ mod tests {
             "--netlist PATH",
             "--solver dense|sparse",
             "--adaptive",
+            "[--temperature-celsius CELSIUS]",
             "[--param NAME=VALUE]...",
             "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE",
             "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]...",
@@ -10130,6 +10188,312 @@ mod tests {
         // Final RC output agrees with the fixed-step reference.
         let difference = (signal_last(&fixed, "out") - signal_last(&adaptive, "out")).abs();
         assert!(difference < 5e-3, "final difference {difference}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A project root holding a stored NMOS common-source stage: a 1.8 V
+    /// supply through `rval` (default 10k, a schematic parameter so
+    /// `--param` can override it) to drain `d`, gate biased at 0.6 V, source
+    /// grounded. The `open_demo_bsim4` package declares only an `nmos`
+    /// model, so this (not the PMOS inverter) is the BSIM4 temperature
+    /// fixture; the drain voltage converts drain-current changes into a
+    /// node voltage the summary can show.
+    fn bsim_nmos_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-simulate-temperature-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "simulate-temperature-demo",
+            icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let stage = Schematic::new("bsimnmos")
+            .unwrap()
+            .with_port("d")
+            .unwrap()
+            .with_parameter("rval", "10k")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VG", DeviceKind::VoltageSource, nets(&["g", "0"]), "0.6")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("RD", DeviceKind::Resistor, nets(&["vdd", "d"]), "rval")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["d", "g", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &stage).expect("save schematic");
+        directory
+    }
+
+    #[test]
+    fn simulate_temperature_celsius_bsim_hot_drain_falls_and_run_id_changes() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "bsimnmos",
+            "--analysis",
+            "op",
+            "--package",
+            "open_demo_bsim4",
+        ];
+
+        // Absent temperature: the historical run, byte-identical on repeat
+        // (existing default-run tests elsewhere pin the same property for
+        // the Level-1 fixtures; here it is pinned for the BSIM4 package).
+        let (status, default_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let (status, again_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(again_out, default_out);
+        let default = summary(&default_out);
+        let default_run = default
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("default run id")
+            .to_string();
+        assert!(default_run.starts_with("bsimnmos-op-"), "{default_run}");
+        let nominal_drain = node_voltage(&default, "d");
+        assert_eq!(node_voltage(&default, "g"), 0.6);
+
+        // Explicit 27 C is the BSIM card nominal temperature (300.15 K):
+        // the voltages reproduce the absent-temperature run exactly, but
+        // the run id differs, because `Some(300.15)` is folded into the
+        // identity while absent adds nothing (see `run_input_text`).
+        let mut nominal_args: Vec<&str> = base.to_vec();
+        nominal_args.extend(["--temperature-celsius", "27"]);
+        let (status, out, err) = run_capture(&nominal_args);
+        assert_eq!(status, 0, "{err}");
+        let nominal = summary(&out);
+        assert_eq!(node_voltage(&nominal, "d"), nominal_drain);
+        assert_ne!(
+            nominal.get("runId").and_then(|value| value.as_str()),
+            Some(default_run.as_str())
+        );
+
+        // 125 C (398.15 K, +98 K over nominal). Direction from the BSIM4
+        // demo card equations (`icstudio-models`): KT1 = -1e-3 V/K lowers
+        // Vth by 98 mV, while UTE = -1.5 scales mobility by
+        // (398.15/300.15)^-1.5 ~= 0.65. At this bias (Vg = 0.6 V, drain
+        // near 1.4 V) the nominal overdrive is ~0.22 V, so the +98 mV
+        // overdrive growth (factor ~1.4, squared ~2.0 in saturation)
+        // outweighs the 0.65 mobility factor: drain current rises and
+        // the drain node, pulled up through RD, falls.
+        let mut hot_args: Vec<&str> = base.to_vec();
+        hot_args.extend(["--temperature-celsius", "125"]);
+        let (status, out, err) = run_capture(&hot_args);
+        assert_eq!(status, 0, "{err}");
+        let hot = summary(&out);
+        let hot_run = hot
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("hot run id");
+        assert!(hot_run.starts_with("bsimnmos-op-"), "{hot_run}");
+        assert_ne!(hot_run, default_run);
+        let hot_drain = node_voltage(&hot, "d");
+        assert!(
+            hot_drain < nominal_drain - 0.05,
+            "hot drain {hot_drain} should fall well below nominal {nominal_drain}"
+        );
+        // The gate node is source-driven and does not move.
+        assert_eq!(node_voltage(&hot, "g"), 0.6);
+        // No new summary member: the shape is the default run's shape,
+        // with only the run id (and the temperature-sensitive voltages)
+        // changed. The absent-temperature identity is the record of the
+        // corner, mirroring how solver/adaptive ride the run id.
+        for key in ["temperatureCelsius", "temperatureK", "temperature"] {
+            assert!(hot.get(key).is_none(), "summary gained '{key}': {out}");
+            assert!(default.get(key).is_none(), "summary gained '{key}': {out}");
+        }
+        assert!(hot.get("nodeVoltages").is_some());
+        assert_eq!(
+            hot.get("solver").and_then(|value| value.as_str()),
+            Some("dense")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_temperature_celsius_netlist_and_param_paths() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Netlist mode: flatten the stored stage to a SPICE file (the same
+        // helper pattern as the inverter netlist test) and run the file.
+        let top =
+            icstudio_schematic::SchematicStore::open(&root, "bsimnmos").expect("open bsimnmos");
+        let library = icstudio_spice::schematic_library(&root).expect("schematic library");
+        let flattened = icstudio_schematic::netlist(&top, &library).expect("flatten bsimnmos");
+        let text =
+            icstudio_netlist::SpiceWriter::canonical_text(&flattened).expect("canonical text");
+        let file = root.join("bsimnmos.spice");
+        std::fs::write(&file, text).expect("write netlist file");
+        let netlist = file.to_string_lossy().to_string();
+        let netlist_base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--netlist",
+            netlist.as_str(),
+            "--analysis",
+            "op",
+            "--package",
+            "open_demo_bsim4",
+        ];
+        let (status, out, err) = run_capture(&netlist_base);
+        assert_eq!(status, 0, "{err}");
+        let netlist_default = summary(&out);
+        let netlist_default_run = netlist_default
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("netlist default run id")
+            .to_string();
+        let mut hot_args: Vec<&str> = netlist_base.to_vec();
+        hot_args.extend(["--temperature-celsius", "125"]);
+        let (status, out, err) = run_capture(&hot_args);
+        assert_eq!(status, 0, "{err}");
+        let netlist_hot = summary(&out);
+        // Same direction as schematic mode: hotter, more drain current,
+        // lower drain node -- and its own run id.
+        assert!(
+            node_voltage(&netlist_hot, "d") < node_voltage(&netlist_default, "d") - 0.05,
+            "netlist hot drain {} vs default {}",
+            node_voltage(&netlist_hot, "d"),
+            node_voltage(&netlist_default, "d")
+        );
+        assert_ne!(
+            netlist_hot.get("runId").and_then(|value| value.as_str()),
+            Some(netlist_default_run.as_str())
+        );
+
+        // `--param` overridden path: `rval=20k` alone lowers the drain
+        // (larger drop across RD); adding 125 C lowers it further still
+        // (the same KT1-driven current rise), with a distinct run id.
+        let schematic_base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "bsimnmos",
+            "--analysis",
+            "op",
+            "--package",
+            "open_demo_bsim4",
+            "--param",
+            "rval=20k",
+        ];
+        let (status, out, err) = run_capture(&schematic_base);
+        assert_eq!(status, 0, "{err}");
+        let param_only = summary(&out);
+        let param_run = param_only
+            .get("runId")
+            .and_then(|value| value.as_str())
+            .expect("param run id")
+            .to_string();
+        let param_drain = node_voltage(&param_only, "d");
+        assert!(
+            param_drain < node_voltage(&netlist_default, "d"),
+            "20k drain {param_drain} should sit below the 10k drain {}",
+            node_voltage(&netlist_default, "d")
+        );
+
+        let mut combined_args: Vec<&str> = schematic_base.to_vec();
+        combined_args.extend(["--temperature-celsius", "125"]);
+        let (status, out, err) = run_capture(&combined_args);
+        assert_eq!(status, 0, "{err}");
+        let combined = summary(&out);
+        assert!(
+            node_voltage(&combined, "d") < param_drain - 0.05,
+            "combined hot drain {} vs param-only {param_drain}",
+            node_voltage(&combined, "d")
+        );
+        assert_ne!(
+            combined.get("runId").and_then(|value| value.as_str()),
+            Some(param_run.as_str())
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_temperature_celsius_rejects_invalid_values_before_any_run() {
+        let root = bsim_nmos_project();
+        let path = root.to_string_lossy().to_string();
+        let base = [
+            "simulate",
+            "--path",
+            path.as_str(),
+            "--schematic",
+            "bsimnmos",
+            "--analysis",
+            "op",
+            "--package",
+            "open_demo_bsim4",
+        ];
+
+        // Out-of-range (kelvin <= 0 after conversion), non-finite, and
+        // unparseable inputs are named usage errors echoing the value.
+        for value in ["-300", "-273.15", "abc", "inf", "nan"] {
+            let mut arguments: Vec<&str> = base.to_vec();
+            arguments.extend(["--temperature-celsius", value]);
+            let (status, out, err) = run_capture(&arguments);
+            assert_eq!(status, 1, "{value}");
+            assert!(out.is_empty(), "{value}");
+            assert!(err.contains("--temperature-celsius"), "{value}: {err}");
+            assert!(err.contains(&format!("'{value}'")), "{value}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{value}: {err}");
+        }
+
+        // The out-of-range message names the Celsius input and the bound.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.extend(["--temperature-celsius", "-300"]);
+        let (status, _, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(err.contains("-273.15"), "{err}");
+        assert!(err.contains("kelvin"), "{err}");
+
+        // A missing value never consumes the next option and is a usage
+        // error naming the option.
+        let mut arguments: Vec<&str> = base.to_vec();
+        arguments.push("--temperature-celsius");
+        let (status, out, err) = run_capture(&arguments);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("--temperature-celsius requires a value"),
+            "{err}"
+        );
+        assert!(err.contains("Usage: icstudio"), "{err}");
+
+        // No run was started: nothing was persisted.
+        assert!(!root.join(".icstudio/results").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
