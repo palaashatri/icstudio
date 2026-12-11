@@ -1104,7 +1104,7 @@ struct StoredDesigns {
     experiments: Vec<String>,
     /// First saved-experiment listing failure, shown as
     /// `error: <message>` in the shared `experiment-error` label (the
-    /// same slot show/delete failures use; see
+    /// same slot save/show/delete failures use; see
     /// [`Workbench::show_experiment`]). Kept out of `error` above so the
     /// experiment controls own their whole-list failure, as the
     /// technology operation errors own theirs in `technology-error`.
@@ -1586,6 +1586,47 @@ fn parse_simulate_yield_variations(text: &str) -> Result<Vec<Variation>, String>
     parse_simulate_variations(text, "yield")
 }
 
+/// Parses a Simulation-section Monte Carlo/yield seed field: an unsigned
+/// 64-bit integer, mirroring CLI `--seed` validation in both runs (the
+/// messages name `action` — `"monte carlo"` or `"yield"` — exactly as
+/// the inline parses in [`Workbench::run_montecarlo`] /
+/// [`Workbench::run_yield`] did). Shared by both runs and by the
+/// saved-experiment save (see [`Workbench::save_current_experiment`]),
+/// so a setup the panel runs is exactly a setup it can save.
+fn parse_simulate_seed(text: &str, action: &str) -> Result<u64, String> {
+    let text = text.trim();
+    text.parse::<u64>().map_err(|_| {
+        format!(
+            "simulate {action} --seed requires an unsigned 64-bit integer, \
+             found '{text}'"
+        )
+    })
+}
+
+/// Parses a Simulation-section Monte Carlo/yield samples field: an
+/// integer in `1..=`[`MAX_SIMULATE_MONTECARLO_SAMPLES`], mirroring CLI
+/// `--samples` validation in both runs (see [`parse_simulate_seed`] for
+/// the shared-message discipline). A non-integer and an out-of-range
+/// integer are distinct named errors, exactly as the inline parses in
+/// the two runs reported them, so a saved setup's `samples` always
+/// re-runs through CLI `experiment montecarlo|yield` unchanged.
+fn parse_simulate_samples(text: &str, action: &str) -> Result<usize, String> {
+    let text = text.trim();
+    let samples: usize = text.parse().map_err(|_| {
+        format!(
+            "simulate {action} --samples requires an integer between 1 and \
+             {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{text}'"
+        )
+    })?;
+    if !(1..=MAX_SIMULATE_MONTECARLO_SAMPLES).contains(&samples) {
+        return Err(format!(
+            "simulate {action} --samples must be between 1 and \
+             {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{text}'"
+        ));
+    }
+    Ok(samples)
+}
+
 /// Last Simulation-section Monte Carlo run (`Workbench::run_montecarlo`):
 /// one `(drawn parameters, Result)` per attempted sample, in draw order,
 /// plus the [`Summary`] over the successful sample values only and the
@@ -1797,9 +1838,27 @@ impl SimulateYieldReadout {
     }
 }
 
+/// One parsed Simulation-section optimize spec, in field order: the
+/// parameter name, its absolute `(low, high)` bounds as typed, and its
+/// typed `start` when the spec named one (`None` when the spec was
+/// `name=low:high` — the stored setup then omits `start` exactly as a
+/// CLI/MCP-saved spec without one does, and the run re-derives the
+/// midpoint default). Carried beside the normalized vector so a save
+/// can rebuild the stored `parameters[]` array from the same parse the
+/// run uses, with no second grammar (see
+/// [`Workbench::save_current_experiment`]).
+#[derive(Debug, Clone, PartialEq)]
+struct SimulateOptimizeSpec {
+    name: String,
+    low: f64,
+    high: f64,
+    start: Option<f64>,
+}
+
 /// The parsed Simulation-section optimize specs: the normalized unit-box
 /// vector the minimizer runs over, plus each parameter's actual
-/// `(low, high)` bounds for denormalizing candidates and the best values.
+/// `(low, high)` bounds for denormalizing candidates and the best values,
+/// plus the per-parameter specs in field order for a save.
 ///
 /// Mirrors the CLI's `ExperimentOptimizeParameters` in `icstudio-cli`
 /// (`parse_experiment_optimize_parameters`): each value is
@@ -1809,6 +1868,7 @@ impl SimulateYieldReadout {
 struct SimulateOptimizeParameters {
     normalized: Parameters,
     actual_bounds: BTreeMap<String, (f64, f64)>,
+    specs: Vec<SimulateOptimizeSpec>,
 }
 
 /// Parses the Simulation section's optimize specs field.
@@ -1844,6 +1904,7 @@ fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizePara
     let mut values: BTreeMap<String, f64> = BTreeMap::new();
     let mut bounds: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let mut actual_bounds: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut specs: Vec<SimulateOptimizeSpec> = Vec::new();
     for raw_entry in text.split(';') {
         let spec = raw_entry.trim();
         let invalid = |reason: String| {
@@ -1879,18 +1940,27 @@ fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizePara
                 "bounds for {parameter:?} must satisfy low < high, got ({low}, {high})"
             )));
         }
-        let start = match parts.get(2) {
-            Some(text) => finite_arg(text, "start value")?,
+        let typed_start = match parts.get(2) {
+            Some(text) => Some(finite_arg(text, "start value")?),
+            None => None,
+        };
+        let start = typed_start.unwrap_or_else(
             // The documented default start: the midpoint of the bounds
             // (halved before summing so huge finite bounds cannot overflow).
-            None => low / 2.0 + high / 2.0,
-        };
+            || low / 2.0 + high / 2.0,
+        );
         if values.contains_key(parameter) {
             return Err(format!(
                 "duplicate simulate optimize param '{parameter}' in '{spec}'; \
                  each parameter may be optimized only once"
             ));
         }
+        specs.push(SimulateOptimizeSpec {
+            name: parameter.to_string(),
+            low,
+            high,
+            start: typed_start,
+        });
         // Normalize the start into the unit box; `minimize` clamps it back
         // into [0, 1] before evaluating, as it clamped the absolute start
         // into its bounds in the CLI's pre-normalization behaviour.
@@ -1904,6 +1974,7 @@ fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizePara
     Ok(SimulateOptimizeParameters {
         normalized,
         actual_bounds,
+        specs,
     })
 }
 
@@ -2059,6 +2130,25 @@ fn parse_simulate_optimize_tolerance(text: &str) -> Result<f64, String> {
         ));
     }
     Ok(value)
+}
+
+/// Parses the Simulation section's optimize target field: a finite
+/// number, mirroring CLI `experiment optimize --target` validation
+/// (see [`Workbench::run_optimize`], whose inline parse this extracts
+/// verbatim). Shared by the optimize run and its saved-experiment save
+/// (see [`Workbench::save_current_experiment`]), so the stored
+/// `target` is exactly the number the panel would optimize toward.
+fn parse_simulate_optimize_target(text: &str) -> Result<f64, String> {
+    let text = text.trim();
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
+        .ok_or_else(|| {
+            format!(
+                "simulate optimize --target requires a finite number, \
+                 found '{text}'"
+            )
+        })
 }
 
 /// Parses the Simulation section's sensitivity params field.
@@ -4727,6 +4817,15 @@ struct SchematicForm {
     /// Run-only simulation parameter overrides (`name=value;name=value`),
     /// read by every Simulate run and never applied to the schematic.
     simulate_params: Entity<InputState>,
+    /// Shared saved-experiment name, read by every Save button in the
+    /// Simulation section (`inspector-simulate-experiment-name-input`,
+    /// the one name field at the top of the experiment area): each
+    /// action row's Save button stores that row's current panel setup
+    /// under this name (create-only; see
+    /// [`Workbench::save_current_experiment`]). One field serves all
+    /// five kinds, so renaming a setup is a single edit whichever row
+    /// saves it.
+    experiment_name: Entity<InputState>,
     /// Corners sweep parameter name, read by every Corners run.
     corners_param: Entity<InputState>,
     /// Corners sweep values (comma-separated, verbatim entries), read by
@@ -5223,16 +5322,27 @@ pub struct Workbench {
     technology_selected_revision: Option<u64>,
     /// Last successful saved-experiment show confirmation, rendered in
     /// the `experiment-show-confirmation` label; cleared by the next
-    /// saved-experiment failure or by a delete success.
+    /// saved-experiment failure or by a delete/save success.
     experiment_show_confirmation: Option<String>,
     /// Last successful saved-experiment delete confirmation, rendered
     /// in the `experiment-delete-confirmation` label; cleared by the
-    /// next saved-experiment failure or by a show success.
+    /// next saved-experiment failure or by a show/save success.
     experiment_delete_confirmation: Option<String>,
-    /// Last saved-experiment show/delete failure, rendered as
+    /// Last successful saved-experiment save confirmation, rendered
+    /// in the `experiment-save-confirmation` label; cleared by the
+    /// next saved-experiment failure or by a show/delete success.
+    /// Saving a setup from the Simulation panel's current fields (see
+    /// [`Workbench::save_current_experiment`]) records
+    /// `saved experiment '<name>' (<kind>)` here and refreshes the
+    /// stored listing so the new setup's Show button appears; it does
+    /// not auto-load the just-saved setup (the panel already holds
+    /// exactly those fields, and no shown-experiment selection is
+    /// remembered for running).
+    experiment_save_confirmation: Option<String>,
+    /// Last saved-experiment save/show/delete failure, rendered as
     /// `error: <message>` in the shared `experiment-error` label;
     /// cleared by the next saved-experiment success. This one shared
-    /// error is deliberate (the two confirmations above stay
+    /// error is deliberate (the three confirmations above stay
     /// distinct): the controls are one compact block, so a single
     /// error line is the latest outcome of whichever operation just
     /// ran — the same convention as `technology_error`. A whole-list
@@ -5714,6 +5824,7 @@ impl Workbench {
             technology_selected_revision: None,
             experiment_show_confirmation: None,
             experiment_delete_confirmation: None,
+            experiment_save_confirmation: None,
             experiment_error: None,
             experiment_panel_load: None,
         };
@@ -10420,35 +10531,20 @@ impl Workbench {
                 Some("simulate monte carlo requires a non-empty measure value".to_string());
             return;
         }
-        let seed_text = seed_text.trim();
-        let seed: u64 = match seed_text.parse() {
+        let seed = match parse_simulate_seed(&seed_text, "monte carlo") {
             Ok(seed) => seed,
-            Err(_) => {
-                self.last_error = Some(format!(
-                    "simulate monte carlo --seed requires an unsigned 64-bit integer, \
-                     found '{seed_text}'"
-                ));
+            Err(error) => {
+                self.last_error = Some(error);
                 return;
             }
         };
-        let samples_text = samples_text.trim();
-        let samples_count: usize = match samples_text.parse() {
+        let samples_count = match parse_simulate_samples(&samples_text, "monte carlo") {
             Ok(samples) => samples,
-            Err(_) => {
-                self.last_error = Some(format!(
-                    "simulate monte carlo --samples requires an integer between 1 and \
-                     {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
-                ));
+            Err(error) => {
+                self.last_error = Some(error);
                 return;
             }
         };
-        if !(1..=MAX_SIMULATE_MONTECARLO_SAMPLES).contains(&samples_count) {
-            self.last_error = Some(format!(
-                "simulate monte carlo --samples must be between 1 and \
-                 {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
-            ));
-            return;
-        }
         let variations = match parse_simulate_montecarlo_variations(&variations_text) {
             Ok(variations) => variations,
             Err(error) => {
@@ -10567,35 +10663,20 @@ impl Workbench {
             self.last_error = Some("simulate yield requires a non-empty measure value".to_string());
             return;
         }
-        let seed_text = seed_text.trim();
-        let seed: u64 = match seed_text.parse() {
+        let seed = match parse_simulate_seed(&seed_text, "yield") {
             Ok(seed) => seed,
-            Err(_) => {
-                self.last_error = Some(format!(
-                    "simulate yield --seed requires an unsigned 64-bit integer, \
-                     found '{seed_text}'"
-                ));
+            Err(error) => {
+                self.last_error = Some(error);
                 return;
             }
         };
-        let samples_text = samples_text.trim();
-        let samples_count: usize = match samples_text.parse() {
+        let samples_count = match parse_simulate_samples(&samples_text, "yield") {
             Ok(samples) => samples,
-            Err(_) => {
-                self.last_error = Some(format!(
-                    "simulate yield --samples requires an integer between 1 and \
-                     {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
-                ));
+            Err(error) => {
+                self.last_error = Some(error);
                 return;
             }
         };
-        if !(1..=MAX_SIMULATE_MONTECARLO_SAMPLES).contains(&samples_count) {
-            self.last_error = Some(format!(
-                "simulate yield --samples must be between 1 and \
-                 {MAX_SIMULATE_MONTECARLO_SAMPLES}, found '{samples_text}'"
-            ));
-            return;
-        }
         let variations = match parse_simulate_yield_variations(&variations_text) {
             Ok(variations) => variations,
             Err(error) => {
@@ -10727,14 +10808,10 @@ impl Workbench {
                 Some("simulate optimize requires a non-empty measure value".to_string());
             return;
         }
-        let target_text = target_text.trim();
-        let target: f64 = match target_text.parse::<f64>() {
-            Ok(target) if target.is_finite() => target,
-            _ => {
-                self.last_error = Some(format!(
-                    "simulate optimize --target requires a finite number, \
-                     found '{target_text}'"
-                ));
+        let target = match parse_simulate_optimize_target(&target_text) {
+            Ok(target) => target,
+            Err(error) => {
+                self.last_error = Some(error);
                 return;
             }
         };
@@ -10956,6 +11033,11 @@ impl Workbench {
             parameter_key: cx.new(|cx| InputState::new(window, cx)),
             parameter_value: cx.new(|cx| InputState::new(window, cx)),
             simulate_params: cx.new(|cx| InputState::new(window, cx)),
+            // The shared saved-experiment name starts blank: a save
+            // with no name typed is the named blank-name error, never
+            // an implicit default name (see
+            // `Workbench::save_current_experiment`).
+            experiment_name: cx.new(|cx| InputState::new(window, cx)),
             corners_param: cx.new(|cx| match corners_param {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
@@ -16690,10 +16772,10 @@ impl Workbench {
     /// panel field unchanged. On success the confirmation is recorded
     /// in `experiment_show_confirmation` — rendered in the
     /// `experiment-show-confirmation` label — the shared
-    /// `experiment_error` and the delete confirmation are cleared,
-    /// and the confirmation is returned. On failure the message is
-    /// recorded in `experiment_error`, both confirmations and any
-    /// queued load are cleared, and nothing is written.
+    /// `experiment_error` and the delete/save confirmations are
+    /// cleared, and the confirmation is returned. On failure the
+    /// message is recorded in `experiment_error`, all confirmations
+    /// and any queued load are cleared, and nothing is written.
     pub fn show_experiment(&mut self, name: &str) -> Result<String, String> {
         match self.show_experiment_inner(name) {
             Ok((confirmation, load)) => {
@@ -16701,12 +16783,14 @@ impl Workbench {
                 self.experiment_error = None;
                 self.experiment_show_confirmation = Some(confirmation.clone());
                 self.experiment_delete_confirmation = None;
+                self.experiment_save_confirmation = None;
                 Ok(confirmation)
             }
             Err(message) => {
                 self.experiment_panel_load = None;
                 self.experiment_show_confirmation = None;
                 self.experiment_delete_confirmation = None;
+                self.experiment_save_confirmation = None;
                 self.experiment_error = Some(message.clone());
                 Err(message)
             }
@@ -16773,12 +16857,12 @@ impl Workbench {
     /// the name as validated by the store) is recorded in
     /// `experiment_delete_confirmation` — rendered in the
     /// `experiment-delete-confirmation` label — the shared
-    /// `experiment_error` and the show confirmation are cleared, any
-    /// queued panel load from an earlier show is discarded, the
-    /// stored listing is refreshed so the deleted setup's buttons
-    /// disappear, and the confirmation is returned. On failure the
-    /// message is recorded in `experiment_error`, both confirmations
-    /// are cleared, and nothing is removed.
+    /// `experiment_error` and the show/save confirmations are
+    /// cleared, any queued panel load from an earlier show is
+    /// discarded, the stored listing is refreshed so the deleted
+    /// setup's buttons disappear, and the confirmation is returned.
+    /// On failure the message is recorded in `experiment_error`,
+    /// all confirmations are cleared, and nothing is removed.
     pub fn delete_experiment(&mut self, name: &str) -> Result<String, String> {
         match self.delete_experiment_inner(name) {
             Ok(confirmation) => {
@@ -16788,12 +16872,14 @@ impl Workbench {
                 self.experiment_error = None;
                 self.experiment_show_confirmation = None;
                 self.experiment_delete_confirmation = Some(confirmation.clone());
+                self.experiment_save_confirmation = None;
                 self.refresh_stored();
                 Ok(confirmation)
             }
             Err(message) => {
                 self.experiment_show_confirmation = None;
                 self.experiment_delete_confirmation = None;
+                self.experiment_save_confirmation = None;
                 self.experiment_error = Some(message.clone());
                 Err(message)
             }
@@ -16837,6 +16923,172 @@ impl Workbench {
     /// [`Workbench::delete_experiment`]).
     fn apply_experiment_delete(&mut self, name: &str, cx: &mut Context<Self>) {
         let _ = self.delete_experiment(name);
+        cx.notify();
+    }
+
+    /// Saves the Simulation panel's current setup for `kind`
+    /// (`corners`/`montecarlo`/`optimize`/`sensitivity`/`yield`) as a
+    /// saved experiment under the shared experiment-name field,
+    /// mirroring CLI `experiment save` / MCP `experiment.save`
+    /// through the shared [`ExperimentStore::save_new`] (create-only;
+    /// a clobber is the store's named `experiment '<name>' already
+    /// exists`).
+    ///
+    /// The spec JSON is built from the current field texts by
+    /// [`experiment_save_spec`], reusing the panel parsers each run
+    /// uses, with the schematic name taken from the open editable
+    /// session and the shared corners measure field as every kind's
+    /// `measure` (the documented field coupling the runs already
+    /// use). Save-time validation is the panel grammar plus the
+    /// store's shallow spec validation, exactly as a CLI/MCP save:
+    /// declared-parameter, bounds-ordering beyond the parsers'
+    /// checks, sample-range, and duplicate semantics stay run-time
+    /// checks, so a setup saved here re-runs through CLI
+    /// `experiment run` by the same argv synthesis as a CLI-saved
+    /// one. Nothing is simulated and no schematic is modified.
+    ///
+    /// Options that the panel fields prefill only when non-blank:
+    /// optimize `maxIterations`/`tolerance` are stored only when
+    /// their fields are non-blank (an untouched prefilled field
+    /// therefore stores the library defaults explicitly, which run
+    /// identically to absent), and sensitivity `stepScale` likewise
+    /// is included iff its field text is non-blank (documented
+    /// choice; a blank field stores no `stepScale` and the run
+    /// applies its default 1.0). Sensitivity nominal values are
+    /// never stored: a saved sensitivity setup names parameters
+    /// only, and the run re-reads their declared values from the
+    /// schematic, exactly as CLI/MCP saved sensitivity setups do.
+    ///
+    /// Bounds and errors: an editable store-backed session with a
+    /// created form is required, mirroring the run actions (without
+    /// one this is `no editable schematic is open`, and the GUI
+    /// renders no name field or Save buttons at all, exactly like
+    /// the run buttons of an ephemeral/read-only canvas); with no
+    /// project root open it is `no project root is open` (the
+    /// neighbours' ordering: session first, then project root). A
+    /// blank (trimmed-empty) experiment name is the named error
+    /// `simulate experiment save requires a non-empty experiment
+    /// name`; invalid names and shallow-spec failures are the
+    /// store's own named messages; parse failures are the panel
+    /// parsers' named errors echoing the field. Every failure
+    /// lands in the shared `experiment_error` slot, clears all
+    /// three experiment confirmations, and stores nothing.
+    ///
+    /// On success the confirmation
+    /// (`saved experiment '<name>' (<kind>)`, the name as validated
+    /// by the store) is recorded in `experiment_save_confirmation`
+    /// — rendered in the `experiment-save-confirmation` label — the
+    /// shared error and the show/delete confirmations are cleared,
+    /// and the stored listing is refreshed so the new setup's Show
+    /// button appears. Saving does not auto-load the just-saved
+    /// setup into the panel (the panel already holds exactly those
+    /// fields) and remembers no selection for running: saved
+    /// setups run via CLI/MCP (`experiment run` / `experiment.run`),
+    /// as with show/delete.
+    pub fn save_current_experiment(
+        &mut self,
+        kind: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        let result = match self.experiment_save_texts(cx) {
+            Some(texts) => self.save_experiment_inner(kind, &texts),
+            None => Err("no editable schematic is open".to_string()),
+        };
+        match result {
+            Ok(confirmation) => {
+                self.experiment_error = None;
+                self.experiment_show_confirmation = None;
+                self.experiment_delete_confirmation = None;
+                self.experiment_save_confirmation = Some(confirmation.clone());
+                self.refresh_stored();
+                Ok(confirmation)
+            }
+            Err(message) => {
+                self.experiment_show_confirmation = None;
+                self.experiment_delete_confirmation = None;
+                self.experiment_save_confirmation = None;
+                self.experiment_error = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// The current panel field texts a save reads, plus the open
+    /// session's schematic name: `None` when no editable schematic
+    /// session with a created form is open (the same requirement
+    /// the run actions enforce; see
+    /// [`Workbench::save_current_experiment`]).
+    fn experiment_save_texts(&self, cx: &Context<Self>) -> Option<ExperimentSaveTexts> {
+        let session = self.schematic.as_ref()?.session.as_ref()?;
+        let form = session.form.as_ref()?;
+        Some(ExperimentSaveTexts {
+            schematic: session.name.clone(),
+            experiment_name: form.experiment_name.read(cx).value().to_string(),
+            corners_param: form.corners_param.read(cx).value().to_string(),
+            corners_values: form.corners_values.read(cx).value().to_string(),
+            corners_measure: form.corners_measure.read(cx).value().to_string(),
+            monte_carlo_seed: form.monte_carlo_seed.read(cx).value().to_string(),
+            monte_carlo_samples: form.monte_carlo_samples.read(cx).value().to_string(),
+            monte_carlo_variations: form.monte_carlo_variations.read(cx).value().to_string(),
+            yield_spec: form.yield_spec.read(cx).value().to_string(),
+            optimize_params: form.optimize_params.read(cx).value().to_string(),
+            optimize_target: form.optimize_target.read(cx).value().to_string(),
+            optimize_max_iterations: form.optimize_max_iterations.read(cx).value().to_string(),
+            optimize_tolerance: form.optimize_tolerance.read(cx).value().to_string(),
+            sensitivity_params: form.sensitivity_params.read(cx).value().to_string(),
+            sensitivity_step_scale: form.sensitivity_step_scale.read(cx).value().to_string(),
+        })
+    }
+
+    /// Blank-name check, spec build, and the create-only store save
+    /// of [`Workbench::save_current_experiment`], in CLI order (see
+    /// there). The store re-validates the (trimmed) name and the
+    /// spec shallowly and refuses a clobber before writing anything.
+    fn save_experiment_inner(
+        &self,
+        kind: &str,
+        texts: &ExperimentSaveTexts,
+    ) -> Result<String, String> {
+        let root = self
+            .project_root
+            .clone()
+            .ok_or_else(|| "no project root is open".to_string())?;
+        let name = texts.experiment_name.trim();
+        if name.is_empty() {
+            return Err(
+                "simulate experiment save requires a non-empty experiment name".to_string(),
+            );
+        }
+        let spec = experiment_save_spec(kind, texts)?;
+        let stored =
+            ExperimentStore::save_new(&root, name, kind, &spec).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "saved experiment '{}' ({})",
+            stored.name, stored.kind
+        ))
+    }
+
+    /// Applies a Simulation-panel Save button click to
+    /// [`Workbench::save_current_experiment`] for `kind`. The form
+    /// is created first when a session exists but has not rendered
+    /// yet (the same path `apply_experiment_show` takes), so the
+    /// click reads the fields the panel shows; with no editable
+    /// schematic open the buttons are not rendered at all and this
+    /// is unreachable from the GUI. The outcome lands in
+    /// `experiment_save_confirmation` / `experiment_error` and the
+    /// refreshed listing (see `save_current_experiment`); the
+    /// typed fields (including the name) are kept on success and on
+    /// failure, so re-clicking with the same name is the
+    /// duplicate-name error and a failed field can be corrected in
+    /// place.
+    fn apply_experiment_save(
+        &mut self,
+        kind: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_form(window, cx);
+        let _ = self.save_current_experiment(kind, cx);
         cx.notify();
     }
 
@@ -19001,7 +19253,7 @@ struct StoredTechnologyControls<'a> {
     error: Option<&'a str>,
 }
 
-/// Borrowed state the saved-experiment show/delete controls render
+/// Borrowed state the saved-experiment save/show/delete controls render
 /// (see [`Workbench::show_experiment`] and
 /// [`Workbench::delete_experiment`]). Show loads the setup's spec
 /// into the Simulation panel fields; running a saved setup from the
@@ -19022,8 +19274,11 @@ struct StoredExperimentControls<'a> {
     /// Last delete confirmation, shown in
     /// `experiment-delete-confirmation`.
     delete_confirmation: Option<&'a str>,
-    /// Last show/delete failure, shown as `error: <message>` in the
-    /// shared `experiment-error` label.
+    /// Last save confirmation, shown in
+    /// `experiment-save-confirmation`.
+    save_confirmation: Option<&'a str>,
+    /// Last save/show/delete failure, shown as `error: <message>` in
+    /// the shared `experiment-error` label.
     error: Option<&'a str>,
 }
 
@@ -19038,6 +19293,7 @@ impl StoredExperimentControls<'_> {
         !self.experiments.is_empty()
             || self.show_confirmation.is_some()
             || self.delete_confirmation.is_some()
+            || self.save_confirmation.is_some()
             || self.error.is_some()
             || self.list_error.is_some()
     }
@@ -20412,6 +20668,300 @@ fn experiment_push_monte_carlo_load(
     Ok(())
 }
 
+/// The current Simulation-panel field texts a saved-experiment save
+/// reads (see [`Workbench::save_current_experiment`]): the shared
+/// experiment name, the open session's schematic name, and every
+/// experiment field's text at click time. Pure data, so the spec
+/// builder below is testable without a window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExperimentSaveTexts {
+    /// Open session's schematic name (the spec's `schematic`).
+    schematic: String,
+    /// Shared experiment name field text.
+    experiment_name: String,
+    /// Corners param field text.
+    corners_param: String,
+    /// Corners values field text (comma-separated, verbatim entries).
+    corners_values: String,
+    /// Shared measure-node field text (every kind's `measure`).
+    corners_measure: String,
+    /// Monte Carlo seed field text (shared with yield).
+    monte_carlo_seed: String,
+    /// Monte Carlo samples field text (shared with yield).
+    monte_carlo_samples: String,
+    /// Monte Carlo variations field text (shared with yield).
+    monte_carlo_variations: String,
+    /// Yield spec field text (`LOW:HIGH`).
+    yield_spec: String,
+    /// Optimize specs field text.
+    optimize_params: String,
+    /// Optimize target field text.
+    optimize_target: String,
+    /// Optimize max-iterations field text (stored only when non-blank).
+    optimize_max_iterations: String,
+    /// Optimize tolerance field text (stored only when non-blank).
+    optimize_tolerance: String,
+    /// Sensitivity params field text.
+    sensitivity_params: String,
+    /// Sensitivity step-scale field text (stored only when non-blank).
+    sensitivity_step_scale: String,
+}
+
+/// A JSON string literal for `value`, through the platform JSON
+/// escaper (the same spelling the store's canonical writer uses), so
+/// a spec built as text and re-parsed below round-trips any typed
+/// text — quotes, backslashes, corner-value strings — exactly.
+fn experiment_json_string(value: &str) -> String {
+    format!("\"{}\"", icstudio_platform::json::escape(value))
+}
+
+/// A finite `f64` as JSON number text, mirroring CLI `json_number`
+/// (`icstudio-cli`): `0` for either zero, else the `Display`
+/// spelling. Callers only pass parser-validated finite values, and
+/// the spelling is always a valid JSON number a CLI/MCP saved spec
+/// could carry, so the stored numbers re-run through
+/// `experiment run` argv synthesis (which re-parses the stored text
+/// as `f64`) at exactly the parsed value.
+fn experiment_json_number(value: f64) -> String {
+    if value == 0.0 {
+        "0".to_string()
+    } else {
+        format!("{value}")
+    }
+}
+
+/// One montecarlo/yield variation entry as stored-spec JSON:
+/// `{"parameter":name,"uniform":{"low":..,"high":..}}` or the
+/// `normal` form — the nested shape `ExperimentStore` shallow-
+/// validates and CLI/MCP run synthesis rebuilds as
+/// `--variation PARAM=uniform(LOW,HIGH)|normal(MEAN,STDDEV)`.
+fn experiment_variation_json(variation: &Variation) -> String {
+    let parameter = experiment_json_string(&variation.parameter);
+    match &variation.distribution {
+        Distribution::Uniform { low, high } => format!(
+            "{{\"parameter\":{parameter},\"uniform\":{{\"low\":{},\"high\":{}}}}}",
+            experiment_json_number(*low),
+            experiment_json_number(*high)
+        ),
+        Distribution::Normal { mean, stddev } => format!(
+            "{{\"parameter\":{parameter},\"normal\":{{\"mean\":{},\"stddev\":{}}}}}",
+            experiment_json_number(*mean),
+            experiment_json_number(*stddev)
+        ),
+    }
+}
+
+/// Builds the stored spec JSON for `kind` from the current panel
+/// field texts `texts` (see [`Workbench::save_current_experiment`]
+/// for the save contract this serves).
+///
+/// Per kind (panel field -> spec member), in each run's CLI
+/// validation order so the first bad field names the error:
+///
+/// - corners: `schematic` (open session), `param` (corners param
+///   field, trimmed), `values` (corners values verbatim strings,
+///   [`parse_simulate_corner_values`]), `measure` (shared measure
+///   field, trimmed).
+/// - montecarlo: `schematic`, `measure`, `seed` ([`parse_simulate_seed`]),
+///   `samples` ([`parse_simulate_samples`]), `variations` (nested
+///   objects rebuilt from the structured variations the shared
+///   [`parse_simulate_montecarlo_variations`] parser returns).
+/// - optimize: `schematic`, `measure`, `target`
+///   ([`parse_simulate_optimize_target`]), `parameters`
+///   (`{name,low,high,start?}` objects from
+///   [`parse_simulate_optimize_parameters`]' [`SimulateOptimizeSpec`]
+///   list, in field order), and `maxIterations`/`tolerance` only
+///   when their fields are non-blank (parsed by
+///   [`parse_simulate_optimize_max_iterations`] /
+///   [`parse_simulate_optimize_tolerance`]).
+/// - sensitivity: `schematic`, `measure`, `parameters` (names from
+///   [`parse_simulate_sensitivity_params`]), and `stepScale` only
+///   when its field is non-blank (parsed by
+///   [`parse_simulate_sensitivity_step_scale`]; the documented
+///   decision on [`Workbench::save_current_experiment`]). Nominal
+///   parameter values are not stored.
+/// - yield: montecarlo fields (through the yield-labelled parsers)
+///   plus `spec:{low,high}` from [`parse_simulate_yield_spec`].
+///
+/// The JSON text is assembled with the platform escaper and parsed
+/// back through the platform reader (the UI cannot construct
+/// `JsonObject` members directly), so number spellings are the
+/// parsers' validated values in CLI `json_number` form and strings
+/// survive exactly. An unknown `kind` is the store's named
+/// unknown-kind error. Validation beyond the panel grammars is the
+/// store's shallow check at save (see `save_experiment_inner`).
+fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonValue, String> {
+    let schematic = experiment_json_string(&texts.schematic);
+    // The shared measure field, trimmed once per kind with that
+    // kind's run wording (see the run actions).
+    let measure = |action: &str| -> Result<String, String> {
+        let measure = texts.corners_measure.trim();
+        if measure.is_empty() {
+            return Err(format!(
+                "simulate {action} requires a non-empty measure value"
+            ));
+        }
+        Ok(measure.to_string())
+    };
+    let text = match kind {
+        "corners" => {
+            let parameter = texts.corners_param.trim();
+            if parameter.is_empty() {
+                return Err("simulate corners requires a non-empty param value".to_string());
+            }
+            let measure = measure("corners")?;
+            let values = parse_simulate_corner_values(&texts.corners_values)?;
+            let values = values
+                .iter()
+                .map(|value| experiment_json_string(value))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"schematic\":{schematic},\"param\":{},\"values\":[{values}],\
+                 \"measure\":{}}}",
+                experiment_json_string(parameter),
+                experiment_json_string(&measure)
+            )
+        }
+        "montecarlo" => {
+            let measure = measure("monte carlo")?;
+            let seed = parse_simulate_seed(&texts.monte_carlo_seed, "monte carlo")?;
+            let samples = parse_simulate_samples(&texts.monte_carlo_samples, "monte carlo")?;
+            let variations = parse_simulate_montecarlo_variations(&texts.monte_carlo_variations)?;
+            let variations = variations
+                .iter()
+                .map(experiment_variation_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"schematic\":{schematic},\"measure\":{},\"seed\":{seed},\
+                 \"samples\":{samples},\"variations\":[{variations}]}}",
+                experiment_json_string(&measure)
+            )
+        }
+        "yield" => {
+            let measure = measure("yield")?;
+            let seed = parse_simulate_seed(&texts.monte_carlo_seed, "yield")?;
+            let samples = parse_simulate_samples(&texts.monte_carlo_samples, "yield")?;
+            let variations = parse_simulate_yield_variations(&texts.monte_carlo_variations)?;
+            let variations = variations
+                .iter()
+                .map(experiment_variation_json)
+                .collect::<Vec<_>>()
+                .join(",");
+            let (low, high) = parse_simulate_yield_spec(&texts.yield_spec)?;
+            format!(
+                "{{\"schematic\":{schematic},\"measure\":{},\"seed\":{seed},\
+                 \"samples\":{samples},\"variations\":[{variations}],\
+                 \"spec\":{{\"low\":{},\"high\":{}}}}}",
+                experiment_json_string(&measure),
+                experiment_json_number(low),
+                experiment_json_number(high)
+            )
+        }
+        "optimize" => {
+            let measure = measure("optimize")?;
+            let target = parse_simulate_optimize_target(&texts.optimize_target)?;
+            let max_iterations = if texts.optimize_max_iterations.trim().is_empty() {
+                // Stored only when the field is non-blank (see
+                // the docs above): a blank field means the CLI
+                // default at run time, exactly as absent does.
+                None
+            } else {
+                Some(parse_simulate_optimize_max_iterations(
+                    &texts.optimize_max_iterations,
+                )?)
+            };
+            let tolerance = if texts.optimize_tolerance.trim().is_empty() {
+                None
+            } else {
+                Some(parse_simulate_optimize_tolerance(
+                    &texts.optimize_tolerance,
+                )?)
+            };
+            let specs = parse_simulate_optimize_parameters(&texts.optimize_params)?;
+            let parameters = specs
+                .specs
+                .iter()
+                .map(|spec| {
+                    let mut parameter = format!(
+                        "{{\"name\":{},\"low\":{},\"high\":{}",
+                        experiment_json_string(&spec.name),
+                        experiment_json_number(spec.low),
+                        experiment_json_number(spec.high)
+                    );
+                    if let Some(start) = spec.start {
+                        parameter
+                            .push_str(&format!(",\"start\":{}", experiment_json_number(start)));
+                    }
+                    parameter.push('}');
+                    parameter
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut text = format!(
+                "{{\"schematic\":{schematic},\"measure\":{},\"target\":{},\
+                 \"parameters\":[{parameters}]",
+                experiment_json_string(&measure),
+                experiment_json_number(target)
+            );
+            if let Some(max_iterations) = max_iterations {
+                text.push_str(&format!(",\"maxIterations\":{max_iterations}"));
+            }
+            if let Some(tolerance) = tolerance {
+                text.push_str(&format!(
+                    ",\"tolerance\":{}",
+                    experiment_json_number(tolerance)
+                ));
+            }
+            text.push('}');
+            text
+        }
+        "sensitivity" => {
+            let measure = measure("sensitivity")?;
+            // `stepScale` is included iff the field text is
+            // non-blank (the documented decision above): the run
+            // parser maps blank to the 1.0 default, so a blank
+            // field stores no member and runs at that default,
+            // while any typed value (including the prefilled "1")
+            // is stored at its parsed value.
+            let step_scale = if texts.sensitivity_step_scale.trim().is_empty() {
+                None
+            } else {
+                Some(parse_simulate_sensitivity_step_scale(
+                    &texts.sensitivity_step_scale,
+                )?)
+            };
+            let parameters = parse_simulate_sensitivity_params(&texts.sensitivity_params)?;
+            let parameters = parameters
+                .iter()
+                .map(|name| experiment_json_string(name))
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut text = format!(
+                "{{\"schematic\":{schematic},\"measure\":{},\"parameters\":[{parameters}]",
+                experiment_json_string(&measure)
+            );
+            if let Some(step_scale) = step_scale {
+                text.push_str(&format!(
+                    ",\"stepScale\":{}",
+                    experiment_json_number(step_scale)
+                ));
+            }
+            text.push('}');
+            text
+        }
+        other => {
+            return Err(format!(
+                "unknown experiment kind '{other}'; expected 'corners', 'montecarlo', \
+                 'optimize', 'sensitivity', or 'yield'"
+            ));
+        }
+    };
+    icstudio_platform::json::parse(&text)
+        .map_err(|error| format!("invalid experiment spec: {error}"))
+}
+
 /// Extracts the Simulation-panel load for one stored experiment:
 /// the `(field, text)` assignments a successful show fills, in the
 /// order documented on [`Workbench::show_experiment`].
@@ -20621,7 +21171,7 @@ fn experiment_summary(stored: &StoredExperiment) -> String {
     )
 }
 
-/// Saved-experiment show/delete controls under the stored-technology
+/// Saved-experiment save/show/delete controls under the stored-technology
 /// controls (see [`Workbench::show_experiment`] and
 /// [`Workbench::delete_experiment`] for the CLI/MCP-mirroring
 /// semantics).
@@ -20631,9 +21181,13 @@ fn experiment_summary(stored: &StoredExperiment) -> String {
 /// compact delete button beside it on the same row,
 /// `experiment-delete-<name>` (labelled `\u{00d7}`); show
 /// confirmation `experiment-show-confirmation`; delete confirmation
-/// `experiment-delete-confirmation`; the one shared failure label
-/// `experiment-error` (`error: <message>`) for show, delete, and a
-/// whole-list listing failure; and, when truncated, the exact-count
+/// `experiment-delete-confirmation`; save confirmation
+/// `experiment-save-confirmation` (for a setup saved from the
+/// Simulation panel's Save buttons; see
+/// [`Workbench::save_current_experiment`]); the one shared failure
+/// label `experiment-error` (`error: <message>`) for save, show,
+/// delete, and a whole-list listing failure; and, when truncated,
+/// the exact-count
 /// `experiment-list-count` note. The delete label is a single
 /// multiplication-sign glyph so name + delete fit the narrow panel
 /// on one row (width measured by the tests using ordinary short
@@ -20674,6 +21228,7 @@ fn stored_experiment_controls(
         list_error,
         show_confirmation,
         delete_confirmation,
+        save_confirmation,
         error,
     } = controls_state;
     let mut controls = div().flex().flex_col().gap(gpui_kit::px(space.xs));
@@ -20743,6 +21298,14 @@ fn stored_experiment_controls(
         controls = controls.child(
             Label::new(confirmation.to_string())
                 .id("experiment-delete-confirmation")
+                .text_size(gpui_kit::px(type_.caption))
+                .text_color(ink(palette.success)),
+        );
+    }
+    if let Some(confirmation) = save_confirmation {
+        controls = controls.child(
+            Label::new(confirmation.to_string())
+                .id("experiment-save-confirmation")
                 .text_size(gpui_kit::px(type_.caption))
                 .text_color(ink(palette.success)),
         );
@@ -23192,6 +23755,7 @@ fn dock_content(
                             delete_confirmation: workbench
                                 .experiment_delete_confirmation
                                 .as_deref(),
+                            save_confirmation: workbench.experiment_save_confirmation.as_deref(),
                             error: workbench.experiment_error.as_deref(),
                         },
                         display_resources: workbench.display_resources.as_ref(),
@@ -29183,7 +29747,30 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
             .as_ref()
             .and_then(|session| session.form.as_ref())
         {
+            // Saved-experiment save controls (the GUI half of CLI
+            // `experiment save` / MCP `experiment.save`): one shared
+            // name field at the top of the experiment area (joined
+            // onto the first field row below, the top row the Save
+            // buttons read from), and one compact Save button per
+            // action row (corners/MC/optimize/sensitivity/yield),
+            // each storing that row's current setup under the typed
+            // name through `Workbench::save_current_experiment`.
+            // Joining (rather than new rows) keeps the Simulation
+            // section's height identical, so the fold-sensitive
+            // tests above the Simulate button do not move; the
+            // fields shrink to fit the 288 px inspector. The one
+            // measured exception is the sensitivity Save button,
+            // which does not fit its row and takes a micro-row
+            // below it (see the render-site note there).
+            // Ephemeral/read-only canvases render none of this,
+            // exactly like the run buttons (see
+            // `save_current_experiment`).
             simulation = simulation.child(field_row([
+                text_field(
+                    "inspector-simulate-experiment-name-input",
+                    "experiment name",
+                    &form.experiment_name,
+                ),
                 text_field(
                     "inspector-simulate-params-input",
                     "name=value;\u{2026} run-only",
@@ -29224,6 +29811,25 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  _: &mut Window,
                                  cx: &mut Context<Workbench>| {
                                     this.run_corners(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-corners-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip(
+                                "Save the current corners setup (param, values, and the \
+                                 measure node field) under the experiment name above \
+                                 (create-only; saved setups run via CLI/MCP experiment run)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("corners", window, cx);
                                     cx.notify();
                                 },
                             )),
@@ -29269,6 +29875,26 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                     cx.notify();
                                 },
                             )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-mc-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip(
+                                "Save the current Monte Carlo setup (seed, samples, \
+                                 variations, and the measure node field) under the \
+                                 experiment name above (create-only; saved setups \
+                                 run via CLI/MCP experiment run)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("montecarlo", window, cx);
+                                    cx.notify();
+                                },
+                            )),
                     ),
             );
             simulation = simulation.child(
@@ -29306,6 +29932,27 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  _: &mut Window,
                                  cx: &mut Context<Workbench>| {
                                     this.run_optimize(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-opt-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip(
+                                "Save the current optimize setup (params, target, and \
+                                 the measure node field; max iterations/tolerance \
+                                 only when their fields are non-blank) under the \
+                                 experiment name above (create-only; saved setups \
+                                 run via CLI/MCP experiment run)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("optimize", window, cx);
                                     cx.notify();
                                 },
                             )),
@@ -29369,6 +30016,44 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            // Sensitivity Save micro-row (measured, not assumed):
+            // joining its Save button onto the sensitivity row
+            // pushes the button outside the 288 px inspector at the
+            // fields' min-content widths (the long Sensitivity
+            // label plus two labelled fields already fill the row;
+            // the headless tall-window save test found the joined
+            // Save button not visible), so this one Save button
+            // takes a dedicated micro-row directly below its action
+            // row. Every other Save button joins its row (verified
+            // clickable beside its run button in the save tests).
+            simulation = simulation.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(gpui_kit::px(space.sm))
+                    .child(
+                        Button::new("inspector-simulate-sensitivity-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip(
+                                "Save the current sensitivity setup (params and the \
+                                 measure node field; step scale only when its field \
+                                 is non-blank; nominal values are not stored) \
+                                 under the experiment name above (create-only; \
+                                 saved setups run via CLI/MCP experiment run)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("sensitivity", window, cx);
+                                    cx.notify();
+                                },
+                            )),
+                    ),
+            );
             simulation = simulation.child(
                 div()
                     .flex()
@@ -29397,6 +30082,27 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                                  _: &mut Window,
                                  cx: &mut Context<Workbench>| {
                                     this.run_yield(cx);
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("inspector-simulate-yield-save-button")
+                            .label("Save")
+                            .compact()
+                            .tooltip(
+                                "Save the current yield setup (the mc seed/samples/\
+                                 variations fields, the yield spec, and the measure \
+                                 node field) under the experiment name above \
+                                 (create-only; saved setups run via CLI/MCP \
+                                 experiment run)",
+                            )
+                            .on_click(cx.listener(
+                                |this: &mut Workbench,
+                                 _: &ClickEvent,
+                                 window: &mut Window,
+                                 cx: &mut Context<Workbench>| {
+                                    this.apply_experiment_save("yield", window, cx);
                                     cx.notify();
                                 },
                             )),
@@ -35067,7 +35773,14 @@ mod tests {
         let schematic_file = root.path().join(".icstudio/schematics/divider.icsch");
         let bytes_before = std::fs::read(&schematic_file).expect("stored schematic bytes");
         let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
-        let (window, content) = open_workbench(cx, workbench);
+        // The taller window: the sensitivity Save micro-row (the
+        // one Simulation-section row growth the saved-experiment
+        // save controls add — its button does not fit the
+        // sensitivity row at 288 px, see the render-site note)
+        // pushes the Simulate button below the default window's
+        // visible fold, so this click needs the headroom
+        // (assertions unchanged).
+        let (window, content) = open_tall_workbench(cx, workbench);
 
         // First frames create the form (and its simulate-params input).
         cx.update_window(window, |_, window, cx| {
@@ -43558,6 +44271,750 @@ END LIBRARY
             texts,
             ("rval".to_string(), "1k,2k".to_string(), "out".to_string())
         );
+    }
+
+    /// The shared saved-experiment name field state of the open
+    /// session form (`experiment_name`).
+    fn experiment_name_state(
+        cx: &mut TestAppContext,
+        content: &Entity<Workbench>,
+    ) -> Entity<InputState> {
+        cx.update(|app| {
+            content
+                .read(app)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .session
+                .as_ref()
+                .expect("session")
+                .form
+                .as_ref()
+                .expect("form")
+                .experiment_name
+                .clone()
+        })
+    }
+
+    /// Fully filled panel texts for the pure save-builder tests: one
+    /// valid value per field, so each kind's spec can be built (and
+    /// each optional-omission case blanked) without a window.
+    fn experiment_save_texts_for_tests() -> ExperimentSaveTexts {
+        ExperimentSaveTexts {
+            schematic: "divider".to_string(),
+            experiment_name: "setup1".to_string(),
+            corners_param: "rval".to_string(),
+            corners_values: "1k,2k".to_string(),
+            corners_measure: "out".to_string(),
+            monte_carlo_seed: "42".to_string(),
+            monte_carlo_samples: "4".to_string(),
+            monte_carlo_variations: "rval=uniform(1000,3000);r2val=normal(2000,100.25)".to_string(),
+            yield_spec: "0.4:0.6".to_string(),
+            optimize_params: "rval=500:3000:1000;r2val=1000:2000".to_string(),
+            optimize_target: "0.3333333333333333".to_string(),
+            optimize_max_iterations: "250".to_string(),
+            optimize_tolerance: "1e-6".to_string(),
+            sensitivity_params: "rval,r2val".to_string(),
+            sensitivity_step_scale: "2.5".to_string(),
+        }
+    }
+
+    #[test]
+    fn experiment_save_spec_builds_each_kind_from_the_panel_grammar() {
+        let texts = experiment_save_texts_for_tests();
+
+        // Corners: verbatim value strings, trimmed param/measure.
+        let spec = experiment_save_spec("corners", &texts).expect("corners spec");
+        assert_eq!(
+            experiment_spec_string(&spec, "schematic").unwrap(),
+            "divider"
+        );
+        assert_eq!(experiment_spec_string(&spec, "param").unwrap(), "rval");
+        let values: Vec<&str> = experiment_spec_array(&spec, "values")
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().expect("corner value string"))
+            .collect();
+        assert_eq!(values, ["1k", "2k"]);
+        assert_eq!(experiment_spec_string(&spec, "measure").unwrap(), "out");
+
+        // Montecarlo: structured variations rebuilt as nested
+        // uniform/normal objects at the parsed values.
+        let spec = experiment_save_spec("montecarlo", &texts).expect("montecarlo spec");
+        assert_eq!(experiment_spec_integer(&spec, "seed").unwrap(), 42);
+        assert_eq!(experiment_spec_integer(&spec, "samples").unwrap(), 4);
+        let variations = experiment_spec_array(&spec, "variations").unwrap();
+        assert_eq!(variations.len(), 2);
+        assert_eq!(
+            variations[0].get("parameter").and_then(JsonValue::as_str),
+            Some("rval")
+        );
+        let uniform = variations[0].get("uniform").expect("uniform object");
+        assert_eq!(uniform.get("low").and_then(JsonValue::as_f64), Some(1000.0));
+        assert_eq!(
+            uniform.get("high").and_then(JsonValue::as_f64),
+            Some(3000.0)
+        );
+        assert_eq!(
+            variations[1].get("parameter").and_then(JsonValue::as_str),
+            Some("r2val")
+        );
+        let normal = variations[1].get("normal").expect("normal object");
+        assert_eq!(normal.get("mean").and_then(JsonValue::as_f64), Some(2000.0));
+        assert_eq!(
+            normal.get("stddev").and_then(JsonValue::as_f64),
+            Some(100.25)
+        );
+
+        // Optimize: start only where typed; non-blank optionals stored.
+        let spec = experiment_save_spec("optimize", &texts).expect("optimize spec");
+        let target: f64 = experiment_spec_number(&spec, "target")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((target - 1.0 / 3.0).abs() < 1e-15, "{target}");
+        let parameters = experiment_spec_array(&spec, "parameters").unwrap();
+        assert_eq!(parameters.len(), 2);
+        assert_eq!(
+            parameters[0].get("name").and_then(JsonValue::as_str),
+            Some("rval")
+        );
+        assert_eq!(
+            parameters[0].get("low").and_then(JsonValue::as_f64),
+            Some(500.0)
+        );
+        assert_eq!(
+            parameters[0].get("start").and_then(JsonValue::as_f64),
+            Some(1000.0)
+        );
+        assert!(parameters[1].get("start").is_none());
+        assert_eq!(
+            experiment_spec_integer(&spec, "maxIterations").unwrap(),
+            250
+        );
+        let tolerance: f64 = experiment_spec_number(&spec, "tolerance")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(tolerance, 1e-6);
+
+        // Optimize with blank numeric fields: optionals omitted.
+        let mut blanked = texts.clone();
+        blanked.optimize_max_iterations = "  ".to_string();
+        blanked.optimize_tolerance = "".to_string();
+        let spec = experiment_save_spec("optimize", &blanked).expect("plain optimize spec");
+        assert!(spec.get("maxIterations").is_none());
+        assert!(spec.get("tolerance").is_none());
+
+        // Sensitivity: names only (no nominal values), stepScale
+        // stored iff its field is non-blank.
+        let spec = experiment_save_spec("sensitivity", &texts).expect("sensitivity spec");
+        let parameters = experiment_spec_array(&spec, "parameters").unwrap();
+        let names: Vec<&str> = parameters
+            .iter()
+            .map(|value| value.as_str().expect("parameter name string"))
+            .collect();
+        assert_eq!(names, ["rval", "r2val"]);
+        assert_eq!(spec.get("stepScale").and_then(JsonValue::as_f64), Some(2.5));
+        let mut blanked = texts.clone();
+        blanked.sensitivity_step_scale = "".to_string();
+        let spec = experiment_save_spec("sensitivity", &blanked).expect("plain sensitivity spec");
+        assert!(spec.get("stepScale").is_none());
+
+        // Yield: montecarlo fields plus the `{low,high}` spec object.
+        let spec = experiment_save_spec("yield", &texts).expect("yield spec");
+        assert_eq!(experiment_spec_integer(&spec, "seed").unwrap(), 42);
+        let yield_spec = spec.get("spec").expect("yield spec object");
+        assert_eq!(yield_spec.get("low").and_then(JsonValue::as_f64), Some(0.4));
+        assert_eq!(
+            yield_spec.get("high").and_then(JsonValue::as_f64),
+            Some(0.6)
+        );
+
+        // Field failures name the field; an unknown kind is the
+        // store's unknown-kind error. Nothing here touches a store.
+        let mut bad = texts.clone();
+        bad.corners_param = " ".to_string();
+        let error = experiment_save_spec("corners", &bad).expect_err("blank param");
+        assert!(
+            error.contains("simulate corners requires a non-empty param value"),
+            "{error}"
+        );
+        bad = texts.clone();
+        bad.monte_carlo_seed = "not-a-number".to_string();
+        let error = experiment_save_spec("montecarlo", &bad).expect_err("bad seed");
+        assert!(
+            error.contains("--seed requires an unsigned 64-bit integer"),
+            "{error}"
+        );
+        assert!(error.contains("not-a-number"), "{error}");
+        bad = texts.clone();
+        bad.yield_spec = "0.6:0.4".to_string();
+        let error = experiment_save_spec("yield", &bad).expect_err("reversed yield spec");
+        assert!(
+            error.contains("invalid simulate yield spec '0.6:0.4'"),
+            "{error}"
+        );
+        let error = experiment_save_spec("bogus", &texts).expect_err("unknown kind");
+        assert!(error.contains("unknown experiment kind 'bogus'"), "{error}");
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_corners_stores_the_typed_setup_and_lists_it(cx: &mut TestAppContext) {
+        // The tall window (see `saved_experiment_load_workbench` for
+        // the rationale): the Simulation Save buttons sit deep in
+        // the inspector and the refreshed listing below every other
+        // Stored designs control in the Hierarchy panel.
+        let (root, window, content) = saved_experiment_load_workbench(cx, "save-corners", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-experiment-name-input")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-save-button")
+                    .is_some()
+            );
+            assert!(window.try_find("experiment-show-corner-save").is_none());
+
+            set_input_value(window, cx, &name_state, "corner-save");
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'corner-save' (corners)"
+            );
+            // The refreshed listing carries the new setup's Show button.
+            assert!(window.try_find("experiment-show-corner-save").is_some());
+        })
+        .unwrap();
+
+        // Round-trip honesty: re-opening through the shared store
+        // yields exactly the typed spec CLI `experiment run` would
+        // synthesize argv from (see the CLI saved-setup tests).
+        let path = icstudio_project::ExperimentStore::path(root.path(), "corner-save")
+            .expect("saved experiment path");
+        assert!(
+            path.exists(),
+            "stored setup file exists: {}",
+            path.display()
+        );
+        let opened = icstudio_project::ExperimentStore::open(root.path(), "corner-save")
+            .expect("reopen saved corners setup");
+        assert_eq!(opened.kind, "corners");
+        assert_eq!(
+            experiment_spec_string(&opened.spec, "schematic").unwrap(),
+            "divider"
+        );
+        assert_eq!(
+            experiment_spec_string(&opened.spec, "param").unwrap(),
+            "rval"
+        );
+        let values: Vec<&str> = experiment_spec_array(&opened.spec, "values")
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().expect("corner value string"))
+            .collect();
+        assert_eq!(values, ["1k", "2k", "3k"]);
+        assert_eq!(
+            experiment_spec_string(&opened.spec, "measure").unwrap(),
+            "out"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_montecarlo_stores_the_typed_variations(cx: &mut TestAppContext) {
+        // Tall window: see `simulation_save_corners_stores_the_typed_setup_and_lists_it`.
+        let (root, window, content) = saved_experiment_load_workbench(cx, "save-montecarlo", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (seed_state, samples_state, variations_state, measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &name_state, "mc-save");
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &measure_state,
+                "42",
+                "4",
+                "rval=uniform(1000,3000);r2val=normal(2000,100.25)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-save-button", cx);
+            window.render_frame(cx);
+
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'mc-save' (montecarlo)"
+            );
+            assert!(window.try_find("experiment-show-mc-save").is_some());
+        })
+        .unwrap();
+
+        let opened = icstudio_project::ExperimentStore::open(root.path(), "mc-save")
+            .expect("reopen saved montecarlo setup");
+        assert_eq!(opened.kind, "montecarlo");
+        assert_eq!(
+            experiment_spec_string(&opened.spec, "schematic").unwrap(),
+            "divider"
+        );
+        assert_eq!(
+            experiment_spec_string(&opened.spec, "measure").unwrap(),
+            "out"
+        );
+        assert_eq!(experiment_spec_integer(&opened.spec, "seed").unwrap(), 42);
+        assert_eq!(experiment_spec_integer(&opened.spec, "samples").unwrap(), 4);
+        let variations = experiment_spec_array(&opened.spec, "variations").unwrap();
+        assert_eq!(variations.len(), 2);
+        assert_eq!(
+            variations[0].get("parameter").and_then(JsonValue::as_str),
+            Some("rval")
+        );
+        let uniform = variations[0].get("uniform").expect("uniform object");
+        assert_eq!(uniform.get("low").and_then(JsonValue::as_f64), Some(1000.0));
+        assert_eq!(
+            uniform.get("high").and_then(JsonValue::as_f64),
+            Some(3000.0)
+        );
+        assert_eq!(
+            variations[1].get("parameter").and_then(JsonValue::as_str),
+            Some("r2val")
+        );
+        let normal = variations[1].get("normal").expect("normal object");
+        assert_eq!(normal.get("mean").and_then(JsonValue::as_f64), Some(2000.0));
+        assert_eq!(
+            normal.get("stddev").and_then(JsonValue::as_f64),
+            Some(100.25)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_optimize_stores_optionals_only_when_non_blank(cx: &mut TestAppContext) {
+        // Tall window: see `simulation_save_corners_stores_the_typed_setup_and_lists_it`.
+        let (root, window, content) = saved_experiment_load_workbench(cx, "save-optimize", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let (max_iterations_state, tolerance_state) = optimize_numeric_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // With optionals: the prefilled numeric fields (1000 /
+            // 1e-8) are non-blank, so both optional members are
+            // stored; `start` is stored only where typed.
+            set_input_value(window, cx, &name_state, "opt-save");
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000:1000;r2val=1000:2000",
+                "0.3333333333333333",
+                "out",
+            );
+            window.click("inspector-simulate-opt-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'opt-save' (optimize)"
+            );
+            assert!(window.try_find("experiment-show-opt-save").is_some());
+
+            // Without optionals: blanking the numeric fields omits
+            // both members from the stored spec.
+            set_input_value(window, cx, &name_state, "opt-plain-save");
+            set_input_value(window, cx, &max_iterations_state, "");
+            set_input_value(window, cx, &tolerance_state, "");
+            window.click("inspector-simulate-opt-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'opt-plain-save' (optimize)"
+            );
+            assert!(window.try_find("experiment-show-opt-plain-save").is_some());
+        })
+        .unwrap();
+
+        let opened = icstudio_project::ExperimentStore::open(root.path(), "opt-save")
+            .expect("reopen saved optimize setup");
+        assert_eq!(opened.kind, "optimize");
+        let target: f64 = experiment_spec_number(&opened.spec, "target")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((target - 1.0 / 3.0).abs() < 1e-15, "{target}");
+        let parameters = experiment_spec_array(&opened.spec, "parameters").unwrap();
+        assert_eq!(parameters.len(), 2);
+        assert_eq!(
+            parameters[0].get("start").and_then(JsonValue::as_f64),
+            Some(1000.0)
+        );
+        assert!(parameters[1].get("start").is_none());
+        assert_eq!(
+            experiment_spec_integer(&opened.spec, "maxIterations").unwrap(),
+            1000
+        );
+        let tolerance: f64 = experiment_spec_number(&opened.spec, "tolerance")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(tolerance, 1e-8);
+
+        let plain = icstudio_project::ExperimentStore::open(root.path(), "opt-plain-save")
+            .expect("reopen plain saved optimize setup");
+        assert!(plain.spec.get("maxIterations").is_none());
+        assert!(plain.spec.get("tolerance").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_sensitivity_and_yield_store_the_typed_setups(cx: &mut TestAppContext) {
+        // Tall window: see `simulation_save_corners_stores_the_typed_setup_and_lists_it`.
+        let (root, window, content) =
+            saved_experiment_load_workbench(cx, "save-sensitivity-yield", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (params_state, measure_state) = sensitivity_form_states(cx, &content);
+        let step_state = sensitivity_step_state(cx, &content);
+        let (seed_state, samples_state, variations_state, yield_measure_state, spec_state) =
+            yield_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Sensitivity with the prefilled step scale ("1",
+            // non-blank): stored explicitly at 1.0.
+            set_input_value(window, cx, &name_state, "sens-save");
+            set_sensitivity_fields(
+                window,
+                cx,
+                &params_state,
+                &measure_state,
+                "rval,r2val",
+                "out",
+            );
+            window.click("inspector-simulate-sensitivity-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'sens-save' (sensitivity)"
+            );
+
+            // Sensitivity with a blank step-scale field: no
+            // `stepScale` member is stored.
+            set_input_value(window, cx, &name_state, "sens-plain-save");
+            set_input_value(window, cx, &step_state, "");
+            window.click("inspector-simulate-sensitivity-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'sens-plain-save' (sensitivity)"
+            );
+
+            // Yield: the shared Monte Carlo fields plus the spec.
+            set_input_value(window, cx, &name_state, "yield-save");
+            set_yield_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &yield_measure_state,
+                &spec_state,
+                "7",
+                "3",
+                "rval=normal(2000,100)",
+                "out",
+                "0.4:0.6",
+            );
+            window.click("inspector-simulate-yield-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'yield-save' (yield)"
+            );
+            assert!(window.try_find("experiment-show-yield-save").is_some());
+        })
+        .unwrap();
+
+        let opened = icstudio_project::ExperimentStore::open(root.path(), "sens-save")
+            .expect("reopen saved sensitivity setup");
+        assert_eq!(opened.kind, "sensitivity");
+        let names: Vec<&str> = experiment_spec_array(&opened.spec, "parameters")
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().expect("parameter name string"))
+            .collect();
+        assert_eq!(names, ["rval", "r2val"]);
+        assert_eq!(
+            opened.spec.get("stepScale").and_then(JsonValue::as_f64),
+            Some(1.0)
+        );
+        let plain = icstudio_project::ExperimentStore::open(root.path(), "sens-plain-save")
+            .expect("reopen plain saved sensitivity setup");
+        assert!(plain.spec.get("stepScale").is_none());
+
+        let opened = icstudio_project::ExperimentStore::open(root.path(), "yield-save")
+            .expect("reopen saved yield setup");
+        assert_eq!(opened.kind, "yield");
+        assert_eq!(experiment_spec_integer(&opened.spec, "seed").unwrap(), 7);
+        assert_eq!(experiment_spec_integer(&opened.spec, "samples").unwrap(), 3);
+        let yield_spec = opened.spec.get("spec").expect("yield spec object");
+        assert_eq!(yield_spec.get("low").and_then(JsonValue::as_f64), Some(0.4));
+        assert_eq!(
+            yield_spec.get("high").and_then(JsonValue::as_f64),
+            Some(0.6)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_duplicate_name_is_a_named_error_and_changes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        // Tall window: see `simulation_save_corners_stores_the_typed_setup_and_lists_it`.
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "save-duplicate",
+            &[(
+                "dup-save",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["9k"],"measure":"out"}"#,
+            )],
+        );
+        let name_state = experiment_name_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let path = icstudio_project::ExperimentStore::path(root.path(), "dup-save")
+            .expect("duplicate setup path");
+        let bytes_before = std::fs::read(&path).expect("stored setup bytes before");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_input_value(window, cx, &name_state, "dup-save");
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains("experiment 'dup-save' already exists"),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-save-confirmation").is_none());
+        })
+        .unwrap();
+
+        // The clobber was refused: the stored file is byte-identical
+        // and still holds the originally saved spec.
+        assert_eq!(
+            std::fs::read(&path).expect("stored setup bytes after"),
+            bytes_before
+        );
+        let opened = icstudio_project::ExperimentStore::open(root.path(), "dup-save")
+            .expect("reopen surviving setup");
+        let values: Vec<&str> = experiment_spec_array(&opened.spec, "values")
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().expect("corner value string"))
+            .collect();
+        assert_eq!(values, ["9k"]);
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_blank_name_and_bad_numbers_store_nothing(cx: &mut TestAppContext) {
+        // Tall window: see `simulation_save_corners_stores_the_typed_setup_and_lists_it`.
+        let (root, window, content) = saved_experiment_load_workbench(cx, "save-bad-inputs", &[]);
+        let name_state = experiment_name_state(cx, &content);
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        let (seed_state, samples_state, variations_state, mc_measure_state) =
+            montecarlo_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Blank name (the field's initial state): a named error
+            // in the shared experiment-error slot.
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-save-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains("simulate experiment save requires a non-empty experiment name"),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-save-confirmation").is_none());
+
+            // Unparseable seed: the panel parser's named error
+            // echoing the field, still with nothing stored.
+            set_input_value(window, cx, &name_state, "mc-bad");
+            set_montecarlo_fields(
+                window,
+                cx,
+                &seed_state,
+                &samples_state,
+                &variations_state,
+                &mc_measure_state,
+                "not-a-number",
+                "4",
+                "rval=uniform(1000,3000)",
+                "out",
+            );
+            window.click("inspector-simulate-mc-save-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains("--seed requires an unsigned 64-bit integer"),
+                "{error}"
+            );
+            assert!(error.contains("not-a-number"), "{error}");
+            assert!(window.try_find("experiment-save-confirmation").is_none());
+
+            // Out-of-range samples: likewise a named error echoing
+            // the field and the bound.
+            set_input_value(window, cx, &seed_state, "42");
+            set_input_value(window, cx, &samples_state, "0");
+            window.click("inspector-simulate-mc-save-button", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains("--samples must be between 1 and 256, found '0'"),
+                "{error}"
+            );
+        })
+        .unwrap();
+
+        // No failure above stored anything.
+        assert_eq!(
+            icstudio_project::ExperimentStore::list(root.path())
+                .expect("list experiments after failed saves")
+                .len(),
+            0
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulation_save_controls_require_an_editable_session(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        // Ephemeral (non-store) schematic: no name field and no
+        // Save buttons at all, mirroring the run buttons (the
+        // documented choice; see `save_current_experiment`). The
+        // tall window keeps their would-be position in view, so
+        // absence is asserted where they would render.
+        let workbench = Workbench::new(None, None).with_schematic(divider_fixture());
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .try_find("inspector-simulate-experiment-name-input")
+                    .is_none()
+            );
+            for id in [
+                "inspector-simulate-corners-save-button",
+                "inspector-simulate-mc-save-button",
+                "inspector-simulate-opt-save-button",
+                "inspector-simulate-sensitivity-save-button",
+                "inspector-simulate-yield-save-button",
+            ] {
+                assert!(window.try_find(id).is_none(), "{id} must be absent");
+            }
+            assert!(
+                window
+                    .try_find("inspector-simulate-corners-button")
+                    .is_none()
+            );
+        })
+        .unwrap();
+
+        // The underlying action is still a named error when called
+        // programmatically with no editable session, landing in the
+        // shared experiment-error slot.
+        let result = cx.update(|app| {
+            content.update(app, |workbench, cx| {
+                workbench.save_current_experiment("corners", cx)
+            })
+        });
+        assert_eq!(result, Err("no editable schematic is open".to_string()));
+        let error = cx.update(|app| {
+            content
+                .read(app)
+                .experiment_error
+                .clone()
+                .expect("experiment error slot")
+        });
+        assert_eq!(error, "no editable schematic is open");
     }
 
     #[test]
