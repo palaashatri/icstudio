@@ -281,6 +281,138 @@ fn bsim4_package_rejects_a_pmos_instance_explicitly() {
 }
 
 #[test]
+fn bsim4_schematic_temperature_moves_the_output_in_the_model_predicted_direction() {
+    // At a mid bias (VIN = 0.6 V, low overdrive) the demo BSIM4 card's
+    // KT1 = -1e-3 V/K lowers Vth by 0.098 V at 125 C (98 K above nominal),
+    // which dominates the UTE = -1.5 mobility factor (~0.65x) at this
+    // overdrive: the NMOS conducts more, the 10k load drop grows, and the
+    // output falls. (At VIN = 1.8 V the two factors would nearly cancel,
+    // which is why this fixture biases mid-range.)
+    let root = project(&[nmos_inverter("0.6")]);
+    let server = McpServer::new(root.clone(), Some(root));
+    let nominal = serve(
+        &server,
+        &[tool_call(
+            8,
+            "simulate",
+            "{\"name\":\"inverter_n\",\"analysis\":\"op\",\"modelPackage\":\"open_demo_bsim4\"}",
+        )],
+    );
+    let nominal = structured(&nominal[0]).clone();
+    let nominal_out = node_voltage(&nominal, "out");
+    let nominal_run = nominal
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("nominal run id")
+        .to_string();
+    assert!(nominal_run.starts_with("inverter_n-op-"), "{nominal_run}");
+    // The summary shape is unchanged: no temperature field is surfaced.
+    assert!(nominal.get("temperatureCelsius").is_none(), "{nominal:?}");
+    assert!(nominal.get("temperatureK").is_none(), "{nominal:?}");
+
+    let hot = serve(
+        &server,
+        &[tool_call(
+            9,
+            "simulate",
+            "{\"name\":\"inverter_n\",\"analysis\":\"op\",\"modelPackage\":\"open_demo_bsim4\",\
+             \"temperatureCelsius\":125}",
+        )],
+    );
+    let hot = structured(&hot[0]);
+    let hot_out = node_voltage(hot, "out");
+    assert!(
+        hot_out < nominal_out,
+        "125 C must pull the output down (Vth drop dominates): hot {hot_out} vs nominal {nominal_out}"
+    );
+    let hot_run = hot
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("hot run id");
+    assert!(hot_run.starts_with("inverter_n-op-"), "{hot_run}");
+    assert_ne!(
+        hot_run, nominal_run,
+        "a present temperature folds into the run id"
+    );
+    assert!(hot.get("temperatureCelsius").is_none(), "{hot:?}");
+    assert!(hot.get("temperatureK").is_none(), "{hot:?}");
+
+    // Absent reproduces the legacy nominal run exactly (id and value).
+    let again = serve(
+        &server,
+        &[tool_call(
+            10,
+            "simulate",
+            "{\"name\":\"inverter_n\",\"analysis\":\"op\",\"modelPackage\":\"open_demo_bsim4\"}",
+        )],
+    );
+    let again = structured(&again[0]);
+    assert_eq!(node_voltage(again, "out"), nominal_out);
+    assert_eq!(
+        again.get("runId").and_then(JsonValue::as_str),
+        Some(nominal_run.as_str())
+    );
+}
+
+#[test]
+fn bsim4_netlist_temperature_runs_and_folds_into_the_run_id() {
+    let root = project(&[nmos_inverter("0.6")]);
+    std::fs::write(
+        root.join("inverter_n.spice"),
+        "inverter_n\n\
+         .subckt inverter_n in out vdd\n\
+         V_VDD vdd 0 1.8\n\
+         V_VIN in 0 0.6\n\
+         R_RD vdd out 10k\n\
+         M_MN out in 0 0 nmos w=2u l=1u\n\
+         .ends inverter_n\n",
+    )
+    .unwrap();
+    let server = McpServer::new(root.clone(), Some(root));
+    let nominal = serve(
+        &server,
+        &[tool_call(
+            11,
+            "simulate",
+            "{\"netlist\":\"inverter_n.spice\",\"analysis\":\"op\",\
+             \"modelPackage\":\"open_demo_bsim4\"}",
+        )],
+    );
+    let nominal = structured(&nominal[0]).clone();
+    let nominal_out = node_voltage(&nominal, "out");
+    let nominal_run = nominal
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("nominal run id")
+        .to_string();
+
+    let hot = serve(
+        &server,
+        &[tool_call(
+            12,
+            "simulate",
+            "{\"netlist\":\"inverter_n.spice\",\"analysis\":\"op\",\
+             \"modelPackage\":\"open_demo_bsim4\",\"temperatureCelsius\":125}",
+        )],
+    );
+    let hot = structured(&hot[0]);
+    let hot_out = node_voltage(hot, "out");
+    assert!(
+        hot_out < nominal_out,
+        "netlist mode at 125 C must pull the output down as in schematic mode: \
+         hot {hot_out} vs nominal {nominal_out}"
+    );
+    let hot_run = hot
+        .get("runId")
+        .and_then(JsonValue::as_str)
+        .expect("hot run id");
+    assert_ne!(
+        hot_run, nominal_run,
+        "a present temperature folds into the run id"
+    );
+}
+
+#[test]
 fn unknown_model_package_is_invalid_params() {
     let root = unique_temp();
     let server = McpServer::new(root.clone(), Some(root));

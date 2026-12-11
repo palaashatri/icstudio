@@ -27,8 +27,8 @@ use icstudio_spice::{
     DEFAULT_MODEL_PACKAGE, DigitalCircuit, DigitalTrace, Logic, MAX_EVENTS_LIMIT,
     SimulationErrorKind, SimulationRequest, SolverKind, Sparams, device_model_package,
     device_package, load_circuit, mosfet_model, parse_spice_value,
-    run_netlist_simulation_with_solver, run_simulation_with_accuracy, schematic_library,
-    significant,
+    run_netlist_simulation_with_solver, run_netlist_simulation_with_temperature,
+    run_simulation_with_accuracy, schematic_library, significant,
 };
 
 use crate::{McpServer, error_response, success};
@@ -481,17 +481,37 @@ impl McpServer {
     /// (`netlist`, mutually exclusive) through the shared native SPICE entry
     /// points, so run identity, summaries, and persistence match the CLI.
     ///
+    /// The optional `temperatureCelsius` argument (degrees Celsius) is
+    /// converted to kelvin (+273.15) and threaded to every execution
+    /// branch: schematic mode via the `temperature_k` field of
+    /// [`SimulationRequest`] (its `with_temperature_k` hook), and netlist
+    /// and parameters-override modes via
+    /// `run_netlist_simulation_with_temperature`. A present value must be a
+    /// finite number converting to a positive kelvin temperature; anything
+    /// else (wrong type including `null`, non-finite such as `1e999`, or
+    /// at/below absolute zero) is `-32602` naming `temperatureCelsius` and
+    /// the offending value, checked before the active-project `-32003`.
+    /// Absent is `temperature_k = None`: the spice hook's historical
+    /// behaviour and run ids are preserved byte-identically, including
+    /// through the parameters branch (whose absent/empty form already
+    /// reproduces the schematic-mode run). The summary shape is unchanged:
+    /// `SimulationSummary` carries no temperature field on any surface, so
+    /// no new output field is added this slice; a present temperature is
+    /// visible only through the changed values and the changed run id (the
+    /// spice identity folds `Some(temperature)` in and adds nothing for
+    /// `None`).
+    ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
     /// `simulate --param` discipline: it is a named `-32602` refusal with
     /// `netlist`, and with `name` the stored schematic is loaded, copied via
     /// [`Schematic::with_overridden_parameters`], flattened over the project
-    /// library, and run through `run_netlist_simulation_with_solver` under
-    /// this tool's own `accuracy`/`solver`/`adaptive`/`persist` arguments
-    /// (the CLI's overridden runs hard-code moderate accuracy because the CLI
-    /// has no accuracy option; MCP honours the caller's). The stored
-    /// schematic is never modified. Absent or empty `parameters` takes the
-    /// existing schematic-mode path unchanged.
+    /// library, and run through `run_netlist_simulation_with_temperature`
+    /// under this tool's own `accuracy`/`solver`/`adaptive`/`persist`
+    /// arguments (the CLI's overridden runs hard-code moderate accuracy
+    /// because the CLI has no accuracy option; MCP honours the caller's).
+    /// The stored schematic is never modified. Absent or empty
+    /// `parameters` takes the existing schematic-mode path unchanged.
     pub(crate) fn simulate_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match optional_string(arguments, "name") {
             Ok(name) => name,
@@ -716,6 +736,10 @@ impl McpServer {
         if adaptive && analysis.name() != "tran" {
             return error_response(id, -32602, "adaptive is only supported for tran analysis");
         }
+        let temperature_k = match optional_temperature_k(arguments) {
+            Ok(temperature_k) => temperature_k,
+            Err(message) => return error_response(id, -32602, &message),
+        };
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
@@ -751,8 +775,17 @@ impl McpServer {
                 );
             };
             let top = netlist.top().to_string();
-            return match run_netlist_simulation_with_solver(
-                active, &netlist, &top, &models, &analysis, accuracy, persist, solver, adaptive,
+            return match run_netlist_simulation_with_temperature(
+                active,
+                &netlist,
+                &top,
+                &models,
+                &analysis,
+                accuracy,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
             ) {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
@@ -849,8 +882,17 @@ impl McpServer {
                     );
                 }
             }
-            return match run_netlist_simulation_with_solver(
-                active, &flattened, &name, &models, &analysis, accuracy, persist, solver, adaptive,
+            return match run_netlist_simulation_with_temperature(
+                active,
+                &flattened,
+                &name,
+                &models,
+                &analysis,
+                accuracy,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
             ) {
                 Ok(summary) => tool_result(id, &summary.to_json()),
                 Err(error) => error_response(
@@ -871,7 +913,7 @@ impl McpServer {
             persist,
             solver,
             adaptive,
-            temperature_k: None,
+            temperature_k,
         };
         match run_simulation_with_accuracy(active, &request, accuracy) {
             Ok(summary) => tool_result(id, &summary.to_json()),
@@ -4289,6 +4331,37 @@ fn optional_threshold(object: &JsonValue) -> Result<Option<f64>, String> {
         Some(value) => match value.as_f64() {
             Some(number) if number.is_finite() => Ok(Some(number)),
             _ => Err("threshold must be a finite number".to_string()),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Reads the optional `simulate` `temperatureCelsius`, converting degrees
+/// Celsius to kelvin (+273.15) for the spice temperature hook: absent is
+/// `None` (the hook's historical/nominal behaviour, byte-identical legacy
+/// run ids); a present value (including `null`) must be a finite number
+/// converting to a positive kelvin temperature. Every refusal names
+/// `temperatureCelsius` and, where there is a numeric value, that value.
+fn optional_temperature_k(object: &JsonValue) -> Result<Option<f64>, String> {
+    match object.get("temperatureCelsius") {
+        Some(value) => match value.as_f64() {
+            Some(celsius) if celsius.is_finite() => {
+                let kelvin = celsius + 273.15;
+                if kelvin <= 0.0 {
+                    Err(format!(
+                        "invalid 'temperatureCelsius' {celsius}: converted temperature {kelvin} kelvin must be > 0"
+                    ))
+                } else {
+                    Ok(Some(kelvin))
+                }
+            }
+            Some(celsius) => Err(format!(
+                "invalid 'temperatureCelsius' {celsius}: must be finite (degrees Celsius)"
+            )),
+            None => Err(
+                "invalid 'temperatureCelsius': must be a finite number (degrees Celsius)"
+                    .to_string(),
+            ),
         },
         None => Ok(None),
     }

@@ -270,6 +270,7 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
         "inputSource",
         "solver",
         "adaptive",
+        "temperatureCelsius",
     ] {
         assert!(
             matches!(properties.get(parameter), Some(JsonValue::Object(_))),
@@ -288,6 +289,45 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             .and_then(|value| value.get("type"))
             .and_then(JsonValue::as_str),
         Some("string")
+    );
+    // temperatureCelsius is an optional number (degrees Celsius converted
+    // to kelvin for the spice hook; absent = engine nominal behaviour).
+    let temperature = properties
+        .get("temperatureCelsius")
+        .expect("temperatureCelsius property");
+    assert_eq!(
+        temperature.get("type").and_then(JsonValue::as_str),
+        Some("number")
+    );
+    let temperature_description = temperature
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("temperatureCelsius description");
+    assert!(
+        temperature_description.contains("Celsius"),
+        "{temperature_description}"
+    );
+    assert!(
+        temperature_description.contains("kelvin"),
+        "{temperature_description}"
+    );
+    // The simulate annotations are unchanged by the new optional argument.
+    let annotations = simulate.get("annotations").expect("simulate annotations");
+    assert_eq!(
+        annotations.get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("destructiveHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("idempotentHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("openWorldHint"),
+        Some(&JsonValue::Bool(false))
     );
 }
 
@@ -1070,6 +1110,181 @@ fn simulate_parameters_reject_netlist_and_non_string_values() {
         "{}",
         error_message(&responses[4])
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn simulate_parameters_and_temperature_combine_on_the_overridden_path() {
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let run_id = |summary: &JsonValue| {
+        summary
+            .get("runId")
+            .and_then(JsonValue::as_str)
+            .expect("run id")
+            .to_string()
+    };
+
+    // Legacy default run (no temperature): 0.5 V out.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            101,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\"}",
+        )],
+    );
+    let default = structured(&responses[0]).clone();
+    assert_eq!(node_voltage(&default, "out"), 0.5);
+    let default_run = run_id(&default);
+
+    // Parameters-only run: one third out, its own identity.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            102,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":{\"rval\":\"2k\"}}",
+        )],
+    );
+    let overridden = structured(&responses[0]).clone();
+    let overridden_out = node_voltage(&overridden, "out");
+    assert!(
+        (overridden_out - 1.0 / 3.0).abs() < 1e-6,
+        "output {overridden_out}"
+    );
+    let overridden_run = run_id(&overridden);
+    assert_ne!(overridden_run, default_run);
+
+    // Parameters + temperature: the override still applies (resistors are
+    // temperature-independent in the engine) and the temperature folds
+    // into the run identity on the overridden path, so the run id differs
+    // from both the default and the parameters-only run.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            103,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"parameters\":{\"rval\":\"2k\"},\
+             \"temperatureCelsius\":125}",
+        )],
+    );
+    let combined = structured(&responses[0]).clone();
+    let combined_out = node_voltage(&combined, "out");
+    assert!(
+        (combined_out - 1.0 / 3.0).abs() < 1e-6,
+        "output {combined_out}"
+    );
+    let combined_run = run_id(&combined);
+    assert!(combined_run.starts_with("divider-op-"), "{combined_run}");
+    assert_ne!(combined_run, overridden_run);
+    assert_ne!(combined_run, default_run);
+    // No new summary fields: the shape is exactly the legacy one.
+    assert!(combined.get("temperatureCelsius").is_none(), "{combined:?}");
+    assert!(combined.get("temperatureK").is_none(), "{combined:?}");
+
+    // Temperature alone (schematic branch): the divider voltage is
+    // unchanged, but the run identity still folds the temperature in.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            104,
+            "simulate",
+            "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":125}",
+        )],
+    );
+    let tempered = structured(&responses[0]).clone();
+    assert_eq!(node_voltage(&tempered, "out"), 0.5);
+    assert_ne!(run_id(&tempered), default_run);
+
+    // The stored schematic is untouched by all of the above.
+    assert_eq!(
+        SchematicStore::open(&root, "divider").unwrap().revision(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn simulate_rejects_bad_temperature_celsius_before_the_active_project_check() {
+    let root = divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            // Below absolute zero after conversion (-26.85 K).
+            tool_call(
+                105,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":-300}",
+            ),
+            // Exactly absolute zero converts to 0 K, which is not > 0.
+            tool_call(
+                106,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":-273.15}",
+            ),
+            // Wrong type.
+            tool_call(
+                107,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":\"hot\"}",
+            ),
+            // Parses to a non-finite number.
+            tool_call(
+                108,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":1e999}",
+            ),
+            // Present but null is not absent.
+            tool_call(
+                109,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":null}",
+            ),
+        ],
+    );
+    for (index, response) in responses.iter().enumerate() {
+        assert_eq!(error_code(response), -32602, "response {index}");
+        assert!(
+            error_message(response).contains("temperatureCelsius"),
+            "response {index}: {}",
+            error_message(response)
+        );
+    }
+    assert!(
+        error_message(&responses[0]).contains("-300"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[3]).contains("inf"),
+        "{}",
+        error_message(&responses[3])
+    );
+
+    // Precedence: a bad temperature is -32602 even with no active project
+    // configured (it is checked before the -32003 neighbour), while a
+    // valid temperature still reaches the -32003 check.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &unconfigured,
+        &[
+            tool_call(
+                110,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":-300}",
+            ),
+            tool_call(
+                111,
+                "simulate",
+                "{\"name\":\"divider\",\"analysis\":\"op\",\"temperatureCelsius\":25}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+    assert!(error_message(&responses[0]).contains("temperatureCelsius"));
+    assert_eq!(error_code(&responses[1]), -32003);
     let _ = std::fs::remove_dir_all(root);
 }
 
