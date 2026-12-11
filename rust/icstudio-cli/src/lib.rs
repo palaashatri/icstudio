@@ -59,6 +59,7 @@ Commands:\n\
 \x20 experiment show --path PATH --name NAME\n\
 \x20 experiment delete --path PATH --name NAME\n\
 \x20 experiment run --path PATH --name NAME\n\
+\x20 experiment history --path PATH [--schematic NAME] [--kind KIND] [--limit N]\n\
 \x20 tapeout package --path PATH --design NAME\n\
 \x20 tapeout verify --path PATH --design NAME\n\
 \x20 help\n\
@@ -198,7 +199,7 @@ impl From<icstudio_pex::PexError> for CliError {
 
 /// Runs one command. Returns the process exit status; never exits the process.
 pub fn run(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    match execute(arguments, out) {
+    match execute(arguments, out, err) {
         Ok(()) => 0,
         Err(CliError::Usage(message)) => {
             let _ = write!(err, "icstudio: {message}\n\n{USAGE}\n");
@@ -211,7 +212,7 @@ pub fn run(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i3
     }
 }
 
-fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
+fn execute(arguments: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     let mut args: Vec<String> = arguments.to_vec();
     let root: PathBuf = take_option(&mut args, "--project-root")?
         .map(PathBuf::from)
@@ -274,7 +275,7 @@ fn execute(arguments: &[String], out: &mut dyn Write) -> Result<(), CliError> {
         "license-check" => licence_check(&root, &mut args, out),
         "sbom" => sbom_command(&root, &mut args, out),
         "simulate" => simulate_command(&root, &mut args, out),
-        "experiment" => experiment_command(&root, &mut args, out),
+        "experiment" => experiment_command(&root, &mut args, out, err),
         "drc" => drc_command(&root, &mut args, out),
         "lvs" => lvs_command(&root, &mut args, out),
         "pex" => pex_command(&root, &mut args, out),
@@ -786,8 +787,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// `simulate --param` path
 /// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
-/// solver and no persistence, so no result is stored and the stored
-/// schematic is never modified.
+/// solver and no persistence, so no simulation result is stored and the
+/// stored schematic is never modified; one history line is appended
+/// after the output (see `record_experiment_history`).
 ///
 /// Prints one bounded JSON line:
 /// `{"schematic":NAME,"parameter":PARAM,"measure":NODE,"corners":[{"name":...,"value":number|null,"error":string|null}...],"summary":{...}|null,"failed":N}`
@@ -805,22 +807,24 @@ fn experiment_command(
     root: &Path,
     args: &mut Vec<String>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), CliError> {
     if args.is_empty() {
         return Err(usage("experiment requires a subcommand"));
     }
     let subcommand = args.remove(0);
     match subcommand.as_str() {
-        "corners" => experiment_corners_command(root, args, out),
-        "montecarlo" => experiment_montecarlo_command(root, args, out),
-        "yield" => experiment_yield_command(root, args, out),
-        "optimize" => experiment_optimize_command(root, args, out),
-        "sensitivity" => experiment_sensitivity_command(root, args, out),
+        "corners" => experiment_corners_command(root, args, out, err, None),
+        "montecarlo" => experiment_montecarlo_command(root, args, out, err, None),
+        "yield" => experiment_yield_command(root, args, out, err, None),
+        "optimize" => experiment_optimize_command(root, args, out, err, None),
+        "sensitivity" => experiment_sensitivity_command(root, args, out, err, None),
         "save" => experiment_save_command(root, args, out),
         "list" => experiment_list_command(root, args, out),
         "show" => experiment_show_command(root, args, out),
         "delete" => experiment_delete_command(root, args, out),
-        "run" => experiment_run_command(root, args, out),
+        "run" => experiment_run_command(root, args, out, err),
+        "history" => experiment_history_command(root, args, out),
         other => Err(usage(format!("unknown experiment command '{other}'"))),
     }
 }
@@ -829,6 +833,8 @@ fn experiment_corners_command(
     root: &Path,
     args: &mut Vec<String>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
+    setup: Option<&str>,
 ) -> Result<(), CliError> {
     let path = take_option(args, "--path")?
         .map(|value| resolve(root, &value))
@@ -1000,6 +1006,34 @@ fn experiment_corners_command(
             failed
         )
     )?;
+    // Record exactly one history line after the normal output (including
+    // the all-failed structured result above); a recording failure only
+    // warns on stderr and never fails this command. See
+    // `record_experiment_history`.
+    let values_json = values
+        .iter()
+        .map(|value| json_string(value))
+        .collect::<Vec<_>>()
+        .join(",");
+    let descriptor = format!(
+        "{{\"kind\":\"corners\",\"schematic\":{},\"param\":{},\"values\":[{values_json}],\"measure\":{}}}",
+        json_string(&schematic_name),
+        json_string(&parameter),
+        json_string(&measure)
+    );
+    record_experiment_history(
+        &path,
+        "corners",
+        &schematic_name,
+        &measure,
+        setup,
+        &format!(
+            "{{\"failed\":{failed},\"summary\":{}}}",
+            experiment_summary_json(summary.as_ref())
+        ),
+        &descriptor,
+        err,
+    );
     Ok(())
 }
 
@@ -1098,8 +1132,9 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// ([`icstudio_spice::run_netlist_simulation_with_solver`]) at
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense solver
 /// and no persistence, and the voltage of `--measure NODE` is read from the
-/// run summary. The stored schematic is never modified and no result is
-/// stored.
+/// run summary. The stored schematic is never modified and no simulation
+/// result is stored; one history line is appended after the output (see
+/// `record_experiment_history`).
 ///
 /// `--variation` is repeatable and required at least once. Each spec is
 /// exactly `PARAM=normal(MU,SIGMA)` or `PARAM=uniform(LO,HI)` with finite
@@ -1146,6 +1181,8 @@ fn experiment_montecarlo_command(
     root: &Path,
     args: &mut Vec<String>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
+    setup: Option<&str>,
 ) -> Result<(), CliError> {
     let path = take_option(args, "--path")?
         .map(|value| resolve(root, &value))
@@ -1208,6 +1245,12 @@ fn experiment_montecarlo_command(
             )));
         }
     }
+    let descriptor = format!(
+        "{{\"kind\":\"montecarlo\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples_count},\"variations\":[{}]}}",
+        json_string(&schematic_name),
+        json_string(&measure),
+        experiment_variations_descriptor(&variations)
+    );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
         samples: samples_count,
@@ -1346,6 +1389,22 @@ fn experiment_montecarlo_command(
             failed
         )
     )?;
+    // Record exactly one history line after the normal output (including
+    // the all-failed structured result above); see
+    // `record_experiment_history`.
+    record_experiment_history(
+        &path,
+        "montecarlo",
+        &schematic_name,
+        &measure,
+        setup,
+        &format!(
+            "{{\"failed\":{failed},\"summary\":{}}}",
+            experiment_summary_json(summary.as_ref())
+        ),
+        &descriptor,
+        err,
+    );
     Ok(())
 }
 
@@ -1502,7 +1561,8 @@ fn experiment_montecarlo_json(
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
 /// solver and no persistence, and the voltage of `--measure NODE` is read
 /// from the run summary. The stored schematic is never modified and no
-/// result is stored.
+/// simulation result is stored; one history line is appended after the
+/// output (see `record_experiment_history`).
 ///
 /// # Spec and adaptation of the library yield estimate
 ///
@@ -1552,6 +1612,8 @@ fn experiment_yield_command(
     root: &Path,
     args: &mut Vec<String>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
+    setup: Option<&str>,
 ) -> Result<(), CliError> {
     let path = take_option(args, "--path")?
         .map(|value| resolve(root, &value))
@@ -1617,6 +1679,14 @@ fn experiment_yield_command(
             )));
         }
     }
+    let descriptor = format!(
+        "{{\"kind\":\"yield\",\"schematic\":{},\"measure\":{},\"seed\":{seed},\"samples\":{samples_count},\"variations\":[{}],\"spec\":{{\"low\":{},\"high\":{}}}}}",
+        json_string(&schematic_name),
+        json_string(&measure),
+        experiment_variations_descriptor(&variations),
+        json_number(spec_low),
+        json_number(spec_high)
+    );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
         samples: samples_count,
@@ -1746,6 +1816,27 @@ fn experiment_yield_command(
             failed_measures
         )
     )?;
+    // Record exactly one history line after the normal output (including
+    // the zero-passing structured result above); see
+    // `record_experiment_history`.
+    let yield_json = if outcome.yield_fraction.is_finite() {
+        json_number(outcome.yield_fraction)
+    } else {
+        "null".to_string()
+    };
+    record_experiment_history(
+        &path,
+        "yield",
+        &schematic_name,
+        &measure,
+        setup,
+        &format!(
+            "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{failed_measures}}}",
+            outcome.passing, outcome.samples
+        ),
+        &descriptor,
+        err,
+    );
     Ok(())
 }
 
@@ -1886,8 +1977,9 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// [`icstudio_spice::AccuracyMode::Moderate`] accuracy with the dense
 /// solver and no persistence, and reads the measure node's voltage from
 /// the run summary. The objective is `(voltage - target)^2`, so a perfect
-/// match scores 0. The stored schematic is never modified and no result is
-/// stored.
+/// match scores 0. The stored schematic is never modified and no
+/// simulation result is stored; one history line is appended after the
+/// output (see `record_experiment_history`).
 ///
 /// # Normalized coordinates
 ///
@@ -1956,6 +2048,8 @@ fn experiment_optimize_command(
     root: &Path,
     args: &mut Vec<String>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
+    setup: Option<&str>,
 ) -> Result<(), CliError> {
     let path = take_option(args, "--path")?
         .map(|value| resolve(root, &value))
@@ -2050,6 +2144,23 @@ fn experiment_optimize_command(
             )));
         }
     }
+    // Canonical descriptor for the history `inputHash`: the `--param`
+    // specs in sorted order (the run itself is order-independent over the
+    // bounded parameters), plus the target and tuning values actually run.
+    let mut sorted_param_specs = param_specs.clone();
+    sorted_param_specs.sort();
+    let descriptor = format!(
+        "{{\"kind\":\"optimize\",\"schematic\":{},\"measure\":{},\"target\":{},\"parameters\":[{}],\"maxIterations\":{max_iterations},\"tolerance\":{}}}",
+        json_string(&schematic_name),
+        json_string(&measure),
+        json_number(target),
+        sorted_param_specs
+            .iter()
+            .map(|spec| json_string(spec))
+            .collect::<Vec<_>>()
+            .join(","),
+        json_number(tolerance)
+    );
     let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
         .ok_or_else(|| {
             CliError::Failure(format!(
@@ -2176,6 +2287,27 @@ fn experiment_optimize_command(
         "{}",
         experiment_optimize_json(&schematic_name, &measure, target, &result, &actual_bounds)
     )?;
+    // Record exactly one history line after the normal output (including
+    // the null-objective structured result above); see
+    // `record_experiment_history`.
+    let objective_json = if result.objective.is_finite() {
+        json_number(result.objective)
+    } else {
+        "null".to_string()
+    };
+    record_experiment_history(
+        &path,
+        "optimize",
+        &schematic_name,
+        &measure,
+        setup,
+        &format!(
+            "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
+            result.iterations, result.converged
+        ),
+        &descriptor,
+        err,
+    );
     Ok(())
 }
 
@@ -2352,7 +2484,9 @@ fn experiment_optimize_json(
 /// accuracy with the dense solver and no persistence, and reads the
 /// measure node's voltage from the run summary. The nominal output
 /// `f(x)` is measured the same way, with no overrides. The stored
-/// schematic is never modified and no result is stored.
+/// schematic is never modified and no simulation result is stored; one
+/// history line is appended after a successful output (see
+/// `record_experiment_history`).
 ///
 /// `--param` is repeatable and required at least once; a duplicate
 /// parameter is a usage error naming it, because reporting one parameter
@@ -2406,6 +2540,8 @@ fn experiment_sensitivity_command(
     root: &Path,
     args: &mut Vec<String>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
+    setup: Option<&str>,
 ) -> Result<(), CliError> {
     let path = take_option(args, "--path")?
         .map(|value| resolve(root, &value))
@@ -2494,6 +2630,24 @@ fn experiment_sensitivity_command(
         })?;
         nominal_parameters.insert(parameter.clone(), value);
     }
+    // Canonical descriptor for the history `inputHash`: the measured
+    // parameters (in the map's sorted order) at their nominal values,
+    // plus the step scale actually run.
+    let descriptor = format!(
+        "{{\"kind\":\"sensitivity\",\"schematic\":{},\"measure\":{},\"parameters\":[{}],\"stepScale\":{}}}",
+        json_string(&schematic_name),
+        json_string(&measure),
+        nominal_parameters
+            .iter()
+            .map(|(name, value)| format!(
+                "{{\"parameter\":{},\"nominal\":{}}}",
+                json_string(name),
+                json_number(*value)
+            ))
+            .collect::<Vec<_>>()
+            .join(","),
+        json_number(step_scale)
+    );
     let models = icstudio_spice::device_model_package(icstudio_spice::DEFAULT_MODEL_PACKAGE)
         .ok_or_else(|| {
             CliError::Failure(format!(
@@ -2648,6 +2802,21 @@ fn experiment_sensitivity_command(
             &sensitivities,
         )
     )?;
+    // Record exactly one history line after the normal output. Unlike the
+    // other four arms, sensitivity has no structured-partial success: an
+    // evaluation failure above exits 1 before anything is printed, and
+    // (like every usage/validation failure) records nothing. See
+    // `record_experiment_history`.
+    record_experiment_history(
+        &path,
+        "sensitivity",
+        &schematic_name,
+        &measure,
+        setup,
+        &format!("{{\"nominal\":{}}}", json_number(nominal_output)),
+        &descriptor,
+        err,
+    );
     Ok(())
 }
 
@@ -3072,11 +3241,14 @@ fn experiment_setup_argv(
 /// `experiment run --path PATH --name NAME`: loads the stored setup,
 /// synthesizes the corresponding one-shot subcommand argv (see
 /// `experiment_setup_argv`), and executes that arm unchanged, printing
-/// its normal output.
+/// its normal output. A run through this command records its history
+/// entry with `setup` set to the setup's (validated) name; a direct
+/// one-shot arm records `setup: null` (see `record_experiment_history`).
 fn experiment_run_command(
     root: &Path,
     args: &mut Vec<String>,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), CliError> {
     let path = take_option(args, "--path")?
         .map(|value| resolve(root, &value))
@@ -3088,16 +3260,383 @@ fn experiment_run_command(
     let stored = ExperimentStore::open(&path, &checked)?;
     let mut argv = experiment_setup_argv(&path, &checked, &stored)?;
     match stored.kind.as_str() {
-        "corners" => experiment_corners_command(root, &mut argv, out),
-        "montecarlo" => experiment_montecarlo_command(root, &mut argv, out),
-        "yield" => experiment_yield_command(root, &mut argv, out),
-        "optimize" => experiment_optimize_command(root, &mut argv, out),
-        "sensitivity" => experiment_sensitivity_command(root, &mut argv, out),
+        "corners" => experiment_corners_command(root, &mut argv, out, err, Some(&checked)),
+        "montecarlo" => experiment_montecarlo_command(root, &mut argv, out, err, Some(&checked)),
+        "yield" => experiment_yield_command(root, &mut argv, out, err, Some(&checked)),
+        "optimize" => experiment_optimize_command(root, &mut argv, out, err, Some(&checked)),
+        "sensitivity" => experiment_sensitivity_command(root, &mut argv, out, err, Some(&checked)),
         _ => Err(CliError::Failure(format!(
             "invalid experiment '{checked}': unknown kind '{}'",
             stored.kind
         ))),
     }
+}
+
+/// File name of the experiment run-history log inside the saved-setups
+/// directory (`<project>/.icstudio/experiments/history.jsonl`, the same
+/// directory [`ExperimentStore::root`] names). The `.jsonl` extension is
+/// deliberately not `.json`, so `experiment list` never mistakes the log
+/// for a saved setup.
+const EXPERIMENT_HISTORY_FILE: &str = "history.jsonl";
+
+/// Path of the experiment run-history log under `project`.
+fn experiment_history_path(project: &Path) -> PathBuf {
+    ExperimentStore::root(project).join(EXPERIMENT_HISTORY_FILE)
+}
+
+/// The positive integer `seq` of a parsed history record, if it carries a
+/// valid one (`seq` must be a positive integer number).
+fn experiment_history_seq(value: &JsonValue) -> Option<u64> {
+    match value.get("seq") {
+        Some(JsonValue::Number(raw)) => {
+            raw.parse::<u64>().ok().filter(|seq| *seq > 0).or_else(|| {
+                raw.parse::<f64>()
+                    .ok()
+                    .filter(|number| {
+                        number.is_finite()
+                            && number.fract() == 0.0
+                            && *number >= 1.0
+                            && *number <= u64::MAX as f64
+                    })
+                    .map(|number| number as u64)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// One montecarlo/yield `variations` array as canonical descriptor JSON
+/// for a history `inputHash`: each variation in input order, its
+/// distribution numbers in the shared [`json_number`] spelling, so the
+/// descriptor depends on the parsed values rather than the argv text.
+fn experiment_variations_descriptor(variations: &[icstudio_experiment::Variation]) -> String {
+    variations
+        .iter()
+        .map(|variation| match variation.distribution {
+            icstudio_experiment::Distribution::Normal { mean, stddev } => format!(
+                "{{\"parameter\":{},\"normal\":{{\"mean\":{},\"stddev\":{}}}}}",
+                json_string(&variation.parameter),
+                json_number(mean),
+                json_number(stddev)
+            ),
+            icstudio_experiment::Distribution::Uniform { low, high } => format!(
+                "{{\"parameter\":{},\"uniform\":{{\"low\":{},\"high\":{}}}}}",
+                json_string(&variation.parameter),
+                json_number(low),
+                json_number(high)
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Appends exactly one run-history line for a completed experiment arm;
+/// never fails the arm's command.
+///
+/// # History log contract
+///
+/// The log is append-only JSON Lines at
+/// `<project>/.icstudio/experiments/history.jsonl`. It carries no
+/// wall-clock timestamps (the deterministic ethos): each line is one JSON
+/// object
+/// `{"seq":N,"kind":KIND,"schematic":NAME,"measure":NODE,"setup":NAME|null,"summary":{...},"inputHash":"HEX"}`
+/// where `seq` starts at 1 and increases by one per appended line,
+/// `setup` is the saved setup's name for `experiment run` and `null` for
+/// a direct one-shot arm, `summary` copies the kind-specific outcome
+/// fields from the arm's printed output JSON (corners/montecarlo:
+/// `{"failed":N,"summary":{...}|null}`; optimize:
+/// `{"objective":number|null,"iterations":N,"converged":bool}`;
+/// sensitivity: `{"nominal":NUMBER}`; yield: `{"passing":N,"samples":N,
+/// "yield":FRACTION,"failedMeasures":N}`), and `inputHash` is the
+/// platform FNV-1a 64-bit hash (16 lowercase hex digits, as
+/// [`icstudio_platform::evidence::fnv1a64`]) of the arm's canonical input
+/// descriptor: a compact JSON object in fixed field order naming the
+/// kind and every input the arm ran with (numbers in the shared
+/// [`json_number`] spelling; variations in input order; optimize
+/// `--param` specs sorted; sensitivity parameters in sorted order at
+/// their nominal values).
+///
+/// Every arm calls this only after its normal output has been printed,
+/// so every successful structured-partial completion appends exactly one
+/// line — including the total-failure structured results of corners,
+/// montecarlo, optimize (a null objective), and yield (zero passing).
+/// Usage and validation failures before execution print nothing and
+/// record nothing; sensitivity has no structured-partial success (its
+/// evaluation failures exit 1 before printing) and likewise records
+/// nothing on failure.
+///
+/// A recording failure (creating the directory, reading the existing
+/// log to allocate `seq`, opening or writing the append) must not fail
+/// the experiment command: the result has already been printed normally,
+/// the command still exits 0, and a `warning: cannot record experiment
+/// history: ...` line is written to standard error instead. This
+/// function therefore takes the error writer and returns `()`.
+#[allow(clippy::too_many_arguments)]
+fn record_experiment_history(
+    project: &Path,
+    kind: &str,
+    schematic: &str,
+    measure: &str,
+    setup: Option<&str>,
+    summary_json: &str,
+    descriptor: &str,
+    err: &mut dyn Write,
+) {
+    if let Err(error) = append_experiment_history(
+        project,
+        kind,
+        schematic,
+        measure,
+        setup,
+        summary_json,
+        descriptor,
+    ) {
+        let _ = writeln!(err, "warning: cannot record experiment history: {error}");
+    }
+}
+
+/// Appends one history line, allocating its `seq` from the existing log.
+///
+/// `seq` allocation reads the existing log and takes
+/// `max(non-empty line count, the last non-empty line's seq when it
+/// parses) + 1` (1 for a missing or empty log). Under the append-only
+/// writer invariant the lines are numbered 1, 2, ... contiguously, so
+/// the line count and the last seq agree and the next seq is exactly
+/// last + 1; taking the max of the two also stays ahead of a log whose
+/// lines were renumbered by hand, and a corrupt last line falls back to
+/// the line count.
+///
+/// Honest race bound: the count/read and the append are not atomic and
+/// no locking is taken — the CLI is single-writer by convention, and two
+/// writers appending concurrently may read the same count and duplicate
+/// a `seq` (the lines themselves still land intact via one append-mode
+/// write each). Building locking for that case is deliberately out of
+/// scope.
+#[allow(clippy::too_many_arguments)]
+fn append_experiment_history(
+    project: &Path,
+    kind: &str,
+    schematic: &str,
+    measure: &str,
+    setup: Option<&str>,
+    summary_json: &str,
+    descriptor: &str,
+) -> Result<(), String> {
+    let directory = ExperimentStore::root(project);
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        format!(
+            "cannot create experiment history directory '{}': {error}",
+            directory.display()
+        )
+    })?;
+    let path = experiment_history_path(project);
+    let mut line_count: u64 = 0;
+    let mut last_seq: u64 = 0;
+    // A pre-existing log without a trailing newline (never produced by
+    // this writer, but possible by hand) needs one before the append, or
+    // the new record would merge into the last line.
+    let mut needs_separator_newline = false;
+    match std::fs::read_to_string(&path) {
+        Ok(content) => {
+            needs_separator_newline = !content.is_empty() && !content.ends_with('\n');
+            let mut last_nonempty: Option<&str> = None;
+            for line in content.lines() {
+                if !line.trim().is_empty() {
+                    line_count += 1;
+                    last_nonempty = Some(line);
+                }
+            }
+            if let Some(line) = last_nonempty
+                && let Ok(value) = icstudio_platform::json::parse(line.trim())
+                && let Some(seq) = experiment_history_seq(&value)
+            {
+                last_seq = seq;
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "cannot read experiment history '{}': {error}",
+                path.display()
+            ));
+        }
+    }
+    let seq = line_count.max(last_seq) + 1;
+    let setup_json = match setup {
+        Some(name) => json_string(name),
+        None => "null".to_string(),
+    };
+    let input_hash = icstudio_platform::evidence::fnv1a64(descriptor.as_bytes());
+    let line = format!(
+        "{{\"seq\":{seq},\"kind\":{},\"schematic\":{},\"measure\":{},\"setup\":{setup_json},\"summary\":{summary_json},\"inputHash\":{}}}",
+        json_string(kind),
+        json_string(schematic),
+        json_string(measure),
+        json_string(&input_hash)
+    );
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| {
+            format!(
+                "cannot open experiment history '{}' for appending: {error}",
+                path.display()
+            )
+        })?;
+    if needs_separator_newline {
+        file.write_all(b"\n").map_err(|error| {
+            format!(
+                "cannot write experiment history '{}': {error}",
+                path.display()
+            )
+        })?;
+    }
+    file.write_all(line.as_bytes()).map_err(|error| {
+        format!(
+            "cannot write experiment history '{}': {error}",
+            path.display()
+        )
+    })?;
+    file.write_all(b"\n").map_err(|error| {
+        format!(
+            "cannot write experiment history '{}': {error}",
+            path.display()
+        )
+    })?;
+    file.flush().map_err(|error| {
+        format!(
+            "cannot write experiment history '{}': {error}",
+            path.display()
+        )
+    })?;
+    file.sync_all().map_err(|error| {
+        format!(
+            "cannot write experiment history '{}': {error}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// `experiment history --path PATH [--schematic NAME] [--kind KIND] [--limit N]`.
+///
+/// Prints one bounded JSON line
+/// `{"entries":[...],"total":N,"shown":N}`: `entries` are the stored
+/// history records verbatim (the raw log lines, without their newline),
+/// in log order; `total` is the exact number of records matching the
+/// filters; `shown` is the number of entries actually printed.
+/// `--schematic` and `--kind` filter by exact match on the record's
+/// fields; an unknown `--kind` is a usage error listing the kinds.
+/// `--limit N` shows only the last N matching records; N must be a
+/// positive integer (a usage error otherwise) and defaults to showing
+/// every matching record. A missing history file is an empty history
+/// (`{"entries":[],"total":0,"shown":0}`), not an error — see
+/// [`record_experiment_history`] for the log contract. Blank lines in
+/// the log are ignored. Any other line that is not a valid history
+/// record (unparseable JSON, a non-object, a missing/invalid `seq`, or
+/// a missing/non-string `kind`/`schematic`) is corrupt: the whole
+/// command fails with a named error naming the physical line number.
+/// A history path that exists but cannot be read (for example it is a
+/// directory) is likewise a named failure.
+fn experiment_history_command(
+    root: &Path,
+    args: &mut Vec<String>,
+    out: &mut dyn Write,
+) -> Result<(), CliError> {
+    let path = take_option(args, "--path")?
+        .map(|value| resolve(root, &value))
+        .ok_or_else(|| usage("experiment history requires --path"))?;
+    let schematic_filter = take_option(args, "--schematic")?;
+    let kind_filter = take_option(args, "--kind")?;
+    let limit_text = take_option(args, "--limit")?;
+    require_empty(args)?;
+    if let Some(kind) = &kind_filter
+        && !EXPERIMENT_SETUP_KINDS.contains(&kind.as_str())
+    {
+        return Err(experiment_unknown_kind(kind));
+    }
+    let limit: Option<usize> = match &limit_text {
+        Some(text) => {
+            let value: usize = text.parse().map_err(|_| {
+                usage(format!(
+                    "experiment history --limit requires a positive integer, found '{text}'"
+                ))
+            })?;
+            if value == 0 {
+                return Err(usage(format!(
+                    "experiment history --limit requires a positive integer, found '{text}'"
+                )));
+            }
+            Some(value)
+        }
+        None => None,
+    };
+    let history_path = experiment_history_path(&path);
+    let content = match std::fs::read_to_string(&history_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(CliError::Failure(format!(
+                "cannot read experiment history '{}': {error}",
+                history_path.display()
+            )));
+        }
+    };
+    let mut matching: Vec<String> = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        let line_number = index + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let corrupt = |reason: String| {
+            CliError::Failure(format!(
+                "invalid experiment history line {line_number} in '{}': {reason}",
+                history_path.display()
+            ))
+        };
+        let record =
+            icstudio_platform::json::parse(line).map_err(|error| corrupt(error.to_string()))?;
+        if !matches!(record, JsonValue::Object(_)) {
+            return Err(corrupt("expected a JSON object".to_string()));
+        }
+        if experiment_history_seq(&record).is_none() {
+            return Err(corrupt("'seq' must be a positive integer".to_string()));
+        }
+        if record.get("kind").and_then(JsonValue::as_str).is_none() {
+            return Err(corrupt("'kind' must be a string".to_string()));
+        }
+        if record
+            .get("schematic")
+            .and_then(JsonValue::as_str)
+            .is_none()
+        {
+            return Err(corrupt("'schematic' must be a string".to_string()));
+        }
+        if let Some(schematic) = &schematic_filter
+            && record.get("schematic").and_then(JsonValue::as_str) != Some(schematic.as_str())
+        {
+            continue;
+        }
+        if let Some(kind) = &kind_filter
+            && record.get("kind").and_then(JsonValue::as_str) != Some(kind.as_str())
+        {
+            continue;
+        }
+        matching.push(line.to_string());
+    }
+    let total = matching.len();
+    let shown_entries: &[String] = match limit {
+        Some(limit) if matching.len() > limit => &matching[matching.len() - limit..],
+        _ => &matching,
+    };
+    writeln!(
+        out,
+        "{{\"entries\":[{}],\"total\":{total},\"shown\":{}}}",
+        shown_entries.join(","),
+        shown_entries.len()
+    )?;
+    Ok(())
 }
 
 /// The circuit and sweep parameters of a DC analysis, kept so the CLI can name
@@ -7785,6 +8324,7 @@ mod tests {
             "experiment show --path PATH --name NAME",
             "experiment delete --path PATH --name NAME",
             "experiment run --path PATH --name NAME",
+            "experiment history --path PATH [--schematic NAME] [--kind KIND] [--limit N]",
         ] {
             assert!(USAGE.contains(text), "USAGE omits '{text}'");
         }
@@ -11852,6 +12392,564 @@ mod tests {
         assert!(out.is_empty(), "{out}");
         assert!(err.contains("invalid experiment 'bogus'"), "{err}");
         assert!(err.contains("unknown kind 'bogus'"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Path of the experiment history log in project `root`.
+    fn experiment_history_file(root: &Path) -> PathBuf {
+        root.join(".icstudio/experiments/history.jsonl")
+    }
+
+    /// The parsed records of `root`'s history log, in file order.
+    fn experiment_history_records(root: &Path) -> Vec<JsonValue> {
+        let text =
+            std::fs::read_to_string(experiment_history_file(root)).expect("history log text");
+        text.lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| icstudio_platform::json::parse(line).expect("history record JSON"))
+            .collect()
+    }
+
+    #[test]
+    fn experiment_history_records_corners_twice_with_seq_and_shapes() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        for _ in 0..2 {
+            let (status, out, err) = run_capture(&experiment_corners_args(
+                &path, "divider", "rval", "1k,2k", "out",
+            ));
+            assert_eq!(status, 0, "{err}");
+            assert!(err.is_empty(), "{err}");
+            assert_eq!(out.trim().lines().count(), 1, "{out}");
+        }
+
+        let records = experiment_history_records(&root);
+        assert_eq!(records.len(), 2);
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(
+                record.get("seq").and_then(|value| value.as_i64()),
+                Some(index as i64 + 1),
+                "{record:?}"
+            );
+            assert_eq!(
+                record.get("kind").and_then(|value| value.as_str()),
+                Some("corners")
+            );
+            assert_eq!(
+                record.get("schematic").and_then(|value| value.as_str()),
+                Some("divider")
+            );
+            assert_eq!(
+                record.get("measure").and_then(|value| value.as_str()),
+                Some("out")
+            );
+            // Direct arm runs record no saved setup.
+            assert_eq!(record.get("setup"), Some(&JsonValue::Null));
+            let summary = record.get("summary").expect("record summary");
+            assert_eq!(
+                summary.get("failed").and_then(|value| value.as_i64()),
+                Some(0)
+            );
+            let inner = summary.get("summary").expect("corners summary object");
+            assert_eq!(inner.get("count").and_then(|value| value.as_i64()), Some(2));
+            let mean = inner
+                .get("mean")
+                .and_then(|value| value.as_f64())
+                .expect("corners summary mean");
+            // Corner values are 0.5 (1k) and 1/3 (2k) of the 1 V input.
+            assert!((mean - (0.5 + 1.0 / 3.0) / 2.0).abs() < 1e-9, "mean {mean}");
+            let hash = record
+                .get("inputHash")
+                .and_then(|value| value.as_str())
+                .expect("inputHash");
+            assert_eq!(hash.len(), 16, "{hash}");
+            assert!(
+                hash.chars().all(|c| c.is_ascii_hexdigit()),
+                "inputHash {hash}"
+            );
+        }
+        // The same input run twice hashes identically.
+        assert_eq!(
+            records[0].get("inputHash"),
+            records[1].get("inputHash"),
+            "same corners input must hash the same"
+        );
+
+        // A usage/validation failure before execution records nothing.
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "nope", "1k,2k", "out",
+        ));
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("not declared"), "{err}");
+        assert_eq!(experiment_history_records(&root).len(), 2);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_history_records_saved_setup_name() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let spec = experiment_setup_spec_file(
+            &root,
+            "history-corners-spec.json",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+
+        let (status, _out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        // Contrast with the equivalent direct arm run.
+        let (status, _out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+
+        let records = experiment_history_records(&root);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0].get("seq").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            records[0].get("setup").and_then(|value| value.as_str()),
+            Some("corners-setup")
+        );
+        assert_eq!(
+            records[1].get("seq").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(records[1].get("setup"), Some(&JsonValue::Null));
+        // The same inputs hash the same whether run saved or direct.
+        assert_eq!(records[0].get("inputHash"), records[1].get("inputHash"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_history_records_yield_passing_and_failed_measures() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Divider outputs for rval in [1000, 3000] ohms lie in [0.25, 0.5],
+        // so a 0.4:0.6 spec passes only the low-ratio draws.
+        let (status, out, err) = run_capture(&experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.4:0.6",
+        ));
+        assert_eq!(status, 0, "{err}");
+        let printed = summary(&out);
+        // Every measure succeeds here, so failedMeasures is 0 and some
+        // (but by the analytic range, not necessarily all) draws pass.
+        let (status, out2, err) = run_capture(&experiment_yield_args(
+            &path,
+            "divider",
+            "missing-node",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.4:0.6",
+        ));
+        assert_eq!(status, 0, "{err}");
+        let printed_failed = summary(&out2);
+
+        let records = experiment_history_records(&root);
+        assert_eq!(records.len(), 2);
+        let first = records[0].get("summary").expect("yield summary");
+        assert_eq!(
+            records[0].get("kind").and_then(|value| value.as_str()),
+            Some("yield")
+        );
+        assert_eq!(
+            first.get("passing"),
+            printed.get("passing"),
+            "recorded passing copies the printed output"
+        );
+        assert_eq!(
+            first.get("failedMeasures"),
+            printed.get("failedMeasures"),
+            "recorded failedMeasures copies the printed output"
+        );
+        assert_eq!(
+            first.get("failedMeasures").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(first.get("samples"), printed.get("samples"));
+        let yield_fraction = first
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        let passing = first
+            .get("passing")
+            .and_then(|value| value.as_i64())
+            .expect("passing") as f64;
+        assert!(
+            (yield_fraction - passing / 4.0).abs() < 1e-12,
+            "{yield_fraction}"
+        );
+
+        // The total-failure structured result also records, with every
+        // measure failed and nothing passing.
+        assert_eq!(
+            records[1].get("kind").and_then(|value| value.as_str()),
+            Some("yield")
+        );
+        let second = records[1].get("summary").expect("yield summary");
+        assert_eq!(second.get("passing"), printed_failed.get("passing"));
+        assert_eq!(
+            second.get("passing").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            second
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            second.get("samples").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            second.get("yield").and_then(|value| value.as_f64()),
+            Some(0.0)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_history_records_montecarlo_optimize_and_sensitivity_summaries() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+
+        let (status, mc_out, err) = run_capture(&experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, opt_out, err) = run_capture(&experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            "0.5",
+            &["rval=500:2000:1000", "r2val=500:2000:1000"],
+            &[],
+        ));
+        assert_eq!(status, 0, "{err}");
+        let (status, sens_out, err) = run_capture(&experiment_sensitivity_args(
+            &path,
+            "divider",
+            "out",
+            &["rval"],
+            &[],
+        ));
+        assert_eq!(status, 0, "{err}");
+
+        let records = experiment_history_records(&root);
+        assert_eq!(records.len(), 3);
+        let kinds: Vec<Option<&str>> = records
+            .iter()
+            .map(|record| record.get("kind").and_then(|value| value.as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [Some("montecarlo"), Some("optimize"), Some("sensitivity")]
+        );
+        for (index, record) in records.iter().enumerate() {
+            assert_eq!(
+                record.get("seq").and_then(|value| value.as_i64()),
+                Some(index as i64 + 1)
+            );
+            assert_eq!(
+                record.get("schematic").and_then(|value| value.as_str()),
+                Some("divider")
+            );
+            assert_eq!(
+                record.get("measure").and_then(|value| value.as_str()),
+                Some("out")
+            );
+            assert_eq!(record.get("setup"), Some(&JsonValue::Null));
+        }
+
+        // Montecarlo: failed count + summary-or-null, copied from output.
+        let mc_printed = summary(&mc_out);
+        let mc_summary = records[0].get("summary").expect("montecarlo summary");
+        assert_eq!(mc_summary.get("failed"), mc_printed.get("failed"));
+        assert_eq!(mc_summary.get("summary"), mc_printed.get("summary"));
+        assert_eq!(
+            mc_summary.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+
+        // Optimize: objective/iterations/converged, copied from output.
+        // This fixture starts at the target, so it converges at iteration 0.
+        let opt_printed = summary(&opt_out);
+        let opt_summary = records[1].get("summary").expect("optimize summary");
+        assert_eq!(opt_summary.get("objective"), opt_printed.get("objective"));
+        assert_eq!(opt_summary.get("iterations"), opt_printed.get("iterations"));
+        assert_eq!(opt_summary.get("converged"), opt_printed.get("converged"));
+        assert_eq!(opt_summary.get("converged"), Some(&JsonValue::Bool(true)));
+        assert_eq!(
+            opt_summary
+                .get("iterations")
+                .and_then(|value| value.as_i64()),
+            Some(0)
+        );
+
+        // Sensitivity: the nominal output, copied from output (0.5 here).
+        let sens_printed = summary(&sens_out);
+        let sens_summary = records[2].get("summary").expect("sensitivity summary");
+        assert_eq!(sens_summary.get("nominal"), sens_printed.get("nominal"));
+        let nominal = sens_summary
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("sensitivity nominal");
+        assert!((nominal - 0.5).abs() < 1e-6, "nominal {nominal}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_history_filters_limit_missing_corrupt_and_usage() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let history_file = experiment_history_file(&root);
+
+        // A missing history file is an empty history, not an error, and
+        // listing it creates nothing.
+        let (status, out, err) = run_capture(&["experiment", "history", "--path", &path]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            out.trim(),
+            "{\"entries\":[],\"total\":0,\"shown\":0}",
+            "{out}"
+        );
+        assert!(!history_file.exists());
+
+        // Seed a log with distinguishable records (full record shape).
+        let lines = [
+            r#"{"seq":1,"kind":"corners","schematic":"divider","measure":"out","setup":null,"summary":{"failed":0,"summary":null},"inputHash":"0000000000000001"}"#,
+            r#"{"seq":2,"kind":"montecarlo","schematic":"divider","measure":"out","setup":null,"summary":{"failed":0,"summary":null},"inputHash":"0000000000000002"}"#,
+            r#"{"seq":3,"kind":"corners","schematic":"other","measure":"out","setup":"s1","summary":{"failed":1,"summary":null},"inputHash":"0000000000000003"}"#,
+            r#"{"seq":4,"kind":"yield","schematic":"divider","measure":"out","setup":null,"summary":{"passing":2,"samples":4,"yield":0.5,"failedMeasures":0},"inputHash":"0000000000000004"}"#,
+        ];
+        std::fs::create_dir_all(history_file.parent().unwrap()).unwrap();
+        std::fs::write(&history_file, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let history = |extra: &[&str]| {
+            let mut args: Vec<&str> = vec!["experiment", "history", "--path", &path];
+            args.extend(extra.iter().copied());
+            run_capture(&args)
+        };
+        let seqs_of = |out: &str| -> Vec<i64> {
+            let parsed = summary(out);
+            parsed
+                .get("entries")
+                .and_then(|value| value.as_array())
+                .expect("entries array")
+                .iter()
+                .map(|entry| {
+                    entry
+                        .get("seq")
+                        .and_then(|value| value.as_i64())
+                        .expect("entry seq")
+                })
+                .collect()
+        };
+
+        // Unfiltered: every record, verbatim, in log order.
+        let (status, out, err) = history(&[]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("total").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed.get("shown").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(seqs_of(&out), [1, 2, 3, 4]);
+        for line in lines {
+            assert!(
+                out.contains(line),
+                "entry must be verbatim: {line} in {out}"
+            );
+        }
+
+        // Exact-match schematic filter.
+        let (status, out, err) = history(&["--schematic", "divider"]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("total").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed.get("shown").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(seqs_of(&out), [1, 2, 4]);
+
+        // Exact-match kind filter.
+        let (status, out, err) = history(&["--kind", "corners"]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("total").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(seqs_of(&out), [1, 3]);
+
+        // Both filters combine (exact match on both fields).
+        let (status, out, err) = history(&["--schematic", "divider", "--kind", "corners"]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("total").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(
+            parsed.get("shown").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(seqs_of(&out), [1]);
+
+        // A schematic with no records matches nothing (not an error).
+        let (status, out, err) = history(&["--schematic", "absent"]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("total").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(
+            parsed.get("shown").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        assert_eq!(seqs_of(&out), Vec::<i64>::new());
+
+        // Limit shows the last N matching; total stays exact.
+        let (status, out, err) = history(&["--limit", "2"]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("total").and_then(|value| value.as_i64()),
+            Some(4)
+        );
+        assert_eq!(
+            parsed.get("shown").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(seqs_of(&out), [3, 4]);
+
+        let (status, out, err) = history(&["--schematic", "divider", "--limit", "1"]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("total").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            parsed.get("shown").and_then(|value| value.as_i64()),
+            Some(1)
+        );
+        assert_eq!(seqs_of(&out), [4]);
+
+        // A limit at or above the match count shows everything matching.
+        let (status, out, err) = history(&["--kind", "corners", "--limit", "99"]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(seqs_of(&out), [1, 3]);
+
+        // Usage errors: unknown kind lists the kinds; bad limits name --limit.
+        let (status, out, err) = history(&["--kind", "bogus"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("unknown experiment kind 'bogus'"), "{err}");
+        for kind in ["corners", "montecarlo", "optimize", "sensitivity", "yield"] {
+            assert!(err.contains(kind), "{err}");
+        }
+        assert!(err.contains("Usage: icstudio"), "{err}");
+        for bad in ["0", "-1", "abc", "1.5", ""] {
+            let (status, out, err) = history(&["--limit", bad]);
+            assert_eq!(status, 1, "--limit '{bad}'");
+            assert!(out.is_empty(), "--limit '{bad}': {out}");
+            assert!(
+                err.contains("--limit requires a positive integer"),
+                "--limit '{bad}': {err}"
+            );
+            assert!(err.contains("Usage: icstudio"), "--limit '{bad}': {err}");
+        }
+        let (status, out, err) = run_capture(&["experiment", "history"]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("experiment history requires --path"), "{err}");
+
+        // Corrupt line: the whole command fails naming the line number.
+        std::fs::write(&history_file, format!("{}\nnot json\n", lines[0])).unwrap();
+        let (status, out, err) = history(&[]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("invalid experiment history line 2"), "{err}");
+
+        // A valid-JSON non-record line is corrupt at its line too.
+        std::fs::write(&history_file, format!("{}\n[1,2]\n", lines[0])).unwrap();
+        let (status, out, err) = history(&[]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(err.contains("invalid experiment history line 2"), "{err}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_history_recording_failure_warns_but_the_command_succeeds() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // Make the history path a directory: recording must fail, the
+        // documented choice is a named warning on stderr and exit 0.
+        std::fs::create_dir_all(experiment_history_file(&root)).unwrap();
+
+        let (status, out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        // The normal result is printed unchanged.
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("schematic").and_then(|value| value.as_str()),
+            Some("divider")
+        );
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0)
+        );
+        // ... and the recording failure surfaces as a named warning.
+        assert!(
+            err.contains("warning: cannot record experiment history:"),
+            "{err}"
+        );
+        assert!(experiment_history_file(&root).is_dir());
         let _ = std::fs::remove_dir_all(root);
     }
 
