@@ -61,7 +61,7 @@ Commands:\n\
 \x20 layout create --path PATH --name NAME [--top CELL] [--dbu METERS]\n\
 \x20 layout export --path PATH --name NAME --output FILE --format oasis|gds|def\n\
 \x20 layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]\n\
-\x20 layout route --path PATH --name LAYOUT --schematic SCHEMATIC (--net NET | --all) [--width N] [--clearance N] [--via-cost N] [--ripup N] [--grid N]\n\
+\x20 layout route --path PATH --name LAYOUT --schematic SCHEMATIC (--net NET | --all) [--width N] [--clearance N] [--via-cost N] [--ripup N] [--grid N] [--layer LAYER[/DATATYPE]]\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results stats --path PATH --run ID\n\
@@ -4091,6 +4091,40 @@ const ROUTE_FLATTEN_MAX_DEPTH: usize = 8;
 /// (`MAX_ROUTE_ALL_FAILED_NAMES`).
 const MAX_ROUTE_ALL_FAILED_NAMES: usize = 3;
 
+/// Selected `stack[0]` for one `layout route` invocation (`--layer`).
+///
+/// The grammar is `N` or `N/D` with non-negative integer layer and
+/// datatype (each a `u16`, the model's layer/datatype range). A bare
+/// layer number selects that layer number; its datatype is resolved
+/// against the layout when the stack is built (the smallest datatype
+/// present for the layer — the pair that layer contributes under the
+/// GUI dedupe rule). An explicit pair selects that exact
+/// `(layer, datatype)` pair, mirroring a GUI LSW row pick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutRouteLayerSelection {
+    Layer(u16),
+    Pair(u16, u16),
+}
+
+/// Parses one `--layer` value (`N` or `N/D`, non-negative integers):
+/// an error for anything else (empty or non-digit components, extra
+/// `/` separators, negatives, or numbers outside the `u16` range).
+fn parse_layout_route_layer(text: &str) -> Result<LayoutRouteLayerSelection, ()> {
+    fn parse_part(part: &str) -> Result<u16, ()> {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(());
+        }
+        part.parse::<u16>().map_err(|_| ())
+    }
+    match text.split_once('/') {
+        None => parse_part(text).map(LayoutRouteLayerSelection::Layer),
+        Some((layer, datatype)) => Ok(LayoutRouteLayerSelection::Pair(
+            parse_part(layer)?,
+            parse_part(datatype)?,
+        )),
+    }
+}
+
 /// Typed routing options of one `layout route` invocation.
 ///
 /// Bounds mirror the GUI Routing fields (`RouteNetOptions`): width,
@@ -4124,7 +4158,7 @@ struct LayoutRouteOutcome {
 
 /// `layout route --path PATH --name LAYOUT --schematic SCHEMATIC
 /// (--net NET | --all) [--width N] [--clearance N] [--via-cost N]
-/// [--ripup N] [--grid N]`.
+/// [--ripup N] [--grid N] [--layer LAYER[/DATATYPE]]`.
 ///
 /// Routes nets of a stored layout against a stored schematic with the
 /// project maze router and commits the result to the layout's top cell
@@ -4141,7 +4175,12 @@ struct LayoutRouteOutcome {
 /// database units (defaults 20, 20 and 50); `--via-cost` is a
 /// non-negative integer in grid steps (default 50) and `--ripup` a
 /// non-negative rip-up iteration count (default 0). Invalid values
-/// are usage errors echoing the option. Exactly one of `--net NET`
+/// are usage errors echoing the option. `--layer LAYER[/DATATYPE]`
+/// optionally selects `stack[0]` (see [`execute_layout_route`]):
+/// `LAYER` alone selects that layer number (its datatype resolves to
+/// the smallest datatype present for the layer in the layout) and
+/// `LAYER/DATATYPE` selects that exact pair; malformed values are
+/// usage errors echoing the value. Exactly one of `--net NET`
 /// (route that one net) and `--all` (route every associated candidate
 /// net) is required; both or neither is a usage error. Like the GUI,
 /// both modes go through the batch entry point `route_nets`, so the
@@ -4184,6 +4223,7 @@ fn layout_route_command(
             ROUTE_DEFAULT_RIPUP_ITERATIONS,
         )?,
     };
+    let layer = layout_route_layer_option(args)?;
     match (net.is_some(), all) {
         (true, true) => {
             return Err(usage(
@@ -4202,6 +4242,7 @@ fn layout_route_command(
         &schematic_name,
         net.as_deref(),
         &options,
+        layer,
     )?;
     writeln!(
         out,
@@ -4277,6 +4318,23 @@ fn layout_route_ripup_option(
     }
 }
 
+/// Parses the optional `--layer` selection: absent when not given, a
+/// usage error echoing the value when it is not `N` or `N/D` with
+/// non-negative integer layer and datatype.
+fn layout_route_layer_option(
+    args: &mut Vec<String>,
+) -> Result<Option<LayoutRouteLayerSelection>, CliError> {
+    match take_option(args, "--layer")? {
+        None => Ok(None),
+        Some(text) => parse_layout_route_layer(&text).map(Some).map_err(|_| {
+            usage(format!(
+                "--layer requires LAYER[/DATATYPE] with non-negative integer layer \
+                 and datatype, found '{text}'"
+            ))
+        }),
+    }
+}
+
 /// Routes and commits one `layout route` invocation (see
 /// [`layout_route_command`] for the surface).
 ///
@@ -4323,20 +4381,30 @@ fn layout_route_ripup_option(
 /// equivalent of): association is purely by labels, so a name with no
 /// associated shapes is the documented named error below.
 ///
-/// # Stack derivation (CLI-specific)
+/// # Stack derivation (GUI rules, with the `--layer` override)
 ///
 /// The GUI derives its routing stack from the LSW active layer
 /// ([`routing_stack`] in the workbench: active pair first, then the
 /// layout's remaining distinct pairs sorted, deduplicated by layer
-/// number, capped at four). The CLI has no LSW, so its active-first
-/// equivalent is: `stack[0]` is the `(layer, datatype)` pair of the
-/// first terminal shape (in attempted-net order, then `ShapeKey`
-/// order — the first shape that produced the first net's first
-/// terminal), the remainder follows the GUI rules over every distinct
-/// pair present in the layout. One consequence is divergence from GUI
-/// outcomes on layouts whose first terminal shape does not sit on the
-/// layer a user would pick in the LSW: the CLI routes on the terminal
-/// shapes' own layer first. The stack-to-options conversion mirrors
+/// number, capped at four). The CLI has no LSW, so without `--layer`
+/// its active-first equivalent is: `stack[0]` is the
+/// `(layer, datatype)` pair of the first terminal shape (in
+/// attempted-net order, then `ShapeKey` order — the first shape that
+/// produced the first net's first terminal), the remainder following
+/// the GUI rules over every distinct pair present in the layout.
+/// That default diverges from GUI outcomes on layouts whose first
+/// terminal shape does not sit on the layer a user would pick in the
+/// LSW. `--layer` closes that divergence: a bare `LAYER` selects
+/// that layer number (resolved to the smallest datatype present for
+/// the layer) and `LAYER/DATATYPE` selects that exact pair, which
+/// becomes `stack[0]` under the same GUI rules thereafter (remainder
+/// sorted, deduplicated by layer number with the selected pair's
+/// datatype winning on its layer number, capped at four including
+/// the selected layer). A selected layer number (or, for an explicit
+/// pair, that exact pair — a layer number present only with other
+/// datatypes does not satisfy it, mirroring the GUI check) absent
+/// from the layout's distinct pairs is a named error and nothing is
+/// routed or written. The stack-to-options conversion mirrors
 /// the GUI's `route_options_for_stack_with`: a one-layer stack takes
 /// the legacy single-layer options exactly (empty `layers`, no vias,
 /// zero via cost, so the typed via cost is inert there); a larger
@@ -4365,6 +4433,7 @@ fn execute_layout_route(
     schematic_name: &str,
     net: Option<&str>,
     options: &LayoutRouteOptions,
+    selected_layer: Option<LayoutRouteLayerSelection>,
 ) -> Result<LayoutRouteOutcome, CliError> {
     // Same named error as `layout show` for an unknown layout, then
     // the revision-checked open the commit is based on.
@@ -4426,11 +4495,14 @@ fn execute_layout_route(
         )));
     }
 
-    // CLI stack derivation (see the method docs): the first terminal
-    // shape of the first attempted net supplies the active pair.
+    // Stack derivation (see the method docs): `--layer` when given
+    // supplies the selected-first pair; otherwise the first terminal
+    // shape of the first attempted net supplies the fallback pair.
     let first_shape = &flat[enumeration.attempted[0].shape_indices[0]];
-    let active = (first_shape.layer, first_shape.datatype);
-    let stack = layout_route_stack(&layout, active);
+    let fallback_active = (first_shape.layer, first_shape.datatype);
+    let stack =
+        layout_route_stack(&layout, selected_layer, fallback_active).map_err(CliError::Failure)?;
+    let active = (stack[0].layer, stack[0].datatype);
     let router_options = layout_route_router_options(active, &stack, options);
 
     let top_cell = layout.cells.get(&layout.top).ok_or_else(|| {
@@ -5028,22 +5100,90 @@ fn route_snap_point(point: (i64, i64), step: i64) -> (i64, i64) {
     (route_snap_dbu(point.0, step), route_snap_dbu(point.1, step))
 }
 
-/// Builds the `layout route` routing stack for `layout` with `active`
+/// The named absent-selection error for one `layout route` stack,
+/// mirroring the GUI `routing_stack` absent-active-layer shape with
+/// CLI wording: `selected` is the selected layer number, or the
+/// `layer/datatype` pair for an explicit `--layer` selection.
+fn layout_route_absent_layer_message(
+    layout: &icstudio_project::Layout,
+    present: &BTreeSet<(u16, u16)>,
+    selected: &str,
+) -> String {
+    if present.is_empty() {
+        return format!(
+            "layout route: layer {selected} is absent from layout '{}' \
+             (the layout has no shapes, so no routing stack can be built); \
+             add a shape on the selected layer first",
+            layout.name
+        );
+    }
+    let list = present
+        .iter()
+        .map(|(layer, datatype)| format!("{layer}/{datatype}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "layout route: layer {selected} is absent from layout '{}'; \
+         no routing stack including it can be built (present: {list}); \
+         pick a layer present in the layout",
+        layout.name
+    )
+}
+
+/// Builds the `layout route` routing stack for `layout` selected-first:
+/// `selected` (the `--layer` selection, when given) becomes `stack[0]`
+/// after resolution against the layout, otherwise `fallback_active`
 /// (the first terminal shape's pair; see [`execute_layout_route`])
-/// first, mirroring the GUI `routing_stack` rules over the whole
-/// layout: every distinct `(layer, datatype)` pair present on any
-/// shape in any cell, deduplicated by layer *number* keeping the
-/// smallest datatype for a layer (except `active`, whose datatype
-/// always wins), capped at [`ROUTE_MAX_STACK_LAYERS`] entries
-/// including `active`. Preferred directions alternate
+/// does, mirroring the GUI `routing_stack` rules over the whole
+/// layout either way: every distinct `(layer, datatype)` pair present
+/// on any shape in any cell, deduplicated by layer *number* keeping
+/// the smallest datatype for a layer (except the first pair, whose
+/// datatype always wins), capped at [`ROUTE_MAX_STACK_LAYERS`]
+/// entries including the first pair. Preferred directions alternate
 /// Horizontal/Vertical by stack index.
-fn layout_route_stack(layout: &icstudio_project::Layout, active: (u16, u16)) -> Vec<RoutingLayer> {
+///
+/// A bare selected layer number resolves to the smallest datatype
+/// present for that layer (the first present pair with the layer
+/// number, in sorted order); an explicit selected pair must be
+/// present exactly — a layer number present only with other
+/// datatypes does not satisfy it. An absent selection is the named
+/// error from [`layout_route_absent_layer_message`].
+fn layout_route_stack(
+    layout: &icstudio_project::Layout,
+    selected: Option<LayoutRouteLayerSelection>,
+    fallback_active: (u16, u16),
+) -> Result<Vec<RoutingLayer>, String> {
     let mut present: BTreeSet<(u16, u16)> = BTreeSet::new();
     for cell in layout.cells.values() {
         for shape in &cell.shapes {
             present.insert((shape.layer, shape.datatype));
         }
     }
+    let active = match selected {
+        None => fallback_active,
+        Some(LayoutRouteLayerSelection::Pair(layer, datatype)) => {
+            if !present.contains(&(layer, datatype)) {
+                return Err(layout_route_absent_layer_message(
+                    layout,
+                    &present,
+                    &format!("{layer}/{datatype}"),
+                ));
+            }
+            (layer, datatype)
+        }
+        Some(LayoutRouteLayerSelection::Layer(layer)) => {
+            match present.iter().copied().find(|pair| pair.0 == layer) {
+                Some(pair) => pair,
+                None => {
+                    return Err(layout_route_absent_layer_message(
+                        layout,
+                        &present,
+                        &layer.to_string(),
+                    ));
+                }
+            }
+        }
+    };
     let mut seen_layers: BTreeSet<u16> = BTreeSet::from([active.0]);
     let mut stack = vec![RoutingLayer {
         layer: active.0,
@@ -5067,7 +5207,7 @@ fn layout_route_stack(layout: &icstudio_project::Layout, active: (u16, u16)) -> 
             },
         });
     }
-    stack
+    Ok(stack)
 }
 
 /// Router options for one `layout route` stack with `active` as the
@@ -7228,7 +7368,7 @@ mod tests {
             "layout create --path PATH --name NAME [--top CELL] [--dbu METERS]",
             "layout export --path PATH --name NAME --output FILE --format oasis|gds|def",
             "layout import --path PATH --name NAME --input FILE --format oasis|gds|def [--lef FILE]",
-            "layout route --path PATH --name LAYOUT --schematic SCHEMATIC (--net NET | --all) [--width N] [--clearance N] [--via-cost N] [--ripup N] [--grid N]",
+            "layout route --path PATH --name LAYOUT --schematic SCHEMATIC (--net NET | --all) [--width N] [--clearance N] [--via-cost N] [--ripup N] [--grid N] [--layer LAYER[/DATATYPE]]",
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results stats --path PATH --run ID",
@@ -17174,9 +17314,14 @@ END LIBRARY
     // terminal-shape-derived stack is the single layer the GUI tests
     // pick in the LSW (with pads on layer 10 the CLI stack would be
     // 10-first and route straight across on the pads' layer, a
-    // documented CLI/GUI divergence); `route_all_*` is GUI
+    // documented CLI/GUI divergence that `--layer` can now close by
+    // selecting the LSW layer explicitly); `route_all_*` is GUI
     // `route_all_layout` / `route_all_schematic` verbatim (all layer
     // 1, so the same single-layer stack and identical routes).
+    // `route_layer_layout` is GUI `route_layout(false)` verbatim
+    // (pads on layer 10/0, obstacle on layer 1/0) for the `--layer`
+    // tests: the default CLI stack is 10-first and routes straight,
+    // while selecting layer 1 puts the obstacle on `stack[0]`.
 
     fn route_rectangle(
         layer: u16,
@@ -17251,6 +17396,46 @@ END LIBRARY
             .expect("add R1")
             .with_instance(r2)
             .expect("add R2")
+    }
+
+    /// GUI `route_layout(false)` verbatim: two pads on layer 10/0
+    /// under the instance named `out` (centres (50, 50) and
+    /// (450, 50)), with a layer-1/0 obstacle between them in TOP.
+    /// The default CLI stack is therefore 10-first (the first
+    /// terminal shape's layer) and routes straight across on layer
+    /// 10, where the obstacle does not block; selecting layer 1
+    /// puts the obstacle on `stack[0]`, so the route must detour
+    /// around it on layer 1 or via-hop (either way it carries
+    /// layer-1 routed shapes and both terminals).
+    fn route_layer_layout() -> icstudio_project::Layout {
+        use icstudio_project::{Instance as LayoutInstance, Transform};
+        let leaf = icstudio_project::LayoutCell {
+            name: "LEAF".to_string(),
+            shapes: vec![
+                route_rectangle(10, 0, 0, 0, 100, 100),
+                route_rectangle(10, 0, 400, 0, 500, 100),
+            ],
+            instances: Vec::new(),
+        };
+        let top = icstudio_project::LayoutCell {
+            name: "TOP".to_string(),
+            shapes: vec![route_rectangle(1, 0, 200, -100, 300, 200)],
+            instances: vec![LayoutInstance {
+                name: "out".to_string(),
+                cell: "LEAF".to_string(),
+                origin: (0, 0),
+                transform: Transform::R0,
+            }],
+        };
+        let mut cells = std::collections::BTreeMap::new();
+        cells.insert("LEAF".to_string(), leaf);
+        cells.insert("TOP".to_string(), top);
+        icstudio_project::Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
     }
 
     fn route_all_layout() -> icstudio_project::Layout {
@@ -17502,6 +17687,406 @@ END LIBRARY
             "typed values carried through"
         );
         assert_eq!(built.max_ripup_iterations, 3);
+    }
+
+    #[test]
+    fn layout_route_layer_value_grammar() {
+        // Bare layer number and explicit pair, including the `u16`
+        // bounds of the model ranges.
+        assert_eq!(
+            parse_layout_route_layer("1"),
+            Ok(LayoutRouteLayerSelection::Layer(1))
+        );
+        assert_eq!(
+            parse_layout_route_layer("0"),
+            Ok(LayoutRouteLayerSelection::Layer(0))
+        );
+        assert_eq!(
+            parse_layout_route_layer("1/0"),
+            Ok(LayoutRouteLayerSelection::Pair(1, 0))
+        );
+        assert_eq!(
+            parse_layout_route_layer("10/20"),
+            Ok(LayoutRouteLayerSelection::Pair(10, 20))
+        );
+        assert_eq!(
+            parse_layout_route_layer("65535/65535"),
+            Ok(LayoutRouteLayerSelection::Pair(65535, 65535))
+        );
+        assert_eq!(
+            parse_layout_route_layer("01"),
+            Ok(LayoutRouteLayerSelection::Layer(1))
+        );
+        // Everything else is malformed: empty or non-digit
+        // components, extra separators, negatives, and numbers
+        // outside the `u16` layer/datatype range.
+        for text in [
+            "",
+            "abc",
+            "1/",
+            "/1",
+            "/",
+            "1/2/3",
+            "-1",
+            "1/-1",
+            "1.5",
+            "1/a",
+            "a/1",
+            "65536",
+            "1/65536",
+            "999999999999999999999",
+        ] {
+            assert_eq!(
+                parse_layout_route_layer(text),
+                Err(()),
+                "value '{text}' must be malformed"
+            );
+        }
+    }
+
+    #[test]
+    fn layout_route_stack_selected_layer_resolution_and_absent_errors() {
+        use icstudio_project::PreferredDirection;
+        fn stack_pairs(stack: &[icstudio_project::RoutingLayer]) -> Vec<(u16, u16)> {
+            stack
+                .iter()
+                .map(|entry| (entry.layer, entry.datatype))
+                .collect()
+        }
+        fn stack_layout(shapes: Vec<icstudio_project::LayoutShape>) -> icstudio_project::Layout {
+            let mut cells = std::collections::BTreeMap::new();
+            cells.insert(
+                "TOP".to_string(),
+                icstudio_project::LayoutCell {
+                    name: "TOP".to_string(),
+                    shapes,
+                    instances: Vec::new(),
+                },
+            );
+            icstudio_project::Layout {
+                name: "stack".to_string(),
+                dbu_in_meters: 1e-9,
+                top: "TOP".to_string(),
+                cells,
+            }
+        }
+        // GUI `routing_stack` fixture: layer 68 carries datatypes 0
+        // and 20; the stack is capped at four including the first
+        // pair, so 72/0 falls off an unselected-first stack.
+        let layout = stack_layout(vec![
+            route_rectangle(68, 0, 0, 0, 10, 10),
+            route_rectangle(68, 20, 20, 0, 30, 10),
+            route_rectangle(69, 20, 40, 0, 50, 10),
+            route_rectangle(70, 20, 60, 0, 70, 10),
+            route_rectangle(71, 20, 80, 0, 90, 10),
+            route_rectangle(72, 0, 100, 0, 110, 10),
+        ]);
+
+        // Explicit pair first: its datatype wins on layer 68 (the
+        // 68/0 entry is deduplicated away), remainder sorted and
+        // capped at four.
+        let stack = layout_route_stack(
+            &layout,
+            Some(LayoutRouteLayerSelection::Pair(68, 20)),
+            (70, 20),
+        )
+        .expect("stack");
+        assert_eq!(
+            stack_pairs(&stack),
+            vec![(68, 20), (69, 20), (70, 20), (71, 20)]
+        );
+        assert_eq!(
+            stack
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![
+                PreferredDirection::Horizontal,
+                PreferredDirection::Vertical,
+                PreferredDirection::Horizontal,
+                PreferredDirection::Vertical,
+            ]
+        );
+
+        // Bare layer number first: resolved to the smallest
+        // datatype present for that layer.
+        let stack = layout_route_stack(
+            &layout,
+            Some(LayoutRouteLayerSelection::Layer(69)),
+            (70, 20),
+        )
+        .expect("stack");
+        assert_eq!(
+            stack_pairs(&stack),
+            vec![(69, 20), (68, 0), (70, 20), (71, 20)]
+        );
+        let stack = layout_route_stack(
+            &layout,
+            Some(LayoutRouteLayerSelection::Layer(68)),
+            (70, 20),
+        )
+        .expect("stack");
+        assert_eq!(stack_pairs(&stack)[0], (68, 0));
+
+        // No selection: the fallback (first terminal shape) pair is
+        // first, byte-identical to the historical derivation.
+        let stack = layout_route_stack(&layout, None, (70, 20)).expect("stack");
+        assert_eq!(
+            stack_pairs(&stack),
+            vec![(70, 20), (68, 0), (69, 20), (71, 20)]
+        );
+
+        // Absent selections are the named GUI-shaped errors: a bare
+        // layer number with no present pair, an explicit pair with
+        // no present occurrence (even though its layer number is
+        // present with other datatypes), and an empty layout.
+        let error = layout_route_stack(
+            &layout,
+            Some(LayoutRouteLayerSelection::Layer(99)),
+            (70, 20),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("layout route: layer 99 is absent from layout 'stack'"),
+            "{error}"
+        );
+        assert!(
+            error.contains("no routing stack including it can be built"),
+            "{error}"
+        );
+        assert!(error.contains("present: 68/0, 68/20, 69/20"), "{error}");
+        let error = layout_route_stack(
+            &layout,
+            Some(LayoutRouteLayerSelection::Pair(68, 7)),
+            (70, 20),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("layout route: layer 68/7 is absent from layout 'stack'"),
+            "{error}"
+        );
+        let empty = stack_layout(Vec::new());
+        let error = layout_route_stack(&empty, Some(LayoutRouteLayerSelection::Layer(1)), (70, 20))
+            .unwrap_err();
+        assert!(
+            error.contains("layout route: layer 1 is absent from layout 'stack'"),
+            "{error}"
+        );
+        assert!(error.contains("no shapes"), "{error}");
+    }
+
+    #[test]
+    fn layout_route_layer_selects_stack_zero_from_disk() {
+        // Each case runs in its own fresh project over the same
+        // `route_layer_layout` fixture (pads on 10/0, obstacle on
+        // 1/0): default routes straight on layer 10; selecting
+        // layer 1 (bare or explicit) puts the obstacle on
+        // `stack[0]`, so the committed route carries layer-1 shapes
+        // and both terminals instead.
+        let cases: Vec<(&str, Vec<&str>, bool)> = vec![
+            ("cliroutelayerdefault", vec![], false),
+            ("cliroutelayerbare", vec!["--layer", "1"], true),
+            ("cliroutelayerpair", vec!["--layer", "1/0"], true),
+        ];
+        for (label, extra, selected) in &cases {
+            let root =
+                layout_route_project(label, &route_layer_layout(), &route_single_schematic());
+            let path = root.to_string_lossy().to_string();
+            let mut argv: Vec<&str> = vec![
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+            ];
+            argv.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&argv);
+            assert_eq!(status, 0, "{argv:?}: {err}");
+            let reported = summary(&out);
+            assert_eq!(
+                layout_route_string_array(reported.get("routed").expect("routed")),
+                ["out"],
+                "{argv:?}: {out}"
+            );
+            assert_eq!(
+                reported.get("revision").and_then(|value| value.as_i64()),
+                Some(2),
+                "{argv:?}: {out}"
+            );
+
+            // Verified from disk: exactly one new revision.
+            let (on_disk, revision) =
+                icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+            assert_eq!(revision, 2, "{argv:?}: routing commits one revision");
+            let top = &on_disk.cells["TOP"];
+            assert_eq!(
+                top.shapes[0].geometry,
+                route_rectangle(1, 0, 200, -100, 300, 200).geometry,
+                "{argv:?}: the obstacle shape is unchanged"
+            );
+            let routed = &top.shapes[1..];
+            assert_eq!(
+                reported.get("shapesAdded").and_then(|value| value.as_i64()),
+                Some(routed.len() as i64),
+                "{argv:?}: shapesAdded counts the committed shapes: {out}"
+            );
+            if *selected {
+                // The obstacle sits on `stack[0]`: the route cannot
+                // be the default single straight run on layer 10.
+                assert!(
+                    routed
+                        .iter()
+                        .any(|shape| (shape.layer, shape.datatype) == (1, 0)),
+                    "{argv:?}: selected layer 1 shapes committed: {routed:?}"
+                );
+                let mut points: Vec<(i64, i64)> = Vec::new();
+                for shape in routed {
+                    assert_eq!(shape.datatype, 0, "{argv:?}: {shape:?}");
+                    match &shape.geometry {
+                        icstudio_project::Geometry::Path { points: pts, width } => {
+                            assert_eq!(*width, 20, "{argv:?}: default width");
+                            points.extend(pts.iter().copied());
+                        }
+                        icstudio_project::Geometry::Rectangle(_) => {}
+                        other => panic!("{argv:?}: unexpected routed geometry: {other:?}"),
+                    }
+                }
+                assert!(
+                    points.contains(&(50, 50)) && points.contains(&(450, 50)),
+                    "{argv:?}: both terminals routed: {points:?} in {routed:?}"
+                );
+            } else {
+                // Default derivation: the first terminal shape is
+                // on layer 10, the obstacle on layer 1 does not
+                // block layer 10, and the route is the single
+                // straight run across.
+                for shape in routed {
+                    assert_eq!(
+                        (shape.layer, shape.datatype),
+                        (10, 0),
+                        "{argv:?}: on the first terminal shape's layer: {shape:?}"
+                    );
+                }
+                let segments = layout_route_path_segments(routed);
+                assert_eq!(
+                    segments,
+                    vec![(vec![(50, 50), (450, 50)], 20)],
+                    "{argv:?}: straight across on layer 10"
+                );
+            }
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn layout_route_absent_selected_layer_errors_without_a_revision() {
+        let root = layout_route_project(
+            "cliroutelayerabsent",
+            &route_layer_layout(),
+            &route_single_schematic(),
+        );
+        let path = root.to_string_lossy().to_string();
+        // (selected value, expected substring naming it)
+        for (value, expected) in [
+            ("99", "layout route: layer 99 is absent from layout 'route'"),
+            (
+                "99/0",
+                "layout route: layer 99/0 is absent from layout 'route'",
+            ),
+            // Layer 1 is present (with datatype 0) but the exact
+            // pair 1/99 is not: the GUI exact-pair check.
+            (
+                "1/99",
+                "layout route: layer 1/99 is absent from layout 'route'",
+            ),
+        ] {
+            let (status, out, err) = run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+                "--layer",
+                value,
+            ]);
+            assert_eq!(status, 1, "--layer {value}: {out}");
+            assert!(out.is_empty(), "--layer {value}: {out}");
+            assert!(err.contains(expected), "--layer {value}: {err}");
+            assert!(
+                err.contains("no routing stack including it can be built"),
+                "--layer {value}: {err}"
+            );
+            assert!(
+                err.contains("present: 1/0, 10/0"),
+                "--layer {value}: present pairs named: {err}"
+            );
+        }
+        // Nothing was routed or written by any absent selection.
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(revision, 1, "no revision change on absent selections");
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn layout_route_malformed_layer_values_are_usage_errors_without_a_revision() {
+        let root = layout_route_project(
+            "cliroutelayerbad",
+            &route_single_layout(),
+            &route_single_schematic(),
+        );
+        let path = root.to_string_lossy().to_string();
+        for value in [
+            "", "abc", "1/", "/1", "1/2/3", "-1", "1/-1", "1.5", "1/a", "65536", "1/65536",
+        ] {
+            let (status, out, err) = run_capture(&[
+                "layout",
+                "route",
+                "--path",
+                &path,
+                "--name",
+                "route",
+                "--schematic",
+                "probe",
+                "--net",
+                "out",
+                "--layer",
+                value,
+            ]);
+            assert_eq!(status, 1, "--layer '{value}' unexpectedly succeeded: {out}");
+            assert!(out.is_empty(), "--layer '{value}': {out}");
+            assert!(
+                err.starts_with("icstudio: --layer requires LAYER[/DATATYPE]"),
+                "--layer '{value}': {err}"
+            );
+            assert!(
+                err.contains(&format!("found '{value}'")),
+                "--layer '{value}' not echoed: {err}"
+            );
+            assert!(
+                err.contains("layout route --path PATH"),
+                "--layer '{value}': usage text missing: {err}"
+            );
+        }
+        let (on_disk, revision) =
+            icstudio_project::LayoutStore::open(&root, "route").expect("reopen");
+        assert_eq!(
+            revision, 1,
+            "no revision change on malformed --layer values"
+        );
+        assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

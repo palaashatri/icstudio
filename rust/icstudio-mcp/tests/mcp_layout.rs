@@ -1482,6 +1482,9 @@ fn layout_import_def_discipline_and_named_failures_store_nothing() {
 // after net `out` with a layer-1 obstacle between them, so the
 // terminal-shape-derived stack is the single layer 1; `route_all_*` is
 // the crossing `aaa`/`bbb` layout with the single-pad `solo` leaf.
+// `route_layer_layout` keeps the pads on layer 10 so the default
+// stack routes straight across, and selecting layer 1 (the `layer`
+// argument tests) puts the obstacle on `stack[0]`.
 
 fn route_rectangle(min_x: i64, min_y: i64, max_x: i64, max_y: i64) -> LayoutShape {
     rect_shape(1, 0, Rect::new(min_x, min_y, max_x, max_y).unwrap())
@@ -1499,6 +1502,40 @@ fn route_single_layout() -> Layout {
     let top = LayoutCell {
         name: "TOP".to_string(),
         shapes: vec![route_rectangle(200, -100, 300, 200)],
+        instances: vec![Instance {
+            name: "out".to_string(),
+            cell: "LEAF".to_string(),
+            origin: (0, 0),
+            transform: Transform::R0,
+        }],
+    };
+    Layout {
+        name: "route".to_string(),
+        dbu_in_meters: 1e-9,
+        top: "TOP".to_string(),
+        cells: [("LEAF".to_string(), leaf), ("TOP".to_string(), top)]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+    }
+}
+
+/// CLI/GUI `route_layout(false)` geometry: two pads on layer 10/0
+/// under the instance named `out` (centres (50, 50) and (450, 50)),
+/// with a layer-1/0 obstacle between them in TOP. The default
+/// stack is 10-first and routes straight across on layer 10;
+/// selecting layer 1 puts the obstacle on `stack[0]`.
+fn route_layer_layout() -> Layout {
+    let leaf = LayoutCell {
+        name: "LEAF".to_string(),
+        shapes: vec![
+            rect_shape(10, 0, Rect::new(0, 0, 100, 100).unwrap()),
+            rect_shape(10, 0, Rect::new(400, 0, 500, 100).unwrap()),
+        ],
+        instances: Vec::new(),
+    };
+    let top = LayoutCell {
+        name: "TOP".to_string(),
+        shapes: vec![rect_shape(1, 0, Rect::new(200, -100, 300, 200).unwrap())],
         instances: vec![Instance {
             name: "out".to_string(),
             cell: "LEAF".to_string(),
@@ -2050,6 +2087,242 @@ fn layout_route_requires_an_active_project_after_argument_validation() {
 }
 
 #[test]
+fn layout_route_layer_selects_stack_zero_and_commits_one_revision() {
+    // Each case runs in its own fresh project over
+    // `route_layer_layout` (pads on 10/0, obstacle on 1/0): default
+    // routes straight on layer 10; `layer:"1"` and `layer:"1/0"`
+    // put the obstacle on `stack[0]`, so the committed route
+    // carries layer-1 shapes and both terminals.
+    let cases: Vec<(u64, &str, bool)> = vec![
+        (
+            260,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\"}",
+            false,
+        ),
+        (
+            261,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1\"}",
+            true,
+        ),
+        (
+            262,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/0\"}",
+            true,
+        ),
+    ];
+    for (id, arguments, selected) in &cases {
+        let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+        let responses = serve(&server, &[tool_call(*id, "layout.route", arguments)]);
+        let reported = structured(&responses[0]).clone();
+        assert_eq!(
+            route_string_array(reported.get("routed").expect("routed")),
+            ["out"],
+            "{arguments}: {reported:?}"
+        );
+        assert_eq!(reported.get("revision").unwrap().as_i64(), Some(2));
+
+        // Verified from disk: exactly one new revision.
+        let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+        assert_eq!(revision, 2, "{arguments}: routing commits one revision");
+        let top = &on_disk.cells["TOP"];
+        assert!(top.shapes.len() > 1, "{arguments}: route committed");
+        let routed = &top.shapes[1..];
+        assert_eq!(
+            reported.get("shapesAdded").unwrap().as_i64(),
+            Some(routed.len() as i64),
+            "{arguments}: shapesAdded counts the committed shapes"
+        );
+        if *selected {
+            assert!(
+                routed
+                    .iter()
+                    .any(|shape| (shape.layer, shape.datatype) == (1, 0)),
+                "{arguments}: selected layer 1 shapes committed: {routed:?}"
+            );
+            let mut points: Vec<(i64, i64)> = Vec::new();
+            for shape in routed {
+                assert_eq!(shape.datatype, 0, "{arguments}: {shape:?}");
+                if let Geometry::Path { points: pts, width } = &shape.geometry {
+                    assert_eq!(*width, 20, "{arguments}: default width");
+                    points.extend(pts.iter().copied());
+                }
+            }
+            assert!(
+                points.contains(&(50, 50)) && points.contains(&(450, 50)),
+                "{arguments}: both terminals routed: {points:?} in {routed:?}"
+            );
+        } else {
+            for shape in routed {
+                assert_eq!(
+                    (shape.layer, shape.datatype),
+                    (10, 0),
+                    "{arguments}: on the first terminal shape's layer: {shape:?}"
+                );
+            }
+            let segments = route_path_segments(routed);
+            assert_eq!(
+                segments,
+                vec![(vec![(50, 50), (450, 50)], 20)],
+                "{arguments}: straight across on layer 10"
+            );
+        }
+    }
+}
+
+#[test]
+fn layout_route_absent_layer_is_named_execution_error_and_never_writes() {
+    let root = layout_route_project(&route_layer_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let cases: Vec<(u64, &str, &str)> = vec![
+        (
+            270,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"99\"}",
+            "layout route: layer 99 is absent from layout 'route'",
+        ),
+        (
+            271,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"99/0\"}",
+            "layout route: layer 99/0 is absent from layout 'route'",
+        ),
+        // Layer 1 is present (datatype 0) but pair 1/99 is not: the
+        // GUI exact-pair check.
+        (
+            272,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/99\"}",
+            "layout route: layer 1/99 is absent from layout 'route'",
+        ),
+    ];
+    let requests: Vec<String> = cases
+        .iter()
+        .map(|(id, arguments, _)| tool_call(*id, "layout.route", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for ((_, _, expected), response) in cases.iter().zip(responses.iter()) {
+        assert_eq!(error_code(response), -32001, "{response:?}");
+        assert!(
+            error_message(response).contains(expected),
+            "expected '{expected}' in: {}",
+            error_message(response)
+        );
+        assert!(
+            error_message(response).contains("no routing stack including it can be built"),
+            "{}",
+            error_message(response)
+        );
+        assert!(
+            error_message(response).contains("present: 1/0, 10/0"),
+            "{}",
+            error_message(response)
+        );
+    }
+    // Nothing was routed or written by any absent selection.
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "no revision change on absent selections");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}
+
+#[test]
+fn layout_route_malformed_layer_is_invalid_param_and_never_writes() {
+    let root = layout_route_project(&route_single_layout(), &route_single_schematic());
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // (id, arguments, expected substring naming the field / value)
+    let cases: Vec<(u64, &str, &str)> = vec![
+        (
+            280,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"abc\"}",
+            "found 'abc'",
+        ),
+        (
+            281,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/\"}",
+            "found '1/'",
+        ),
+        (
+            282,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"/1\"}",
+            "found '/1'",
+        ),
+        (
+            283,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/2/3\"}",
+            "found '1/2/3'",
+        ),
+        (
+            284,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"-1\"}",
+            "found '-1'",
+        ),
+        (
+            285,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1/-1\"}",
+            "found '1/-1'",
+        ),
+        (
+            286,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"1.5\"}",
+            "found '1.5'",
+        ),
+        (
+            287,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"65536\"}",
+            "found '65536'",
+        ),
+        (
+            288,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"\"}",
+            "found ''",
+        ),
+        // Non-string values are `-32602` naming the field.
+        (
+            289,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":1}",
+            "'layer' must be a string",
+        ),
+        (
+            290,
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":true}",
+            "'layer' must be a string",
+        ),
+    ];
+    let requests: Vec<String> = cases
+        .iter()
+        .map(|(id, arguments, _)| tool_call(*id, "layout.route", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for ((_, _, expected), response) in cases.iter().zip(responses.iter()) {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+        assert!(
+            error_message(response).contains("'layer'"),
+            "field not named: {}",
+            error_message(response)
+        );
+        assert!(
+            error_message(response).contains(expected),
+            "expected '{expected}' in: {}",
+            error_message(response)
+        );
+    }
+    // A malformed `layer` is `-32602` even with no active project:
+    // argument validation precedes the `-32003` check.
+    let unconfigured = McpServer::new(unique_temp(), None);
+    let responses = serve(
+        &unconfigured,
+        &[tool_call(
+            291,
+            "layout.route",
+            "{\"layout\":\"route\",\"schematic\":\"probe\",\"net\":\"out\",\"layer\":\"abc\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602);
+    assert!(error_message(&responses[0]).contains("'layer'"));
+    // Nothing was committed by any malformed-layer failure.
+    let (on_disk, revision) = LayoutStore::open(&root, "route").unwrap();
+    assert_eq!(revision, 1, "no revision change on malformed layer values");
+    assert_eq!(on_disk.cells["TOP"].shapes.len(), 1, "only the obstacle");
+}
+
+#[test]
 fn layout_route_tool_listing_carries_the_patch_annotations_and_defaults() {
     let root = layout_route_project(&route_single_layout(), &route_single_schematic());
     let server = McpServer::new(root.clone(), Some(root.clone()));
@@ -2135,5 +2408,33 @@ fn layout_route_tool_listing_carries_the_patch_annotations_and_defaults() {
             .get("all")
             .and_then(|property| property.get("default")),
         Some(&JsonValue::Bool(false))
+    );
+    // The optional `layer` selection is an optional string property
+    // (not required, asserted above) describing the LAYER[/DATATYPE]
+    // grammar, and the tool description names the same selection.
+    let layer_property = properties.get("layer").expect("layer property");
+    assert_eq!(
+        layer_property.get("type").and_then(JsonValue::as_str),
+        Some("string")
+    );
+    let layer_description = layer_property
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("layer description");
+    assert!(
+        layer_description.contains("LAYER") && layer_description.contains("DATATYPE"),
+        "layer description names the grammar: {layer_description}"
+    );
+    assert!(
+        layer_property.get("default").is_none(),
+        "layer has no default in the schema: {layer_property:?}"
+    );
+    let route_description = route
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("route description");
+    assert!(
+        route_description.contains("layer argument") && route_description.contains("stack[0]"),
+        "tool description names the layer selection: {route_description}"
     );
 }
