@@ -82,7 +82,7 @@ Commands:\n\
 \x20 results list --path PATH\n\
 \x20 results show --path PATH --run ID\n\
 \x20 results stats --path PATH --run ID\n\
-\x20 results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst]\n\
+\x20 results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst] [--analog]\n\
 \x20 results import --path PATH --input FILE [--format vcd|fst]\n\
 \x20 lef inspect --input FILE\n\
 \x20 lef emit --input FILE --output FILE\n\
@@ -8129,12 +8129,13 @@ impl ResultsImportFormat {
 /// `results export` (default `vcd`): the VCD writer and the bounded FST
 /// subset of `icstudio-results`, mirroring [`ResultsImportFormat`].
 ///
-/// Both formats are threshold-digital only (see `results_command`): the
-/// stored analog signals are digitized by
+/// Without `--analog` both formats are threshold-digital only (see
+/// `results_command`): the stored analog signals are digitized by
 /// `icstudio_results::float_signals_to_vcd_trace` at the caller's
 /// `--threshold` or, without one, at each signal's midpoint, exactly as
-/// the VCD export digitizes them. Analog values are never written raw to
-/// either format.
+/// the VCD export digitizes them. With `--analog` (FST only; see
+/// `results_export_fst_analog_bytes`) the stored values are written raw
+/// by `write_fst` instead, with no digitization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResultsExportFormat {
     Vcd,
@@ -8191,6 +8192,30 @@ fn results_export_fst_bytes(
     icstudio_results::write_fst(&digital).map_err(named)
 }
 
+/// Serializes a stored run directly as analog FST bytes (`--analog`).
+///
+/// The stored result set is passed to `icstudio_results::write_fst`
+/// DIRECTLY — no digitization and no `write_vcd`/`read_vcd` round trip —
+/// so stored fractional/negative values ride as writer-classified reals
+/// (scalar/vector/real per signal, exactly as in the MCP
+/// `waveform.export_fst` analog route) and the stored signal names
+/// survive verbatim. The writer's bound therefore applies to the stored
+/// set itself: at most 256 signals sharing one strictly increasing,
+/// finite, non-negative, integer-valued axis, with non-empty
+/// dot-component names; anything outside it (for example a fractional
+/// axis) is refused. Every failure is named
+/// `cannot export run '<run>' as fst: ...` (the same prefix as the
+/// digital FST route), and the bytes are fully serialized here, before
+/// the caller touches the output path, so a refused export writes
+/// nothing.
+fn results_export_fst_analog_bytes(
+    results: &icstudio_results::ResultSet,
+    run: &str,
+) -> Result<Vec<u8>, CliError> {
+    icstudio_results::write_fst(results)
+        .map_err(|error| CliError::Failure(format!("cannot export run '{run}' as fst: {error}")))
+}
+
 /// `results list|show|stats|export|import --path PATH ...`.
 ///
 /// `stats` prints one bounded JSON line,
@@ -8202,11 +8227,22 @@ fn results_export_fst_bytes(
 /// percentiles, sample standard deviation; see
 /// [`bounded_result_stats_json`] for the failure and bounding rules).
 ///
-/// `export [--threshold N] [--format vcd|fst]` (default `vcd`) writes
-/// the stored run digitized by `float_signals_to_vcd_trace` at the
-/// caller's threshold or each signal's midpoint, so both formats are
+/// `export [--threshold N] [--format vcd|fst] [--analog]` (default
+/// `vcd`) writes the stored run digitized by
+/// `float_signals_to_vcd_trace` at the caller's threshold or each
+/// signal's midpoint, so without `--analog` both formats are
 /// threshold-digital only and analog values are never written raw. The
-/// FST route and bound are documented on `results_export_fst_bytes`.
+/// threshold-digital FST route and bound are documented on
+/// `results_export_fst_bytes`.
+///
+/// `--analog` requires `--format fst`: with `--format vcd` or with no
+/// `--format` (the `vcd` default) it is a usage error, and combining it
+/// with `--threshold` is a usage error naming the combination (analog
+/// export writes stored values directly with no threshold digitization,
+/// mirroring the MCP `waveform.export_fst` analog route). With
+/// `--analog` and `--format fst` the stored result set is passed to
+/// `write_fst` directly (see `results_export_fst_analog_bytes`).
+///
 /// The destination is `resolve(root, --output)` written with
 /// `std::fs::write` (parent directories created first, an existing file
 /// truncated and replaced), after the output bytes are fully serialized,
@@ -8214,7 +8250,8 @@ fn results_export_fst_bytes(
 /// line: the legacy VCD shape
 /// `{"output":<as given>,"signals":N,"samples":N,"bytes":N}` unchanged
 /// whether `--format` is omitted or `vcd`, and the same shape with a
-/// `"format":"fst"` member after `output` for an FST export.
+/// `"format":"fst"` member after `output` for a threshold-digital FST
+/// export or `"format":"fst-analog"` for an analog FST export.
 ///
 /// `import [--format vcd|fst]` (default `vcd`) reads a VCD file through
 /// `icstudio_results::read_vcd` or an FST file through
@@ -8275,7 +8312,24 @@ fn results_command(
                 .map(|text| ResultsExportFormat::parse(&text))
                 .transpose()?
                 .unwrap_or(ResultsExportFormat::Vcd);
+            let analog = take_flag(args, "--analog");
             require_empty(args)?;
+            // `--analog` is FST-only and needs no digitization, so both
+            // misuses are usage errors detected before the stored run is
+            // loaded (mirroring the MCP analog route, which rejects the
+            // `threshold` combination before any run lookup): combining
+            // `--analog` with `--threshold` names the combination, and
+            // `--analog` without `--format fst` (explicit `vcd` or the
+            // `vcd` default) is refused outright.
+            if analog && threshold.is_some() {
+                return Err(usage(
+                    "results export --threshold cannot be combined with --analog; \
+                     analog export writes stored values directly with no threshold digitization",
+                ));
+            }
+            if analog && export_format != ResultsExportFormat::Fst {
+                return Err(usage("results export --analog requires --format fst"));
+            }
             let results = load_result_run(&path, &run)?;
             // Serialize fully before opening the output (see
             // `results_export_fst_bytes` for the FST route and bound):
@@ -8289,6 +8343,9 @@ fn results_command(
                     &icstudio_results::float_signals_to_vcd_trace(&results, threshold),
                 )
                 .into_bytes(),
+                ResultsExportFormat::Fst if analog => {
+                    results_export_fst_analog_bytes(&results, &run)?
+                }
                 ResultsExportFormat::Fst => results_export_fst_bytes(&results, threshold, &run)?,
             };
             let destination = resolve(root, &output);
@@ -8310,7 +8367,8 @@ fn results_command(
             // Success shapes are documented on `results_command`: the
             // VCD line is the legacy shape byte-for-byte (with or
             // without an explicit `--format vcd`); only FST gains the
-            // `format` member.
+            // `format` member, `"fst"` for the threshold-digital route
+            // and `"fst-analog"` for the direct analog route.
             match export_format {
                 ResultsExportFormat::Vcd => writeln!(
                     out,
@@ -8324,7 +8382,11 @@ fn results_command(
                     out,
                     "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{}}}",
                     json_string(&output),
-                    json_string(export_format.as_str()),
+                    json_string(if analog {
+                        "fst-analog"
+                    } else {
+                        export_format.as_str()
+                    }),
                     results.signals().len(),
                     samples,
                     bytes.len()
@@ -8860,7 +8922,7 @@ mod tests {
             "results list --path PATH",
             "results show --path PATH --run ID",
             "results stats --path PATH --run ID",
-            "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst]",
+            "results export --path PATH --run ID --output FILE [--threshold N] [--format vcd|fst] [--analog]",
             "results import --path PATH --input FILE [--format vcd|fst]",
             "drc run --path PATH --layout NAME --rules FILE [--persist]",
             "lvs run --path PATH --layout NAME --schematic NAME --rules FILE [--persist]",
@@ -18099,6 +18161,278 @@ END DESIGN
             std::fs::read(&frac_destination).expect("read sentinel back"),
             b"sentinel"
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn results_export_fst_analog_writes_stored_values_directly_and_rejects_bad_invocations() {
+        let root = new_commands_project("resultsexportfstanalog");
+        let path = root.to_string_lossy().to_string();
+        let results_root = root.join(".icstudio").join("results");
+        // A stored analog run on an integer axis: a real-classified
+        // signal with fractional/negative values, a scalar signal
+        // carrying a NaN (unknown) sample, and a vector-classified
+        // integer signal.
+        let analog = sample_result_set(
+            "analog-run",
+            vec![
+                icstudio_results::Signal {
+                    name: "v(out)".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+                    values: vec![-1.0, -0.5, 0.25, 1.0, 0.5, -0.25],
+                },
+                icstudio_results::Signal {
+                    name: "clk".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+                    values: vec![0.0, 0.0, 1.0, 1.0, 0.0, f64::NAN],
+                },
+                icstudio_results::Signal {
+                    name: "bus".to_string(),
+                    unit: "V".to_string(),
+                    axis: vec![0.0, 10.0, 20.0, 30.0, 40.0, 50.0],
+                    values: vec![0.0, 2.0, 15.0, 3.0, 0.0, 7.0],
+                },
+            ],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("analog-run"), &analog)
+            .expect("save analog run");
+        // A run whose fractional axis is outside the FST subset, exactly
+        // as in the threshold-digital FST test.
+        let fractional = sample_result_set(
+            "frac-run",
+            vec![icstudio_results::Signal {
+                name: "v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: vec![0.0, 0.5, 1.5],
+                values: vec![-1.0, 0.5, 1.0],
+            }],
+        );
+        icstudio_results::ResultStore::save(&results_root.join("frac-run"), &fractional)
+            .expect("save fractional run");
+
+        // `--format fst --analog` writes the stored values directly: the
+        // summary reports `fst-analog` and reading the file back is
+        // bit-equal to the stored signals (stored names, axis, and
+        // values; NaN compared by kind, as the reader produces its
+        // canonical NaN for the scalar `x` code).
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "analog-run",
+            "--output",
+            "waves/analog.fst",
+            "--format",
+            "fst",
+            "--analog",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let analog_destination = root.join("waves").join("analog.fst");
+        let analog_bytes = std::fs::read(&analog_destination).expect("read analog FST export");
+        let exported = summary(&out);
+        assert_eq!(
+            exported.get("output").and_then(|value| value.as_str()),
+            Some("waves/analog.fst")
+        );
+        assert_eq!(
+            exported.get("format").and_then(|value| value.as_str()),
+            Some("fst-analog")
+        );
+        assert_eq!(
+            exported.get("signals").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            exported.get("samples").and_then(|value| value.as_i64()),
+            Some(18)
+        );
+        assert_eq!(
+            exported.get("bytes").and_then(|value| value.as_i64()),
+            Some(analog_bytes.len() as i64)
+        );
+        let decoded = icstudio_results::read_fst(&analog_bytes).expect("import analog FST export");
+        assert_eq!(
+            decoded.signals().keys().collect::<Vec<_>>(),
+            analog.signals().keys().collect::<Vec<_>>(),
+            "stored signal names survive verbatim (no VCD `top.` prefix)"
+        );
+        for (name, expected) in analog.signals() {
+            let actual = &decoded.signals()[name];
+            assert_eq!(actual.axis, expected.axis, "axis of {name}");
+            assert_eq!(actual.values.len(), expected.values.len(), "{name}");
+            for (index, (actual_value, expected_value)) in
+                actual.values.iter().zip(&expected.values).enumerate()
+            {
+                if expected_value.is_nan() {
+                    assert!(
+                        actual_value.is_nan(),
+                        "{name} at index {index}: expected NaN, got {actual_value}"
+                    );
+                } else {
+                    assert_eq!(
+                        actual_value.to_bits(),
+                        expected_value.to_bits(),
+                        "{name} at index {index}: expected {expected_value}, got {actual_value}"
+                    );
+                }
+            }
+        }
+        // Spot-check that nothing was digitized: the fractional/negative
+        // samples and the vector value survive exactly.
+        assert_eq!(
+            decoded.signals()["v(out)"].values[1].to_bits(),
+            (-0.5f64).to_bits()
+        );
+        assert_eq!(
+            decoded.signals()["v(out)"].values[5].to_bits(),
+            (-0.25f64).to_bits()
+        );
+        assert_eq!(
+            decoded.signals()["bus"].values[2].to_bits(),
+            15.0f64.to_bits()
+        );
+
+        // A fractional axis is outside the FST subset on the analog route
+        // too: the writer's error is named by run (the same `as fst`
+        // prefix as the digital route), and nothing is written (a
+        // pre-existing destination is left untouched, proving
+        // serialization happens before the output is opened).
+        let frac_destination = root.join("waves").join("frac-analog.fst");
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "frac-run",
+            "--output",
+            "waves/frac-analog.fst",
+            "--format",
+            "fst",
+            "--analog",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot export run 'frac-run' as fst:"),
+            "{err}"
+        );
+        assert!(err.contains("fractional"), "{err}");
+        assert!(!frac_destination.exists());
+        std::fs::write(&frac_destination, b"sentinel").expect("write sentinel");
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "frac-run",
+            "--output",
+            "waves/frac-analog.fst",
+            "--format",
+            "fst",
+            "--analog",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.contains("cannot export run 'frac-run' as fst:"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(&frac_destination).expect("read sentinel back"),
+            b"sentinel"
+        );
+
+        // `--analog` without `--format fst` — the default (`vcd`) and an
+        // explicit `--format vcd` alike — is a usage error requiring
+        // `--format fst`, and writes nothing.
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "analog-run",
+            "--output",
+            "waves/analog-default.fst",
+            "--analog",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: results export --analog requires --format fst\n\n"),
+            "{err}"
+        );
+        assert!(!root.join("waves").join("analog-default.fst").exists());
+
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "analog-run",
+            "--output",
+            "waves/analog-vcd.vcd",
+            "--format",
+            "vcd",
+            "--analog",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with("icstudio: results export --analog requires --format fst\n\n"),
+            "{err}"
+        );
+        assert!(!root.join("waves").join("analog-vcd.vcd").exists());
+
+        // `--analog` combined with `--threshold` is a usage error naming
+        // the combination, and writes nothing.
+        let (status, out, err) = run_capture(&[
+            "--project-root",
+            &path,
+            "results",
+            "export",
+            "--path",
+            &path,
+            "--run",
+            "analog-run",
+            "--output",
+            "waves/analog-threshold.fst",
+            "--format",
+            "fst",
+            "--analog",
+            "--threshold",
+            "0.5",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty());
+        assert!(
+            err.starts_with(
+                "icstudio: results export --threshold cannot be combined with --analog; \
+                 analog export writes stored values directly with no threshold digitization\n\n"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("--threshold"), "{err}");
+        assert!(err.contains("--analog"), "{err}");
+        assert!(!root.join("waves").join("analog-threshold.fst").exists());
+
         let _ = std::fs::remove_dir_all(root);
     }
 
