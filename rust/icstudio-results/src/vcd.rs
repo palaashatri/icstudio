@@ -59,8 +59,12 @@
 //! fractional, infinite, or above-2^53 values) is a real, emitted as raw
 //! native-order `f64` bits, so every `f64` value — infinities and NaN
 //! bit patterns included — is representable and round-trips bitwise.
-//! String and sparse-array variables remain outside the subset (named
-//! whole-read errors on import; the writer never emits them). The writer
+//! String (`GEN_STRING`, 21) and sparse-array (`VCD_SPARRAY`, 19) variables
+//! remain outside the subset (named whole-read errors on import; the writer
+//! never emits them): the public spec sections this reader relies on do not
+//! pin down their geometry or value-change encodings, and a Waveform signal
+//! carries only `f64` values, so arbitrary strings and sparse multi-element
+//! arrays could not be represented without silent data loss. The writer
 //! declares timescale exponent 0 (1s units), so axis numbers are written
 //! verbatim as timescale units and are not converted.
 //! This round trip is verified only against this crate's own reader, which
@@ -797,7 +801,21 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 /// silently dropped signal): the LZ4 hierarchy blocks (6, 7), the
 /// whole-file wrapper (254), unknown block
 /// types, fastlz/lz4 wave pack types, and string (`GEN_STRING`, 21) or
-/// sparse-array (`VCD_SPARRAY`, 19) variable types. The same bounds as VCD
+/// sparse-array (`VCD_SPARRAY`, 19) variable types. Those two variable types
+/// are refused for two independent reasons, both verified against the public
+/// sources above rather than guessed from a sample (none exists locally):
+/// the geometry, bits-array, and waves sections of Tim Hutt's draft and
+/// `block_format.txt` pin the 1-bit, multi-bit vector, and real encodings
+/// used here but do not pin down a variable-length string's geometry marker
+/// or value-change length framing, nor a sparse array's element width,
+/// indices, defaults, or sparse value-change framing; and the Waveform
+/// model (`Signal.values` is `Vec<f64>`, with no string or array value kind
+/// anywhere in this crate) cannot hold arbitrary-length strings or sparse
+/// multi-element arrays without silent loss or invented packing. Decoding
+/// either would therefore require a real GTKWave-generated sample (or a
+/// fuller public specification) to unblock, plus a loss-aware string/array
+/// value kind in the model; neither is added here, and the writer never
+/// emits types 19 or 21. The same bounds as VCD
 /// apply ([`VCD_MAX_SIGNALS`] flattened names, [`VCD_MAX_SAMPLES`] changes
 /// and samples). Non-real values map
 /// like VCD: `0`→0, `1`→1, `x`/`z` (and the other IEEE-1164 letters)→NaN;
@@ -2112,13 +2130,21 @@ fn fst_hierarchy(bytes: &[u8], blocks: &[FstBlock]) -> Result<FstHierarchy, Resu
                 }
                 flat.push_str(&name);
                 // Double-valued types (3/4/20/29) decode as reals below;
-                // string and sparse-array variables stay whole-read errors.
+                // string and sparse-array variables stay whole-read errors:
+                // their encodings are not pinned down by the public spec
+                // sections relied on (see `read_fst`), and Waveform signals
+                // carry only f64 values, so neither can be held without loss.
                 let is_real = matches!(tag, 3 | 4 | 20 | 29);
                 if matches!(tag, 19 | 21) {
+                    let reason = if tag == 21 {
+                        "GEN_STRING values are arbitrary-length strings, which a Waveform signal (f64 values only) cannot hold without loss, and the public spec does not pin down their geometry or value-change length encoding"
+                    } else {
+                        "VCD_SPARRAY values are sparse multi-element arrays, which a Waveform signal (f64 values only) cannot hold without inventing element/index packing, and the public spec does not pin down their element width, indices, or value-change encoding"
+                    };
                     return Err(fst_err(
                         tag_offset,
                         format!(
-                            "unsupported FST variable type {tag} ({}) for signal '{flat}' at offset {tag_offset}: string and sparse-array variables are not in the supported subset",
+                            "unsupported FST variable type {tag} ({}) for signal '{flat}' at offset {tag_offset}: string and sparse-array variables are not in the supported subset: {reason}",
                             fst_var_type_name(tag)
                         ),
                     ));
@@ -4413,6 +4439,56 @@ b1x10 !
             );
             assert!(error.0.contains(&format!("top.{name}")), "{error}");
             assert!(error.0.contains("string and sparse-array"), "{error}");
+        }
+    }
+
+    #[test]
+    fn fst_string_and_sparse_array_errors_name_the_f64_representability_reason() {
+        // Types 21 and 19 stay whole-read errors even with a nonzero
+        // hierarchy length: beyond the unpinned encodings, Waveform signals
+        // carry only f64 values, so arbitrary strings and sparse arrays
+        // cannot be represented without silent loss (see `read_fst`).
+        for (typ, name, typename, reason) in [
+            (
+                21u8,
+                "label",
+                "GEN_STRING",
+                "arbitrary-length strings, which a Waveform signal (f64 values only) cannot hold",
+            ),
+            (
+                19,
+                "sparse",
+                "VCD_SPARRAY",
+                "sparse multi-element arrays, which a Waveform signal (f64 values only) cannot hold",
+            ),
+        ] {
+            let hier = vec![
+                FstTestHier::Scope(0, "top".to_string(), String::new()),
+                FstTestHier::Var {
+                    typ,
+                    dir: 0,
+                    name: name.to_string(),
+                    len: 16,
+                    alias: 0,
+                },
+                FstTestHier::Upscope,
+            ];
+            let bytes = fst_assemble(
+                fst_header_block(0, 0, 1, 1, 1, 0, -9),
+                &[],
+                None,
+                Some(fst_hier_block(&hier)),
+            );
+            let error = read_fst(&bytes).unwrap_err();
+            assert!(
+                error
+                    .0
+                    .contains(&format!("unsupported FST variable type {typ} ({typename})")),
+                "{error}"
+            );
+            assert!(error.0.contains(&format!("top.{name}")), "{error}");
+            assert!(error.0.contains(reason), "{error}");
+            assert!(error.0.contains("offset"), "{error}");
         }
     }
 
