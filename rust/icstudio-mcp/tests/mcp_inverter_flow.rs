@@ -253,7 +253,8 @@ fn inverter_flow_from_initialize_to_bounded_result_resource() {
             "experiment.corners",
             "experiment.montecarlo",
             "experiment.optimize",
-            "experiment.sensitivity"
+            "experiment.sensitivity",
+            "experiment.yield"
         ]
     );
 

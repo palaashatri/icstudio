@@ -217,7 +217,8 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
             "experiment.corners",
             "experiment.montecarlo",
             "experiment.optimize",
-            "experiment.sensitivity"
+            "experiment.sensitivity",
+            "experiment.yield"
         ]
     );
     for tool in &tools[2..] {

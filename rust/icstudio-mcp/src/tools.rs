@@ -1439,6 +1439,306 @@ impl McpServer {
         )
     }
 
+    /// `experiment.yield`: estimate the yield of one stored schematic
+    /// over deterministic Monte Carlo samples against an inclusive
+    /// measured-voltage spec, mirroring the CLI `experiment yield`
+    /// command.
+    ///
+    /// Argument discipline (all `-32602`, checked before the active-project
+    /// check, as in `experiment.corners`/`experiment.montecarlo` and
+    /// `simulate`): `schematic` and `measure` are required non-empty
+    /// strings, `seed` is a required unsigned 64-bit integer (parsed from
+    /// the raw JSON number, as in `experiment.montecarlo`), `samples` is
+    /// a required integer between 1 and
+    /// [`MAX_EXPERIMENT_MONTECARLO_SAMPLES`], `variations` is a required
+    /// non-empty array of variation objects (exactly
+    /// `{parameter, uniform:{low,high}}` or
+    /// `{parameter, normal:{mean,stddev}}`, parsed by the same
+    /// [`montecarlo_variations_for`] as `experiment.montecarlo`), and `spec`
+    /// is a required `{low, high}` object of finite numbers with
+    /// `low <= high` (see [`experiment_yield_spec`]). `low == high` is
+    /// allowed and means an exact-value pass. With no active project the
+    /// tool reports `-32003`. An unknown schematic is a named `-32001`
+    /// (`unknown schematic '<name>'; available: ...`, the CLI
+    /// `open_stored_schematic` wording) before any simulation, and an
+    /// undeclared varied parameter is a `-32602` naming the parameter,
+    /// the schematic, and the declared parameters, as the CLI does.
+    ///
+    /// # Spec and adaptation of the library yield estimate
+    ///
+    /// Draws come from [`icstudio_experiment::MonteCarlo::samples`]
+    /// (seed, count, and variations in order). Per draw, the measure
+    /// closure mirrors the CLI/`experiment.montecarlo` exactly: the
+    /// overridden copy via [`Schematic::with_overridden_parameters`] with
+    /// each drawn `f64` formatted by `Display` in ABSOLUTE base units (no
+    /// suffix scaling, so `uniform` 1000..3000 for a resistor draws ohms),
+    /// flattened over the project library with the named schematic
+    /// replaced by its overridden copy, MOSFET model checks against the
+    /// default device and model packages, operating point via
+    /// `run_netlist_simulation_with_solver` at [`AccuracyMode::Moderate`]
+    /// with the dense solver and no persistence (nothing is stored and
+    /// the stored schematic is never modified), and node-voltage
+    /// extraction with per-draw errors naming the measure node and the
+    /// available nodes.
+    ///
+    /// In the library, [`icstudio_experiment::yield_estimate`] applies its
+    /// spec predicate to the parameter DRAWS of a Monte Carlo run. This
+    /// tool adapts that draw-predicate to a measured-output predicate:
+    /// the spec bounds are on the simulated `measure` voltage, which is
+    /// an outcome of a draw rather than a draw itself, so counting is
+    /// computed over the measured outcomes (mirroring the CLI
+    /// `experiment yield` and the manual per-sample iteration of
+    /// `experiment.montecarlo`), not by calling `yield_estimate` with a
+    /// predicate over the draws. The Wilson 95% interval and the yield
+    /// fraction are nevertheless computed exactly as the library's
+    /// [`icstudio_experiment::YieldResult`] computes them over
+    /// `(passing, samples)`: [`experiment_yield_outcome`] mirrors the
+    /// library formula (including the `samples == 0` degenerate `NaN`
+    /// fraction with a `(0, 1)` interval, which the `1..=256` `samples`
+    /// range makes unreachable here, and the exact pinning of the lower
+    /// bound to `0.0` when nothing passes and the upper bound to `1.0`
+    /// when everything passes). The tests cross-check this mirror against
+    /// `yield_estimate` itself on a synthetic analytic predicate.
+    ///
+    /// A failed measure (an unknown or non-finite `measure` node, or any
+    /// other per-draw operating-point failure) counts as NOT passing and
+    /// is counted in `failedMeasures`; the denominator is always the
+    /// total number of draws (`samples`), never the number of successful
+    /// measures. Passing is inclusive: a measured value in
+    /// `[low, high]` passes.
+    ///
+    /// On success (including no sample passing or every measure failing,
+    /// the CLI's exit-0 structured-partial choice) the structured result
+    /// has the CLI-identical keys
+    /// `{schematic,measure,spec,seed,samples,passing,failedMeasures,yield,confidenceInterval95}`:
+    /// `spec` echoes `{low, high}`, `yield` is `passing / samples`, and
+    /// `confidenceInterval95` is the Wilson interval above. Numbers are
+    /// rendered exactly as `experiment.corners` renders them
+    /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
+    /// `Display` text; a non-finite value becomes `null`).
+    pub(crate) fn experiment_yield_tool(&self, id: &str, arguments: &JsonValue) -> String {
+        let schematic_name = match required_string(arguments, "schematic") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let measure = match required_string(arguments, "measure") {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let seed = match required_seed(arguments, "seed") {
+            Ok(seed) => seed,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let samples_count = match required_usize(arguments, "samples") {
+            Ok(samples) => samples,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let variations = match montecarlo_variations_for(arguments, "experiment.yield") {
+            Ok(variations) => variations,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        let (spec_low, spec_high) = match experiment_yield_spec(arguments) {
+            Ok(spec) => spec,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if schematic_name.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.yield requires a non-empty 'schematic' value",
+            );
+        }
+        if measure.is_empty() {
+            return error_response(
+                id,
+                -32602,
+                "experiment.yield requires a non-empty 'measure' value",
+            );
+        }
+        if !(1..=MAX_EXPERIMENT_MONTECARLO_SAMPLES).contains(&samples_count) {
+            return error_response(
+                id,
+                -32602,
+                &format!(
+                    "experiment.yield 'samples' must be between 1 and \
+                     {MAX_EXPERIMENT_MONTECARLO_SAMPLES}; got {samples_count}"
+                ),
+            );
+        }
+        let Some(active) = &self.active_project else {
+            return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
+        };
+        // The existing named error for a missing schematic, before the
+        // declared-parameter check and any simulation.
+        let available = match SchematicStore::list(active) {
+            Ok(available) => available,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        if !available.contains(&schematic_name) {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown schematic '{schematic_name}'; available: {}",
+                    bounded_names(&available)
+                ),
+            );
+        }
+        let stored = match SchematicStore::open(active, &schematic_name) {
+            Ok(stored) => stored,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        let declared: Vec<String> = stored.parameters().keys().cloned().collect();
+        for variation in &variations {
+            if !stored.parameters().contains_key(&variation.parameter) {
+                return error_response(
+                    id,
+                    -32602,
+                    &format!(
+                        "experiment.yield variation '{}' is not declared on schematic \
+                         '{schematic_name}'; declared parameters: {}",
+                        variation.parameter,
+                        bounded_names(&declared)
+                    ),
+                );
+            }
+        }
+        let experiment = icstudio_experiment::MonteCarlo {
+            seed,
+            samples: samples_count,
+            variations,
+        };
+        let draws = experiment.samples();
+        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                ),
+            );
+        };
+        let Some(devices) = device_package(DEFAULT_DEVICE_PACKAGE) else {
+            return error_response(
+                id,
+                -32001,
+                &format!(
+                    "unknown device package '{DEFAULT_DEVICE_PACKAGE}'; expected 'sky130_style' or 'gf180_style'"
+                ),
+            );
+        };
+        let base_library = match schematic_library(active) {
+            Ok(library) => library,
+            Err(error) => return error_response(id, -32001, &error.0),
+        };
+        // Measure one sample, mirroring the per-sample closure of
+        // `experiment_montecarlo_tool` exactly (see the CLI
+        // `experiment_yield_command`): the overridden copy, flattened
+        // over the project library with the named schematic replaced by
+        // its overridden copy, at an operating point (Moderate accuracy,
+        // dense solver, no persistence), with the measure node's voltage
+        // read from the summary.
+        let measure_sample = |overrides: &BTreeMap<String, String>| -> Result<f64, String> {
+            let top = stored
+                .with_overridden_parameters(overrides)
+                .map_err(|error| error.to_string())?;
+            let mut library = base_library.clone();
+            library.insert(top.name().to_string(), top.clone());
+            let flattened = netlist(&top, &library).map_err(|error| error.to_string())?;
+            let top_circuit = flattened
+                .circuits()
+                .get(flattened.top())
+                .ok_or_else(|| "netlist top circuit is missing".to_string())?;
+            for instance in top_circuit.instances().values() {
+                if instance.kind != DeviceKind::Mosfet {
+                    continue;
+                }
+                if mosfet_model(&devices, &instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in package '{}'",
+                        instance.model_or_value,
+                        devices.name()
+                    ));
+                }
+                if models.device(&instance.model_or_value).is_none() {
+                    return Err(format!(
+                        "unknown MOSFET model '{}' in model package '{}'",
+                        instance.model_or_value, models.name
+                    ));
+                }
+            }
+            let run_summary = run_netlist_simulation_with_solver(
+                active,
+                &flattened,
+                &schematic_name,
+                &models,
+                &Analysis::Op,
+                AccuracyMode::Moderate,
+                false,
+                SolverKind::Dense,
+                false,
+            )
+            .map_err(|error| error.message().to_string())?;
+            match run_summary
+                .node_voltages()
+                .iter()
+                .find(|(node, _)| node == &measure)
+            {
+                Some((_, voltage)) if voltage.is_finite() => Ok(*voltage),
+                Some((_, voltage)) => Err(format!(
+                    "node '{measure}' produced a non-finite voltage {voltage} in schematic \
+                     '{schematic_name}'"
+                )),
+                None => Err(format!(
+                    "unknown measure node '{measure}' in schematic '{schematic_name}'; available: {}",
+                    bounded_names(
+                        &run_summary
+                            .node_voltages()
+                            .iter()
+                            .map(|(node, _)| node.clone())
+                            .collect::<Vec<_>>()
+                    )
+                )),
+            }
+        };
+        // Count over measured outcomes (see the method docs): a finite
+        // measured voltage inside the inclusive spec passes; a finite
+        // voltage outside it does not; every failed measure counts as
+        // not passing and is tallied in `failedMeasures`, with the total
+        // number of draws as the denominator.
+        let mut passing = 0usize;
+        let mut failed_measures = 0usize;
+        for draw in &draws {
+            // Drawn values are absolute base units: the `{}` Display text
+            // is the override string (no suffix scaling).
+            let overrides: BTreeMap<String, String> = draw
+                .iter()
+                .map(|(name, value)| (name.clone(), format!("{value}")))
+                .collect();
+            match measure_sample(&overrides) {
+                Ok(value) if value.is_finite() && (spec_low..=spec_high).contains(&value) => {
+                    passing += 1;
+                }
+                Ok(value) if value.is_finite() => {}
+                Ok(_) | Err(_) => {
+                    failed_measures += 1;
+                }
+            }
+        }
+        let outcome = experiment_yield_outcome(passing, draws.len());
+        tool_result(
+            id,
+            &experiment_yield_json(
+                &schematic_name,
+                &measure,
+                (spec_low, spec_high),
+                seed,
+                &outcome,
+                failed_measures,
+            ),
+        )
+    }
+
     /// `experiment.optimize`: minimize the squared error between the
     /// operating-point voltage of a measure node and a target over
     /// bounded schematic parameters, mirroring the CLI
@@ -3628,6 +3928,86 @@ fn experiment_montecarlo_json(
     )
 }
 
+/// Two-sided standard normal quantile for a 95% interval; the same
+/// constant [`icstudio_experiment::yield_estimate`] uses (it is not
+/// exported, so the mirror in [`experiment_yield_outcome`] restates it,
+/// exactly as the CLI `experiment yield` mirror does).
+const EXPERIMENT_YIELD_Z_95: f64 = 1.959_963_984_540_054;
+
+/// The yield fraction and Wilson 95% interval for `(passing, samples)`,
+/// mirroring [`icstudio_experiment::yield_estimate`] exactly (see
+/// [`McpServer::experiment_yield_tool`] for why the counting is mirrored
+/// rather than delegated): the same `z`, denominator, center, and
+/// half-width, clamped to `[0, 1]`, with the degenerate ends pinned (a
+/// zero lower bound when `passing == 0`, a unit upper bound when
+/// `passing == samples`) and the `samples == 0` case returning a `NaN`
+/// fraction with a `(0, 1)` interval. The result is returned in the
+/// library's [`icstudio_experiment::YieldResult`] shape.
+fn experiment_yield_outcome(passing: usize, samples: usize) -> icstudio_experiment::YieldResult {
+    if samples == 0 {
+        return icstudio_experiment::YieldResult {
+            samples,
+            passing,
+            yield_fraction: f64::NAN,
+            confidence_interval_95: (0.0, 1.0),
+        };
+    }
+    let n = samples as f64;
+    let p = passing as f64 / n;
+    let z_squared = EXPERIMENT_YIELD_Z_95 * EXPERIMENT_YIELD_Z_95;
+    let denominator = 1.0 + z_squared / n;
+    let center = (p + z_squared / (2.0 * n)) / denominator;
+    let half = EXPERIMENT_YIELD_Z_95 / denominator
+        * (p * (1.0 - p) / n + z_squared / (4.0 * n * n)).sqrt();
+    let lower = if passing == 0 {
+        0.0
+    } else {
+        (center - half).max(0.0)
+    };
+    let upper = if passing == samples {
+        1.0
+    } else {
+        (center + half).min(1.0)
+    };
+    icstudio_experiment::YieldResult {
+        samples,
+        passing,
+        yield_fraction: p,
+        confidence_interval_95: (lower, upper),
+    }
+}
+
+/// The bounded JSON body of `experiment.yield`, with the CLI-identical
+/// keys
+/// `{schematic,measure,spec,seed,samples,passing,failedMeasures,yield,confidenceInterval95}`
+/// (see the CLI `experiment yield` output). Numbers are rendered exactly
+/// as `experiment.corners` renders them ([`experiment_corner_number`]:
+/// `0` for zero, otherwise the full `Display` text), so parsed values
+/// equal the direct computation; a non-finite yield fraction (only the
+/// `samples == 0` degenerate, unreachable through the `1..=256` samples
+/// range) becomes `null`, as JSON cannot represent it.
+fn experiment_yield_json(
+    schematic_name: &str,
+    measure: &str,
+    spec: (f64, f64),
+    seed: u64,
+    outcome: &icstudio_experiment::YieldResult,
+    failed_measures: usize,
+) -> String {
+    format!(
+        "{{\"schematic\":{},\"measure\":{},\"spec\":{{\"low\":{},\"high\":{}}},\"seed\":{seed},\"samples\":{},\"passing\":{},\"failedMeasures\":{failed_measures},\"yield\":{},\"confidenceInterval95\":[{},{}]}}",
+        json_string(schematic_name),
+        json_string(measure),
+        experiment_corner_number(spec.0),
+        experiment_corner_number(spec.1),
+        outcome.samples,
+        outcome.passing,
+        experiment_corner_number(outcome.yield_fraction),
+        experiment_corner_number(outcome.confidence_interval_95.0),
+        experiment_corner_number(outcome.confidence_interval_95.1)
+    )
+}
+
 /// The bounded JSON body of `experiment.optimize`, with the
 /// CLI-identical keys
 /// `{schematic,measure,target,parameters,objective,iterations,converged,history,historyLength}`
@@ -3765,7 +4145,16 @@ fn required_seed(object: &JsonValue, key: &str) -> Result<u64, String> {
     }
 }
 
-/// Parses the `experiment.montecarlo` `variations` array.
+/// Parses the `experiment.montecarlo` `variations` array (see
+/// [`montecarlo_variations_for`] for the shared validation).
+fn montecarlo_variations(
+    arguments: &JsonValue,
+) -> Result<Vec<icstudio_experiment::Variation>, String> {
+    montecarlo_variations_for(arguments, "experiment.montecarlo")
+}
+
+/// Parses the `variations` array shared by `experiment.montecarlo` and
+/// `experiment.yield` (in the CLI the variation parser is likewise shared).
 ///
 /// The chosen shape (documented in the tool schema) is one object per
 /// varied parameter: `{parameter, uniform:{low,high}}` or
@@ -3779,9 +4168,13 @@ fn required_seed(object: &JsonValue, key: &str) -> Result<u64, String> {
 /// order ambiguous to the caller. Degenerate-but-finite arguments
 /// (reversed uniform bounds, a negative standard deviation) are
 /// accepted; [`icstudio_experiment::MonteCarlo`] defines their
-/// semantics, mirroring the CLI `--variation` grammar.
-fn montecarlo_variations(
+/// semantics, mirroring the CLI `--variation` grammar. `tool` names the
+/// calling tool in the empty-array message only, so the shared parser
+/// reports `experiment.yield` there when called from that tool while
+/// keeping the `experiment.montecarlo` wording for Monte Carlo.
+fn montecarlo_variations_for(
     arguments: &JsonValue,
+    tool: &str,
 ) -> Result<Vec<icstudio_experiment::Variation>, String> {
     let member = arguments
         .get("variations")
@@ -3790,9 +4183,9 @@ fn montecarlo_variations(
         .as_array()
         .ok_or_else(|| "JSON value is not an array".to_string())?;
     if items.is_empty() {
-        return Err(
-            "experiment.montecarlo 'variations' requires at least one variation".to_string(),
-        );
+        return Err(format!(
+            "{tool} 'variations' requires at least one variation"
+        ));
     }
     let mut variations: Vec<icstudio_experiment::Variation> = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
@@ -3856,6 +4249,29 @@ fn finite_variation_number(object: &JsonValue, key: &str, context: &str) -> Resu
             .ok_or_else(|| format!("{context}: '{key}' must be a finite number")),
         None => Err(format!("missing JSON number field '{key}'")),
     }
+}
+
+/// Parses the `experiment.yield` `spec` object: `{low, high}` finite
+/// numbers with `low <= high`, mirroring the CLI `experiment yield`
+/// `--spec LOW:HIGH` grammar ([`parse_experiment_yield_spec`] in the CLI).
+/// `low == high` is allowed (an exact-value pass on the measured voltage);
+/// `low > high` is refused. Unknown fields, a non-object spec, missing
+/// bounds, and non-finite or non-number bounds are likewise refused. The
+/// bounds delimit the MEASURED node voltage, not a parameter draw (see
+/// [`McpServer::experiment_yield_tool`]).
+fn experiment_yield_spec(arguments: &JsonValue) -> Result<(f64, f64), String> {
+    let spec = arguments
+        .get("spec")
+        .ok_or_else(|| "missing JSON object field 'spec'".to_string())?;
+    reject_unknown_fields(spec, &["low", "high"], "spec")?;
+    let low = finite_variation_number(spec, "low", "spec")?;
+    let high = finite_variation_number(spec, "high", "spec")?;
+    if low > high {
+        return Err(format!(
+            "experiment.yield 'spec' bounds must satisfy low <= high (low > high), got ({low}, {high})"
+        ));
+    }
+    Ok((low, high))
 }
 
 /// The parsed `experiment.optimize` `parameters`: the normalized
@@ -4186,4 +4602,90 @@ fn operation(json: &JsonValue, index: usize) -> Result<PatchOp, String> {
         other => return Err(format!("{context}: unknown operation '{other}'")),
     };
     result.map_err(|message| format!("{context}: {message}"))
+}
+
+#[cfg(test)]
+mod experiment_yield_tests {
+    use super::experiment_yield_outcome;
+
+    /// The `experiment.yield` Wilson mirror agrees with the library's
+    /// `yield_estimate` on a synthetic analytic predicate (the divider
+    /// formula on the draws), including the degenerate ends and the
+    /// empty run — the same cross-check as the CLI `experiment yield`
+    /// tests.
+    #[test]
+    fn experiment_yield_outcome_matches_library_yield_estimate() {
+        let experiment = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 16,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let analytic = |draw: &std::collections::BTreeMap<String, f64>| {
+            let out = 1000.0 / (draw["rval"] + 1000.0);
+            (0.3..=0.45).contains(&out)
+        };
+        for library in [
+            icstudio_experiment::yield_estimate(analytic, &experiment),
+            icstudio_experiment::yield_estimate(|_| false, &experiment),
+            icstudio_experiment::yield_estimate(|_| true, &experiment),
+        ] {
+            let mirror = experiment_yield_outcome(library.passing, library.samples);
+            assert_eq!(mirror.samples, library.samples);
+            assert_eq!(mirror.passing, library.passing);
+            assert!(
+                (mirror.yield_fraction - library.yield_fraction).abs() <= 1e-12,
+                "yield {} vs library {}",
+                mirror.yield_fraction,
+                library.yield_fraction
+            );
+            assert!(
+                (mirror.confidence_interval_95.0 - library.confidence_interval_95.0).abs() <= 1e-12,
+                "CI low {} vs library {}",
+                mirror.confidence_interval_95.0,
+                library.confidence_interval_95.0
+            );
+            assert!(
+                (mirror.confidence_interval_95.1 - library.confidence_interval_95.1).abs() <= 1e-12,
+                "CI high {} vs library {}",
+                mirror.confidence_interval_95.1,
+                library.confidence_interval_95.1
+            );
+        }
+        // Degenerate ends are pinned exactly, as the library pins them.
+        assert_eq!(
+            experiment_yield_outcome(0, 16).confidence_interval_95.0,
+            0.0
+        );
+        assert_eq!(
+            experiment_yield_outcome(16, 16).confidence_interval_95.1,
+            1.0
+        );
+        // The empty run mirrors the library: NaN fraction, whole interval.
+        let empty_experiment = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 0,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        };
+        let library_empty = icstudio_experiment::yield_estimate(|_| true, &empty_experiment);
+        let mirror_empty = experiment_yield_outcome(library_empty.passing, library_empty.samples);
+        assert_eq!(mirror_empty.samples, 0);
+        assert!(mirror_empty.yield_fraction.is_nan());
+        assert_eq!(mirror_empty.confidence_interval_95, (0.0, 1.0));
+        assert_eq!(
+            mirror_empty.confidence_interval_95,
+            library_empty.confidence_interval_95
+        );
+    }
 }
