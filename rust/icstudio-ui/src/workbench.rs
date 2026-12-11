@@ -2466,7 +2466,8 @@ fn simulate_history_summary_token(record: &JsonValue) -> String {
 /// `#<seq> <kind> <measure> setup <name|-> · <summary token>`
 /// (see [`simulate_history_summary_token`] for the token). A missing
 /// or non-string `measure` renders `-`, as does a missing/non-string
-/// `setup` (the `null` every panel/direct record carries).
+/// `setup` (the `null` a direct record — and a panel run without
+/// intact loaded-setup provenance — carries).
 fn simulate_history_line(record: &JsonValue) -> String {
     let kind = record
         .get("kind")
@@ -2557,12 +2558,18 @@ fn simulate_experiment_summary_json(summary: Option<&Summary>) -> String {
 /// failures are whole-action errors that record nothing), exactly
 /// as in CLI/MCP. Whole-action input failures record nothing.
 ///
-/// `setup` is always `None` (`null`) for a panel run: GUI runs are
-/// field-driven, not saved-run dispatch. Provenance bound
-/// (documented honestly): a saved setup loaded into the panel fields
-/// and then run through a panel button also records `setup: null` --
-/// the panel does not thread load provenance into the runners, only
-/// `experiment run` / `experiment.run` record the setup's name.
+/// `setup` is the applied loaded setup's name when panel-run
+/// provenance is intact, else `None` (`null`): GUI runs remain
+/// field-driven, not saved-run dispatch, but a saved setup *applied*
+/// to the panel fields by Show threads its provenance into the
+/// runners. The bound is exactly [`LoadedExperimentProvenance`]'s:
+/// `Some(name)` iff an applied load is remembered, the open
+/// schematic is the schematic the loaded spec targeted, and every
+/// field that load touched still holds exactly the loaded text
+/// (string equality — a whitespace-only edit counts as an edit; the
+/// shared measure field is touched by every kind, so editing it
+/// invalidates every action). CLI/MCP recording is unchanged: only
+/// `experiment run` / `experiment.run` dispatch records a name there.
 ///
 /// Recording is best-effort like MCP/CLI -- a failure (creating the
 /// directory, reading the log to allocate `seq`, or appending) never
@@ -2582,6 +2589,7 @@ fn record_simulate_history(
     kind: &str,
     schematic: &str,
     measure: &str,
+    setup: Option<&str>,
     summary_json: &str,
     descriptor: &str,
 ) -> Result<(), String> {
@@ -2595,9 +2603,10 @@ fn record_simulate_history(
         kind: kind.to_string(),
         schematic: schematic.to_string(),
         measure: measure.to_string(),
-        // Panel runs are field-driven, never saved-run dispatch:
-        // `setup` is always `null` here (see the docs above).
-        setup: None,
+        // The caller passes the applied load's name only while its
+        // provenance is intact at record time, else `None` (`null`
+        // for a direct field-driven run; see the docs above).
+        setup: setup.map(str::to_string),
         summary,
         input_hash: experiment_history_input_hash(descriptor),
     };
@@ -5681,8 +5690,10 @@ pub struct Workbench {
     /// `saved experiment '<name>' (<kind>)` here and refreshes the
     /// stored listing so the new setup's Show button appears; it does
     /// not auto-load the just-saved setup (the panel already holds
-    /// exactly those fields, and no shown-experiment selection is
-    /// remembered for running).
+    /// exactly those fields, and no saved-run dispatch selection is
+    /// remembered). Saving does not load, so it leaves any applied
+    /// load's history provenance unchanged (see
+    /// `experiment_loaded_provenance`).
     experiment_save_confirmation: Option<String>,
     /// Last saved-experiment save/show/delete failure, rendered as
     /// `error: <message>` in the shared `experiment-error` label;
@@ -5699,7 +5710,10 @@ pub struct Workbench {
     /// setups run via CLI/MCP (`experiment run` / `experiment.run`).
     /// A successful show does, however, load its spec into the
     /// Simulation panel fields (see [`Workbench::show_experiment`]);
-    /// no shown-experiment selection is remembered for running.
+    /// no saved-run dispatch selection is remembered, but the applied
+    /// load's provenance is remembered solely so the next panel run's
+    /// history record can name the setup (see
+    /// `experiment_loaded_provenance`).
     experiment_error: Option<String>,
     /// Extracted Simulation-panel load from the last successful saved-
     /// experiment show that has not been applied to a form yet: a show
@@ -5709,8 +5723,23 @@ pub struct Workbench {
     /// When a form already exists the GUI click path
     /// (`apply_experiment_show`) applies it immediately and clears it.
     /// Cleared by any show failure and by a successful delete, so a
-    /// load never outlives the outcome that produced it.
-    experiment_panel_load: Option<Vec<(SimulationPanelField, String)>>,
+    /// load never outlives the outcome that produced it. The queued
+    /// value also carries the setup name and spec schematic (see
+    /// [`LoadedExperimentProvenance`]) until application makes it the
+    /// applied provenance below; queued application at form creation
+    /// does not clear it on a schematic install (see
+    /// `install_schematic`).
+    experiment_panel_load: Option<LoadedExperimentProvenance>,
+    /// Provenance of the last saved-experiment load *applied* to the
+    /// Simulation panel fields (`apply_experiment_panel_load`, and
+    /// queued loads applied as form defaults in `ensure_form`).
+    /// Read only at panel-run record time to fill the history
+    /// record's `setup` (see [`LoadedExperimentProvenance`] for the
+    /// exact bound and clearing rules); it never dispatches a saved
+    /// run. A successful show clears it until that show's load is
+    /// applied; a failed show, an unrelated delete, and a panel save
+    /// leave it unchanged.
+    experiment_loaded_provenance: Option<LoadedExperimentProvenance>,
 }
 
 /// Which canvas produced the current cross-probe.
@@ -6172,6 +6201,7 @@ impl Workbench {
             experiment_save_confirmation: None,
             experiment_error: None,
             experiment_panel_load: None,
+            experiment_loaded_provenance: None,
         };
         workbench.refresh_stored();
         workbench.refresh_view_links();
@@ -6455,6 +6485,10 @@ impl Workbench {
     /// wires, and labels still render, with IR positions taking precedence
     /// over any sidecar entry.
     pub fn with_schematic(mut self, schematic: Schematic) -> Self {
+        // Replacing the schematic canvas clears applied load
+        // provenance (see `LoadedExperimentProvenance`); a queued
+        // load survives for the next form creation.
+        self.experiment_loaded_provenance = None;
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
@@ -6500,6 +6534,15 @@ impl Workbench {
     }
 
     fn install_schematic(&mut self, root: &Path, name: &str, schematic: Schematic) {
+        // Opening/installing a schematic clears applied load
+        // provenance targeting the previous canvas (see
+        // `LoadedExperimentProvenance`): the new session's fields
+        // start blank, so no loaded text survives the install. A
+        // queued load is deliberately not cleared here — it applies
+        // at the new form's creation (`ensure_form`) and only then
+        // sets provenance, still subject to the record-time
+        // schematic-name check.
+        self.experiment_loaded_provenance = None;
         self.drag_move = None;
         self.wire_drag = None;
         self.via_drag = None;
@@ -8750,6 +8793,10 @@ impl Workbench {
             canvas: current,
         });
         canvas.descend_stack = stack;
+        // Descending replaces the schematic canvas, so applied load
+        // provenance clears here and is not resurrected by a later
+        // ascend (see `LoadedExperimentProvenance`).
+        self.experiment_loaded_provenance = None;
         self.schematic = Some(canvas);
         self.active_canvas = ActiveCanvas::Schematic;
         self.selection = None;
@@ -8802,6 +8849,11 @@ impl Workbench {
         {
             parent.selected_label = None;
         }
+        // Ascending is also a schematic change: clear whatever
+        // provenance the descended canvas held, and do not resurrect
+        // the parent's (cleared when it was descended from; see
+        // `LoadedExperimentProvenance`).
+        self.experiment_loaded_provenance = None;
         self.schematic = Some(parent);
         self.active_canvas = ActiveCanvas::Schematic;
         self.cross_probe = None;
@@ -10788,8 +10840,9 @@ impl Workbench {
                 // Exactly one history line on structured completion
                 // (including the all-failed partial above), through
                 // the shared descriptor builder so the `inputHash`
-                // matches CLI/MCP for identical inputs; `setup` is
-                // `null` for a panel run. Recording is best-effort:
+                // matches CLI/MCP for identical inputs; `setup` is the applied
+                // loaded setup's name iff its provenance is intact,
+                // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
                 // `record_simulate_history`).
@@ -10798,11 +10851,13 @@ impl Workbench {
                     .iter()
                     .filter(|(_, result)| result.is_err())
                     .count();
+                let setup = self.loaded_experiment_setup(cx, &name);
                 let recording = record_simulate_history(
                     &root,
                     "corners",
                     &name,
                     measure,
+                    setup.as_deref(),
                     &format!(
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
@@ -10943,8 +10998,9 @@ impl Workbench {
                 // Exactly one history line on structured completion
                 // (including the all-failed partial above), through
                 // the shared descriptor builder so the `inputHash`
-                // matches CLI/MCP for identical inputs; `setup` is
-                // `null` for a panel run. Recording is best-effort:
+                // matches CLI/MCP for identical inputs; `setup` is the applied
+                // loaded setup's name iff its provenance is intact,
+                // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
                 // `record_simulate_history`).
@@ -10953,11 +11009,13 @@ impl Workbench {
                     .iter()
                     .filter(|(_, result)| result.is_err())
                     .count();
+                let setup = self.loaded_experiment_setup(cx, &name);
                 let recording = record_simulate_history(
                     &root,
                     "montecarlo",
                     &name,
                     measure,
+                    setup.as_deref(),
                     &format!(
                         "{{\"failed\":{failed},\"summary\":{}}}",
                         simulate_experiment_summary_json(readout.summary.as_ref())
@@ -11117,8 +11175,9 @@ impl Workbench {
                 // Exactly one history line on structured completion
                 // (including the zero-passing partial above), through
                 // the shared descriptor builder so the `inputHash`
-                // matches CLI/MCP for identical inputs; `setup` is
-                // `null` for a panel run. Recording is best-effort:
+                // matches CLI/MCP for identical inputs; `setup` is the applied
+                // loaded setup's name iff its provenance is intact,
+                // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
                 // `record_simulate_history`).
@@ -11127,11 +11186,13 @@ impl Workbench {
                 } else {
                     "null".to_string()
                 };
+                let setup = self.loaded_experiment_setup(cx, &name);
                 let recording = record_simulate_history(
                     &root,
                     "yield",
                     &name,
                     measure,
+                    setup.as_deref(),
                     &format!(
                         "{{\"passing\":{},\"samples\":{},\"yield\":{yield_json},\"failedMeasures\":{}}}",
                         readout.outcome.passing, readout.outcome.samples, readout.failed_measures
@@ -11304,8 +11365,9 @@ impl Workbench {
                 // (including the null-objective partial above),
                 // through the shared descriptor builder (over the
                 // parser's typed spec texts) so the `inputHash`
-                // matches CLI/MCP for identical inputs; `setup` is
-                // `null` for a panel run. Recording is best-effort:
+                // matches CLI/MCP for identical inputs; `setup` is the applied
+                // loaded setup's name iff its provenance is intact,
+                // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
                 // `record_simulate_history`).
@@ -11314,11 +11376,13 @@ impl Workbench {
                 } else {
                     "null".to_string()
                 };
+                let setup = self.loaded_experiment_setup(cx, &name);
                 let recording = record_simulate_history(
                     &root,
                     "optimize",
                     &name,
                     measure,
+                    setup.as_deref(),
                     &format!(
                         "{{\"objective\":{objective_json},\"iterations\":{},\"converged\":{}}}",
                         readout.iterations, readout.converged
@@ -11455,16 +11519,19 @@ impl Workbench {
                 // is a whole-action error that records nothing),
                 // through the shared descriptor builder over the
                 // readout's sorted nominal map so the `inputHash`
-                // matches CLI/MCP for identical inputs; `setup` is
-                // `null` for a panel run. Recording is best-effort:
+                // matches CLI/MCP for identical inputs; `setup` is the applied
+                // loaded setup's name iff its provenance is intact,
+                // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
                 // `record_simulate_history`).
+                let setup = self.loaded_experiment_setup(cx, &name);
                 let recording = record_simulate_history(
                     &root,
                     "sensitivity",
                     &name,
                     measure,
+                    setup.as_deref(),
                     &format!(
                         "{{\"nominal\":{}}}",
                         experiment_json_number(readout.nominal_output)
@@ -11555,7 +11622,10 @@ impl Workbench {
     /// show clicked while no editable schematic was open) is applied
     /// at creation: each loaded field starts from its loaded text as
     /// its `default_value`, and fields the load does not name keep
-    /// their usual defaults. The queue is cleared once applied. A
+    /// their usual defaults. The queue is cleared once applied, and
+    /// the applied load becomes the remembered history provenance
+    /// (`experiment_loaded_provenance`, exactly its queued name,
+    /// spec schematic, and texts). A
     /// load queued while the form already exists never reaches this
     /// creation path; the GUI click path applies it immediately (see
     /// `apply_experiment_show`).
@@ -11570,26 +11640,36 @@ impl Workbench {
         if session.form.is_some() {
             return;
         }
-        let pending = self.experiment_panel_load.clone().unwrap_or_default();
-        let corners_param = experiment_load_text(&pending, SimulationPanelField::CornersParam);
-        let corners_values = experiment_load_text(&pending, SimulationPanelField::CornersValues);
-        let corners_measure = experiment_load_text(&pending, SimulationPanelField::CornersMeasure);
-        let monte_carlo_seed = experiment_load_text(&pending, SimulationPanelField::MonteCarloSeed);
+        let pending_provenance = self.experiment_panel_load.clone();
+        let pending_fields: &[(SimulationPanelField, String)] = pending_provenance
+            .as_ref()
+            .map(|provenance| provenance.fields.as_slice())
+            .unwrap_or_default();
+        let corners_param =
+            experiment_load_text(pending_fields, SimulationPanelField::CornersParam);
+        let corners_values =
+            experiment_load_text(pending_fields, SimulationPanelField::CornersValues);
+        let corners_measure =
+            experiment_load_text(pending_fields, SimulationPanelField::CornersMeasure);
+        let monte_carlo_seed =
+            experiment_load_text(pending_fields, SimulationPanelField::MonteCarloSeed);
         let monte_carlo_samples =
-            experiment_load_text(&pending, SimulationPanelField::MonteCarloSamples);
+            experiment_load_text(pending_fields, SimulationPanelField::MonteCarloSamples);
         let monte_carlo_variations =
-            experiment_load_text(&pending, SimulationPanelField::MonteCarloVariations);
-        let yield_spec = experiment_load_text(&pending, SimulationPanelField::YieldSpec);
-        let optimize_params = experiment_load_text(&pending, SimulationPanelField::OptimizeParams);
-        let optimize_target = experiment_load_text(&pending, SimulationPanelField::OptimizeTarget);
+            experiment_load_text(pending_fields, SimulationPanelField::MonteCarloVariations);
+        let yield_spec = experiment_load_text(pending_fields, SimulationPanelField::YieldSpec);
+        let optimize_params =
+            experiment_load_text(pending_fields, SimulationPanelField::OptimizeParams);
+        let optimize_target =
+            experiment_load_text(pending_fields, SimulationPanelField::OptimizeTarget);
         let optimize_max_iterations =
-            experiment_load_text(&pending, SimulationPanelField::OptimizeMaxIterations);
+            experiment_load_text(pending_fields, SimulationPanelField::OptimizeMaxIterations);
         let optimize_tolerance =
-            experiment_load_text(&pending, SimulationPanelField::OptimizeTolerance);
+            experiment_load_text(pending_fields, SimulationPanelField::OptimizeTolerance);
         let sensitivity_params =
-            experiment_load_text(&pending, SimulationPanelField::SensitivityParams);
+            experiment_load_text(pending_fields, SimulationPanelField::SensitivityParams);
         let sensitivity_step_scale =
-            experiment_load_text(&pending, SimulationPanelField::SensitivityStepScale);
+            experiment_load_text(pending_fields, SimulationPanelField::SensitivityStepScale);
         let Some(session) = self
             .schematic
             .as_mut()
@@ -11685,6 +11765,15 @@ impl Workbench {
             }),
         });
         self.experiment_panel_load = None;
+        // Applying the queued load as the new fields' defaults is a
+        // load application, so it activates history provenance with
+        // exactly the queued snapshot (see the docs above). With no
+        // queued load the form starts blank/prefilled and any
+        // applied provenance is left as-is (a fresh session's
+        // install already cleared it; see `install_schematic`).
+        if pending_provenance.is_some() {
+            self.experiment_loaded_provenance = pending_provenance;
+        }
     }
 
     fn form(&self) -> Option<&SchematicForm> {
@@ -15427,6 +15516,10 @@ impl Workbench {
                 self.project_root = Some(root.to_path_buf());
                 self.selection = None;
                 self.schematic = None;
+                // No canvas survives a project open, so applied load
+                // provenance clears with it (a queued load still
+                // applies at the next form creation, as before).
+                self.experiment_loaded_provenance = None;
                 self.layout = None;
                 self.symbol = None;
                 self.waveform = None;
@@ -17298,9 +17391,12 @@ impl Workbench {
     /// [`ExperimentStore`], as MCP `experiment.show` does) plus the
     /// GUI-only panel load below.
     ///
-    /// Bounds: run-from-GUI stays out of scope — saved setups run via
-    /// CLI/MCP (`experiment run`) — so nothing is remembered as a
-    /// selection to run and nothing is written to any store. The
+    /// Bounds: saved-run dispatch from the GUI stays out of scope —
+    /// saved setups run via CLI/MCP (`experiment run`) — so nothing is
+    /// remembered as a selection to dispatch and nothing is written
+    /// to any store. The applied load is remembered only as history
+    /// provenance for later panel runs (see
+    /// [`LoadedExperimentProvenance`]). The
     /// confirmation is exactly `showed experiment '<name>': kind
     /// <kind>, schematic <schematic>, measure <measure>, loaded into
     /// Simulation panel` (see [`experiment_summary`], whose
@@ -17345,12 +17441,21 @@ impl Workbench {
     /// in `experiment_show_confirmation` — rendered in the
     /// `experiment-show-confirmation` label — the shared
     /// `experiment_error` and the delete/save confirmations are
-    /// cleared, and the confirmation is returned. On failure the
-    /// message is recorded in `experiment_error`, all confirmations
-    /// and any queued load are cleared, and nothing is written.
+    /// cleared, any previously applied provenance is cleared until
+    /// this load is applied (replacement), and the confirmation is
+    /// returned. On failure the message is recorded in
+    /// `experiment_error`, all confirmations and any queued load are
+    /// cleared, the previously applied provenance is left unchanged
+    /// (no field was touched, so it may still describe the fields
+    /// exactly), and nothing is written.
     pub fn show_experiment(&mut self, name: &str) -> Result<String, String> {
         match self.show_experiment_inner(name) {
             Ok((confirmation, load)) => {
+                // Replacement: the superseded applied provenance must
+                // not survive into the interval before this load is
+                // applied (application reinstates provenance from the
+                // queued value; see `LoadedExperimentProvenance`).
+                self.experiment_loaded_provenance = None;
                 self.experiment_panel_load = Some(load);
                 self.experiment_error = None;
                 self.experiment_show_confirmation = Some(confirmation.clone());
@@ -17377,7 +17482,7 @@ impl Workbench {
     fn show_experiment_inner(
         &self,
         name: &str,
-    ) -> Result<(String, Vec<(SimulationPanelField, String)>), String> {
+    ) -> Result<(String, LoadedExperimentProvenance), String> {
         let root = self
             .project_root
             .clone()
@@ -17385,7 +17490,22 @@ impl Workbench {
         let stored =
             ExperimentStore::open(&root, name.trim()).map_err(|error| error.to_string())?;
         let load = experiment_panel_load(&stored)?;
-        Ok((experiment_summary(&stored), load))
+        // The spec schematic the provenance will be checked against
+        // at record time: present as a string for every kind under
+        // the store's shallow validation (`open` has applied it);
+        // the `?` fallback mirrors `experiment_summary`'s defensive
+        // choice and simply never matches an open schematic.
+        let provenance = LoadedExperimentProvenance {
+            name: stored.name.clone(),
+            schematic: stored
+                .spec
+                .get("schematic")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("?")
+                .to_string(),
+            fields: load,
+        };
+        Ok((experiment_summary(&stored), provenance))
     }
 
     /// Applies a queued saved-experiment load to the open form's
@@ -17394,7 +17514,12 @@ impl Workbench {
     /// no-op when nothing is queued; when no form exists the load is
     /// put back so `ensure_form` can apply it at creation. Callers
     /// reach this only after a successful extraction, and `set_value`
-    /// cannot fail, so application itself is not partial.
+    /// cannot fail, so application itself is not partial. Application
+    /// is also what activates history provenance: the queued value
+    /// (name, spec schematic, and the exact texts just set) becomes
+    /// `experiment_loaded_provenance`, replacing any earlier applied
+    /// load. A load put back because no form exists activates
+    /// nothing yet.
     fn apply_experiment_panel_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(load) = self.experiment_panel_load.take() else {
             return;
@@ -17404,12 +17529,38 @@ impl Workbench {
             return;
         };
         let states: Vec<(Entity<InputState>, String)> = load
+            .fields
             .iter()
             .map(|(field, text)| (field.state(form), text.clone()))
             .collect();
         for (state, text) in states {
             state.update(cx, |state, cx| state.set_value(text, window, cx));
         }
+        self.experiment_loaded_provenance = Some(load);
+    }
+
+    /// The history `setup` name for a panel run of the schematic
+    /// named `schematic` right now: `Some(name)` iff an applied
+    /// loaded provenance is remembered, `schematic` is exactly the
+    /// schematic the loaded spec targeted, and every field that load
+    /// touched still holds exactly its loaded text (exact string
+    /// equality against the snapshot — see
+    /// [`LoadedExperimentProvenance`] for the full bound, including
+    /// the shared-measure and whitespace rules). Field texts are
+    /// read back through the same `SimulationPanelField::state`
+    /// accessors the runners read, so the comparison is over the
+    /// displayed field values themselves.
+    fn loaded_experiment_setup(&self, cx: &Context<Self>, schematic: &str) -> Option<String> {
+        let provenance = self.experiment_loaded_provenance.as_ref()?;
+        if provenance.schematic != schematic {
+            return None;
+        }
+        let form = self.form()?;
+        let intact = provenance
+            .fields
+            .iter()
+            .all(|(field, text)| field.state(form).read(cx).value() == text.as_str());
+        intact.then(|| provenance.name.clone())
     }
 
     /// Deletes the saved experiment `name`, mirroring CLI
@@ -17431,16 +17582,25 @@ impl Workbench {
     /// `experiment-delete-confirmation` label — the shared
     /// `experiment_error` and the show/save confirmations are
     /// cleared, any queued panel load from an earlier show is
-    /// discarded, the stored listing is refreshed so the deleted
-    /// setup's buttons disappear, and the confirmation is returned.
-    /// On failure the message is recorded in `experiment_error`,
-    /// all confirmations are cleared, and nothing is removed.
+    /// discarded, an applied provenance naming the deleted setup is
+    /// cleared (deleting any other setup leaves it unchanged), the
+    /// stored listing is refreshed so the deleted setup's buttons
+    /// disappear, and the confirmation is returned. On failure the
+    /// message is recorded in `experiment_error`, all confirmations
+    /// are cleared, provenance is unchanged, and nothing is removed.
     pub fn delete_experiment(&mut self, name: &str) -> Result<String, String> {
         match self.delete_experiment_inner(name) {
-            Ok(confirmation) => {
+            Ok((confirmation, checked)) => {
                 // A queued load from an earlier show must not outlive
                 // the setup it came from.
                 self.experiment_panel_load = None;
+                if self
+                    .experiment_loaded_provenance
+                    .as_ref()
+                    .is_some_and(|provenance| provenance.name == checked)
+                {
+                    self.experiment_loaded_provenance = None;
+                }
                 self.experiment_error = None;
                 self.experiment_show_confirmation = None;
                 self.experiment_delete_confirmation = Some(confirmation.clone());
@@ -17461,14 +17621,14 @@ impl Workbench {
     /// Removes `name` from the store and formats the delete
     /// confirmation, in CLI order (see
     /// [`Workbench::delete_experiment`]).
-    fn delete_experiment_inner(&self, name: &str) -> Result<String, String> {
+    fn delete_experiment_inner(&self, name: &str) -> Result<(String, String), String> {
         let root = self
             .project_root
             .clone()
             .ok_or_else(|| "no project root is open".to_string())?;
         let checked =
             ExperimentStore::delete(&root, name.trim()).map_err(|error| error.to_string())?;
-        Ok(format!("deleted experiment '{checked}'"))
+        Ok((format!("deleted experiment '{checked}'"), checked))
     }
 
     /// Applies a saved-experiment list button click to Show. The
@@ -17554,9 +17714,12 @@ impl Workbench {
     /// and the stored listing is refreshed so the new setup's Show
     /// button appears. Saving does not auto-load the just-saved
     /// setup into the panel (the panel already holds exactly those
-    /// fields) and remembers no selection for running: saved
+    /// fields) and remembers no saved-run dispatch selection: saved
     /// setups run via CLI/MCP (`experiment run` / `experiment.run`),
-    /// as with show/delete.
+    /// as with show/delete. Saving does not load, so an applied
+    /// load's history provenance is unchanged by a save (success or
+    /// failure) — saving the loaded fields under a new name does
+    /// not transfer provenance to that new name.
     pub fn save_current_experiment(
         &mut self,
         kind: &str,
@@ -19828,9 +19991,11 @@ struct StoredTechnologyControls<'a> {
 /// Borrowed state the saved-experiment save/show/delete controls render
 /// (see [`Workbench::show_experiment`] and
 /// [`Workbench::delete_experiment`]). Show loads the setup's spec
-/// into the Simulation panel fields; running a saved setup from the
-/// GUI stays out of scope (CLI/MCP `experiment run` only), so
-/// nothing here remembers a selection to run.
+/// into the Simulation panel fields; dispatching a saved setup from
+/// the GUI stays out of scope (CLI/MCP `experiment run` only), so
+/// nothing here remembers a dispatch selection — the applied load's
+/// history provenance lives on the workbench (see
+/// [`LoadedExperimentProvenance`]).
 struct StoredExperimentControls<'a> {
     /// Saved experiment names, sorted (`ExperimentStore::list` via
     /// [`Workbench::refresh_stored`]); the render bounds how many
@@ -21077,6 +21242,59 @@ fn stored_technology_controls(
 /// `stored_experiment_controls`).
 const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 
+/// Provenance of one saved-experiment load: the setup's validated
+/// `name`, the `schematic` its spec targeted, and `fields`, the exact
+/// per-field texts the load applied (or, while queued in
+/// `experiment_panel_load`, will apply) in load order — the snapshot
+/// [`experiment_panel_load`] extracted, applied verbatim through
+/// `set_value` (`apply_experiment_panel_load`) or as the new fields'
+/// `default_value`s (`ensure_form`).
+///
+/// Record bound (the history `setup` of a panel run, see
+/// [`record_simulate_history`]): `setup` is `Some(name)` iff an
+/// applied provenance is remembered, the open schematic's name equals
+/// `schematic` exactly, and every field in `fields` still contains
+/// exactly the snapshot text at record time — a plain string
+/// comparison, so a whitespace-only edit invalidates it just as a
+/// value edit does, and restoring the exact text revalidates it (the
+/// check is present-tense, with no sticky dirty flag). Fields the
+/// load did not touch never affect the bound. The shared measure
+/// field (`SimulationPanelField::CornersMeasure`) is touched by every
+/// kind's load, so editing it invalidates provenance for every panel
+/// action; symmetrically, a run of another kind still claims the
+/// name while every touched field is unchanged (the bound is over
+/// the load's fields, not over the running kind's fields).
+///
+/// Lifecycle: set only when a load is applied, replacing any earlier
+/// applied provenance. A successful show clears the applied value
+/// until its own load applies (its queued replacement is carried in
+/// `experiment_panel_load`); a failed show changes no field and
+/// leaves the applied provenance unchanged. Installing/opening
+/// another schematic (`install_schematic`, `with_schematic`),
+/// opening a project, and descend/ascend all clear it — ascending
+/// does not resurrect the parent's, even though the parent form and
+/// its field texts are restored, because the descend that replaced
+/// the canvas already cleared it (the conservative choice: provenance
+/// survives only uninterrupted editing of the canvas it was applied
+/// to). A queued load is *not* cleared by a schematic install: it
+/// applies at the next form creation and sets the provenance then,
+/// and the record-time schematic check above still refuses the name
+/// when the newly opened schematic is not the spec's target. A
+/// successful delete clears the applied provenance only when the
+/// deleted name is this setup's `name` (the queue is discarded by
+/// any successful delete, as before). A panel save does not load
+/// anything and leaves the provenance unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoadedExperimentProvenance {
+    /// Validated stored setup name (`StoredExperiment::name`).
+    name: String,
+    /// The spec's `schematic` string, verbatim: the open schematic
+    /// must carry exactly this name for the name to be recorded.
+    schematic: String,
+    /// `(field, exact applied text)` pairs, in load order.
+    fields: Vec<(SimulationPanelField, String)>,
+}
+
 /// One Simulation-panel field a saved-experiment load can fill: the
 /// field's slot in [`SchematicForm`]. The shared fields are named
 /// once (the corners measure field serves every kind; the Monte
@@ -21768,8 +21986,11 @@ fn experiment_summary(stored: &StoredExperiment) -> String {
 /// Show loads the shown spec into the corresponding Simulation
 /// panel fields (see [`Workbench::show_experiment`] for the per-kind
 /// mapping and the queued-load semantics when no editable schematic
-/// is open). Run-from-GUI stays out of scope: saved setups run via
-/// CLI/MCP (`experiment run` / `experiment.run`).
+/// is open). Saved-run dispatch from the GUI stays out of scope:
+/// saved setups run via CLI/MCP (`experiment run` /
+/// `experiment.run`); a later *panel* run of the loaded fields may
+/// record the setup's name as history provenance (see
+/// [`LoadedExperimentProvenance`]), which is not a dispatch.
 ///
 /// List bound: at most the first [`MAX_STORED_EXPERIMENTS_SHOWN`]
 /// setups of the sorted store list become rows (no header row, like
@@ -40728,6 +40949,326 @@ mod tests {
         })
         .unwrap();
         assert!(history_path.is_dir());
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_setup_provenance_corners_load_run_edit_whitespace_restore(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, content) = saved_experiment_load_workbench(
+            cx,
+            "setup-provenance-corners",
+            &[(
+                "corner-load",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+            )],
+        );
+        let (_param_state, values_state, _measure_state) = corners_form_states(cx, &content);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Show loads the corners spec; a run of the untouched
+            // fields records the loaded setup's name.
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("history seq 1");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("kind").and_then(JsonValue::as_str),
+                Some("corners")
+            );
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("corner-load"),
+                "an untouched run after Show records the loaded setup: {:?}",
+                records[0].get("setup")
+            );
+
+            // Editing a field the load touched (values) invalidates
+            // provenance: the same run now records `setup: null`.
+            set_input_value(window, cx, &values_state, "1k,3k");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("history seq 2");
+            assert_eq!(records.len(), 2);
+            assert!(
+                matches!(records[1].get("setup"), Some(JsonValue::Null)),
+                "an edited run records setup null: {:?}",
+                records[1].get("setup")
+            );
+
+            // A whitespace-only edit of the loaded text also counts
+            // as an edit (exact string comparison), even though the
+            // values parser trims it and the sweep still runs.
+            set_input_value(window, cx, &values_state, "1k,2k ");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("history seq 3");
+            assert_eq!(records.len(), 3);
+            assert!(
+                matches!(records[2].get("setup"), Some(JsonValue::Null)),
+                "a whitespace-only edit records setup null: {:?}",
+                records[2].get("setup")
+            );
+
+            // Restoring the exact loaded text revalidates: the check
+            // is present-tense equality at record time, with no
+            // sticky dirty flag (see `LoadedExperimentProvenance`).
+            set_input_value(window, cx, &values_state, "1k,2k");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("history seq 4");
+            assert_eq!(records.len(), 4);
+            assert_eq!(
+                records[3].get("setup").and_then(JsonValue::as_str),
+                Some("corner-load"),
+                "restoring the exact loaded text records the setup again: {:?}",
+                records[3].get("setup")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_setup_provenance_montecarlo_load_run_untouched(cx: &mut TestAppContext) {
+        let (root, window, _content) = saved_experiment_load_workbench(
+            cx,
+            "setup-provenance-montecarlo",
+            &[(
+                "mc-load",
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+            )],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Show loads the Monte Carlo spec into the shared MC
+            // fields plus the measure field; an untouched Monte
+            // Carlo run records the loaded setup's name.
+            window.click("experiment-show-mc-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("inspector-simulate-mc-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("MC history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("kind").and_then(JsonValue::as_str),
+                Some("montecarlo")
+            );
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("mc-load"),
+                "an untouched Monte Carlo run after Show records the loaded setup: {:?}",
+                records[0].get("setup")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_setup_provenance_queued_load_applied_at_form_creation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "setup-provenance-queued",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "corner-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        );
+        // No schematic open: Show queues the load (see the queued-load
+        // panel test); opening the schematic creates the form with
+        // the queued texts as defaults, which is a load application
+        // and so activates provenance for the untouched run.
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let (_param_state, _values_state, _measure_state) = corners_form_states(cx, &content);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("queued-load history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("corner-load"),
+                "a queued load applied at form creation records its setup: {:?}",
+                records[0].get("setup")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_setup_provenance_cleared_by_opening_another_schematic(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "setup-provenance-schematic-change",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        // A second parameterized divider under another name, so a
+        // corners run on it succeeds with the loaded field values.
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let other = Schematic::new("other")
+            .expect("other schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port("out")
+            .expect("port out")
+            .with_parameter("rval", "1k")
+            .expect("rval")
+            .with_parameter("r2val", "1k")
+            .expect("r2val")
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "1")
+                    .expect("V1"),
+            )
+            .expect("add V1")
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "rval")
+                    .expect("R1"),
+            )
+            .expect("add R1")
+            .with_instance(
+                Instance::primitive("R2", DeviceKind::Resistor, nets(&["out", "0"]), "r2val")
+                    .expect("R2"),
+            )
+            .expect("add R2");
+        SchematicStore::save(root.path(), 0, &other).expect("save other");
+        save_saved_experiment(
+            root.path(),
+            "corner-load",
+            "corners",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        );
+        let workbench = Workbench::open_schematic(root.path(), "divider").expect("open schematic");
+        let (window, content) = open_tall_workbench(cx, workbench);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // Load the divider setup, then open the other schematic:
+            // the install clears the applied provenance.
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-other-label", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        // The new session's form starts blank; typing the loaded
+        // texts by hand is not a load, and the spec targeted
+        // `divider`, not `other`, so the run records `setup: null`.
+        let (param_state, values_state, measure_state) = corners_form_states(cx, &content);
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,2k");
+            set_input_value(window, cx, &measure_state, "out");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("history");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("schematic").and_then(JsonValue::as_str),
+                Some("other")
+            );
+            assert!(
+                matches!(records[0].get("setup"), Some(JsonValue::Null)),
+                "opening another schematic records setup null: {:?}",
+                records[0].get("setup")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_history_setup_provenance_cleared_by_deleting_the_loaded_setup(
+        cx: &mut TestAppContext,
+    ) {
+        let (root, window, _content) = saved_experiment_load_workbench(
+            cx,
+            "setup-provenance-delete",
+            &[(
+                "corner-load",
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+            )],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("history seq 1");
+            assert_eq!(records.len(), 1);
+            assert_eq!(
+                records[0].get("setup").and_then(JsonValue::as_str),
+                Some("corner-load")
+            );
+
+            // Deleting the loaded setup clears its provenance: the
+            // fields still hold the loaded texts, but the next run
+            // records `setup: null`.
+            window.click("experiment-delete-corner-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window.find("experiment-delete-confirmation").value(),
+                Some("deleted experiment 'corner-load'")
+            );
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let records = ExperimentStore::read_history(root.path()).expect("history seq 2");
+            assert_eq!(records.len(), 2);
+            assert!(
+                matches!(records[1].get("setup"), Some(JsonValue::Null)),
+                "after deleting the loaded setup the run records setup null: {:?}",
+                records[1].get("setup")
+            );
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]
