@@ -79,8 +79,14 @@ const ROUTE_MAX_EXPANSIONS: usize = 100_000;
 /// including its first (terminal) layer: the CLI/GUI cap.
 const ROUTE_MAX_STACK_LAYERS: usize = 4;
 /// Maximum cell nesting depth flattened by `layout.route` (the top
-/// cell is depth 0): the CLI/GUI flatten cap.
-const ROUTE_FLATTEN_MAX_DEPTH: usize = 8;
+/// cell is depth 0): the CLI/GUI flatten cap. 16 (raised from 8 for
+/// deep XL hierarchies, issue #35); like the CLI/GUI caps it bounds
+/// depth only — `flatten_route_shapes` has no total-shape cap, so its
+/// output is exponential in depth in the worst case (branching factor
+/// `b`, `s` shapes per cell: at most `s * (b^17 - 1) / (b - 1)` shapes
+/// for `b > 1`). Shapes below the cap are silently not descended into
+/// (no truncated signal on this surface), exactly as at depth 8.
+const ROUTE_FLATTEN_MAX_DEPTH: usize = 16;
 /// Maximum failed net names spelled out in the zero-success
 /// `layout.route` with `all:true` error summary: the rest are counted
 /// as `+N more`, mirroring the CLI bound.
@@ -2397,5 +2403,188 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("no shapes"), "{error}");
+    }
+
+    fn route_test_rectangle(
+        layer: u16,
+        min_x: i64,
+        min_y: i64,
+        max_x: i64,
+        max_y: i64,
+    ) -> LayoutShape {
+        LayoutShape {
+            layer,
+            datatype: 0,
+            geometry: Geometry::Rectangle(Rect::new(min_x, min_y, max_x, max_y).unwrap()),
+        }
+    }
+
+    /// `route_single` geometry (two pads on layer 1 plus a TOP obstacle)
+    /// with the pads buried `leaf_depth` instance levels below TOP
+    /// (identity chain; the first instance is named `out`, keeping net
+    /// `out` as a hierarchy label of the pads).
+    fn route_deep_layout(leaf_depth: usize) -> Layout {
+        let mut cells = BTreeMap::new();
+        cells.insert(
+            "LEAF".to_string(),
+            LayoutCell {
+                name: "LEAF".to_string(),
+                shapes: vec![
+                    route_test_rectangle(1, 0, 0, 100, 100),
+                    route_test_rectangle(1, 400, 0, 500, 100),
+                ],
+                instances: Vec::new(),
+            },
+        );
+        for depth in (1..leaf_depth).rev() {
+            let next = if depth + 1 == leaf_depth {
+                "LEAF".to_string()
+            } else {
+                format!("C{}", depth + 1)
+            };
+            cells.insert(
+                format!("C{depth}"),
+                LayoutCell {
+                    name: format!("C{depth}"),
+                    shapes: Vec::new(),
+                    instances: vec![icstudio_project::Instance {
+                        name: format!("n{depth}"),
+                        cell: next,
+                        origin: (0, 0),
+                        transform: Transform::R0,
+                    }],
+                },
+            );
+        }
+        let first = if leaf_depth == 1 {
+            "LEAF".to_string()
+        } else {
+            "C1".to_string()
+        };
+        cells.insert(
+            "TOP".to_string(),
+            LayoutCell {
+                name: "TOP".to_string(),
+                shapes: vec![route_test_rectangle(1, 200, -100, 300, 200)],
+                instances: vec![icstudio_project::Instance {
+                    name: "out".to_string(),
+                    cell: first,
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                }],
+            },
+        );
+        Layout {
+            name: "route".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "TOP".to_string(),
+            cells,
+        }
+    }
+
+    #[test]
+    fn layout_route_flatten_depth_twelve_shape_and_sixteen_cap() {
+        assert_eq!(ROUTE_FLATTEN_MAX_DEPTH, 16);
+        // Chain C0 (top) -> ... -> C19, one shape per cell: flattening
+        // stops descending at depth 16 (silent truncation, as at the old
+        // bound of 8), so shapes at depths 17..=19 never appear, while
+        // the depth-12 shape (past the old bound) does.
+        let mut cells = BTreeMap::new();
+        for depth in 0..=19 {
+            let instances = if depth < 19 {
+                vec![icstudio_project::Instance {
+                    name: "next".to_string(),
+                    cell: format!("C{}", depth + 1),
+                    origin: (0, 0),
+                    transform: Transform::R0,
+                }]
+            } else {
+                Vec::new()
+            };
+            cells.insert(
+                format!("C{depth}"),
+                LayoutCell {
+                    name: format!("C{depth}"),
+                    shapes: vec![route_test_rectangle(1, 0, 0, 10, 10)],
+                    instances,
+                },
+            );
+        }
+        let layout = Layout {
+            name: "deep".to_string(),
+            dbu_in_meters: 1e-9,
+            top: "C0".to_string(),
+            cells,
+        };
+        let flat = flatten_route_shapes(&layout);
+        assert_eq!(flat.len(), 17, "depths 0..=16 only");
+        assert!(
+            flat.iter().any(|shape| shape.instance_path.len() == 12),
+            "depth-12 shape (past the old bound of 8) is flattened"
+        );
+        assert_eq!(
+            flat.last()
+                .expect("deepest flattened shape")
+                .instance_path
+                .len(),
+            16
+        );
+        assert!(flat.iter().all(|shape| shape.instance_path.len() <= 16));
+    }
+
+    #[test]
+    fn layout_route_net_buried_at_depth_twelve_routes() {
+        use icstudio_schematic::{DeviceKind, Instance as SchematicInstance};
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let sequence = TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "icstudio-mcp-route-deep12-{}-{sequence}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "routedeep12",
+            icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+        )
+        .expect("create project");
+        LayoutStore::save(&root, &route_deep_layout(12)).expect("save layout");
+        let r1 = SchematicInstance::primitive(
+            "R1",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "10k",
+        )
+        .expect("R1");
+        let r2 = SchematicInstance::primitive(
+            "R2",
+            DeviceKind::Resistor,
+            vec!["out".into(), "gnd".into()],
+            "20k",
+        )
+        .expect("R2");
+        let schematic = Schematic::new("probe")
+            .expect("schematic")
+            .with_instance(r1)
+            .expect("add R1")
+            .with_instance(r2)
+            .expect("add R2");
+        SchematicStore::save(&root, 0, &schematic).expect("save schematic");
+
+        let options = LayoutRouteOptions {
+            width: ROUTE_DEFAULT_WIDTH_DBU,
+            clearance: ROUTE_DEFAULT_CLEARANCE_DBU,
+            grid: ROUTE_DEFAULT_GRID_DBU,
+            via_cost: ROUTE_DEFAULT_VIA_COST,
+            ripup_iterations: ROUTE_DEFAULT_RIPUP_ITERATIONS,
+        };
+        let summary = execute_layout_route(&root, "route", "probe", Some("out"), &options, None)
+            .expect("route whose pads sit at depth 12");
+        assert!(
+            summary.contains("\"routed\":[\"out\"]"),
+            "net buried at depth 12 (past the old bound of 8) routes: {summary}"
+        );
+        assert!(summary.contains("\"revision\":2"), "{summary}");
+        let _ = std::fs::remove_dir_all(root);
     }
 }

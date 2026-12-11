@@ -29,8 +29,17 @@ use icstudio_project::{Geometry, Instance, Layout, LayoutShape, Rect as LayoutRe
 /// Maximum cell nesting depth flattened by [`LayoutScene::build`].
 ///
 /// The top cell is depth 0, so shapes from `MAX_DEPTH + 1` cell levels are
-/// drawn; instances below that are not followed.
-pub const MAX_DEPTH: usize = 8;
+/// drawn; instances below that are not followed and
+/// [`LayoutScene::truncated`] reports the cut. The bound is 16 (raised from
+/// 8 for deep XL hierarchies, issue #35) and it bounds depth only: there is
+/// deliberately no total-shape/occurrence cap in the walk, so the flattened
+/// count is exponential in depth in the worst case — with branching factor
+/// `b` (instances per cell) and `s` shapes per cell, cell visits are at most
+/// `s * (b^17 - 1) / (b - 1)` for `b > 1` (e.g. `b = 2` allows 131,071 visits
+/// versus 511 at the old depth 8). Real XL hierarchies sit far below that,
+/// but a hostile deep-and-wide hierarchy can still blow up work and memory;
+/// depth 16 is the only guard, not a total-work guarantee.
+pub const MAX_DEPTH: usize = 16;
 
 /// Minimum clickable half-width of a zero-width polyline.
 const HIT_TOLERANCE: f32 = 2.0;
@@ -1511,6 +1520,38 @@ mod tests {
         assert_eq!(scene.shapes().last().unwrap().depth(), MAX_DEPTH);
         assert_eq!(scene.instances().len(), MAX_DEPTH + 1);
         assert!(scene.truncated());
+    }
+
+    #[test]
+    fn depth_twelve_shapes_are_drawn() {
+        // Deep XL hierarchies nest past the old bound of 8: a leaf at
+        // depth 12 (below the current cap of 16) must flatten fully.
+        assert_eq!(MAX_DEPTH, 16);
+        let mut cells = Vec::new();
+        for depth in 0..=12 {
+            let instances = if depth < 12 {
+                vec![instance(
+                    "next",
+                    &format!("C{}", depth + 1),
+                    (10, 0),
+                    Transform::R0,
+                )]
+            } else {
+                Vec::new()
+            };
+            cells.push(cell(
+                &format!("C{depth}"),
+                vec![rectangle(1, 0, 0, 0, 5, 5)],
+                instances,
+            ));
+        }
+        let scene = LayoutScene::build(&layout("C0", cells), "C0", centered());
+        assert_eq!(scene.shapes().len(), 13);
+        assert!(
+            scene.shapes().iter().any(|shape| shape.depth() == 12),
+            "shape at depth 12 (past the old bound of 8) is drawn"
+        );
+        assert!(!scene.truncated());
     }
 
     #[test]
