@@ -4509,10 +4509,10 @@ struct SchematicCanvas {
     /// the summary line carries no persisted count. Session-only UI
     /// state like `simulation_corners_persist` above, and independent
     /// of every other toggle: turning one on never turns another on.
-    /// Like the optimize toggle it never leaves the session -- it is
-    /// not stored in a saved-experiment spec either, because the
-    /// experiment store rejects a `persist` key on yield specs (see
-    /// [`SimulateYieldReadout`]). History recording is unchanged
+    /// Like the corners toggle, it also rides a yield save
+    /// (`"persist":true` stored iff on at save time) and is set by
+    /// showing a yield spec that carries a `persist` value (see
+    /// [`Workbench::show_experiment`]). History recording is unchanged
     /// either way (counts only, never run ids).
     simulation_yield_persist: bool,
     /// Last optimize readout of the Simulation section; `None` until a
@@ -4526,13 +4526,11 @@ struct SchematicCanvas {
     /// is the byte-identical legacy behaviour: the minimization stores
     /// nothing and the readout carries no run id. Session-only UI
     /// state like `simulation_corners_persist` above, and independent
-    /// of both other toggles: turning one on never turns another on.
-    /// Unlike the corners/Monte Carlo toggles it never leaves the
-    /// session -- it is not stored in a saved-experiment spec either,
-    /// because the experiment store rejects a `persist` key on
-    /// optimize specs and CLI/MCP `experiment optimize` has no persist
-    /// at all (the GUI is the first optimize-persist surface; see
-    /// [`SimulateOptimizeReadout`]). History recording is unchanged
+    /// of every other toggle: turning one on never turns another on.
+    /// Like the corners toggle, it also rides an optimize save
+    /// (`"persist":true` stored iff on at save time) and is set by
+    /// showing an optimize spec that carries a `persist` value (see
+    /// [`Workbench::show_experiment`]). History recording is unchanged
     /// either way (objective/iterations/converged only, never run ids).
     simulation_optimize_persist: bool,
     /// Last sensitivity readout of the Simulation section; `None` until
@@ -4549,12 +4547,12 @@ struct SchematicCanvas {
     /// nominal and perturbed evaluations store nothing and the readout
     /// carries no run id. Session-only UI state like
     /// `simulation_corners_persist` above, and independent of every
-    /// other toggle. Like the optimize and yield toggles it never
-    /// leaves the session -- it is not stored in a saved-experiment
-    /// spec either, because the experiment store rejects a `persist`
-    /// key on sensitivity specs (see
-    /// [`SimulateSensitivityReadout`]). History recording is unchanged
-    /// either way (the nominal output only, never run ids).
+    /// other toggle. Like the corners toggle, it also rides a
+    /// sensitivity save (`"persist":true` stored iff on at save time)
+    /// and is set by showing a sensitivity spec that carries a
+    /// `persist` value (see [`Workbench::show_experiment`]). History
+    /// recording is unchanged either way (the nominal output only,
+    /// never run ids).
     simulation_sensitivity_persist: bool,
     /// Last History readout of the Simulation section; `None` until a
     /// History click succeeds. Kept (not cleared) by a later failed
@@ -11847,11 +11845,10 @@ impl Workbench {
     /// Toggles whether the next optimize run persists its best point
     /// (the Persist chip on its micro-row below the optimize row,
     /// `inspector-simulate-opt-persist-toggle`). Default off;
-    /// session-only, and independent of the corners and Monte Carlo
-    /// toggles (see [`Workbench::toggle_simulation_corners_persist`]).
-    /// Unlike those toggles it never rides an experiment save (the
-    /// store rejects `persist` on optimize specs; see
-    /// `simulation_optimize_persist`).
+    /// session-only, and independent of the other Persist toggles
+    /// (see [`Workbench::toggle_simulation_corners_persist`]). Like
+    /// those toggles it rides an optimize save (`"persist":true`
+    /// stored iff on at save time; see `simulation_optimize_persist`).
     fn toggle_simulation_optimize_persist(&mut self) {
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.simulation_optimize_persist = !canvas.simulation_optimize_persist;
@@ -11861,12 +11858,10 @@ impl Workbench {
     /// Toggles whether the next yield run persists each successfully
     /// measured sample (the Persist chip on the yield row,
     /// `inspector-simulate-yield-persist-toggle`). Default off;
-    /// session-only, and independent of the corners, Monte Carlo, and
-    /// optimize toggles (see
-    /// [`Workbench::toggle_simulation_corners_persist`]). Like the
-    /// optimize toggle it never rides an experiment save (the store
-    /// rejects `persist` on yield specs; see
-    /// `simulation_yield_persist`).
+    /// session-only, and independent of the other Persist toggles
+    /// (see [`Workbench::toggle_simulation_corners_persist`]). Like
+    /// the corners toggle it rides a yield save (`"persist":true`
+    /// stored iff on at save time; see `simulation_yield_persist`).
     fn toggle_simulation_yield_persist(&mut self) {
         if let Some(canvas) = self.schematic.as_mut() {
             canvas.simulation_yield_persist = !canvas.simulation_yield_persist;
@@ -11878,8 +11873,8 @@ impl Workbench {
     /// `inspector-simulate-sensitivity-persist-toggle`). Default off;
     /// session-only, and independent of every other Persist toggle
     /// (see [`Workbench::toggle_simulation_corners_persist`]). Like
-    /// the optimize toggle it never rides an experiment save (the
-    /// store rejects `persist` on sensitivity specs; see
+    /// the corners toggle it rides a sensitivity save
+    /// (`"persist":true` stored iff on at save time; see
     /// `simulation_sensitivity_persist`).
     fn toggle_simulation_sensitivity_persist(&mut self) {
         if let Some(canvas) = self.schematic.as_mut() {
@@ -12321,9 +12316,9 @@ impl Workbench {
     /// [`run_simulate_yield`]); the analysis/solver chips of the
     /// single-run controls do not apply to it. The yield Persist toggle
     /// chip on the yield row (`inspector-simulate-yield-persist-toggle`,
-    /// default off, independent of the corners/Monte Carlo/optimize
-    /// toggles) is session-only like the optimize toggle (the store
-    /// rejects `persist` on yield specs, so it never rides a save):
+    /// default off, independent of every other Persist toggle) is
+    /// session-only state like the corners toggle (it also rides a
+    /// yield save: `"persist":true` stored iff on at save time):
     /// when on, each successfully measured sample also stores its
     /// result run and the summary line appends ` \u{00b7} persisted N`
     /// (exactly that token, `N` the persisted count, even `0` -- see
@@ -12533,10 +12528,9 @@ impl Workbench {
     /// Off stores nothing and the readout is byte-identical to the
     /// legacy one. History recording is unchanged either way
     /// (objective/iterations/converged only, never run ids), exactly
-    /// as corners records only its summary when it persists. Unlike
-    /// the corners/Monte Carlo toggles this one never rides an
-    /// experiment save (the store rejects `persist` on optimize
-    /// specs), so it is purely session state.
+    /// as corners records only its summary when it persists. Like
+    /// the corners toggle this one also rides an optimize save
+    /// (`"persist":true` stored iff on at save time).
     ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// target (not a finite number), bad max-iterations/tolerance
@@ -12731,8 +12725,9 @@ impl Workbench {
     /// toggle chip on the sensitivity Save micro-row
     /// (`inspector-simulate-sensitivity-persist-toggle`, default off,
     /// independent of every other toggle) is session-only like the
-    /// optimize toggle (the store rejects `persist` on sensitivity
-    /// specs, so it never rides a save): the nominal and perturbed
+    /// corners toggle (it also rides a sensitivity save:
+    /// `"persist":true` stored iff on at save time): the nominal and
+    /// perturbed
     /// evaluations themselves never persist, and when it is on the
     /// nominal point alone is re-run persisted once after a successful
     /// computation, its run id appended to the nominal line as
@@ -19023,14 +19018,15 @@ impl Workbench {
     /// so the run-time field parsers remain the validators when the
     /// user runs the panel action.
     ///
-    /// Persist restoration: a corners/montecarlo spec carrying a
-    /// boolean `persist` also sets the corresponding Persist toggle
-    /// when the load applies (`true` on, `false` off; see
+    /// Persist restoration: a spec of any kind (corners, montecarlo,
+    /// optimize, sensitivity, yield) carrying a boolean `persist`
+    /// also sets the corresponding Persist toggle when the load
+    /// applies (`true` on, `false` off; see
     /// [`experiment_persist_toggle`]), so showing a setup saved with
     /// the toggle on -- in the GUI or through CLI/MCP -- prepares the
     /// panel to persist its next run the same way, and saving again
-    /// re-emits `"persist":true`. An absent `persist` leaves both
-    /// toggles untouched, and the other kind's toggle is never
+    /// re-emits `"persist":true`. An absent `persist` leaves every
+    /// toggle untouched, and another kind's toggle is never
     /// disturbed. The toggle is part of the queued load, so a show
     /// clicked with no schematic open restores it when the next form
     /// is created, exactly like the fields.
@@ -19166,13 +19162,11 @@ impl Workbench {
     /// [`LoadedExperimentProvenance::persist_toggle`] and
     /// [`experiment_persist_toggle`]) on the open canvas: `true`
     /// turns that toggle on, `false` off. `None` (the spec carried no
-    /// `persist` value, or its kind's Persist toggle is session-only
-    /// and never restored -- optimize/sensitivity/yield) leaves both
-    /// toggles untouched, and the other toggle is never disturbed --
-    /// the same untouched rule the field loads apply to absent
-    /// optionals. A no-op with no schematic canvas open (the queued
-    /// path applies it at form creation instead, when a canvas
-    /// exists; see `ensure_form`).
+    /// `persist` value) leaves every toggle untouched, and another
+    /// kind's toggle is never disturbed -- the same untouched rule
+    /// the field loads apply to absent optionals. A no-op with no
+    /// schematic canvas open (the queued path applies it at form
+    /// creation instead, when a canvas exists; see `ensure_form`).
     fn apply_loaded_persist_toggle(&mut self, toggle: Option<(ExperimentPersistToggle, bool)>) {
         let Some((toggle, value)) = toggle else {
             return;
@@ -19183,6 +19177,9 @@ impl Workbench {
         match toggle {
             ExperimentPersistToggle::Corners => canvas.simulation_corners_persist = value,
             ExperimentPersistToggle::MonteCarlo => canvas.simulation_monte_carlo_persist = value,
+            ExperimentPersistToggle::Optimize => canvas.simulation_optimize_persist = value,
+            ExperimentPersistToggle::Sensitivity => canvas.simulation_sensitivity_persist = value,
+            ExperimentPersistToggle::Yield => canvas.simulation_yield_persist = value,
         }
     }
 
@@ -19338,17 +19335,16 @@ impl Workbench {
     /// only, and the run re-reads their declared values from the
     /// schematic, exactly as CLI/MCP saved sensitivity setups do.
     ///
-    /// Persist: a corners/montecarlo save stores `"persist":true` iff
-    /// the corresponding Persist toggle is on at save time; toggle off
+    /// Persist: a save of any kind stores `"persist":true` iff the
+    /// corresponding Persist toggle is on at save time (corners,
+    /// montecarlo, optimize, sensitivity, and yield alike); toggle off
     /// stores no `persist` key at all (absent, never `false`, so the
-    /// stored spec is byte-identical to a pre-persist GUI save). The
-    /// optimize/sensitivity/yield saves never store the key, whatever
-    /// the toggles hold (the store rejects `persist` on those kinds;
-    /// see [`experiment_save_spec`]). A GUI-saved setup stored with
+    /// stored spec is byte-identical to a pre-persist GUI save; see
+    /// [`experiment_save_spec`]). A GUI-saved setup stored with
     /// `"persist":true` persists on CLI/MCP/GUI runs alike -- the
-    /// CLI/MCP saved-spec run synthesis already honours it by
-    /// synthesizing `--persist` -- so GUI-saved setups can now persist
-    /// exactly like CLI/MCP-saved ones.
+    /// CLI/MCP saved-spec run synthesis honours it by synthesizing
+    /// `--persist` -- so GUI-saved setups can now persist exactly like
+    /// CLI/MCP-saved ones on every surface.
     ///
     /// Bounds and errors: an editable store-backed session with a
     /// created form is required, mirroring the run actions (without
@@ -19427,11 +19423,14 @@ impl Workbench {
             monte_carlo_seed: form.monte_carlo_seed.read(cx).value().to_string(),
             monte_carlo_samples: form.monte_carlo_samples.read(cx).value().to_string(),
             monte_carlo_variations: form.monte_carlo_variations.read(cx).value().to_string(),
+            yield_persist: canvas.simulation_yield_persist,
             yield_spec: form.yield_spec.read(cx).value().to_string(),
+            optimize_persist: canvas.simulation_optimize_persist,
             optimize_params: form.optimize_params.read(cx).value().to_string(),
             optimize_target: form.optimize_target.read(cx).value().to_string(),
             optimize_max_iterations: form.optimize_max_iterations.read(cx).value().to_string(),
             optimize_tolerance: form.optimize_tolerance.read(cx).value().to_string(),
+            sensitivity_persist: canvas.simulation_sensitivity_persist,
             sensitivity_params: form.sensitivity_params.read(cx).value().to_string(),
             sensitivity_step_scale: form.sensitivity_step_scale.read(cx).value().to_string(),
         })
@@ -23061,16 +23060,16 @@ const MAX_STORED_EXPERIMENTS_SHOWN: usize = 8;
 /// anything and leaves the provenance unchanged.
 ///
 /// The `persist_toggle` carried beside `fields` is the load's
-/// corners/montecarlo `persist` restoration (see
+/// `persist` restoration for whichever kind the spec is (see
 /// [`experiment_persist_toggle`]): application sets the named Persist
 /// toggle to the carried value, so a shown `"persist":true` setup
 /// turns its toggle on (and a shown `"persist":false` one off) for the
 /// next panel run. It is deliberately *not* part of the record bound
 /// above (which is over `fields` texts only, and history records only
-/// the summary, never persisted runs): flipping a Persist toggle after
-/// application does not invalidate provenance, and a load naming no
-/// `persist` value leaves both toggles untouched, exactly as absent
-/// optional fields leave their texts untouched.
+/// the summary, never persisted runs): flipping any Persist toggle
+/// after application does not invalidate provenance, and a load
+/// naming no `persist` value leaves every toggle untouched, exactly
+/// as absent optional fields leave their texts untouched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedExperimentProvenance {
     /// Validated stored setup name (`StoredExperiment::name`).
@@ -23081,27 +23080,30 @@ struct LoadedExperimentProvenance {
     /// `(field, exact applied text)` pairs, in load order.
     fields: Vec<(SimulationPanelField, String)>,
     /// Persist-toggle restoration for application: `Some((toggle,
-    /// value))` when a corners/montecarlo spec carried a boolean
-    /// `persist`, `None` when it carried none (or the kind has no
-    /// Persist toggle). Applied alongside `fields` (see the type
-    /// docs); carried through the queue so a load applied at form
-    /// creation restores the toggle on the new canvas just like a load
-    /// applied to an existing form.
+    /// value))` when a spec of any kind carried a boolean `persist`,
+    /// `None` when it carried none. Applied alongside `fields` (see
+    /// the type docs); carried through the queue so a load applied at
+    /// form creation restores the toggle on the new canvas just like
+    /// a load applied to an existing form.
     persist_toggle: Option<(ExperimentPersistToggle, bool)>,
 }
 
-/// Which Simulation-panel Persist toggle a saved corners/montecarlo
-/// spec's `persist` value restores on load (see
-/// [`LoadedExperimentProvenance::persist_toggle`]). The optimize,
-/// sensitivity, and yield Persist toggles are session-only -- the
-/// store refuses a `persist` key on those specs, so nothing is ever
-/// carried for them -- so no variant names them.
+/// Which Simulation-panel Persist toggle a saved spec's `persist`
+/// value restores on load (see
+/// [`LoadedExperimentProvenance::persist_toggle`]): one variant per
+/// kind, corners/montecarlo/optimize/sensitivity/yield.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExperimentPersistToggle {
     /// The corners Persist toggle (`simulation_corners_persist`).
     Corners,
     /// The Monte Carlo Persist toggle (`simulation_monte_carlo_persist`).
     MonteCarlo,
+    /// The optimize Persist toggle (`simulation_optimize_persist`).
+    Optimize,
+    /// The sensitivity Persist toggle (`simulation_sensitivity_persist`).
+    Sensitivity,
+    /// The yield Persist toggle (`simulation_yield_persist`).
+    Yield,
 }
 
 /// One Simulation-panel field a saved-experiment load can fill: the
@@ -23290,10 +23292,8 @@ struct ExperimentSaveTexts {
     corners_persist: bool,
     /// Monte Carlo Persist toggle state at save time: a montecarlo save
     /// stores `"persist":true` iff this is on. Irrelevant to every
-    /// other kind (yield shares the Monte Carlo fields, but its GUI
-    /// Persist toggle is session-only -- the store rejects a
-    /// `persist` key on yield specs -- so a yield save never stores
-    /// the key).
+    /// other kind (yield shares the Monte Carlo fields but has its
+    /// own `yield_persist` toggle below).
     monte_carlo_persist: bool,
     /// Monte Carlo seed field text (shared with yield).
     monte_carlo_seed: String,
@@ -23301,8 +23301,15 @@ struct ExperimentSaveTexts {
     monte_carlo_samples: String,
     /// Monte Carlo variations field text (shared with yield).
     monte_carlo_variations: String,
+    /// Yield Persist toggle state at save time: a yield save stores
+    /// `"persist":true` iff this is on. Irrelevant to every other kind.
+    yield_persist: bool,
     /// Yield spec field text (`LOW:HIGH`).
     yield_spec: String,
+    /// Optimize Persist toggle state at save time: an optimize save
+    /// stores `"persist":true` iff this is on. Irrelevant to every
+    /// other kind.
+    optimize_persist: bool,
     /// Optimize specs field text.
     optimize_params: String,
     /// Optimize target field text.
@@ -23311,6 +23318,10 @@ struct ExperimentSaveTexts {
     optimize_max_iterations: String,
     /// Optimize tolerance field text (stored only when non-blank).
     optimize_tolerance: String,
+    /// Sensitivity Persist toggle state at save time: a sensitivity
+    /// save stores `"persist":true` iff this is on. Irrelevant to
+    /// every other kind.
+    sensitivity_persist: bool,
     /// Sensitivity params field text.
     sensitivity_params: String,
     /// Sensitivity step-scale field text (stored only when non-blank).
@@ -23383,35 +23394,34 @@ fn experiment_variation_json(variation: &Variation) -> String {
 ///   ([`parse_simulate_optimize_target`]), `parameters`
 ///   (`{name,low,high,start?}` objects from
 ///   [`parse_simulate_optimize_parameters`]' [`SimulateOptimizeSpec`]
-///   list, in field order), and `maxIterations`/`tolerance` only
+///   list, in field order), `maxIterations`/`tolerance` only
 ///   when their fields are non-blank (parsed by
 ///   [`parse_simulate_optimize_max_iterations`] /
-///   [`parse_simulate_optimize_tolerance`]).
+///   [`parse_simulate_optimize_tolerance`]), and `persist:true`
+///   iff the optimize Persist toggle is on at save time
+///   (`texts.optimize_persist`).
 /// - sensitivity: `schematic`, `measure`, `parameters` (names from
-///   [`parse_simulate_sensitivity_params`]), and `stepScale` only
+///   [`parse_simulate_sensitivity_params`]), `stepScale` only
 ///   when its field is non-blank (parsed by
 ///   [`parse_simulate_sensitivity_step_scale`]; the documented
-///   decision on [`Workbench::save_current_experiment`]). Nominal
+///   decision on [`Workbench::save_current_experiment`]), and
+///   `persist:true` iff the sensitivity Persist toggle is on at
+///   save time (`texts.sensitivity_persist`). Nominal
 ///   parameter values are not stored.
 /// - yield: montecarlo fields (through the yield-labelled parsers)
-///   plus `spec:{low,high}` from [`parse_simulate_yield_spec`].
+///   plus `spec:{low,high}` from [`parse_simulate_yield_spec`], and
+///   `persist:true` iff the yield Persist toggle is on at save time
+///   (`texts.yield_persist`).
 ///
 /// Persist inclusion rule: `"persist":true` is the only `persist`
-/// value this builder ever emits, and only on corners/montecarlo when
-/// the corresponding toggle is on at save time. Toggle off emits no
-/// `persist` key at all (absent, never `false`), so a GUI save with
-/// the toggle off is byte-identical to a pre-persist GUI save and runs
-/// at the CLI/MCP `false`-or-absent synthesis (no `--persist`). The
-/// optimize/sensitivity/yield arms never emit the key whatever the
-/// toggle states hold -- those GUI Persist toggles are session-only
-/// (the optimize/yield/sensitivity panel runs can persist result runs
-/// in-session, but no saved spec carries the choice) -- by
-/// construction, matching the store's
-/// shallow validation, which accepts absent-or-boolean `persist` on
-/// corners/montecarlo and rejects the key entirely on the other
-/// kinds. A GUI-saved corners/montecarlo setup with the toggle on
-/// therefore persists on CLI/MCP/GUI runs alike: the CLI/MCP
-/// saved-spec run synthesis already honours a stored
+/// value this builder ever emits, and only on the kind whose
+/// corresponding toggle is on at save time (corners, montecarlo,
+/// optimize, sensitivity, or yield). Toggle off emits no `persist`
+/// key at all (absent, never `false`), so a GUI save with the toggle
+/// off is byte-identical to a pre-persist GUI save and runs at the
+/// CLI/MCP `false`-or-absent synthesis (no `--persist`). A GUI-saved
+/// setup with the toggle on therefore persists on CLI/MCP/GUI runs
+/// alike: the CLI/MCP saved-spec run synthesis honours a stored
 /// `"persist":true` by synthesizing `--persist`.
 ///
 /// The JSON text is assembled with the platform escaper and parsed
@@ -23480,9 +23490,8 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
             // Persist inclusion (see the docs above): the key is
             // stored iff the Monte Carlo toggle is on at save time;
             // toggle off emits no key at all (absent, never `false`).
-            // The yield arm below shares these fields but never emits
-            // the key: the GUI yield Persist toggle is session-only
-            // and the store rejects `persist` on yield specs.
+            // The yield arm below shares these fields but reads its
+            // own yield toggle.
             if texts.monte_carlo_persist {
                 text.push_str(",\"persist\":true");
             }
@@ -23500,14 +23509,22 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                 .collect::<Vec<_>>()
                 .join(",");
             let (low, high) = parse_simulate_yield_spec(&texts.yield_spec)?;
-            format!(
+            let mut text = format!(
                 "{{\"schematic\":{schematic},\"measure\":{},\"seed\":{seed},\
                  \"samples\":{samples},\"variations\":[{variations}],\
-                 \"spec\":{{\"low\":{},\"high\":{}}}}}",
+                 \"spec\":{{\"low\":{},\"high\":{}}}",
                 experiment_json_string(&measure),
                 experiment_json_number(low),
                 experiment_json_number(high)
-            )
+            );
+            // Persist inclusion (see the docs above): the key is
+            // stored iff the yield toggle is on at save time; toggle
+            // off emits no key at all (absent, never `false`).
+            if texts.yield_persist {
+                text.push_str(",\"persist\":true");
+            }
+            text.push('}');
+            text
         }
         "optimize" => {
             let measure = measure("optimize")?;
@@ -23564,6 +23581,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     experiment_json_number(tolerance)
                 ));
             }
+            // Persist inclusion (see the docs above): the key is
+            // stored iff the optimize toggle is on at save time;
+            // toggle off emits no key at all (absent, never `false`).
+            if texts.optimize_persist {
+                text.push_str(",\"persist\":true");
+            }
             text.push('}');
             text
         }
@@ -23597,6 +23620,12 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
                     ",\"stepScale\":{}",
                     experiment_json_number(step_scale)
                 ));
+            }
+            // Persist inclusion (see the docs above): the key is
+            // stored iff the sensitivity toggle is on at save time;
+            // toggle off emits no key at all (absent, never `false`).
+            if texts.sensitivity_persist {
+                text.push_str(",\"persist\":true");
             }
             text.push('}');
             text
@@ -23643,11 +23672,11 @@ fn experiment_save_spec(kind: &str, texts: &ExperimentSaveTexts) -> Result<JsonV
 ///   `spec{low,high}` (exact stored text) as `low:high` -> yield spec
 ///   field.
 ///
-/// A corners/montecarlo `persist` member is not a field assignment
-/// (the Persist toggles are canvas booleans, not form fields, so
-/// there is nothing here for `set_value` to fill): this extraction
-/// tolerates and ignores it, and the toggle restoration is carried
-/// separately by [`experiment_persist_toggle`] into
+/// A `persist` member on a spec of any kind is not a field
+/// assignment (the Persist toggles are canvas booleans, not form
+/// fields, so there is nothing here for `set_value` to fill): this
+/// extraction tolerates and ignores it, and the toggle restoration
+/// is carried separately by [`experiment_persist_toggle`] into
 /// [`LoadedExperimentProvenance::persist_toggle`].
 ///
 /// Loaded values are the raw stored strings/numbers: extraction
@@ -23794,35 +23823,37 @@ fn experiment_panel_load(
 }
 
 /// The Persist-toggle restoration one stored experiment's spec
-/// carries: `Some((toggle, value))` for a corners/montecarlo spec
-/// with a boolean `persist` member, `None` when the member is absent
-/// or the kind's Persist toggle is session-only and never restored
-/// (optimize/sensitivity/yield).
+/// carries: `Some((toggle, value))` for a spec of any kind
+/// (corners, montecarlo, optimize, sensitivity, yield) with a
+/// boolean `persist` member, `None` when the member is absent.
 ///
 /// Decision (the coherent round-trip, mirroring the absent-optionals
 /// rule of [`experiment_panel_load`]): a present `persist` value is
 /// applied on load -- `true` turns the corresponding toggle on,
-/// `false` turns it off -- while an absent member leaves both toggles
-/// untouched, exactly as an absent `maxIterations` leaves its field
-/// untouched. The other toggle is never named, so loading one kind
-/// never disturbs the other's toggle. `experiment_panel_load`
-/// tolerates and ignores the member in its field assignments; this
-/// helper is the sole reader of it on the load path, through the
-/// shared [`experiment_optional_bool`] accessor the store's
-/// validation and the CLI/MCP run syntheses use, so a wrong-typed
-/// `persist` is the same named `'persist' must be a boolean` error
-/// (wrapped in [`experiment_load_error`]). Through the store that
-/// error is unreachable -- `ExperimentStore::open` has already
-/// refused a wrong-typed `persist` (and any `persist` key on
-/// optimize/sensitivity/yield) before a spec can be shown -- so this
-/// is the defensive half of the same check, exercised directly by
-/// the bypassing-store unit tests.
+/// `false` turns it off -- while an absent member leaves every
+/// toggle untouched, exactly as an absent `maxIterations` leaves its
+/// field untouched. Another kind's toggle is never named, so loading
+/// one kind never disturbs another kind's toggle.
+/// `experiment_panel_load` tolerates and ignores the member in its
+/// field assignments; this helper is the sole reader of it on the
+/// load path, through the shared [`experiment_optional_bool`]
+/// accessor the store's validation and the CLI/MCP run syntheses
+/// use, so a wrong-typed `persist` is the same named `'persist' must
+/// be a boolean` error (wrapped in [`experiment_load_error`]).
+/// Through the store that error is unreachable --
+/// `ExperimentStore::open` has already refused a wrong-typed
+/// `persist` before a spec can be shown -- so this is the defensive
+/// half of the same check, exercised directly by the
+/// bypassing-store unit tests.
 fn experiment_persist_toggle(
     stored: &StoredExperiment,
 ) -> Result<Option<(ExperimentPersistToggle, bool)>, String> {
     let toggle = match stored.kind.as_str() {
         "corners" => ExperimentPersistToggle::Corners,
         "montecarlo" => ExperimentPersistToggle::MonteCarlo,
+        "optimize" => ExperimentPersistToggle::Optimize,
+        "sensitivity" => ExperimentPersistToggle::Sensitivity,
+        "yield" => ExperimentPersistToggle::Yield,
         _ => return Ok(None),
     };
     let value = experiment_optional_bool(&stored.spec, "persist")
@@ -50099,7 +50130,7 @@ END LIBRARY
     }
 
     #[test]
-    fn experiment_persist_toggle_restores_only_a_present_corners_or_montecarlo_value() {
+    fn experiment_persist_toggle_restores_only_a_present_value_for_every_kind() {
         // `persist:true` names its toggle ON and `persist:false` OFF;
         // the field extraction tolerates the member (it is not a
         // field assignment) and yields exactly the assignments of the
@@ -50137,8 +50168,64 @@ END LIBRARY
             4
         );
 
-        // Absent on corners/montecarlo: nothing restored (both toggles
-        // stay untouched on application, like absent optionals).
+        // Optimize/sensitivity/yield: `true` ON and `false` OFF, and
+        // field extraction tolerates the member for those kinds too.
+        for (name, kind, spec_text, toggle, value) in [
+            (
+                "o-persist",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"persist":true}"#,
+                ExperimentPersistToggle::Optimize,
+                true,
+            ),
+            (
+                "o-nopersist",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"persist":false}"#,
+                ExperimentPersistToggle::Optimize,
+                false,
+            ),
+            (
+                "s-persist",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":true}"#,
+                ExperimentPersistToggle::Sensitivity,
+                true,
+            ),
+            (
+                "s-nopersist",
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":false}"#,
+                ExperimentPersistToggle::Sensitivity,
+                false,
+            ),
+            (
+                "y-persist",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"persist":true}"#,
+                ExperimentPersistToggle::Yield,
+                true,
+            ),
+            (
+                "y-nopersist",
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"persist":false}"#,
+                ExperimentPersistToggle::Yield,
+                false,
+            ),
+        ] {
+            let stored = stored_experiment_for_load(name, kind, spec_text);
+            assert_eq!(
+                experiment_persist_toggle(&stored).expect("persist toggle"),
+                Some((toggle, value)),
+                "{kind} persist:{value} restoration"
+            );
+            experiment_panel_load(&stored)
+                .unwrap_or_else(|error| panic!("{kind} load tolerates persist: {error}"));
+        }
+
+        // Absent on every kind: nothing restored (every toggle stays
+        // untouched on application, like absent optionals).
         for (kind, spec_text) in [
             (
                 "corners",
@@ -50147,6 +50234,18 @@ END LIBRARY
             (
                 "montecarlo",
                 r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}]}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6}}"#,
             ),
         ] {
             let stored = stored_experiment_for_load("absent", kind, spec_text);
@@ -50157,23 +50256,11 @@ END LIBRARY
             );
         }
 
-        // A `persist` member on a toggle-less kind restores nothing
-        // here (the store refuses such a spec at `open`, before it
-        // can be shown; this bypassing-store extraction simply never
-        // names a toggle for them).
-        let stored = stored_experiment_for_load(
-            "o-persist",
-            "optimize",
-            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"persist":true}"#,
-        );
-        assert_eq!(
-            experiment_persist_toggle(&stored).expect("optimize persist toggle"),
-            None
-        );
-
         // A wrong-typed `persist` is the shared named boolean error,
         // wrapped in the load-error context (unreachable through the
-        // store, which refuses it at `open`).
+        // store, which refuses it at `open`). Exercised here directly
+        // on a bypassing-store fixture, and below on an optimize
+        // spec, so the new kinds' extraction is covered too.
         let stored = stored_experiment_for_load(
             "c-bad-persist",
             "corners",
@@ -50183,6 +50270,19 @@ END LIBRARY
         assert!(
             error.starts_with(
                 "invalid experiment 'c-bad-persist': invalid spec for kind 'corners':"
+            ),
+            "{error}"
+        );
+        assert!(error.contains("'persist' must be a boolean"), "{error}");
+        let stored = stored_experiment_for_load(
+            "o-bad-persist",
+            "optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":1,"high":2}],"persist":"yes"}"#,
+        );
+        let error = experiment_persist_toggle(&stored).expect_err("wrong-typed persist must fail");
+        assert!(
+            error.starts_with(
+                "invalid experiment 'o-bad-persist': invalid spec for kind 'optimize':"
             ),
             "{error}"
         );
@@ -50681,6 +50781,67 @@ END LIBRARY
         );
     }
 
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_without_a_schematic_restores_the_queued_optimize_persist_toggle(
+        cx: &mut TestAppContext,
+    ) {
+        // Queued-path coverage for the new kinds (one kind is enough
+        // here -- the queued mechanism in `ensure_form` /
+        // `apply_loaded_persist_toggle` is shared by every kind, and
+        // the immediate `set_value` path is covered per kind by
+        // `hierarchy_saved_experiment_show_restores_persist_toggles`
+        // and `..._sensitivity_and_yield_...` above): an optimize
+        // show clicked with no schematic open queues its
+        // `persist:true`, and creating the next form restores the
+        // optimize toggle on the new canvas.
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "show-load-queued-opt-persist",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        SchematicStore::save(root.path(), 0, &parameterized_divider_fixture())
+            .expect("save divider");
+        save_saved_experiment(
+            root.path(),
+            "opt-load",
+            "optimize",
+            r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":true}"#,
+        );
+        let workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("experiment-show-opt-load", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            window.click("hierarchy-schematic-divider", cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The queued load applied at form creation restored the
+            // optimize Persist toggle.
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(true),
+                "queued optimize persist:true restores the toggle at form creation"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false),
+                "queued optimize load leaves the corners toggle untouched"
+            );
+        })
+        .unwrap();
+    }
+
     /// The shared saved-experiment name field state of the open
     /// session form (`experiment_name`).
     fn experiment_name_state(
@@ -50716,6 +50877,9 @@ END LIBRARY
             corners_measure: "out".to_string(),
             corners_persist: false,
             monte_carlo_persist: false,
+            yield_persist: false,
+            optimize_persist: false,
+            sensitivity_persist: false,
             monte_carlo_seed: "42".to_string(),
             monte_carlo_samples: "4".to_string(),
             monte_carlo_variations: "rval=uniform(1000,3000);r2val=normal(2000,100.25)".to_string(),
@@ -50845,11 +51009,10 @@ END LIBRARY
         );
 
         // Persist inclusion: `"persist":true` is emitted iff the
-        // corresponding toggle is on at save time, on corners and
-        // montecarlo only. With both toggles on, optimize, sensitivity,
-        // and yield still carry no `persist` key (the store rejects
-        // the key on those kinds, so the builders must never emit it),
-        // and with a toggle off its kind carries no key either.
+        // corresponding toggle is on at save time, for every kind.
+        // With a toggle off its kind carries no key either (absent,
+        // never `false`); another kind's toggle never persists a
+        // save.
         let mut toggled = texts.clone();
         toggled.corners_persist = true;
         let spec = experiment_save_spec("corners", &toggled).expect("persisting corners spec");
@@ -50869,13 +51032,48 @@ END LIBRARY
         let spec =
             experiment_save_spec("montecarlo", &toggled).expect("persisting montecarlo spec");
         assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
-        toggled.corners_persist = true;
-        for kind in ["optimize", "sensitivity", "yield"] {
+        // Optimize/sensitivity/yield: each kind's own toggle on
+        // emits `persist:true` for that kind only; turning the MC
+        // toggle off and the kind's toggle on must not leak, and the
+        // other new toggles off must not emit it.
+        toggled.monte_carlo_persist = false;
+        toggled.optimize_persist = true;
+        let spec = experiment_save_spec("optimize", &toggled).expect("persisting optimize spec");
+        assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
+        for kind in ["corners", "montecarlo", "sensitivity", "yield"] {
             let spec = experiment_save_spec(kind, &toggled)
-                .unwrap_or_else(|error| panic!("{kind} spec with toggles on: {error}"));
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
             assert!(
                 spec.get("persist").is_none(),
-                "{kind} save never emits persist, toggles on: {spec:?}"
+                "optimize toggle does not persist a {kind} save: {spec:?}"
+            );
+        }
+        toggled.optimize_persist = false;
+        toggled.sensitivity_persist = true;
+        let spec =
+            experiment_save_spec("sensitivity", &toggled).expect("persisting sensitivity spec");
+        assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
+        let spec = experiment_save_spec("optimize", &toggled).expect("no-persist optimize spec");
+        assert!(
+            spec.get("persist").is_none(),
+            "sensitivity toggle does not persist an optimize save: {spec:?}"
+        );
+        toggled.sensitivity_persist = false;
+        toggled.yield_persist = true;
+        let spec = experiment_save_spec("yield", &toggled).expect("persisting yield spec");
+        assert_eq!(spec.get("persist"), Some(&JsonValue::Bool(true)));
+        let spec = experiment_save_spec("montecarlo", &toggled).expect("no-persist MC spec");
+        assert!(
+            spec.get("persist").is_none(),
+            "yield toggle does not persist a montecarlo save: {spec:?}"
+        );
+        // All new toggles off (the base `texts`): no key on any kind.
+        for kind in ["optimize", "sensitivity", "yield"] {
+            let spec = experiment_save_spec(kind, &texts)
+                .unwrap_or_else(|error| panic!("{kind} spec: {error}"));
+            assert!(
+                spec.get("persist").is_none(),
+                "{kind} save with toggle off stores no persist key: {spec:?}"
             );
         }
 
@@ -51276,6 +51474,14 @@ END LIBRARY
             montecarlo_form_states(cx, &content);
         let (opt_params_state, opt_target_state, opt_measure_state) =
             optimize_form_states(cx, &content);
+        let (sens_params_state, sens_measure_state) = sensitivity_form_states(cx, &content);
+        let (
+            yield_seed_state,
+            yield_samples_state,
+            yield_variations_state,
+            yield_measure_state,
+            yield_spec_state,
+        ) = yield_form_states(cx, &content);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -51375,9 +51581,15 @@ END LIBRARY
                 "saved experiment 'mc-persist-save' (montecarlo)"
             );
 
-            // Optimize save with BOTH toggles on: the toggle state is
-            // irrelevant -- no `persist` key (the store refuses it on
-            // optimize, so the builder never emits it).
+            // Optimize save with the corners/MC toggles on but its
+            // own toggle off: no `persist` key (other kinds' toggles
+            // never persist a save).
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
             set_input_value(window, cx, &name_state, "opt-nopersist-save");
             set_optimize_fields(
                 window,
@@ -51399,6 +51611,139 @@ END LIBRARY
                     .expect("save confirmation label")
                     .to_string(),
                 "saved experiment 'opt-nopersist-save' (optimize)"
+            );
+
+            // Optimize save with its own toggle on: `persist:true`.
+            window.click("inspector-simulate-opt-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            set_input_value(window, cx, &name_state, "opt-persist-save");
+            window.click("inspector-simulate-opt-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'opt-persist-save' (optimize)"
+            );
+
+            // Sensitivity save with its toggle off (the optimize
+            // toggle still on, irrelevant): no `persist` key.
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            set_input_value(window, cx, &name_state, "sens-nopersist-save");
+            set_sensitivity_fields(
+                window,
+                cx,
+                &sens_params_state,
+                &sens_measure_state,
+                "rval,r2val",
+                "out",
+            );
+            window.click("inspector-simulate-sensitivity-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'sens-nopersist-save' (sensitivity)"
+            );
+
+            // Sensitivity save with its toggle on: `persist:true`.
+            window.click("inspector-simulate-sensitivity-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-sensitivity-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            set_input_value(window, cx, &name_state, "sens-persist-save");
+            window.click("inspector-simulate-sensitivity-save-button", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'sens-persist-save' (sensitivity)"
+            );
+
+            // Yield save with its toggle off (the other toggles still
+            // on, irrelevant): no `persist` key.
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            set_input_value(window, cx, &name_state, "yield-nopersist-save");
+            set_yield_fields(
+                window,
+                cx,
+                &yield_seed_state,
+                &yield_samples_state,
+                &yield_variations_state,
+                &yield_measure_state,
+                &yield_spec_state,
+                "7",
+                "3",
+                "rval=normal(2000,100)",
+                "out",
+                "0.4:0.6",
+            );
+            window.click("inspector-simulate-yield-save-button", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("experiment-error").is_none(),
+                "yield plain save"
+            );
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'yield-nopersist-save' (yield)"
+            );
+
+            // Yield save with its toggle on: `persist:true`.
+            window.click("inspector-simulate-yield-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-yield-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            set_input_value(window, cx, &name_state, "yield-persist-save");
+            window.click("inspector-simulate-yield-save-button", cx);
+            window.render_frame(cx);
+            assert!(
+                window.try_find("experiment-error").is_none(),
+                "yield persist save"
+            );
+            assert_eq!(
+                window
+                    .find("experiment-save-confirmation")
+                    .value()
+                    .expect("save confirmation label")
+                    .to_string(),
+                "saved experiment 'yield-persist-save' (yield)"
             );
         })
         .unwrap();
@@ -51432,12 +51777,58 @@ END LIBRARY
             mc.spec
         );
         let opt = icstudio_project::ExperimentStore::open(root.path(), "opt-nopersist-save")
-            .expect("reopen optimize save made with toggles on");
+            .expect("reopen optimize save made with other toggles on");
         assert_eq!(opt.kind, "optimize");
         assert!(
             opt.spec.get("persist").is_none(),
-            "optimize save never stores persist, toggles on: {:?}",
+            "optimize save with its own toggle off stores no persist key: {:?}",
             opt.spec
+        );
+        let opt_persist = icstudio_project::ExperimentStore::open(root.path(), "opt-persist-save")
+            .expect("reopen persisting optimize save");
+        assert_eq!(opt_persist.kind, "optimize");
+        assert_eq!(
+            opt_persist.spec.get("persist"),
+            Some(&JsonValue::Bool(true)),
+            "toggle-on optimize save stores persist:true: {:?}",
+            opt_persist.spec
+        );
+        let sens = icstudio_project::ExperimentStore::open(root.path(), "sens-nopersist-save")
+            .expect("reopen sensitivity save with its toggle off");
+        assert_eq!(sens.kind, "sensitivity");
+        assert!(
+            sens.spec.get("persist").is_none(),
+            "toggle-off sensitivity save stores no persist key: {:?}",
+            sens.spec
+        );
+        let sens_persist =
+            icstudio_project::ExperimentStore::open(root.path(), "sens-persist-save")
+                .expect("reopen persisting sensitivity save");
+        assert_eq!(sens_persist.kind, "sensitivity");
+        assert_eq!(
+            sens_persist.spec.get("persist"),
+            Some(&JsonValue::Bool(true)),
+            "toggle-on sensitivity save stores persist:true: {:?}",
+            sens_persist.spec
+        );
+        let yield_plain =
+            icstudio_project::ExperimentStore::open(root.path(), "yield-nopersist-save")
+                .expect("reopen yield save with its toggle off");
+        assert_eq!(yield_plain.kind, "yield");
+        assert!(
+            yield_plain.spec.get("persist").is_none(),
+            "toggle-off yield save stores no persist key: {:?}",
+            yield_plain.spec
+        );
+        let yield_persist =
+            icstudio_project::ExperimentStore::open(root.path(), "yield-persist-save")
+                .expect("reopen persisting yield save");
+        assert_eq!(yield_persist.kind, "yield");
+        assert_eq!(
+            yield_persist.spec.get("persist"),
+            Some(&JsonValue::Bool(true)),
+            "toggle-on yield save stores persist:true: {:?}",
+            yield_persist.spec
         );
     }
 
@@ -51462,6 +51853,21 @@ END LIBRARY
                     "montecarlo",
                     r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":true}"#,
                 ),
+                (
+                    "mc-nopersist",
+                    "montecarlo",
+                    r#"{"schematic":"divider","measure":"out","seed":42,"samples":4,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"persist":false}"#,
+                ),
+                (
+                    "opt-persist",
+                    "optimize",
+                    r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":true}"#,
+                ),
+                (
+                    "opt-nopersist",
+                    "optimize",
+                    r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":false}"#,
+                ),
             ],
         );
 
@@ -51469,7 +51875,7 @@ END LIBRARY
             window.render_frame(cx);
             window.render_frame(cx);
             macro_rules! assert_toggles {
-                ($corners:expr, $monte_carlo:expr, $label:literal) => {{
+                ($corners:expr, $monte_carlo:expr, $optimize:expr, $label:literal) => {{
                     assert_eq!(
                         window
                             .find("inspector-simulate-corners-persist-toggle")
@@ -51486,29 +51892,201 @@ END LIBRARY
                         "{}: Monte Carlo toggle",
                         $label
                     );
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-opt-persist-toggle")
+                            .selected(),
+                        Some($optimize),
+                        "{}: optimize toggle",
+                        $label
+                    );
                 }};
             }
-            assert_toggles!(false, false, "both toggles default off");
+            assert_toggles!(false, false, false, "all toggles default off");
 
             // A shown `"persist":true` corners setup turns only the
             // corners toggle on.
             window.click("experiment-show-corner-persist", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
-            assert_toggles!(true, false, "corners persist:true load");
+            assert_toggles!(true, false, false, "corners persist:true load");
 
             // A shown `"persist":false` corners setup turns it back off.
             window.click("experiment-show-corner-nopersist", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
-            assert_toggles!(false, false, "corners persist:false load");
+            assert_toggles!(false, false, false, "corners persist:false load");
 
             // A shown `"persist":true` montecarlo setup turns only the
             // Monte Carlo toggle on; the corners toggle is untouched.
             window.click("experiment-show-mc-persist", cx);
             window.render_frame(cx);
             assert!(window.try_find("experiment-error").is_none());
-            assert_toggles!(false, true, "montecarlo persist:true load");
+            assert_toggles!(false, true, false, "montecarlo persist:true load");
+
+            // A shown `"persist":false` montecarlo setup turns it off.
+            window.click("experiment-show-mc-nopersist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, false, false, "montecarlo persist:false load");
+
+            // A shown `"persist":true` optimize setup turns only the
+            // optimize toggle on.
+            window.click("experiment-show-opt-persist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, false, true, "optimize persist:true load");
+
+            // A shown `"persist":false` optimize setup turns it off.
+            window.click("experiment-show-opt-nopersist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, false, false, "optimize persist:false load");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_restores_sensitivity_and_yield_persist_toggles(
+        cx: &mut TestAppContext,
+    ) {
+        // Separate from the corners/montecarlo/optimize show test:
+        // the saved-experiment list renders at most
+        // `MAX_STORED_EXPERIMENTS_SHOWN` (8) rows, so four setups
+        // here keep every Show button in view.
+        let (_root, window, _content) = saved_experiment_load_workbench(
+            cx,
+            "show-persist-sens-yield",
+            &[
+                (
+                    "sens-persist",
+                    "sensitivity",
+                    r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":true}"#,
+                ),
+                (
+                    "sens-nopersist",
+                    "sensitivity",
+                    r#"{"schematic":"divider","measure":"out","parameters":["rval"],"persist":false}"#,
+                ),
+                (
+                    "yield-persist",
+                    "yield",
+                    r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"persist":true}"#,
+                ),
+                (
+                    "yield-nopersist",
+                    "yield",
+                    r#"{"schematic":"divider","measure":"out","seed":7,"samples":3,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"persist":false}"#,
+                ),
+            ],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            macro_rules! assert_toggles {
+                ($sensitivity:expr, $yield:expr, $label:literal) => {{
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-sensitivity-persist-toggle")
+                            .selected(),
+                        Some($sensitivity),
+                        "{}: sensitivity toggle",
+                        $label
+                    );
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-yield-persist-toggle")
+                            .selected(),
+                        Some($yield),
+                        "{}: yield toggle",
+                        $label
+                    );
+                }};
+            }
+            assert_toggles!(false, false, "both toggles default off");
+
+            window.click("experiment-show-sens-persist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(true, false, "sensitivity persist:true load");
+
+            window.click("experiment-show-sens-nopersist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, false, "sensitivity persist:false load");
+
+            window.click("experiment-show-yield-persist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, true, "yield persist:true load");
+
+            window.click("experiment-show-yield-nopersist", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("experiment-error").is_none());
+            assert_toggles!(false, false, "yield persist:false load");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hierarchy_saved_experiment_show_wrong_typed_persist_is_a_named_load_error(
+        cx: &mut TestAppContext,
+    ) {
+        // Direct-file fixture bypassing `ExperimentStore::save_new`:
+        // a wrong-typed `persist` cannot be seeded through the store
+        // (it refuses `save_new` with the same named boolean error),
+        // so seed a valid optimize setup (which renders its Show
+        // button), then overwrite its file directly -- the pattern
+        // `..._show_extraction_failure_leaves_fields_unchanged` uses
+        // -- and show it. Show re-opens through the store, which
+        // fails naming the boolean, before any toggle is touched.
+        // (The bypassing-store unit test
+        // `experiment_persist_toggle_restores_only_a_present_value_for_every_kind`
+        // covers the defensive extraction-side error for the same
+        // wrong-typed shape.)
+        let (root, window, _content) = saved_experiment_load_workbench(
+            cx,
+            "show-bad-persist",
+            &[(
+                "opt-bad-persist",
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]}"#,
+            )],
+        );
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            std::fs::write(
+                icstudio_project::ExperimentStore::path(root.path(), "opt-bad-persist")
+                    .expect("experiment path"),
+                r#"{"kind":"optimize","spec":{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}],"persist":"yes"}}"#,
+            )
+            .expect("overwrite stored experiment with wrong-typed persist");
+
+            window.click("experiment-show-opt-bad-persist", cx);
+            window.render_frame(cx);
+            let error = window
+                .find("experiment-error")
+                .value()
+                .expect("experiment error label")
+                .to_string();
+            assert!(
+                error.contains(
+                    "invalid experiment 'opt-bad-persist': invalid spec for kind \
+                     'optimize': 'persist' must be a boolean"
+                ),
+                "{error}"
+            );
+            assert!(window.try_find("experiment-show-confirmation").is_none());
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(false),
+                "a failed show leaves the optimize toggle untouched"
+            );
         })
         .unwrap();
     }
