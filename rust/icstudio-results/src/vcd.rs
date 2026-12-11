@@ -42,9 +42,10 @@
 //!
 //! FST (Fast Signal Trace) import is a bounded subset, documented on
 //! [`read_fst`]: big-endian TLV blocks, zlib hierarchy/geometry/bits/waves/
-//! time tables, and `FST_BL_VCDATA` / `FST_BL_VCDATA_DYN_ALIAS2` value-change
-//! blocks. Unsupported block, pack, or variable types fail the whole read
-//! with a named error rather than dropping a signal.
+//! time tables, and `FST_BL_VCDATA` / `FST_BL_VCDATA_DYN_ALIAS` /
+//! `FST_BL_VCDATA_DYN_ALIAS2` value-change blocks. Unsupported block, pack,
+//! or variable types fail the whole read with a named error rather than
+//! dropping a signal.
 //!
 //! FST export ([`write_fst`]) emits only the scalar and integer-vector
 //! subset that reader accepts: at most [`VCD_MAX_SIGNALS`] signals whose
@@ -736,25 +737,39 @@ pub fn read_vcd(text: &str) -> Result<ResultSet, ResultError> {
 /// varint (0 = next distinct handle, otherwise alias to handle `alias - 1`).
 /// Blackout blocks are framed and skipped.
 ///
-/// Value-change blocks come in two supported layouts, `FST_BL_VCDATA` (1)
-/// and `FST_BL_VCDATA_DYN_ALIAS2` (8): a begin/end time header, a bits array
-/// (the value of every variable at the block begin time, one ASCII byte per
-/// bit), a waves table of per-variable change streams, a position table of
-/// chain offsets/lengths into the waves table (cumulative odd deltas,
-/// even zero-runs, and for the dynamic-alias2 layout signed aliases), and a
-/// trailing time table of unsigned time deltas whose cumulative sums are
-/// the absolute change times. Each change stream is prefixed by a varint
-/// uncompressed length (0 = stored raw); otherwise it is a zlib stream
-/// (`'Z'`/`'!'` pack type). One-bit changes pack the time-table index delta
-/// and the value into one varint; wider changes carry
-/// `(index delta << 1) | ascii_flag`, followed by either the ASCII bit
-/// string or packed big-endian bits. The header timescale exponent defines
-/// the unit of every time but is not applied: times are kept exactly as
-/// written, in the file's timescale units, mirroring [`read_vcd`].
+/// Value-change blocks come in three supported layouts, `FST_BL_VCDATA`
+/// (1), `FST_BL_VCDATA_DYN_ALIAS` (5), and `FST_BL_VCDATA_DYN_ALIAS2` (8):
+/// a begin/end time header, a bits array (the value of every variable at
+/// the block begin time, one ASCII byte per bit), a waves table of
+/// per-variable change streams, a position table of chain offsets/lengths
+/// into the waves table, and a trailing time table of unsigned time
+/// deltas whose cumulative sums are the absolute change times. The plain
+/// and block-5 position tables use unsigned varints (odd cumulative
+/// chain-offset deltas, even zero-runs); block 5 additionally encodes a
+/// dynamic alias as a zero entry followed by one unsigned varint holding
+/// the target handle, where handles are the 1-based on-disk numbering
+/// (handle 1 is the first distinct variable, as in the hierarchy alias
+/// varint), so the target index is handle − 1 and handle 0 is malformed.
+/// The dynamic-alias2 position table instead uses signed varint entries
+/// (positive cumulative deltas, negative aliases negated-and-minus-one,
+/// zero meaning the previous alias). `block_format.txt` describes the
+/// block-5 target as the previous chain; this reader decodes the whole
+/// position table first and resolves aliases exactly as for block 8, so
+/// an in-range target defined later in the table resolves the same way,
+/// while handle 0, out-of-range handles, alias cycles, and targets with
+/// no chain in the block fail with named errors. Each change stream is
+/// prefixed by a varint uncompressed length (0 = stored raw); otherwise
+/// it is a zlib stream (`'Z'`/`'!'` pack type). One-bit changes pack the
+/// time-table index delta and the value into one varint; wider changes
+/// carry `(index delta << 1) | ascii_flag`, followed by either the ASCII
+/// bit string or packed big-endian bits. The header timescale exponent
+/// defines the unit of every time but is not applied: times are kept
+/// exactly as written, in the file's timescale units, mirroring
+/// [`read_vcd`].
 ///
 /// Unsupported inputs fail the whole read with a named error (never a
-/// silently dropped signal): `FST_BL_VCDATA_DYN_ALIAS` (5), the LZ4
-/// hierarchy blocks (6, 7), the whole-file wrapper (254), unknown block
+/// silently dropped signal): the LZ4 hierarchy blocks (6, 7), the
+/// whole-file wrapper (254), unknown block
 /// types, fastlz/lz4 wave pack types, and real-, string-, or sparse-array
 /// variable types. The same bounds as VCD apply ([`VCD_MAX_SIGNALS`]
 /// flattened names, [`VCD_MAX_SAMPLES`] changes and samples). Values map
@@ -821,7 +836,10 @@ pub fn read_fst(bytes: &[u8]) -> Result<ResultSet, ResultError> {
     let mut times: BTreeSet<u64> = BTreeSet::new();
     let mut change_count = 0usize;
     for block in &blocks {
-        if block.typ == FST_BL_VCDATA || block.typ == FST_BL_VCDATA_DYN_ALIAS2 {
+        if block.typ == FST_BL_VCDATA
+            || block.typ == FST_BL_VCDATA_DYN_ALIAS
+            || block.typ == FST_BL_VCDATA_DYN_ALIAS2
+        {
             fst_vc_block(
                 bytes,
                 block,
@@ -1504,11 +1522,12 @@ fn fst_blocks(bytes: &[u8]) -> Result<Vec<FstBlock>, ResultError> {
                 }
             }
             FST_BL_VCDATA
+            | FST_BL_VCDATA_DYN_ALIAS
             | FST_BL_BLACKOUT
             | FST_BL_GEOM
             | FST_BL_HIER
             | FST_BL_VCDATA_DYN_ALIAS2 => {}
-            FST_BL_VCDATA_DYN_ALIAS | FST_BL_HIER_LZ4 | FST_BL_HIER_LZ4DUO | FST_BL_ZWRAPPER => {
+            FST_BL_HIER_LZ4 | FST_BL_HIER_LZ4DUO | FST_BL_ZWRAPPER => {
                 return Err(fst_err(
                     block.offset,
                     format!(
@@ -2236,15 +2255,47 @@ fn fst_decode_position_table(
                 push_none_run(&mut entries, &mut lengths, value >> 1, entry_offset)?;
             }
         } else {
-            // FST_BL_VCDATA: odd cumulative deltas, even zero runs.
+            // FST_BL_VCDATA / FST_BL_VCDATA_DYN_ALIAS: odd cumulative
+            // deltas, even zero runs. Block 5 (only) uses a zero entry as
+            // a dynamic-alias marker followed by the target handle varint
+            // (1-based on disk, so the target index is handle - 1).
             let value = cursor.varint32("position table")?;
             if value == 0 {
-                return Err(fst_err(
-                    entry_offset,
-                    format!(
-                        "unsupported FST dynamic-alias position entry in a plain FST_BL_VCDATA block at offset {entry_offset}"
-                    ),
-                ));
+                if block_typ != FST_BL_VCDATA_DYN_ALIAS {
+                    return Err(fst_err(
+                        entry_offset,
+                        format!(
+                            "unsupported FST dynamic-alias position entry in a plain FST_BL_VCDATA block at offset {entry_offset}"
+                        ),
+                    ));
+                }
+                let handle = cursor.varint32("position table")?;
+                if handle == 0 {
+                    return Err(fst_err(
+                        entry_offset,
+                        format!(
+                            "malformed FST dynamic alias in FST_BL_VCDATA_DYN_ALIAS block at offset {entry_offset}: alias handle 0 is out of range (handles are 1-based; handle 1 is the first variable)"
+                        ),
+                    ));
+                }
+                let target = usize::try_from(handle - 1).map_err(|_| {
+                    fst_err(
+                        entry_offset,
+                        format!(
+                            "malformed FST dynamic alias in FST_BL_VCDATA_DYN_ALIAS block at offset {entry_offset}: alias handle {handle} is out of range"
+                        ),
+                    )
+                })?;
+                if entries.len() >= handle_count {
+                    return Err(fst_err(
+                        entry_offset,
+                        format!(
+                            "malformed FST position table at offset {entry_offset}: more entries than the {handle_count} hierarchy variables"
+                        ),
+                    ));
+                }
+                entries.push(FstChainRef::Alias(target));
+                lengths.push(0);
             } else if value & 1 == 1 {
                 let delta = u64::from(value >> 1);
                 if delta == 0 {
@@ -3181,6 +3232,7 @@ b1x10 !
         out
     }
 
+    #[derive(Clone)]
     struct FstTestVc {
         beg: u64,
         end: u64,
@@ -3191,6 +3243,9 @@ b1x10 !
         compress_waves: bool,
         compress_time: bool,
         dyn_alias2: bool,
+        dyn_alias: bool,
+        alias_targets: Vec<(usize, usize)>,
+        raw_alias_handles: Vec<(usize, u64)>,
         packtype: u8,
     }
 
@@ -3199,6 +3254,9 @@ b1x10 !
         None,
         Pos(u64),
         Alias(usize),
+        /// Block-5 zero entry followed by this raw on-disk handle varint
+        /// (used to build malformed handle-0 and plain-block streams).
+        RawAlias(u64),
     }
 
     fn fst_vc_block_bytes(spec: &FstTestVc) -> Vec<u8> {
@@ -3212,7 +3270,8 @@ b1x10 !
         } else {
             bits_raw.clone()
         };
-        // Wave chains, deduplicated only in the dynamic-alias2 layout.
+        // Wave chains, deduplicated in the dynamic-alias layouts, or as
+        // directed by alias_targets / raw_alias_handles.
         let mut chains: Vec<u8> = Vec::new();
         let mut seen: Vec<(Vec<u8>, usize)> = Vec::new();
         let mut refs: Vec<FstTestChain> = Vec::new();
@@ -3221,8 +3280,17 @@ b1x10 !
                 refs.push(FstTestChain::None);
                 continue;
             }
+            if let Some((_, target)) = spec.alias_targets.iter().find(|(i, _)| *i == index) {
+                refs.push(FstTestChain::Alias(*target));
+                continue;
+            }
+            if let Some((_, raw_handle)) = spec.raw_alias_handles.iter().find(|(i, _)| *i == index)
+            {
+                refs.push(FstTestChain::RawAlias(*raw_handle));
+                continue;
+            }
             let raw = fst_encode_wave(spec.bit_lens[index], &handle.waves);
-            if spec.dyn_alias2
+            if (spec.dyn_alias2 || spec.dyn_alias)
                 && let Some((_, first)) = seen.iter().find(|(prev, _)| *prev == raw)
             {
                 refs.push(FstTestChain::Alias(*first));
@@ -3236,7 +3304,7 @@ b1x10 !
                 fst_put_varint(&mut chains, 0);
                 chains.extend_from_slice(&raw);
             }
-            if spec.dyn_alias2 {
+            if spec.dyn_alias2 || spec.dyn_alias {
                 seen.push((raw, index));
             }
             refs.push(FstTestChain::Pos(offset));
@@ -3267,13 +3335,28 @@ b1x10 !
                         fst_put_varint(&mut position, run << 1);
                         run = 0;
                     }
-                    let shval = -(target as i64) - 1;
-                    if prev_alias == Some(shval) {
-                        fst_put_svarint(&mut position, 1);
+                    if spec.dyn_alias2 {
+                        let shval = -(target as i64) - 1;
+                        if prev_alias == Some(shval) {
+                            fst_put_svarint(&mut position, 1);
+                        } else {
+                            fst_put_svarint(&mut position, (shval << 1) | 1);
+                            prev_alias = Some(shval);
+                        }
                     } else {
-                        fst_put_svarint(&mut position, (shval << 1) | 1);
-                        prev_alias = Some(shval);
+                        // Block-5 form: zero entry, then the 1-based
+                        // target handle.
+                        fst_put_varint(&mut position, 0);
+                        fst_put_varint(&mut position, target as u64 + 1);
                     }
+                }
+                FstTestChain::RawAlias(raw_handle) => {
+                    if run > 0 {
+                        fst_put_varint(&mut position, run << 1);
+                        run = 0;
+                    }
+                    fst_put_varint(&mut position, 0);
+                    fst_put_varint(&mut position, raw_handle);
                 }
             }
         }
@@ -3315,7 +3398,16 @@ b1x10 !
         fst_put_u64(&mut payload, time_raw.len() as u64);
         fst_put_u64(&mut payload, time_stored.len() as u64);
         fst_put_u64(&mut payload, spec.times.len() as u64);
-        fst_block(if spec.dyn_alias2 { 8 } else { 1 }, &payload)
+        fst_block(
+            if spec.dyn_alias2 {
+                8
+            } else if spec.dyn_alias {
+                5
+            } else {
+                1
+            },
+            &payload,
+        )
     }
 
     fn fst_assemble(
@@ -3366,6 +3458,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         fst_assemble(
@@ -3443,6 +3538,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         let bytes = fst_assemble(
@@ -3509,6 +3607,9 @@ b1x10 !
             compress_waves: true,
             compress_time: false,
             dyn_alias2: false,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'!',
         };
         let bytes = fst_assemble(
@@ -3555,6 +3656,9 @@ b1x10 !
             compress_waves: false,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         let bytes = fst_assemble(
@@ -3600,6 +3704,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         // Second frame: its time deltas are absolute (10, 20, 15), and its
@@ -3623,6 +3730,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         let bytes = fst_assemble(
@@ -3697,6 +3807,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         let bytes = fst_assemble(
@@ -3709,6 +3822,276 @@ b1x10 !
         assert_fst_signal(&set, "top.a", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
         assert_fst_signal(&set, "top.b", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
         assert_fst_signal(&set, "top.c", &[0.0, 5.0, 10.0], &[1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn fst_dyn_alias_block5_reuses_chain_for_both_names() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "a".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "b".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "c".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let shared = vec![
+            (1, FstTestWave::Scalar(b'1')),
+            (2, FstTestWave::Scalar(b'0')),
+        ];
+        let vc = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![1, 1, 1],
+            handles: vec![
+                fst_handle("0", shared.clone()),
+                fst_handle("0", shared),
+                fst_handle(
+                    "1",
+                    vec![
+                        (1, FstTestWave::Scalar(b'0')),
+                        (2, FstTestWave::Scalar(b'1')),
+                    ],
+                ),
+            ],
+            times: vec![0, 5, 10],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: false,
+            dyn_alias: true,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 10, 1, 3, 3, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1, 1, 1], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        // Both aliased names track the one stored chain: they change at
+        // 5 and 10 under either handle.
+        assert_fst_signal(&set, "top.a", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
+        assert_fst_signal(&set, "top.b", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
+        assert_fst_signal(&set, "top.c", &[0.0, 5.0, 10.0], &[1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn fst_dyn_alias_block5_forward_alias_and_zero_run() {
+        let hier = vec![
+            FstTestHier::Scope(0, "top".to_string(), String::new()),
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "a".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "b".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Var {
+                typ: 16,
+                dir: 0,
+                name: "c".to_string(),
+                len: 1,
+                alias: 0,
+            },
+            FstTestHier::Upscope,
+        ];
+        let shared = vec![
+            (1, FstTestWave::Scalar(b'1')),
+            (2, FstTestWave::Scalar(b'0')),
+        ];
+        // a aliases c, whose chain is only defined later in the position
+        // table; b has no changes (a zero-run between the alias and the
+        // chain). The whole table is decoded before resolution, as for
+        // block 8.
+        let vc = FstTestVc {
+            beg: 0,
+            end: 10,
+            bit_lens: vec![1, 1, 1],
+            handles: vec![
+                fst_handle("0", shared.clone()),
+                fst_handle("1", vec![]),
+                fst_handle("0", shared),
+            ],
+            times: vec![0, 5, 10],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: false,
+            dyn_alias: true,
+            alias_targets: vec![(0, 2)],
+            raw_alias_handles: vec![],
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 10, 1, 3, 3, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1, 1, 1], false)),
+            Some(fst_hier_block(&hier)),
+        );
+        let set = read_fst(&bytes).unwrap();
+        assert_fst_signal(&set, "top.a", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
+        assert_fst_signal(&set, "top.b", &[0.0, 5.0, 10.0], &[1.0, 1.0, 1.0]);
+        assert_fst_signal(&set, "top.c", &[0.0, 5.0, 10.0], &[0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn fst_dyn_alias_block5_malformed_aliases_error() {
+        fn var_hier(names: &[&str]) -> Vec<FstTestHier> {
+            let mut hier = vec![FstTestHier::Scope(0, "top".to_string(), String::new())];
+            for name in names {
+                hier.push(FstTestHier::Var {
+                    typ: 16,
+                    dir: 0,
+                    name: (*name).to_string(),
+                    len: 1,
+                    alias: 0,
+                });
+            }
+            hier.push(FstTestHier::Upscope);
+            hier
+        }
+        // Alias handle 0: handles are 1-based, so 0 names no variable.
+        let vc = FstTestVc {
+            beg: 0,
+            end: 5,
+            bit_lens: vec![1],
+            handles: vec![fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))])],
+            times: vec![0, 5],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: false,
+            dyn_alias: true,
+            alias_targets: vec![],
+            raw_alias_handles: vec![(0, 0)],
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 5, 1, 1, 1, 1, -9),
+            &[fst_vc_block_bytes(&vc)],
+            Some(fst_geom_block(&[1], false)),
+            Some(fst_hier_block(&var_hier(&["a"]))),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("alias handle 0"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+
+        // The same zero entry in a plain block 1 stream stays unsupported.
+        let plain = FstTestVc {
+            dyn_alias: false,
+            raw_alias_handles: vec![(0, 1)],
+            ..vc.clone()
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 5, 1, 1, 1, 1, -9),
+            &[fst_vc_block_bytes(&plain)],
+            Some(fst_geom_block(&[1], false)),
+            Some(fst_hier_block(&var_hier(&["a"]))),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("plain FST_BL_VCDATA"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+
+        // Alias target handle beyond the hierarchy.
+        let out_of_range = FstTestVc {
+            beg: 0,
+            end: 5,
+            bit_lens: vec![1, 1],
+            handles: vec![
+                fst_handle("0", vec![(1, FstTestWave::Scalar(b'1'))]),
+                fst_handle("0", vec![(1, FstTestWave::Scalar(b'0'))]),
+            ],
+            times: vec![0, 5],
+            compress_bits: true,
+            compress_waves: true,
+            compress_time: true,
+            dyn_alias2: false,
+            dyn_alias: true,
+            alias_targets: vec![(0, 99)],
+            raw_alias_handles: vec![],
+            packtype: b'Z',
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 5, 1, 2, 2, 1, -9),
+            &[fst_vc_block_bytes(&out_of_range)],
+            Some(fst_geom_block(&[1, 1], false)),
+            Some(fst_hier_block(&var_hier(&["a", "b"]))),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("target handle 99"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+
+        // Two aliases naming each other form a cycle.
+        let cycle = FstTestVc {
+            alias_targets: vec![(0, 1), (1, 0)],
+            ..out_of_range.clone()
+        };
+        let bytes = fst_assemble(
+            fst_header_block(0, 5, 1, 2, 2, 1, -9),
+            &[fst_vc_block_bytes(&cycle)],
+            Some(fst_geom_block(&[1, 1], false)),
+            Some(fst_hier_block(&var_hier(&["a", "b"]))),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("alias cycle"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
+
+        // Truncated alias: the position table ends right after the zero
+        // marker, with no follow handle varint. Built by hand from the
+        // same documented layout (raw bits/chains/time, no compression).
+        let mut payload = Vec::new();
+        fst_put_u64(&mut payload, 0);
+        fst_put_u64(&mut payload, 5);
+        fst_put_u64(&mut payload, 1);
+        fst_put_varint(&mut payload, 1);
+        fst_put_varint(&mut payload, 1);
+        fst_put_varint(&mut payload, 1);
+        payload.push(b'0');
+        fst_put_varint(&mut payload, 1);
+        payload.push(b'Z');
+        fst_put_varint(&mut payload, 0);
+        payload.extend_from_slice(&fst_encode_wave(1, &[(1, FstTestWave::Scalar(b'1'))]));
+        payload.push(0);
+        fst_put_u64(&mut payload, 1);
+        payload.extend_from_slice(&[0, 5]);
+        fst_put_u64(&mut payload, 2);
+        fst_put_u64(&mut payload, 2);
+        fst_put_u64(&mut payload, 2);
+        let bytes = fst_assemble(
+            fst_header_block(0, 5, 1, 1, 1, 1, -9),
+            &[fst_block(5, &payload)],
+            Some(fst_geom_block(&[1], false)),
+            Some(fst_hier_block(&var_hier(&["a"]))),
+        );
+        let error = read_fst(&bytes).unwrap_err();
+        assert!(error.0.contains("truncated"), "{error}");
+        assert!(error.0.contains("offset"), "{error}");
     }
 
     #[test]
@@ -3800,6 +4183,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'F',
         };
         let bytes = fst_assemble(
@@ -3897,6 +4283,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         let bytes = fst_assemble(
@@ -3932,6 +4321,9 @@ b1x10 !
             compress_waves: true,
             compress_time: true,
             dyn_alias2: true,
+            dyn_alias: false,
+            alias_targets: vec![],
+            raw_alias_handles: vec![],
             packtype: b'Z',
         };
         let bytes = fst_assemble(
