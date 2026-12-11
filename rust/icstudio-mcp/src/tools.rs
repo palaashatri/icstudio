@@ -3159,16 +3159,25 @@ impl McpServer {
         )
     }
 
-    /// `waveform.export_fst`: digitize one persisted result run to a
+    /// `waveform.export_fst`: export one persisted result run to a
     /// bounded-subset FST file at a project-relative output path,
-    /// mirroring the CLI `results export --format fst` route.
+    /// mirroring the CLI `results export --format fst` route, either
+    /// threshold-digital (the default) or analog (direct `write_fst`).
     ///
-    /// Arguments mirror `waveform.export_vcd` exactly (`runId`, `output`,
-    /// optional `threshold`): absolute paths and any `..` component are
-    /// invalid parameters (`-32602`), as are missing or mistyped fields.
-    /// A run id that names no stored run, or a stored result that fails
-    /// to decode, is an execution failure (`-32001`). With no active
-    /// project the tool reports `-32003`. Samples digitize through
+    /// Arguments mirror `waveform.export_vcd` (`runId`, `output`,
+    /// optional `threshold`) plus the optional boolean `analog`
+    /// (default `false` via [`optional_bool`]): absolute paths and any
+    /// `..` component are invalid parameters (`-32602`), as are missing
+    /// or mistyped fields, including a wrong-typed `analog`; all of
+    /// these `-32602` argument checks, including the
+    /// `analog`+`threshold` combination check below, run before the
+    /// active-project check (`-32003`) and before any stored-run lookup
+    /// (`-32001`). A run id that names no stored run, or a stored result
+    /// that fails to decode, is an execution failure (`-32001`). With no
+    /// active project the tool reports `-32003`.
+    ///
+    /// Threshold-digital route (`analog` absent or `false`, byte-identical
+    /// to the legacy behaviour): samples digitize through
     /// [`float_signals_to_vcd_trace`] exactly as the VCD export does:
     /// `1` at or above the threshold (the caller's, or each signal's
     /// finite min/max midpoint by default), `0` below, `x` for NaN, with
@@ -3180,24 +3189,43 @@ impl McpServer {
     /// at most 256 signals sharing one strictly increasing, finite,
     /// non-negative, integer-valued axis, with scalar 0.0/1.0/NaN values
     /// and non-empty dot-component names; anything outside it (for
-    /// example a fractional axis) is refused. The FST bytes are fully
-    /// serialized BEFORE parent directories are created or the output
-    /// is opened, so a refused export (`-32001`,
-    /// `cannot export run '<runId>' as fst: ...`) writes nothing and
-    /// leaves any existing destination untouched. On success parent
-    /// directories are created and an existing destination is truncated
-    /// and replaced via `std::fs::write`.
+    /// example a fractional axis) is refused.
+    ///
+    /// Analog route (`analog: true`): the stored result set is passed
+    /// to `write_fst` DIRECTLY — no digitization, no
+    /// `float_signals_to_vcd_trace`/`write_vcd`/`read_vcd` round trip —
+    /// so stored values are classified scalar/vector/real per signal by
+    /// the writer (fractional and negative values ride as reals) and
+    /// signal names are the stored ones. `threshold` is rejected in
+    /// combination with `analog: true` (`-32602` naming the combination;
+    /// a silent ignore would misreport the export). Writer validation
+    /// failures (a fractional/non-integer or otherwise out-of-subset
+    /// axis, more than 256 signals, an empty axis, differing axes, bad
+    /// signal names) are execution failures (`-32001`,
+    /// `cannot export run '<runId>' as fst: ...`, the same prefix as the
+    /// digital route).
+    ///
+    /// On both routes the FST bytes are fully serialized BEFORE parent
+    /// directories are created or the output is opened, so a refused
+    /// export (`-32001`) writes nothing (no parent directories are
+    /// created either) and leaves any existing destination untouched.
+    /// On success parent directories are created and an existing
+    /// destination is truncated and replaced via `std::fs::write`.
     ///
     /// The structured result is
-    /// `{output, format, signals, samples, bytes, thresholdUsed}`: the
-    /// CLI `results export --format fst` summary fields
-    /// (`{output, format, signals, samples, bytes}`, with `format`
-    /// always `"fst"` and `samples` the total stored sample count
-    /// across signals) adapted with `waveform.export_vcd`'s
-    /// `thresholdUsed` member (the caller's threshold, or `null` when
-    /// the per-signal default applied), keeping the MCP threshold
-    /// tools' shared convention. Nothing is persisted to the result
-    /// store.
+    /// `{output, format, signals, samples, bytes, thresholdUsed}` on
+    /// both routes (same keys, so consumers keep one shape): the CLI
+    /// `results export --format fst` summary fields (`{output, format,
+    /// signals, samples, bytes}`, with `samples` the total stored
+    /// sample count across signals) adapted with
+    /// `waveform.export_vcd`'s `thresholdUsed` member. Decision for the
+    /// analog route: `format` is `"fst-analog"` (versus `"fst"` for the
+    /// threshold-digital route) and `thresholdUsed` is `null` — no
+    /// threshold was used, which is the same `null` the digital route
+    /// reports for its per-signal default; `format` is what
+    /// distinguishes the two. Digital `thresholdUsed` is the caller's
+    /// threshold, or `null` when the per-signal default applied.
+    /// Nothing is persisted to the result store.
     pub(crate) fn waveform_export_fst_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let run_id = match required_string(arguments, "runId") {
             Ok(run_id) => run_id,
@@ -3214,6 +3242,18 @@ impl McpServer {
             Ok(threshold) => threshold,
             Err(message) => return error_response(id, -32602, &message),
         };
+        let analog = match optional_bool(arguments, "analog") {
+            Ok(analog) => analog,
+            Err(message) => return error_response(id, -32602, &message),
+        };
+        if analog && threshold.is_some() {
+            return error_response(
+                id,
+                -32602,
+                "waveform.export_fst 'threshold' cannot be combined with 'analog': true; \
+                 analog export writes stored values directly with no threshold digitization",
+            );
+        }
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
@@ -3239,14 +3279,25 @@ impl McpServer {
                 &format!("cannot export run '{run_id}' as fst: {error}"),
             )
         };
-        let text = write_vcd(&float_signals_to_vcd_trace(&results, threshold));
-        let digital = match read_vcd(&text) {
-            Ok(digital) => digital,
-            Err(error) => return named(error),
-        };
-        let bytes = match write_fst(&digital) {
-            Ok(bytes) => bytes,
-            Err(error) => return named(error),
+        let bytes = if analog {
+            // Direct write_fst on the stored result set: no threshold
+            // digitization and no VCD round trip, so stored fractional/
+            // negative values ride as writer-classified reals and the
+            // stored signal names survive verbatim.
+            match write_fst(&results) {
+                Ok(bytes) => bytes,
+                Err(error) => return named(error),
+            }
+        } else {
+            let text = write_vcd(&float_signals_to_vcd_trace(&results, threshold));
+            let digital = match read_vcd(&text) {
+                Ok(digital) => digital,
+                Err(error) => return named(error),
+            };
+            match write_fst(&digital) {
+                Ok(bytes) => bytes,
+                Err(error) => return named(error),
+            }
         };
         let destination = active.join(Path::new(&output));
         if let Some(parent) = destination.parent()
@@ -3263,6 +3314,10 @@ impl McpServer {
             .values()
             .map(|signal| signal.values.len())
             .sum();
+        // Analog exports always have `threshold == None` here (the
+        // combination is rejected above), so `thresholdUsed` is `null`
+        // and `format: "fst-analog"` is what distinguishes them from a
+        // digital export on its per-signal default threshold.
         let threshold_used = match threshold {
             Some(value) => format!("{value}"),
             None => "null".to_string(),
@@ -3272,7 +3327,7 @@ impl McpServer {
             &format!(
                 "{{\"output\":{},\"format\":{},\"signals\":{},\"samples\":{},\"bytes\":{},\"thresholdUsed\":{}}}",
                 json_string(&output),
-                json_string("fst"),
+                json_string(if analog { "fst-analog" } else { "fst" }),
                 results.signals().len(),
                 samples,
                 bytes.len(),

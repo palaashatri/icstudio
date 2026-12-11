@@ -723,6 +723,56 @@ fn fractional_export_fixture(root: &Path, run_id: &str) {
         .expect("store fractional export fixture");
 }
 
+/// Stored fixture for analog export: over the integer axis 0/10/20/30, a
+/// fractional/negative sine-like signal and a NaN-bearing signal (both
+/// writer-classified real), an integer vector signal, and a scalar
+/// signal. Returns the stored set so tests can compare bit-exactly.
+fn analog_export_fixture(root: &Path, run_id: &str) -> ResultSet {
+    let manifest = RunManifest {
+        run_id: run_id.to_string(),
+        project_id: "0123456789abcdef0123456789abcdef".to_string(),
+        project_revision: 1,
+        analysis: "transient".to_string(),
+        input_hash: "export-analog".to_string(),
+        solver: "test".to_string(),
+        solver_version: "0.1.0".to_string(),
+    };
+    let axis = vec![0.0, 10.0, 20.0, 30.0];
+    let results = ResultSet::new(
+        manifest,
+        [
+            Signal {
+                name: "top.v(in)".to_string(),
+                unit: "V".to_string(),
+                axis: axis.clone(),
+                values: vec![-1.0, -0.25, 0.25, 1.0],
+            },
+            Signal {
+                name: "top.v(out)".to_string(),
+                unit: "V".to_string(),
+                axis: axis.clone(),
+                values: vec![0.0, f64::NAN, -0.75, 2.5],
+            },
+            Signal {
+                name: "top.bus".to_string(),
+                unit: "V".to_string(),
+                axis: axis.clone(),
+                values: vec![0.0, 3.0, 15.0, 2.0],
+            },
+            Signal {
+                name: "top.clk".to_string(),
+                unit: "V".to_string(),
+                axis,
+                values: vec![0.0, 0.0, 1.0, 1.0],
+            },
+        ],
+    )
+    .expect("analog export fixture");
+    ResultStore::save(&root.join(".icstudio/results").join(run_id), &results)
+        .expect("store analog export fixture");
+    results
+}
+
 /// NaN-aware signal comparison (manifests differ by construction:
 /// `vcd-import` versus `fst-import`, so only signals are compared).
 fn assert_result_signals_equal(expected: &ResultSet, actual: &ResultSet) {
@@ -1177,6 +1227,331 @@ fn export_fst_is_advertised_with_the_waveform_export_annotations() {
             .get("type")
             .and_then(JsonValue::as_str),
         Some("number")
+    );
+}
+
+#[test]
+fn export_fst_analog_writes_stored_values_directly_bit_exact() {
+    let root = vcd_project();
+    let expected = analog_export_fixture(&root, "analog-run");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            310,
+            "waveform.export_fst",
+            "{\"runId\":\"analog-run\",\"output\":\"waves/analog.fst\",\"analog\":true}",
+        )],
+    );
+    let summary = structured(&responses[0]);
+    assert_eq!(
+        summary.get("output").and_then(JsonValue::as_str),
+        Some("waves/analog.fst")
+    );
+    // Decision: analog reports format "fst-analog" and thresholdUsed
+    // null (no threshold used; format distinguishes it from a digital
+    // export on its per-signal default).
+    assert_eq!(
+        summary.get("format").and_then(JsonValue::as_str),
+        Some("fst-analog")
+    );
+    assert_eq!(summary.get("signals").and_then(JsonValue::as_i64), Some(4));
+    assert_eq!(summary.get("samples").and_then(JsonValue::as_i64), Some(16));
+    assert_eq!(summary.get("thresholdUsed"), Some(&JsonValue::Null));
+    let bytes = std::fs::read(root.join("waves/analog.fst")).expect("written analog FST");
+    assert_eq!(
+        summary.get("bytes").and_then(JsonValue::as_i64),
+        Some(bytes.len() as i64)
+    );
+
+    // Direct write_fst on the stored set: signal names are the stored
+    // ones (no VCD `top.` re-materialization), units are the reader's
+    // `logic`, and every axis/value is bit-equal to the stored run —
+    // fractional and negative reals, the vector and scalar signals, and
+    // the NaN sample position included.
+    let decoded = read_fst(&bytes).expect("analog FST parses");
+    assert_eq!(
+        decoded.signals().keys().collect::<Vec<_>>(),
+        expected.signals().keys().collect::<Vec<_>>()
+    );
+    for (name, expected_signal) in expected.signals() {
+        let actual = &decoded.signals()[name];
+        assert_eq!(
+            actual
+                .axis
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            expected_signal
+                .axis
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            "axis of {name}"
+        );
+        assert_eq!(actual.values.len(), expected_signal.values.len(), "{name}");
+        for (index, (actual_value, expected_value)) in actual
+            .values
+            .iter()
+            .zip(&expected_signal.values)
+            .enumerate()
+        {
+            assert_eq!(
+                actual_value.to_bits(),
+                expected_value.to_bits(),
+                "{name} at index {index}"
+            );
+        }
+    }
+    assert!(exported_value_at(&decoded, "top.v(out)", 10.0).is_nan());
+    assert_eq!(exported_value_at(&decoded, "top.v(in)", 0.0), -1.0);
+    assert_eq!(exported_value_at(&decoded, "top.v(in)", 10.0), -0.25);
+    assert_eq!(exported_value_at(&decoded, "top.v(out)", 20.0), -0.75);
+    assert_eq!(exported_value_at(&decoded, "top.bus", 20.0), 15.0);
+
+    // Export stored no new run.
+    assert_eq!(
+        ResultStore::list(&root.join(".icstudio/results")).unwrap(),
+        ["analog-run".to_string()]
+    );
+}
+
+#[test]
+fn export_fst_analog_refuses_a_fractional_axis_and_writes_nothing() {
+    let root = vcd_project();
+    fractional_export_fixture(&root, "frac-run");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let destination = root.join("waves/frac.fst");
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, b"sentinel").unwrap();
+
+    let responses = serve(
+        &server,
+        &[tool_call(
+            320,
+            "waveform.export_fst",
+            "{\"runId\":\"frac-run\",\"output\":\"waves/frac.fst\",\"analog\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(
+        error_message(&responses[0]).contains("cannot export run 'frac-run' as fst:"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(
+        error_message(&responses[0]).contains("fractional"),
+        "{}",
+        error_message(&responses[0])
+    );
+    // Serialization happens before the output is opened: the
+    // pre-existing destination is untouched.
+    assert_eq!(std::fs::read(&destination).unwrap(), b"sentinel");
+
+    // And a refused analog export does not even create parent directories.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            321,
+            "waveform.export_fst",
+            "{\"runId\":\"frac-run\",\"output\":\"newdir/frac.fst\",\"analog\":true}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    assert!(!root.join("newdir").exists());
+}
+
+#[test]
+fn export_fst_analog_rejects_threshold_combination_and_wrong_types() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let arguments = [
+        // analog:true with a threshold names the combination.
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"analog\":true,\"threshold\":0.5}",
+        // Wrong-typed analog is a -32602, never silently coerced.
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"analog\":\"yes\"}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"analog\":1}",
+        "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"analog\":null}",
+    ];
+    let requests: Vec<String> = arguments
+        .iter()
+        .enumerate()
+        .map(|(index, arguments)| tool_call(index as u64 + 330, "waveform.export_fst", arguments))
+        .collect();
+    let responses = serve(&server, &requests);
+    for response in &responses {
+        assert_eq!(error_code(response), -32602, "{response:?}");
+    }
+    let combination = error_message(&responses[0]);
+    assert!(
+        combination.contains("analog") && combination.contains("threshold"),
+        "{combination}"
+    );
+    assert!(error_message(&responses[1]).contains("boolean"));
+    assert!(!root.join("waves/x.fst").exists());
+
+    // Argument errors precede the active-project check: without an
+    // active project these still answer -32602, not -32003.
+    let unconfigured = McpServer::new(root.clone(), None);
+    let responses = serve(
+        &unconfigured,
+        &[
+            tool_call(
+                340,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"analog\":true,\"threshold\":0.5}",
+            ),
+            tool_call(
+                341,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/x.fst\",\"analog\":\"yes\"}",
+            ),
+        ],
+    );
+    assert_eq!(error_code(&responses[0]), -32602, "{:?}", responses[0]);
+    assert_eq!(error_code(&responses[1]), -32602, "{:?}", responses[1]);
+}
+
+#[test]
+fn export_fst_analog_false_is_byte_identical_to_absent() {
+    let root = vcd_project();
+    export_fixture(&root, "export-run-1");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                350,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/absent.fst\"}",
+            ),
+            tool_call(
+                351,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/false.fst\",\"analog\":false}",
+            ),
+            tool_call(
+                352,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/threshold-absent.fst\",\"threshold\":0.75}",
+            ),
+            tool_call(
+                353,
+                "waveform.export_fst",
+                "{\"runId\":\"export-run-1\",\"output\":\"waves/threshold-false.fst\",\"analog\":false,\"threshold\":0.75}",
+            ),
+        ],
+    );
+    for response in &responses {
+        let summary = structured(response);
+        assert_eq!(
+            summary.get("format").and_then(JsonValue::as_str),
+            Some("fst"),
+            "{response:?}"
+        );
+    }
+    assert_eq!(
+        structured(&responses[0]).get("thresholdUsed"),
+        Some(&JsonValue::Null)
+    );
+    assert_eq!(
+        structured(&responses[2])
+            .get("thresholdUsed")
+            .and_then(JsonValue::as_f64),
+        Some(0.75)
+    );
+    assert_eq!(
+        std::fs::read(root.join("waves/absent.fst")).unwrap(),
+        std::fs::read(root.join("waves/false.fst")).unwrap()
+    );
+    assert_eq!(
+        std::fs::read(root.join("waves/threshold-absent.fst")).unwrap(),
+        std::fs::read(root.join("waves/threshold-false.fst")).unwrap()
+    );
+}
+
+#[test]
+fn export_fst_advertises_the_optional_analog_argument() {
+    let root = unique_temp();
+    let server = McpServer::new(root, None);
+    let responses = serve(
+        &server,
+        &["{\"jsonrpc\":\"2.0\",\"id\":360,\"method\":\"tools/list\",\"params\":{}}".to_string()],
+    );
+    let tools = responses[0]
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_array()
+        .unwrap();
+    let tool = tools
+        .iter()
+        .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("waveform.export_fst"))
+        .expect("waveform.export_fst advertised");
+    let description = tool
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("tool description");
+    assert!(description.contains("fst-analog"), "{description}");
+    assert!(description.contains("analog:true"), "{description}");
+    let schema = tool.get("inputSchema").expect("input schema");
+    let required: Vec<&str> = schema
+        .get("required")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(JsonValue::as_str)
+        .collect();
+    assert_eq!(required, ["runId", "output"]);
+    let analog = schema
+        .get("properties")
+        .expect("properties")
+        .get("analog")
+        .expect("analog property");
+    assert_eq!(
+        analog.get("type").and_then(JsonValue::as_str),
+        Some("boolean")
+    );
+    assert_eq!(analog.get("default"), Some(&JsonValue::Bool(false)));
+    let analog_description = analog
+        .get("description")
+        .and_then(JsonValue::as_str)
+        .expect("analog description");
+    assert!(
+        analog_description.contains("write_fst"),
+        "{analog_description}"
+    );
+    assert!(
+        analog_description.contains("no threshold digitization"),
+        "{analog_description}"
+    );
+    assert!(
+        analog_description.contains("'threshold' is rejected"),
+        "{analog_description}"
+    );
+    // Annotations are unchanged: the optional argument does not make
+    // this a mutating tool in the parity permission model.
+    let annotations = tool.get("annotations").expect("annotations");
+    assert_eq!(
+        annotations.get("readOnlyHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("destructiveHint"),
+        Some(&JsonValue::Bool(false))
+    );
+    assert_eq!(
+        annotations.get("idempotentHint"),
+        Some(&JsonValue::Bool(true))
+    );
+    assert_eq!(
+        annotations.get("openWorldHint"),
+        Some(&JsonValue::Bool(false))
     );
 }
 
