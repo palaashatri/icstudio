@@ -2103,6 +2103,31 @@ fn parse_simulate_optimize_parameters(text: &str) -> Result<SimulateOptimizePara
 /// history length, matching the CLI's `objective: null` structured-
 /// partial result. Parameters are stored denormalized, in absolute base
 /// units, in sorted name order.
+///
+/// Persist (the GUI-only first surface: CLI/MCP `experiment optimize`
+/// persists nothing anywhere, so these semantics are defined here,
+/// consistently with the corners/Monte Carlo measure-first pattern in
+/// [`measure_op_with_overrides_persisted`]): the minimization itself
+/// never persists -- every objective evaluation is a probe. After
+/// minimization completes, when the Persist toggle was on *and* the
+/// best objective is finite (converged or not: persist whenever a
+/// finite best objective exists), the identical operating point at the
+/// best denormalized parameters is re-run once through the persisted
+/// measure path and its run id captured in `persisted_run`. A failed
+/// persisted re-run stores its reason (without the `persist failed: `
+/// prefix, which the rendering adds) in `persist_error` while the best
+/// parameters and objective remain exactly as minimized -- unlike
+/// corners/Monte Carlo, where the failed corner/sample becomes an
+/// error row, an optimize readout is one summary line, so the failure
+/// rides it as a token instead of discarding the best point. When the
+/// objective is `NaN` (total failure, `objective: none`) persistence is
+/// skipped entirely: no run is stored and both fields stay `None`, so
+/// the line carries no persist token. With the toggle off both fields
+/// stay `None` and the rendered line is byte-identical to the legacy
+/// one. History recording is unchanged either way (objective /
+/// iterations / converged only, never run ids), exactly as corners and
+/// Monte Carlo record only their summaries when they persist (see
+/// [`Workbench::run_optimize`]).
 #[derive(Debug, Clone, PartialEq)]
 struct SimulateOptimizeReadout {
     /// Best accepted parameters, denormalized to absolute base units.
@@ -2116,6 +2141,17 @@ struct SimulateOptimizeReadout {
     /// Objective values accepted: the initial value, then one per
     /// accepted step (0 when the first evaluation failed).
     history_length: usize,
+    /// Persisted run id of the best point's re-run: `Some` exactly when
+    /// the Persist toggle was on, the objective was finite, and the
+    /// persisted re-run succeeded (see the type docs); `None`
+    /// otherwise (toggle off, skipped on a `NaN` objective, or a failed
+    /// re-run, which sets `persist_error` instead).
+    persisted_run: Option<String>,
+    /// Persisted re-run failure reason, without the `persist failed: `
+    /// prefix the rendering adds: `Some` exactly when the toggle was
+    /// on, the objective was finite, and the persisted re-run failed
+    /// (see the type docs); mutually exclusive with `persisted_run`.
+    persist_error: Option<String>,
 }
 
 impl SimulateOptimizeReadout {
@@ -2126,6 +2162,14 @@ impl SimulateOptimizeReadout {
     /// `converged`, and the history length, in CLI JSON field order.
     /// A non-finite objective (a failed run) renders as the literal
     /// `objective: none`, mirroring the CLI's `objective: null`.
+    ///
+    /// Persisted rendering (exactly two suffixes, appended after the
+    /// history count): a persisted best point appends
+    /// ` \u{00b7} run <runId>`; a failed persisted re-run appends
+    /// ` \u{00b7} persist failed: <reason>` while the best parameters
+    /// and objective above it remain. Neither field set (toggle off,
+    /// or a `NaN` objective where persistence was skipped) renders
+    /// exactly the legacy line with no suffix.
     fn line(&self) -> String {
         let parameters = self
             .parameters
@@ -2138,11 +2182,16 @@ impl SimulateOptimizeReadout {
         } else {
             "objective: none".to_string()
         };
-        format!(
+        let base = format!(
             "{parameters} \u{00b7} {objective} \u{00b7} iterations {} \
              \u{00b7} converged {} \u{00b7} history {}",
             self.iterations, self.converged, self.history_length
-        )
+        );
+        match (&self.persisted_run, &self.persist_error) {
+            (Some(run_id), _) => format!("{base} \u{00b7} run {run_id}"),
+            (None, Some(error)) => format!("{base} \u{00b7} persist failed: {error}"),
+            (None, None) => base,
+        }
     }
 }
 
@@ -3836,7 +3885,9 @@ fn run_simulate_yield(
 /// accuracy, dense solver, no persistence -- the GUI exposes no
 /// accuracy/solver choice for a run, documented like the CLI). The
 /// objective is `(voltage - target)^2`. The stored schematic
-/// file/revision are never modified and no result set is persisted.
+/// file/revision are never modified. With `persist` off (the default)
+/// no result set is persisted either, the legacy behaviour; with it
+/// on, see the persist paragraph below.
 ///
 /// # Normalized coordinates (why)
 ///
@@ -3874,6 +3925,28 @@ fn run_simulate_yield(
 /// default package, or a project-library load failure -- return `Err`,
 /// and the caller reports those in the inspector error slot without
 /// touching any previous readout.
+///
+/// # Persist (GUI-first; CLI/MCP optimize persists nothing)
+///
+/// Probe minimization is unchanged whatever `persist` is: every
+/// objective evaluation goes through the non-persisting
+/// [`measure_op_with_overrides`], so no intermediate candidate is ever
+/// stored. After minimization completes, when `persist` is on and the
+/// best objective is finite (converged or not -- persist whenever a
+/// finite best objective exists), the identical operating point at the
+/// best denormalized parameters is re-run once through
+/// [`measure_op_with_overrides_persisted`] (its measure-first form:
+/// a probe, then the persisted re-run of the same flattened netlist)
+/// and the stored run id is captured in the readout's
+/// `persisted_run`. A failed persisted re-run does not discard the
+/// result: it is captured in `persist_error` (the `persist failed: `
+/// prefix stripped; the readout rendering adds it back -- see
+/// [`SimulateOptimizeReadout::line`]) while the best parameters and
+/// objective remain exactly as minimized, and this function still
+/// returns `Ok`. When the objective is `NaN` (total failure) the
+/// re-run is skipped entirely -- no run is stored and both persist
+/// fields stay `None`. With `persist` off nothing is re-run and the
+/// readout is byte-identical to the legacy one.
 #[allow(clippy::too_many_arguments)]
 fn run_simulate_optimize(
     root: &Path,
@@ -3883,6 +3956,7 @@ fn run_simulate_optimize(
     target: f64,
     measure: &str,
     options: OptimizeOptions,
+    persist: bool,
 ) -> Result<SimulateOptimizeReadout, String> {
     let declared: Vec<String> = session_schematic.parameters().keys().cloned().collect();
     for name in specs.actual_bounds.keys() {
@@ -3943,7 +4017,7 @@ fn run_simulate_optimize(
     // `specs.normalized` is the unit-box vector built by the parser; the
     // library minimizes over it unchanged (see the docs above).
     let result = minimize(objective, specs.normalized.clone(), options);
-    let parameters = result
+    let parameters: BTreeMap<String, f64> = result
         .parameters
         .values
         .iter()
@@ -3952,12 +4026,61 @@ fn run_simulate_optimize(
             (name.clone(), low + u * (high - low))
         })
         .collect();
+    // Persist the best point (see the persist paragraph above): one
+    // re-run of the identical operating point at the denormalized best
+    // parameters through the persisted measure path, only when the
+    // toggle is on and a finite best objective exists. A `NaN`
+    // objective skips it entirely (no run stored); a failed re-run is
+    // captured beside the result, never replacing it.
+    let (persisted_run, persist_error) = if persist && result.objective.is_finite() {
+        let overrides: BTreeMap<String, String> = parameters
+            .iter()
+            .map(|(name, actual)| (name.clone(), format!("{actual}")))
+            .collect();
+        match measure_op_with_overrides_persisted(
+            root,
+            schematic_name,
+            session_schematic,
+            &base_library,
+            &devices,
+            &models,
+            &overrides,
+            measure,
+            true,
+        ) {
+            Ok((_, Some(run_id))) => (Some(run_id), None),
+            // Unreachable through the helper today (it errors when a
+            // persisted run reports no id); kept as the failure token
+            // rather than silently reporting an unstored best point.
+            Ok((_, None)) => (
+                None,
+                Some("simulation produced no persisted run".to_string()),
+            ),
+            Err(error) => (
+                None,
+                // The helper prefixes persisted-store failures with
+                // `persist failed: `; the readout rendering adds that
+                // prefix, so strip one copy here to avoid doubling it.
+                // Probe failures carry no prefix and pass through.
+                Some(
+                    error
+                        .strip_prefix("persist failed: ")
+                        .unwrap_or(&error)
+                        .to_string(),
+                ),
+            ),
+        }
+    } else {
+        (None, None)
+    };
     Ok(SimulateOptimizeReadout {
         parameters,
         objective: result.objective,
         iterations: result.iterations,
         converged: result.converged,
         history_length: result.history.len(),
+        persisted_run,
+        persist_error,
     })
 }
 
@@ -4202,6 +4325,21 @@ struct SchematicCanvas {
     /// failure, and replaced only by the next completed run -- see
     /// [`Workbench::run_optimize`].
     simulation_optimize: Option<SimulateOptimizeReadout>,
+    /// Whether the next optimize run stores its best point as a result
+    /// run, via the Persist toggle chip on its micro-row below the
+    /// optimize row (`inspector-simulate-opt-persist-toggle`). Default off, which
+    /// is the byte-identical legacy behaviour: the minimization stores
+    /// nothing and the readout carries no run id. Session-only UI
+    /// state like `simulation_corners_persist` above, and independent
+    /// of both other toggles: turning one on never turns another on.
+    /// Unlike the corners/Monte Carlo toggles it never leaves the
+    /// session -- it is not stored in a saved-experiment spec either,
+    /// because the experiment store rejects a `persist` key on
+    /// optimize specs and CLI/MCP `experiment optimize` has no persist
+    /// at all (the GUI is the first optimize-persist surface; see
+    /// [`SimulateOptimizeReadout`]). History recording is unchanged
+    /// either way (objective/iterations/converged only, never run ids).
+    simulation_optimize_persist: bool,
     /// Last sensitivity readout of the Simulation section; `None` until
     /// a run completes. Kept (not cleared) by a later whole-action
     /// failure (mismatched/undeclared/unparseable params, or any
@@ -7217,6 +7355,7 @@ impl Workbench {
             simulation_monte_carlo_persist: false,
             simulation_yield: None,
             simulation_optimize: None,
+            simulation_optimize_persist: false,
             simulation_sensitivity: None,
             simulation_history: None,
             simulation_check: None,
@@ -7302,6 +7441,7 @@ impl Workbench {
                 simulation_monte_carlo_persist: false,
                 simulation_yield: None,
                 simulation_optimize: None,
+                simulation_optimize_persist: false,
                 simulation_sensitivity: None,
                 simulation_history: None,
                 simulation_check: None,
@@ -11490,6 +11630,20 @@ impl Workbench {
         }
     }
 
+    /// Toggles whether the next optimize run persists its best point
+    /// (the Persist chip on its micro-row below the optimize row,
+    /// `inspector-simulate-opt-persist-toggle`). Default off;
+    /// session-only, and independent of the corners and Monte Carlo
+    /// toggles (see [`Workbench::toggle_simulation_corners_persist`]).
+    /// Unlike those toggles it never rides an experiment save (the
+    /// store rejects `persist` on optimize specs; see
+    /// `simulation_optimize_persist`).
+    fn toggle_simulation_optimize_persist(&mut self) {
+        if let Some(canvas) = self.schematic.as_mut() {
+            canvas.simulation_optimize_persist = !canvas.simulation_optimize_persist;
+        }
+    }
+
     /// Runs the opened schematic with the analysis, solver, and adaptive
     /// choices of the Simulation section.
     ///
@@ -12098,7 +12252,7 @@ impl Workbench {
     /// Simulate sees them); without one it reports the same
     /// `no editable schematic is open` named error. Ephemeral/read-only
     /// canvases have no Simulation optimize controls at all. The run is
-    /// operating-point only (dense, Moderate, no persistence -- see
+    /// operating-point only (dense, Moderate -- see
     /// [`run_simulate_optimize`]); the analysis/solver chips of the
     /// single-run controls do not apply to it. The minimization runs in
     /// normalized unit-box coordinates (see
@@ -12106,7 +12260,24 @@ impl Workbench {
     /// be negligible), with `max_iterations`/`tolerance` from their
     /// fields (mirroring CLI `--max-iterations`/`--tolerance`; blank
     /// means the library defaults 1000 / 1e-8 in normalized space,
-    /// prefilled into the fields at form creation).
+    /// prefilled into the fields at form creation). The optimize
+    /// Persist toggle chip on its micro-row below the optimize row
+    /// (`inspector-simulate-opt-persist-toggle`, default off,
+    /// independent of the corners/Monte Carlo toggles) is the GUI's
+    /// first optimize persist: the minimization itself never persists,
+    /// and when it is on and the best objective is finite the best
+    /// point is re-run persisted once, its run id appended to the
+    /// summary line as ` \u{00b7} run <runId>` (a failed re-run appends
+    /// ` \u{00b7} persist failed: <reason>` instead, best/objective
+    /// intact; a `NaN` objective skips persistence entirely -- see
+    /// [`run_simulate_optimize`] and [`SimulateOptimizeReadout::line`]).
+    /// Off stores nothing and the readout is byte-identical to the
+    /// legacy one. History recording is unchanged either way
+    /// (objective/iterations/converged only, never run ids), exactly
+    /// as corners records only its summary when it persists. Unlike
+    /// the corners/Monte Carlo toggles this one never rides an
+    /// experiment save (the store rejects `persist` on optimize
+    /// specs), so it is purely session state.
     ///
     /// Whole-action input failures -- an empty measure field, a bad
     /// target (not a finite number), bad max-iterations/tolerance
@@ -12140,6 +12311,7 @@ impl Workbench {
             max_iterations_text,
             tolerance_text,
             measure_text,
+            persist,
         )) = self.schematic.as_ref().and_then(|canvas| {
             let session = canvas.session.as_ref()?;
             let form = session.form.as_ref()?;
@@ -12153,6 +12325,7 @@ impl Workbench {
                 form.optimize_tolerance.read(cx).value().to_string(),
                 // The shared corners measure field (see the docs above).
                 form.corners_measure.read(cx).value().to_string(),
+                canvas.simulation_optimize_persist,
             ))
         })
         else {
@@ -12214,6 +12387,7 @@ impl Workbench {
             target,
             measure,
             options,
+            persist,
         ) {
             Ok(readout) => {
                 // Exactly one history line on structured completion
@@ -12225,7 +12399,11 @@ impl Workbench {
                 // else `null`. Recording is best-effort:
                 // a failure is surfaced in `last_error` below while
                 // the readout still replaces (see
-                // `record_simulate_history`).
+                // `record_simulate_history`). The payload is the
+                // legacy objective/iterations/converged summary only:
+                // a persisted best run's id (or a persist failure) is
+                // never recorded, exactly as corners/Monte Carlo
+                // history never carries their persisted run ids.
                 let objective_json = if readout.objective.is_finite() {
                     experiment_json_number(readout.objective)
                 } else {
@@ -32308,6 +32486,33 @@ fn inspector(panels: InspectorPanels<'_>, cx: &mut Context<Workbench>) -> impl I
                             )),
                     ),
             );
+            // Optimize Persist toggle (the GUI's first optimize
+            // persist; CLI/MCP `experiment optimize --persist` does
+            // not exist) on its own micro-row directly below the
+            // optimize row, in the adaptive-toggle chip pattern
+            // (`aria_toggled`, default off). Joining it onto the
+            // optimize row was measured first and does not fit: the
+            // row already carries two labelled fields plus the
+            // Optimize and Save buttons at their min-content widths,
+            // and the extra chip fell outside the 288 px inspector
+            // (the `simulate_optimize_persist_*` headless tests found
+            // it not visible on click) -- the same measured overflow
+            // as the corners and Monte Carlo chips' micro-rows above.
+            // One chip row is the minimum clickable placement; the
+            // optimize tests already use the taller window helper,
+            // which absorbs the added row with assertions unchanged.
+            simulation =
+                simulation.child(div().flex().flex_row().gap(gpui_kit::px(space.xs)).child(
+                    simulation_chip(
+                        "inspector-simulate-opt-persist-toggle",
+                        "Persist",
+                        canvas.simulation_optimize_persist,
+                        false,
+                        true,
+                        cx,
+                        |workbench| workbench.toggle_simulation_optimize_persist(),
+                    ),
+                ));
             // Optimize numerics row (see the render-site rationale
             // above): the max-iterations/tolerance fields for the
             // Optimize button on the row above, with no button here.
@@ -42199,6 +42404,343 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn simulate_optimize_persist_toggle_stores_the_best_run(cx: &mut TestAppContext) {
+        // Tall-window rationale: this test uses `optimize_workbench`
+        // like every optimize test (the optimize row and its readout
+        // sit below the Monte Carlo row, toward the fold at the
+        // default height); the Persist chip takes a micro-row below
+        // the optimize row (joining the row was measured to push it
+        // outside the 288 px inspector -- see the render-site
+        // comment), and the taller window absorbs that added row
+        // with no assertion changes.
+        let (root, window, content) = optimize_workbench(cx, "simulate-optimize-persist");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            // The Persist toggle chip sits on its micro-row below the
+            // optimize row, default off, independent of the
+            // corners/MC toggles.
+            assert!(
+                window
+                    .try_find("inspector-simulate-opt-persist-toggle")
+                    .is_some()
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false)
+            );
+
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000:1000",
+                "0.3333333333333333",
+                "out",
+            );
+
+            // Persist off (the default): the legacy line carries no
+            // run token and nothing is stored.
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let off_line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            assert!(off_line.contains("converged true"), "{off_line}");
+            assert!(!off_line.contains(" \u{00b7} run "), "{off_line}");
+            assert!(!off_line.contains("persist failed"), "{off_line}");
+            assert!(!results_dir.exists(), "persist off stores no result run");
+
+            // Persist on: the same converged run appends its stored
+            // run id to the summary line.
+            window.click("inspector-simulate-opt-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-corners-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the optimize toggle does not turn on the corners toggle"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-mc-persist-toggle")
+                    .selected(),
+                Some(false),
+                "the optimize toggle does not turn on the Monte Carlo toggle"
+            );
+            window.click("inspector-simulate-opt-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            assert!(line.contains("converged true"), "{line}");
+            let best_text = line
+                .strip_prefix("rval=")
+                .unwrap_or_else(|| panic!("line names the best parameter: {line}"));
+            let best_text = best_text
+                .split(" \u{00b7} ")
+                .next()
+                .expect("best parameter segment");
+            let best: f64 = best_text
+                .parse()
+                .unwrap_or_else(|_| panic!("line shows a number: {line}"));
+            assert!(
+                (best - 2000.0).abs() < 1.0,
+                "best rval {best} within 1.0 of the 2000 optimum: {line}"
+            );
+            let (_, run_id) = line
+                .split_once(" \u{00b7} run ")
+                .unwrap_or_else(|| panic!("persist-on line carries a run id: {line}"));
+            assert!(
+                run_id.starts_with("divider-op-"),
+                "persisted run id: {run_id}"
+            );
+            assert!(
+                !run_id.contains('\u{00b7}'),
+                "the run id is the line's final token: {line}"
+            );
+            assert!(!line.contains("persist failed"), "{line}");
+        })
+        .unwrap();
+
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_optimize
+                    .clone()
+            })
+            .expect("optimize readout");
+        assert!(readout.converged, "readout: {readout:?}");
+        assert!(readout.objective.is_finite());
+        assert!(readout.persist_error.is_none(), "{readout:?}");
+        let run_id = readout
+            .persisted_run
+            .clone()
+            .expect("persisted run id of the best point");
+        assert_eq!(
+            ResultStore::list(&results_dir).expect("list result runs"),
+            vec![run_id.clone()],
+            "exactly the best point's run is stored"
+        );
+
+        // The stored run is the best point: its `out` voltage sits at
+        // the target within the objective's square root (the stored
+        // `(out - target)^2` reproduces the best objective).
+        let target: f64 = 0.3333333333333333;
+        let set = ResultStore::open(&results_dir.join(&run_id)).expect("open persisted run");
+        let out_signal = set.signals().get("out").expect("`out` signal");
+        for value in &out_signal.values {
+            assert!(
+                (value - target).abs() < 1e-6,
+                "stored out {value} matches the 1/3 target"
+            );
+            assert!(
+                ((value - target).abs() - readout.objective.sqrt()).abs() < 1e-6,
+                "stored out {value} matches sqrt(objective {})",
+                readout.objective
+            );
+            let squared = (value - target) * (value - target);
+            assert!(
+                (squared - readout.objective).abs() < 1e-9,
+                "stored squared error {squared} reproduces objective {}",
+                readout.objective
+            );
+        }
+
+        // History records the objective summary only, never run ids,
+        // exactly as persisted corners/Monte Carlo runs are recorded.
+        let history =
+            std::fs::read_to_string(root.path().join(".icstudio/experiments/history.jsonl"))
+                .expect("history log");
+        assert!(history.contains("\"objective\""), "{history}");
+        assert!(
+            !history.contains(&run_id),
+            "history must not carry the persisted run id: {history}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_persist_on_unknown_measure_stores_no_run(cx: &mut TestAppContext) {
+        // Tall window via `optimize_workbench`, as above.
+        let (root, window, content) =
+            optimize_workbench(cx, "simulate-optimize-persist-missing-node");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:3000:1000",
+                "0.3333333333333333",
+                "missing-node",
+            );
+            window.click("inspector-simulate-opt-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-opt-button", cx);
+
+            // Total failure: persistence is skipped (a `NaN` objective
+            // has no best point to store), so the line is the legacy
+            // `objective: none` line with no persist token at all.
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            assert!(line.contains("objective: none"), "{line}");
+            assert!(line.contains("converged false"), "{line}");
+            assert!(!line.contains(" \u{00b7} run "), "{line}");
+            assert!(!line.contains("persist failed"), "{line}");
+        })
+        .unwrap();
+
+        assert!(
+            !results_dir.exists(),
+            "no run stored for a failed objective"
+        );
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_optimize
+                    .clone()
+            })
+            .expect("optimize readout");
+        assert!(readout.objective.is_nan(), "{}", readout.objective);
+        assert_eq!(readout.persisted_run, None);
+        assert_eq!(readout.persist_error, None);
+    }
+
+    #[gpui_kit::test]
+    fn simulate_optimize_persist_failure_keeps_best_and_shows_the_token(cx: &mut TestAppContext) {
+        // Tall window via `optimize_workbench`, as above.
+        let (root, window, content) = optimize_workbench(cx, "simulate-optimize-persist-failed");
+        let (params_state, target_state, measure_state) = optimize_form_states(cx, &content);
+        let results_dir = root.path().join(".icstudio/results");
+        // Fixture for the failed persisted re-run: the results store
+        // path is a regular file, so the probe measures fine but the
+        // persisted re-run cannot store its run. The already-optimal
+        // start keeps the minimization at iteration 0.
+        std::fs::create_dir_all(root.path().join(".icstudio")).expect("create .icstudio dir");
+        std::fs::write(&results_dir, b"not a directory").expect("block the results store");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            set_optimize_fields(
+                window,
+                cx,
+                &params_state,
+                &target_state,
+                &measure_state,
+                "rval=500:2000:1000",
+                "0.5",
+                "out",
+            );
+            window.click("inspector-simulate-opt-persist-toggle", cx);
+            assert_eq!(
+                window
+                    .find("inspector-simulate-opt-persist-toggle")
+                    .selected(),
+                Some(true)
+            );
+            window.click("inspector-simulate-opt-button", cx);
+
+            // The run still completes: best/objective remain, the
+            // failure rides the summary line as the `persist failed:`
+            // token, and nothing lands in the inspector error slot.
+            assert!(window.try_find("inspector-error").is_none());
+            let line = window
+                .find("inspector-simulate-opt-summary")
+                .value()
+                .expect("optimize summary line")
+                .to_string();
+            assert!(line.contains("converged true"), "{line}");
+            assert!(line.contains("iterations 0"), "{line}");
+            assert!(
+                line.contains(" \u{00b7} persist failed: "),
+                "persist-failed token appended: {line}"
+            );
+            assert!(!line.contains(" \u{00b7} run "), "{line}");
+        })
+        .unwrap();
+
+        assert!(results_dir.is_file(), "no run was stored");
+        let readout = cx
+            .update(|app| {
+                content
+                    .read(app)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .simulation_optimize
+                    .clone()
+            })
+            .expect("optimize readout");
+        assert!(readout.converged, "readout: {readout:?}");
+        assert!(readout.objective.is_finite(), "{}", readout.objective);
+        assert!(
+            (readout.parameters["rval"] - 1000.0).abs() < 1e-9,
+            "best parameter kept: {}",
+            readout.parameters["rval"]
+        );
+        assert_eq!(readout.persisted_run, None);
+        let error = readout.persist_error.expect("persist failure reason");
+        assert!(!error.is_empty(), "failure reason: {error:?}");
+        assert!(
+            !error.starts_with("persist failed:"),
+            "the stored reason omits the rendering prefix: {error:?}"
+        );
+    }
+
+    #[gpui_kit::test]
     fn simulate_optimize_controls_require_an_editable_session(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         // Ephemeral (non-store) schematic: no Simulation section
@@ -44384,7 +44926,16 @@ mod tests {
         cx.update(gpui_kit::init);
         let root = root_with_fixture();
         let workbench = Workbench::open_schematic(root.path(), "amp").expect("open schematic");
-        let (window, _content) = open_workbench(cx, workbench);
+        // Tall-window rationale: the add-instance form renders below
+        // the Simulation section, and the optimize Persist chip's
+        // micro-row (added above that form) pushes the Apply button
+        // below the visible fold at the default window height, so
+        // the click no longer lands (revision stayed 1). The taller
+        // window (see `open_tall_workbench`) keeps it in view; the
+        // assertions below are unchanged -- the same migration the
+        // corners/Monte Carlo Persist micro-rows forced on their
+        // tests (see the render-site comments).
+        let (window, _content) = open_tall_workbench(cx, workbench);
 
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
