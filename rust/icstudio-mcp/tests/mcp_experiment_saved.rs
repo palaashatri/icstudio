@@ -120,6 +120,53 @@ fn parameterized_divider_project() -> PathBuf {
     root
 }
 
+/// A resistor-load NMOS stage: 1.8 V through `rval` (default 10k) to
+/// drain `d`, gate biased at 0.6 V, source grounded.
+fn bsim_divider() -> Schematic {
+    Schematic::new("bsimnmos")
+        .unwrap()
+        .with_port("d")
+        .unwrap()
+        .with_parameter("rval", "10k")
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                .unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("VG", DeviceKind::VoltageSource, nets(&["g", "0"]), "0.6").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive("RD", DeviceKind::Resistor, nets(&["vdd", "d"]), "rval").unwrap(),
+        )
+        .unwrap()
+        .with_instance(
+            Instance::primitive(
+                "MN",
+                DeviceKind::Mosfet,
+                nets(&["d", "g", "0", "0"]),
+                "nmos",
+            )
+            .unwrap(),
+        )
+        .unwrap()
+}
+
+fn bsim_divider_project() -> PathBuf {
+    let root = unique_temp();
+    ProjectStore::create(
+        &root,
+        "saved-bsim-divider-demo",
+        icstudio_project::ObjectId::new(0x3333_4444_5555_6666, 0x7777_8888_9999_aaaa),
+    )
+    .unwrap();
+    let saved = SchematicStore::save(&root, 0, &bsim_divider()).unwrap();
+    assert_eq!(saved.revision(), 1);
+    root
+}
+
 const CORNERS_SAVE_ARGUMENTS: &str = "{\"name\":\"corners-setup\",\"spec\":{\"kind\":\"corners\",\
     \"spec\":{\"measure\":\"out\",\"values\":[\"1k\",\"2k\",\"3k\"],\"param\":\"rval\",\"schematic\":\"divider\"}}}";
 
@@ -1340,5 +1387,250 @@ fn saved_sensitivity_temperature_celsius_threads_through_the_run() {
         direct_absent.get("persistedRun"),
         "saved temperatureCelsius must reach the dispatched measure runs"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_corners_model_package_bsim4_threads_through_the_run_with_persist() {
+    // A saved `modelPackage:"open_demo_bsim4"` spec (with the
+    // `persist:true` combo) runs exactly like the direct BSIM4 call,
+    // persisted runs included; the Level-1 direct call differs in
+    // both measured value (electrically real on the NMOS fixture)
+    // and persisted run identity. Robust to the store validator
+    // surface: a valid `open_demo_bsim4` passes save validation
+    // whether the field is validated explicitly or preserved as a
+    // known extra key.
+    let root = bsim_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"bsim-corners-setup\",\"spec\":{\"kind\":\"corners\",\
+             \"spec\":{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+             \"values\":[\"10k\"],\"measure\":\"d\",\
+             \"modelPackage\":\"open_demo_bsim4\",\"persist\":true}}}",
+        )],
+    );
+    assert!(responses[0].get("result").is_some(), "{responses:?}");
+    let stored_text =
+        std::fs::read_to_string(ExperimentStore::path(&root, "bsim-corners-setup").unwrap())
+            .unwrap();
+    assert!(
+        stored_text.contains("\"modelPackage\":\"open_demo_bsim4\""),
+        "stored document: {stored_text}"
+    );
+
+    let responses = serve(
+        &server,
+        &[
+            tool_call(2, "experiment.run", "{\"name\":\"bsim-corners-setup\"}"),
+            tool_call(
+                3,
+                "experiment.corners",
+                "{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+                 \"values\":[\"10k\"],\"measure\":\"d\",\
+                 \"modelPackage\":\"open_demo_bsim4\",\"persist\":true}",
+            ),
+            tool_call(
+                4,
+                "experiment.corners",
+                "{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+                 \"values\":[\"10k\"],\"measure\":\"d\",\"persist\":true}",
+            ),
+        ],
+    );
+    let saved_run = structured(&responses[0]).clone();
+    let direct_bsim4 = structured(&responses[1]).clone();
+    let direct_level1 = structured(&responses[2]).clone();
+    assert_eq!(saved_run, direct_bsim4);
+    assert_eq!(
+        saved_run.get("persistedRuns"),
+        direct_bsim4.get("persistedRuns")
+    );
+    assert_ne!(
+        saved_run.get("persistedRuns"),
+        direct_level1.get("persistedRuns"),
+        "saved modelPackage must reach the dispatched measure runs"
+    );
+    let saved_value = saved_run
+        .get("corners")
+        .and_then(JsonValue::as_array)
+        .expect("corners array")[0]
+        .get("value")
+        .and_then(JsonValue::as_f64)
+        .expect("saved corner value");
+    let level1_value = direct_level1
+        .get("corners")
+        .and_then(JsonValue::as_array)
+        .expect("corners array")[0]
+        .get("value")
+        .and_then(JsonValue::as_f64)
+        .expect("Level-1 corner value");
+    assert_ne!(saved_value, level1_value);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_model_package_threads_through_every_kind_with_persist() {
+    // On the resistor divider the measured values are
+    // package-invariant, so threading is proven by persisted run
+    // identity, exactly as for saved `temperatureCelsius`: each
+    // kind's saved BSIM4 run equals the direct BSIM4 call (persisted
+    // runs included) and differs from the direct Level-1 call.
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // (kind, direct arguments carrying modelPackage + persist,
+    // persisted-result field).
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "corners",
+            "{\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\"modelPackage\":\"open_demo_bsim4\",\"persist\":true}",
+            "persistedRuns",
+        ),
+        (
+            "montecarlo",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\"modelPackage\":\"open_demo_bsim4\",\"persist\":true}",
+            "persistedRuns",
+        ),
+        (
+            "optimize",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000}],\"modelPackage\":\"open_demo_bsim4\",\"persist\":true}",
+            "persistedRun",
+        ),
+        (
+            "sensitivity",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"parameters\":[\"rval\",\"r2val\"],\"modelPackage\":\"open_demo_bsim4\",\"persist\":true}",
+            "persistedRun",
+        ),
+        (
+            "yield",
+            "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\"spec\":{\"low\":0.25,\"high\":0.5},\"modelPackage\":\"open_demo_bsim4\",\"persist\":true}",
+            "persistedRuns",
+        ),
+    ];
+    let mut id = 10u64;
+    for (kind, direct_arguments, persisted_field) in cases {
+        let setup = format!("mp-{kind}-setup");
+        let save_arguments = format!(
+            "{{\"name\":\"{setup}\",\"spec\":{{\"kind\":\"{kind}\",\"spec\":{direct_arguments}}}}}"
+        );
+        let responses = serve(
+            &server,
+            &[tool_call(id, "experiment.save", &save_arguments)],
+        );
+        id += 1;
+        assert!(
+            responses[0].get("result").is_some(),
+            "{kind} save: {responses:?}"
+        );
+        let stored_text =
+            std::fs::read_to_string(ExperimentStore::path(&root, &setup).unwrap()).unwrap();
+        assert!(
+            stored_text.contains("\"modelPackage\":\"open_demo_bsim4\""),
+            "{kind} stored document: {stored_text}"
+        );
+        let level1_arguments = direct_arguments.replace("open_demo_bsim4", "open_demo_level1");
+        let responses = serve(
+            &server,
+            &[
+                tool_call(id, "experiment.run", &format!("{{\"name\":\"{setup}\"}}")),
+                tool_call(id + 1, &format!("experiment.{kind}"), direct_arguments),
+                tool_call(id + 2, &format!("experiment.{kind}"), &level1_arguments),
+            ],
+        );
+        id += 3;
+        let saved_run = structured(&responses[0]).clone();
+        let direct_bsim4 = structured(&responses[1]).clone();
+        let direct_level1 = structured(&responses[2]).clone();
+        assert_eq!(saved_run, direct_bsim4, "{kind}");
+        assert_ne!(
+            saved_run.get(persisted_field),
+            direct_level1.get(persisted_field),
+            "{kind} saved modelPackage must reach the dispatched measure runs"
+        );
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn saved_bad_model_package_is_named_at_save_or_open() {
+    // Robust to either surface: the store validator may refuse a bad
+    // stored `modelPackage` at save (`-32602` from `experiment.save`)
+    // or at open/synthesis on run (`-32001` corrupt spec, or the
+    // dispatched handler's `-32602`); every surface must name
+    // `modelPackage` (or the unknown-package wording) and store/run
+    // nothing.
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let names_model_package = |message: &str| {
+        message.contains("modelPackage") || message.contains("unknown model package")
+    };
+
+    // Wrong-typed at save.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            1,
+            "experiment.save",
+            "{\"name\":\"bad-mp-type\",\"spec\":{\"kind\":\"corners\",\"spec\":\
+             {\"schematic\":\"divider\",\"param\":\"rval\",\"values\":[\"1k\"],\
+             \"measure\":\"out\",\"modelPackage\":42}}}",
+        )],
+    );
+    if responses[0].get("error").is_some() {
+        assert!(
+            matches!(error_code(&responses[0]), -32602 | -32001),
+            "{responses:?}"
+        );
+        assert!(
+            names_model_package(error_message(&responses[0])),
+            "{}",
+            error_message(&responses[0])
+        );
+        assert!(
+            !ExperimentStore::path(&root, "bad-mp-type")
+                .unwrap()
+                .exists()
+        );
+    } else {
+        // Save accepted it as an extra key: the run must refuse it.
+        let responses = serve(
+            &server,
+            &[tool_call(2, "experiment.run", "{\"name\":\"bad-mp-type\"}")],
+        );
+        assert!(
+            matches!(error_code(&responses[0]), -32602 | -32001),
+            "{responses:?}"
+        );
+        assert!(
+            names_model_package(error_message(&responses[0])),
+            "{}",
+            error_message(&responses[0])
+        );
+    }
+
+    // Unknown name in a hand-written stored file: refused at open /
+    // synthesis / dispatch, naming the package problem either way.
+    let directory = ExperimentStore::root(&root);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("bad-mp-name.json"),
+        "{\"kind\":\"corners\",\"spec\":{\"schematic\":\"divider\",\"param\":\"rval\",\
+         \"values\":[\"1k\"],\"measure\":\"out\",\"modelPackage\":\"acme\"}}",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(3, "experiment.run", "{\"name\":\"bad-mp-name\"}")],
+    );
+    assert!(
+        matches!(error_code(&responses[0]), -32602 | -32001),
+        "{responses:?}"
+    );
+    let message = error_message(&responses[0]);
+    assert!(names_model_package(message), "{message}");
+    assert!(message.contains("acme"), "{message}");
     let _ = std::fs::remove_dir_all(root);
 }

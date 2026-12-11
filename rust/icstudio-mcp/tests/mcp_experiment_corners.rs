@@ -958,3 +958,158 @@ fn corners_tool_list_entry_advertises_temperature_celsius() {
     assert!(description.contains("measure"), "{description}");
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn corners_model_package_bsim4_electrical_direction_and_temperature_compose() {
+    // Card-derived hot direction (derived in full in the temperature
+    // test above): KT1 < 0 lowers Vth ~98 mV at 125 C and UTE < 0
+    // scales mobility by ~0.65, netting a risen drain current and a
+    // fallen drain node at this bias.
+    let package = icstudio_models::DeviceModelPackage::open_demo_bsim4();
+    let card = match package.device("nmos") {
+        Some(icstudio_models::DeviceModel::Bsim4(card)) => card,
+        other => panic!("open_demo_bsim4 nmos must be a BSIM4 card: {other:?}"),
+    };
+    assert!(
+        card.kt1 < 0.0 && card.ute < 0.0,
+        "KT1 {} UTE {}",
+        card.kt1,
+        card.ute
+    );
+    let hot_kelvin = 125.0 + 273.15;
+    assert!(
+        ((card.kt1 * (hot_kelvin - card.temperature_k)) + 0.098).abs() < 1e-6,
+        "Vth shift at 125 C must be about -98 mV"
+    );
+    assert!(
+        (0.6..0.7).contains(&(hot_kelvin / card.temperature_k).powf(card.ute)),
+        "mobility factor at 125 C must be about 0.65"
+    );
+
+    let root = bsim_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Direction reference at the fixture's default bias, through
+    // `simulate`: BSIM4's drain sits above Level-1's, and the BSIM4
+    // hot drain falls well below its nominal drain.
+    let sim_responses = serve(
+        &server,
+        &[
+            tool_call(1, "simulate", "{\"name\":\"bsimnmos\",\"analysis\":\"op\"}"),
+            tool_call(
+                2,
+                "simulate",
+                "{\"name\":\"bsimnmos\",\"analysis\":\"op\",\
+                 \"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+            tool_call(
+                3,
+                "simulate",
+                "{\"name\":\"bsimnmos\",\"analysis\":\"op\",\
+                 \"modelPackage\":\"open_demo_bsim4\",\"temperatureCelsius\":125}",
+            ),
+        ],
+    );
+    let sim_level1 = simulate_node_voltage(structured(&sim_responses[0]), "d");
+    let sim_bsim4 = simulate_node_voltage(structured(&sim_responses[1]), "d");
+    let sim_hot = simulate_node_voltage(structured(&sim_responses[2]), "d");
+    assert!(
+        sim_bsim4 > sim_level1 + 0.01,
+        "BSIM4 drain {sim_bsim4} must sit above Level-1 drain {sim_level1}"
+    );
+    assert!(
+        sim_hot < sim_bsim4 - 0.05,
+        "BSIM4 hot drain {sim_hot} should fall well below nominal {sim_bsim4}"
+    );
+
+    let sweep = |suffix: &str| {
+        format!(
+            "{{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+             \"values\":[\"5k\",\"10k\",\"20k\"],\"measure\":\"d\"{suffix}}}"
+        )
+    };
+    let responses = serve(
+        &server,
+        &[
+            tool_call(10, "experiment.corners", &sweep("")),
+            tool_call(
+                11,
+                "experiment.corners",
+                &sweep(",\"modelPackage\":\"open_demo_bsim4\""),
+            ),
+            tool_call(
+                12,
+                "experiment.corners",
+                &sweep(",\"modelPackage\":\"open_demo_bsim4\",\"temperatureCelsius\":125"),
+            ),
+        ],
+    );
+    let level1_values = corner_values(structured(&responses[0]));
+    let bsim4_values = corner_values(structured(&responses[1]));
+    let hot_values = corner_values(structured(&responses[2]));
+    for body in [
+        structured(&responses[0]),
+        structured(&responses[1]),
+        structured(&responses[2]),
+    ] {
+        assert!(body.get("modelPackage").is_none(), "{body:?}");
+        assert_eq!(body.get("failed").and_then(JsonValue::as_i64), Some(0));
+    }
+    // Every swept corner moves Level-1 -> BSIM4 in the `simulate`
+    // direction (the package is electrically real in the sweep, not
+    // just at the default bias).
+    for (level1, bsim4) in level1_values.iter().zip(&bsim4_values) {
+        assert_eq!(
+            bsim4 > level1,
+            sim_bsim4 > sim_level1,
+            "corner Level-1 {level1} vs BSIM4 {bsim4}"
+        );
+        assert!(
+            (bsim4 - level1).abs() > 0.005,
+            "corner Level-1 {level1} vs BSIM4 {bsim4} must differ materially"
+        );
+    }
+    // BSIM4 + 125 C composes: every hot corner falls in the
+    // card-derived direction from its nominal BSIM4 value.
+    for (nominal, hot) in bsim4_values.iter().zip(&hot_values) {
+        assert!(
+            *hot < *nominal - 0.02,
+            "hot BSIM4 corner {hot} should fall below nominal {nominal}"
+        );
+    }
+
+    // Absent/explicit Level-1 is byte-identical legacy, persisted run
+    // identity included (spice always folds the model package in).
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                20,
+                "experiment.corners",
+                "{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+                 \"values\":[\"10k\"],\"measure\":\"d\",\"persist\":true}",
+            ),
+            tool_call(
+                21,
+                "experiment.corners",
+                "{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+                 \"values\":[\"10k\"],\"measure\":\"d\",\"persist\":true,\
+                 \"modelPackage\":\"open_demo_level1\"}",
+            ),
+            tool_call(
+                22,
+                "experiment.corners",
+                "{\"schematic\":\"bsimnmos\",\"param\":\"rval\",\
+                 \"values\":[\"10k\"],\"measure\":\"d\",\"persist\":true,\
+                 \"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+        ],
+    );
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    assert_ne!(
+        structured(&responses[2]).get("persistedRuns"),
+        structured(&responses[0]).get("persistedRuns"),
+        "the model package must fold into the persisted run identity"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

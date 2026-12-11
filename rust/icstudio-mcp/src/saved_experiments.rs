@@ -436,7 +436,11 @@ impl McpServer {
     /// the one-shot argv instead). A corners spec's optional
     /// `temperatureCelsius` passes through when present (absent stays
     /// absent), so a saved hot run measures and records history exactly
-    /// like the direct hot call.
+    /// like the direct hot call; likewise every kind's optional
+    /// `modelPackage` passes through in its stored source text when
+    /// present (absent stays absent), so a saved BSIM4 run measures,
+    /// persists, and records history exactly like the direct BSIM4
+    /// call.
     ///
     /// A missing or wrong-typed `name` is an invalid parameter (`-32602`).
     /// With no active project the tool reports `-32003`. An unknown name
@@ -587,6 +591,28 @@ fn experiment_optional_temperature(
     }
 }
 
+/// The `,"modelPackage":"<name>"` fragment for a stored spec, when
+/// present (absent stays absent); a wrong-typed or unknown stored
+/// value is an invalid-spec synthesis failure naming `modelPackage`
+/// (in integrated flows the store's open-time shallow validation
+/// reports it first, as a corrupt file).
+fn experiment_optional_model_package(
+    spec: &JsonValue,
+) -> Result<Option<String>, ExperimentRunArgumentsError> {
+    match spec.get("modelPackage") {
+        Some(value) => {
+            let name = experiment_string_value(value, "modelPackage")?;
+            if icstudio_spice::device_model_package(name).is_none() {
+                return Err(ExperimentRunArgumentsError::InvalidSpec(format!(
+                    "invalid 'modelPackage': unknown model package '{name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                )));
+            }
+            Ok(Some(format!(",\"modelPackage\":{}", json_string(name))))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Converts a validated stored spec into the argument object of the
 /// corresponding one-shot experiment tool, mirroring the CLI's
 /// `experiment_setup_argv` cleaning exactly: only known fields are kept
@@ -601,7 +627,11 @@ fn experiment_optional_temperature(
 /// text when present (absent stays absent); a wrong-typed/non-finite
 /// stored value is an invalid-spec synthesis failure, and an
 /// at/below-absolute-zero value is refused by the dispatched handler as
-/// `-32602` naming `temperatureCelsius`.
+/// `-32602` naming `temperatureCelsius`. Every kind's optional
+/// `modelPackage` likewise passes through when present (absent stays
+/// absent); a wrong-typed or unknown stored value is an invalid-spec
+/// synthesis failure naming `modelPackage` (in practice the store's
+/// open-time validation reports it first).
 fn experiment_run_arguments(
     stored: &StoredExperiment,
 ) -> Result<JsonValue, ExperimentRunArgumentsError> {
@@ -631,6 +661,9 @@ fn experiment_run_arguments(
             // validation reports it first when it knows the field.
             if let Some(temperature) = experiment_optional_temperature(spec)? {
                 text.push_str(&temperature);
+            }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -668,6 +701,9 @@ fn experiment_run_arguments(
             }
             if let Some(temperature) = experiment_optional_temperature(spec)? {
                 text.push_str(&temperature);
+            }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
@@ -723,6 +759,9 @@ fn experiment_run_arguments(
             if let Some(temperature) = experiment_optional_temperature(spec)? {
                 text.push_str(&temperature);
             }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
+            }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?
             {
@@ -752,6 +791,9 @@ fn experiment_run_arguments(
             }
             if let Some(temperature) = experiment_optional_temperature(spec)? {
                 text.push_str(&temperature);
+            }
+            if let Some(model_package) = experiment_optional_model_package(spec)? {
+                text.push_str(&model_package);
             }
             if let Some(persist) = experiment_optional_bool(spec, "persist")
                 .map_err(|_| ExperimentRunArgumentsError::InvalidPersist)?

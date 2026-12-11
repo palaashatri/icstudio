@@ -943,7 +943,13 @@ impl McpServer {
     /// exactly as `simulate` converts it ([`optional_temperature_celsius_k`]):
     /// a present value (including `null`) must be finite and convert to a
     /// positive kelvin temperature, otherwise `-32602` naming
-    /// `temperatureCelsius`, before the active-project check. With no
+    /// `temperatureCelsius`, before the active-project check.
+    /// `modelPackage` is an optional string naming `open_demo_level1`
+    /// (the default) or `open_demo_bsim4`, validated exactly like
+    /// `simulate`'s `modelPackage` ([`optional_model_package`]): a
+    /// wrong-typed or unknown value is `-32602` naming `modelPackage`
+    /// (unknown echoing the expected set), before the active-project
+    /// check. With no
     /// active project the tool reports `-32003`. An unknown schematic is a
     /// named `-32001` (`unknown schematic '<name>'; available: ...`, the
     /// CLI `open_stored_schematic` wording) before any simulation, and an
@@ -959,8 +965,8 @@ impl McpServer {
     /// measure closure mirrors the CLI exactly: overridden copy via
     /// [`Schematic::with_overridden_parameters`], flattened over the
     /// project library with the named schematic replaced by its overridden
-    /// copy, MOSFET model checks against the default device and model
-    /// packages, operating point via
+    /// copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
     /// `run_netlist_simulation_with_temperature` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
@@ -969,12 +975,14 @@ impl McpServer {
     /// byte-identical output included), and node-voltage extraction with
     /// per-corner errors naming the measure node and the available nodes.
     /// A present temperature is electrically real only for models that
-    /// consume one (BSIM4-subset cards, Verilog-A); this tool pins the
-    /// default `open_demo_level1` model package, whose card has no
-    /// temperature coefficient and which the tool does not let callers
-    /// change, so through this tool a present temperature changes the
-    /// corner's carried value, the history descriptor (below), and the
-    /// persisted run identity, but not Level-1 measured values.
+    /// consume one (BSIM4-subset cards, Verilog-A); with the default
+    /// `open_demo_level1` model package, whose card has no temperature
+    /// coefficient, a present temperature changes the corner's carried
+    /// value, the history descriptor (below), and the persisted run
+    /// identity, but not Level-1 measured values, while the optional
+    /// `modelPackage` argument selects `open_demo_bsim4`, for which
+    /// both the package and the temperature are electrically real
+    /// (absent/explicit level1 is byte-identical legacy).
     /// Corners are measured with
     /// [`icstudio_experiment::run_corners_checked`], so a failing corner is
     /// reported in its own slot and does not abort the sweep. The measure
@@ -1018,7 +1026,11 @@ impl McpServer {
     /// `,"temperatureCelsius":<value>` with the value in the shared
     /// [`experiment_history_number`] spelling, so exactly the
     /// temperature-bearing inputs hash differently and legacy hashes are
-    /// untouched. A recording failure is silent best-effort and never
+    /// untouched. A non-default `modelPackage` appends
+    /// `,"modelPackage":"<name>"` last, after the temperature field
+    /// when present (see [`with_optional_model_package`]);
+    /// absent/explicit `open_demo_level1` leaves the descriptor
+    /// byte-identical. A recording failure is silent best-effort and never
     /// fails the call (this gateway has no stderr-warning convention, so
     /// — unlike the CLI — nothing is surfaced and the output shape is
     /// unchanged).
@@ -1065,6 +1077,17 @@ impl McpServer {
         let (temperature_celsius_argument, temperature_k) = match temperature {
             Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
             None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
             return error_response(
@@ -1161,12 +1184,12 @@ impl McpServer {
                 model_overrides: BTreeMap::new(),
             })
             .collect();
-        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+        let Some(models) = device_model_package(&model_package_name) else {
             return error_response(
                 id,
                 -32001,
                 &format!(
-                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ),
             );
         };
@@ -1345,9 +1368,17 @@ impl McpServer {
         // absent; when present, one trailing field is appended after
         // `measure`, `,"temperatureCelsius":<value>` in the shared
         // history number spelling, before the closing brace.
-        let corners_descriptor = with_optional_temperature_celsius(
-            experiment_history_corners_descriptor(&schematic_name, &parameter, &values, &measure),
-            temperature_celsius_argument,
+        let corners_descriptor = with_optional_model_package(
+            with_optional_temperature_celsius(
+                experiment_history_corners_descriptor(
+                    &schematic_name,
+                    &parameter,
+                    &values,
+                    &measure,
+                ),
+                temperature_celsius_argument,
+            ),
+            &model_package_name,
         );
         record_experiment_history(
             active,
@@ -1383,7 +1414,13 @@ impl McpServer {
     /// ([`optional_temperature_celsius_k`]): a present value (including
     /// `null`) must be finite and convert to a positive kelvin
     /// temperature, otherwise `-32602` naming `temperatureCelsius`,
-    /// before the active-project check. Each variation is exactly
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// Each variation is exactly
     /// `{parameter, uniform:{low,high}}`
     /// or `{parameter, normal:{mean,stddev}}` — one distribution object
     /// with finite numbers and no other fields — and a parameter may be
@@ -1401,8 +1438,8 @@ impl McpServer {
     /// formatted by `Display` in ABSOLUTE base units (no suffix scaling,
     /// so `uniform` 1000..3000 for a resistor draws ohms), flattened over
     /// the project library with the named schematic replaced by its
-    /// overridden copy, MOSFET model checks against the default device and
-    /// model packages, operating point via
+    /// overridden copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
     /// `run_netlist_simulation_with_temperature` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
@@ -1411,12 +1448,14 @@ impl McpServer {
     /// byte-identical output included), and node-voltage extraction with
     /// per-sample errors naming the measure node and the available
     /// nodes. A present temperature is electrically real only for models
-    /// that consume one (BSIM4-subset cards, Verilog-A); this tool pins
-    /// the default `open_demo_level1` model package, whose card has no
-    /// temperature coefficient and which the tool does not let callers
-    /// change, so through this tool a present temperature changes the
+    /// that consume one (BSIM4-subset cards, Verilog-A); with the
+    /// default `open_demo_level1` model package, whose card has no
+    /// temperature coefficient, a present temperature changes the
     /// history descriptor (below) and the persisted run identity, but
-    /// not Level-1 measured values. The measure
+    /// not Level-1 measured values, while the optional `modelPackage`
+    /// argument selects `open_demo_bsim4`, for which both the package
+    /// and the temperature are electrically real (absent/explicit
+    /// level1 is byte-identical legacy). The measure
     /// is taken from a first non-persisted run; only when `persist` is
     /// true and the measure succeeded is the identical operating point
     /// re-run through the same entry point with `persist=true` (the
@@ -1459,7 +1498,11 @@ impl McpServer {
     /// `inputHash` descriptor is the shared store's legacy montecarlo
     /// descriptor byte-for-byte when `temperatureCelsius` is absent;
     /// when present, `,"temperatureCelsius":<value>` is appended last
-    /// (see [`with_optional_temperature_celsius`]).
+    /// (see [`with_optional_temperature_celsius`]). A non-default
+    /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
+    /// the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical.
     pub(crate) fn experiment_montecarlo_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_montecarlo_tool_with_setup(id, arguments, None)
     }
@@ -1506,6 +1549,17 @@ impl McpServer {
         let (temperature_celsius_argument, temperature_k) = match temperature {
             Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
             None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
             return error_response(
@@ -1571,15 +1625,18 @@ impl McpServer {
         }
         // Canonical descriptor for the history `inputHash`, built
         // before the variations move into the Monte Carlo run.
-        let descriptor = with_optional_temperature_celsius(
-            experiment_history_montecarlo_descriptor(
-                &schematic_name,
-                &measure,
-                seed,
-                samples_count,
-                &experiment_history_variations(&variations),
+        let descriptor = with_optional_model_package(
+            with_optional_temperature_celsius(
+                experiment_history_montecarlo_descriptor(
+                    &schematic_name,
+                    &measure,
+                    seed,
+                    samples_count,
+                    &experiment_history_variations(&variations),
+                ),
+                temperature_celsius_argument,
             ),
-            temperature_celsius_argument,
+            &model_package_name,
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -1587,12 +1644,12 @@ impl McpServer {
             variations,
         };
         let draws = experiment.samples();
-        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+        let Some(models) = device_model_package(&model_package_name) else {
             return error_response(
                 id,
                 -32001,
                 &format!(
-                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ),
             );
         };
@@ -1814,7 +1871,13 @@ impl McpServer {
     /// ([`optional_temperature_celsius_k`]): a present value (including
     /// `null`) must be finite and convert to a positive kelvin
     /// temperature, otherwise `-32602` naming `temperatureCelsius`,
-    /// before the active-project check. `low == high` is allowed and
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// `low == high` is allowed and
     /// means an exact-value pass.
     /// With no active project the
     /// tool reports `-32003`. An unknown schematic is a named `-32001`
@@ -1833,7 +1896,8 @@ impl McpServer {
     /// suffix scaling, so `uniform` 1000..3000 for a resistor draws ohms),
     /// flattened over the project library with the named schematic
     /// replaced by its overridden copy, MOSFET model checks against the
-    /// default device and model packages, operating point via
+    /// default device package and the selected model package,
+    /// operating point via
     /// `run_netlist_simulation_with_temperature` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
@@ -1842,12 +1906,14 @@ impl McpServer {
     /// byte-identical output included), and node-voltage extraction with
     /// per-draw errors naming the measure node and the available nodes.
     /// A present temperature is electrically real only for models that
-    /// consume one (BSIM4-subset cards, Verilog-A); this tool pins the
-    /// default `open_demo_level1` model package, whose card has no
-    /// temperature coefficient and which the tool does not let callers
-    /// change, so through this tool a present temperature changes the
-    /// history descriptor (below) and the persisted run identity, but
-    /// not Level-1 measured values. The
+    /// consume one (BSIM4-subset cards, Verilog-A); with the default
+    /// `open_demo_level1` model package, whose card has no temperature
+    /// coefficient, a present temperature changes the history
+    /// descriptor (below) and the persisted run identity, but not
+    /// Level-1 measured values, while the optional `modelPackage`
+    /// argument selects `open_demo_bsim4`, for which both the package
+    /// and the temperature are electrically real (absent/explicit
+    /// level1 is byte-identical legacy). The
     /// measure is taken from a first non-persisted run; only when
     /// `persist` is true and the measure succeeded is the identical
     /// operating point re-run through the same entry point with
@@ -1912,7 +1978,12 @@ impl McpServer {
     /// shared store's legacy yield descriptor byte-for-byte when
     /// `temperatureCelsius` is absent; when present,
     /// `,"temperatureCelsius":<value>` is appended last (after `spec`;
-    /// see [`with_optional_temperature_celsius`]). Numbers are rendered
+    /// see [`with_optional_temperature_celsius`]). A non-default
+    /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
+    /// the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical.
+    /// Numbers are rendered
     /// exactly as `experiment.corners` renders them
     /// ([`experiment_corner_number`]: `0` for zero, otherwise the full
     /// `Display` text; a non-finite value becomes `null`).
@@ -1966,6 +2037,17 @@ impl McpServer {
         let (temperature_celsius_argument, temperature_k) = match temperature {
             Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
             None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
             return error_response(
@@ -2031,17 +2113,20 @@ impl McpServer {
         }
         // Canonical descriptor for the history `inputHash`, built
         // before the variations move into the Monte Carlo run.
-        let descriptor = with_optional_temperature_celsius(
-            experiment_history_yield_descriptor(
-                &schematic_name,
-                &measure,
-                seed,
-                samples_count,
-                &experiment_history_variations(&variations),
-                spec_low,
-                spec_high,
+        let descriptor = with_optional_model_package(
+            with_optional_temperature_celsius(
+                experiment_history_yield_descriptor(
+                    &schematic_name,
+                    &measure,
+                    seed,
+                    samples_count,
+                    &experiment_history_variations(&variations),
+                    spec_low,
+                    spec_high,
+                ),
+                temperature_celsius_argument,
             ),
-            temperature_celsius_argument,
+            &model_package_name,
         );
         let experiment = icstudio_experiment::MonteCarlo {
             seed,
@@ -2049,12 +2134,12 @@ impl McpServer {
             variations,
         };
         let draws = experiment.samples();
-        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+        let Some(models) = device_model_package(&model_package_name) else {
             return error_response(
                 id,
                 -32001,
                 &format!(
-                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ),
             );
         };
@@ -2262,7 +2347,13 @@ impl McpServer {
     /// ([`optional_temperature_celsius_k`]): a present value (including
     /// `null`) must be finite and convert to a positive kelvin
     /// temperature, otherwise `-32602` naming `temperatureCelsius`,
-    /// before the active-project check. With no active project
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// With no active project
     /// the tool reports `-32003`.
     /// An unknown schematic is a named `-32001`
     /// (`unknown schematic '<name>'; available: ...`, the CLI
@@ -2299,8 +2390,8 @@ impl McpServer {
     /// (formatted with `Display` in ABSOLUTE base units, no suffix
     /// scaling, so 500 to 3000 for a resistor is ohms), flattened over
     /// the project library with the named schematic replaced by its
-    /// overridden copy, MOSFET model checks against the default device
-    /// and model packages, operating point via
+    /// overridden copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
     /// `run_netlist_simulation_with_temperature` at
     /// [`AccuracyMode::Moderate`] with the dense solver and this call's
     /// temperature (`Some(kelvin)` when `temperatureCelsius` is present,
@@ -2308,12 +2399,14 @@ impl McpServer {
     /// `run_netlist_simulation_with_solver` behaviour and run identity,
     /// byte-identical output included), and node-voltage extraction. A
     /// present temperature is electrically real only for models that
-    /// consume one (BSIM4-subset cards, Verilog-A); this tool pins the
-    /// default `open_demo_level1` model package, whose card has no
-    /// temperature coefficient and which the tool does not let callers
-    /// change, so through this tool a present temperature changes the
-    /// history descriptor (below) and the persisted run identity, but
-    /// not Level-1 measured values. The objective
+    /// consume one (BSIM4-subset cards, Verilog-A); with the default
+    /// `open_demo_level1` model package, whose card has no temperature
+    /// coefficient, a present temperature changes the history
+    /// descriptor (below) and the persisted run identity, but not
+    /// Level-1 measured values, while the optional `modelPackage`
+    /// argument selects `open_demo_bsim4`, for which both the package
+    /// and the temperature are electrically real (absent/explicit
+    /// level1 is byte-identical legacy). The objective
     /// is `(voltage - target)^2`. A missing or non-finite measure node is
     /// an `Err` naming the node and the available nodes, so `minimize`
     /// stops the run keeping the accepted state, exactly as the library
@@ -2370,7 +2463,11 @@ impl McpServer {
     /// is the shared store's legacy optimize descriptor byte-for-byte
     /// when `temperatureCelsius` is absent; when present,
     /// `,"temperatureCelsius":<value>` is appended last (see
-    /// [`with_optional_temperature_celsius`]).
+    /// [`with_optional_temperature_celsius`]). A non-default
+    /// `modelPackage` appends `,"modelPackage":"<name>"` last, after
+    /// the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical.
     pub(crate) fn experiment_optimize_tool(&self, id: &str, arguments: &JsonValue) -> String {
         self.experiment_optimize_tool_with_setup(id, arguments, None)
     }
@@ -2423,6 +2520,17 @@ impl McpServer {
         let (temperature_celsius_argument, temperature_k) = match temperature {
             Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
             None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
             return error_response(
@@ -2496,16 +2604,19 @@ impl McpServer {
         // Canonical descriptor for the history `inputHash`: the
         // parameter specs (sorted by the shared builder) plus the
         // target and tuning values actually run.
-        let descriptor = with_optional_temperature_celsius(
-            experiment_history_optimize_descriptor(
-                &schematic_name,
-                &measure,
-                target,
-                &descriptor_specs,
-                max_iterations,
-                tolerance,
+        let descriptor = with_optional_model_package(
+            with_optional_temperature_celsius(
+                experiment_history_optimize_descriptor(
+                    &schematic_name,
+                    &measure,
+                    target,
+                    &descriptor_specs,
+                    max_iterations,
+                    tolerance,
+                ),
+                temperature_celsius_argument,
             ),
-            temperature_celsius_argument,
+            &model_package_name,
         );
         let declared: Vec<String> = stored.parameters().keys().cloned().collect();
         for name in actual_bounds.keys() {
@@ -2521,12 +2632,12 @@ impl McpServer {
                 );
             }
         }
-        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+        let Some(models) = device_model_package(&model_package_name) else {
             return error_response(
                 id,
                 -32001,
                 &format!(
-                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ),
             );
         };
@@ -2767,7 +2878,13 @@ impl McpServer {
     /// ([`optional_temperature_celsius_k`]): a present value (including
     /// `null`) must be finite and convert to a positive kelvin
     /// temperature, otherwise `-32602` naming `temperatureCelsius`,
-    /// before the active-project check. With no active project
+    /// before the active-project check. `modelPackage` is an optional
+    /// string naming `open_demo_level1` (the default) or
+    /// `open_demo_bsim4`, validated exactly like `simulate`'s
+    /// `modelPackage` ([`optional_model_package`]): a wrong-typed or
+    /// unknown value is `-32602` naming `modelPackage` (unknown
+    /// echoing the expected set), before the active-project check.
+    /// With no active project
     /// the tool reports `-32003`. An
     /// unknown schematic is a named `-32001` (`unknown schematic '<name>';
     /// available: ...`, the CLI `open_stored_schematic` wording) before any
@@ -2785,8 +2902,8 @@ impl McpServer {
     /// strings. Every evaluation takes an in-memory copy via
     /// [`Schematic::with_overridden_parameters`], flattened over the
     /// project library with the named schematic replaced by its overridden
-    /// copy, MOSFET model checks against the default device and model
-    /// packages, operating point via
+    /// copy, MOSFET model checks against the default device package and the
+    /// selected model package, operating point via
     /// `run_netlist_simulation_with_temperature`
     /// at [`AccuracyMode::Moderate`] with the dense solver and this
     /// call's temperature (`Some(kelvin)` when `temperatureCelsius` is
@@ -2795,11 +2912,13 @@ impl McpServer {
     /// byte-identical output included), and
     /// node-voltage extraction. A present temperature is electrically
     /// real only for models that consume one (BSIM4-subset cards,
-    /// Verilog-A); this tool pins the default `open_demo_level1` model
-    /// package, whose card has no temperature coefficient and which the
-    /// tool does not let callers change, so through this tool a present
-    /// temperature changes the history descriptor (below) and the
-    /// persisted run identity, but not Level-1 measured values. The
+    /// Verilog-A); with the default `open_demo_level1` model package,
+    /// whose card has no temperature coefficient, a present temperature
+    /// changes the history descriptor (below) and the persisted run
+    /// identity, but not Level-1 measured values, while the optional
+    /// `modelPackage` argument selects `open_demo_bsim4`, for which
+    /// both the package and the temperature are electrically real
+    /// (absent/explicit level1 is byte-identical legacy). The
     /// stored schematic is never modified.
     /// Any evaluation failure (nominal or perturbed), a non-finite
     /// perturbed value or step, or a non-finite gradient fails the WHOLE
@@ -2854,7 +2973,11 @@ impl McpServer {
     /// history `inputHash` descriptor is the shared store's legacy
     /// sensitivity descriptor byte-for-byte when `temperatureCelsius`
     /// is absent; when present, `,"temperatureCelsius":<value>` is
-    /// appended last (see [`with_optional_temperature_celsius`]).
+    /// appended last (see [`with_optional_temperature_celsius`]). A
+    /// non-default `modelPackage` appends `,"modelPackage":"<name>"`
+    /// last, after the temperature field when present (see
+    /// [`with_optional_model_package`]); absent/explicit
+    /// `open_demo_level1` leaves the descriptor byte-identical.
     /// Numbers are rendered exactly as `experiment.corners` renders
     /// them ([`experiment_corner_number`]).
     pub(crate) fn experiment_sensitivity_tool(&self, id: &str, arguments: &JsonValue) -> String {
@@ -2899,6 +3022,17 @@ impl McpServer {
         let (temperature_celsius_argument, temperature_k) = match temperature {
             Some((celsius, kelvin)) => (Some(celsius), Some(kelvin)),
             None => (None, None),
+        };
+        // Optional model package, validated exactly like `simulate`'s
+        // `modelPackage` (`-32602` naming the argument, before the
+        // active-project check). Absent/explicit `open_demo_level1`
+        // resolves the same models as the legacy pinned default, so
+        // output, run identity, and history descriptor stay
+        // byte-identical; a non-default package composes with the
+        // temperature threaded above.
+        let model_package_name = match optional_model_package(arguments) {
+            Ok(name) => name,
+            Err(message) => return error_response(id, -32602, &message),
         };
         if schematic_name.is_empty() {
             return error_response(
@@ -3023,12 +3157,12 @@ impl McpServer {
             };
             nominal_parameters.insert(parameter.clone(), value);
         }
-        let Some(models) = device_model_package(DEFAULT_MODEL_PACKAGE) else {
+        let Some(models) = device_model_package(&model_package_name) else {
             return error_response(
                 id,
                 -32001,
                 &format!(
-                    "unknown model package '{DEFAULT_MODEL_PACKAGE}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                    "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ),
             );
         };
@@ -3282,14 +3416,17 @@ impl McpServer {
                     "{{\"nominal\":{}}}",
                     experiment_corner_number(nominal_output)
                 )),
-                input_hash: experiment_history_input_hash(&with_optional_temperature_celsius(
-                    experiment_history_sensitivity_descriptor(
-                        &schematic_name,
-                        &measure,
-                        &nominal_parameters,
-                        step_scale,
+                input_hash: experiment_history_input_hash(&with_optional_model_package(
+                    with_optional_temperature_celsius(
+                        experiment_history_sensitivity_descriptor(
+                            &schematic_name,
+                            &measure,
+                            &nominal_parameters,
+                            step_scale,
+                        ),
+                        temperature_celsius_argument,
                     ),
-                    temperature_celsius_argument,
+                    &model_package_name,
                 )),
             },
         );
@@ -4584,6 +4721,49 @@ fn with_optional_temperature_celsius(descriptor: String, celsius: Option<f64>) -
         }
         None => descriptor,
     }
+}
+
+/// Reads the optional `modelPackage` argument, mirroring `simulate`'s
+/// `modelPackage`: absent is the default `open_demo_level1`; a present
+/// value must be a string naming exactly `open_demo_level1` or
+/// `open_demo_bsim4` (the names [`device_model_package`] accepts). Every
+/// refusal is `-32602` naming `modelPackage`; an unknown name echoes the
+/// expected set in the spice/simulate wording. Callers validate this
+/// before the active-project check, exactly like `simulate`.
+fn optional_model_package(object: &JsonValue) -> Result<String, String> {
+    match optional_string(object, "modelPackage") {
+        Ok(Some(name)) if device_model_package(&name).is_some() => Ok(name),
+        Ok(Some(name)) => Err(format!(
+            "invalid 'modelPackage': unknown model package '{name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
+        )),
+        Ok(None) => Ok(DEFAULT_MODEL_PACKAGE.to_string()),
+        Err(_) => Err(
+            "'modelPackage' must be a string; expected 'open_demo_level1' or 'open_demo_bsim4'"
+                .to_string(),
+        ),
+    }
+}
+
+/// Appends `,"modelPackage":"<name>"` as the last field of a history
+/// descriptor, but only when `model_package` differs from the default
+/// `open_demo_level1`: absent/explicit level1 leaves the legacy
+/// descriptor byte-identical (the spice run identity always folds the
+/// model package in, so explicit level1 equals absent there too),
+/// unlike `temperatureCelsius` presence-keying. Callers apply this
+/// after [`with_optional_temperature_celsius`], so the field lands
+/// last, after `temperatureCelsius` when present.
+fn with_optional_model_package(descriptor: String, model_package: &str) -> String {
+    if model_package == DEFAULT_MODEL_PACKAGE {
+        return descriptor;
+    }
+    let mut extended = descriptor;
+    debug_assert!(extended.ends_with('}'));
+    extended.pop();
+    extended.push_str(&format!(
+        ",\"modelPackage\":{}}}",
+        json_string(model_package)
+    ));
+    extended
 }
 
 fn optional_temperature_celsius_k(object: &JsonValue) -> Result<Option<(f64, f64)>, String> {

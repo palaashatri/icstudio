@@ -747,3 +747,97 @@ fn history_tool_list_entry_mirrors_the_corners_annotations() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn model_package_appends_last_to_the_descriptor_hash_only_when_non_default() {
+    // A non-default `modelPackage` appends `,"modelPackage":"<name>"`
+    // LAST (after `temperatureCelsius` when present) to each kind's
+    // legacy descriptor; absent/explicit `open_demo_level1` leaves
+    // the descriptor byte-identical (unlike temperature
+    // presence-keying, explicit level1 equals absent).
+    let root = parameterized_divider_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(1, "experiment.corners", CORNERS_ARGUMENTS),
+            tool_call(
+                2,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\
+                 \"modelPackage\":\"open_demo_level1\"}",
+            ),
+            tool_call(
+                3,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\
+                 \"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+            tool_call(
+                4,
+                "experiment.corners",
+                "{\"schematic\":\"divider\",\"param\":\"rval\",\
+                 \"values\":[\"1k\",\"2k\"],\"measure\":\"out\",\
+                 \"temperatureCelsius\":125,\"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+            tool_call(
+                5,
+                "experiment.montecarlo",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"temperatureCelsius\":125,\"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+            tool_call(
+                6,
+                "experiment.yield",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"seed\":42,\"samples\":2,\
+                 \"variations\":[{\"parameter\":\"rval\",\"uniform\":{\"low\":1000,\"high\":3000}}],\
+                 \"spec\":{\"low\":0.4,\"high\":0.6},\
+                 \"temperatureCelsius\":125,\"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+            tool_call(
+                7,
+                "experiment.optimize",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"target\":0.5,\
+                 \"parameters\":[{\"name\":\"rval\",\"low\":500,\"high\":2000,\"start\":1000},\
+                 {\"name\":\"r2val\",\"low\":500,\"high\":2000,\"start\":1000}],\
+                 \"temperatureCelsius\":125,\"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+            tool_call(
+                8,
+                "experiment.sensitivity",
+                "{\"schematic\":\"divider\",\"measure\":\"out\",\"parameters\":[\"rval\"],\
+                 \"temperatureCelsius\":125,\"modelPackage\":\"open_demo_bsim4\"}",
+            ),
+        ],
+    );
+    for response in &responses {
+        structured(response);
+    }
+    let records = history_records(&root);
+    assert_eq!(records.len(), 8);
+    let descriptors: [&[u8]; 8] = [
+        br#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        // Explicit level1: byte-identical to the absent descriptor.
+        br#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out"}"#,
+        br#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","modelPackage":"open_demo_bsim4"}"#,
+        br#"{"kind":"corners","schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","temperatureCelsius":125,"modelPackage":"open_demo_bsim4"}"#,
+        br#"{"kind":"montecarlo","schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":125,"modelPackage":"open_demo_bsim4"}"#,
+        br#"{"kind":"yield","schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.4,"high":0.6},"temperatureCelsius":125,"modelPackage":"open_demo_bsim4"}"#,
+        br#"{"kind":"optimize","schematic":"divider","measure":"out","target":0.5,"parameters":["r2val=500:2000:1000","rval=500:2000:1000"],"maxIterations":1000,"tolerance":0.00000001,"temperatureCelsius":125,"modelPackage":"open_demo_bsim4"}"#,
+        br#"{"kind":"sensitivity","schematic":"divider","measure":"out","parameters":[{"parameter":"rval","nominal":1000}],"stepScale":1,"temperatureCelsius":125,"modelPackage":"open_demo_bsim4"}"#,
+    ];
+    for (index, descriptor) in descriptors.iter().enumerate() {
+        assert_eq!(
+            records[index].get("inputHash").and_then(JsonValue::as_str),
+            Some(icstudio_platform::evidence::fnv1a64(descriptor).as_str()),
+            "record {index}"
+        );
+    }
+    assert_eq!(records[0].get("inputHash"), records[1].get("inputHash"));
+    assert_ne!(records[2].get("inputHash"), records[0].get("inputHash"));
+    assert_ne!(records[3].get("inputHash"), records[2].get("inputHash"));
+    let _ = std::fs::remove_dir_all(root);
+}
