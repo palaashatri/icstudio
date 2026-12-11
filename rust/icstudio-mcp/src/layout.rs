@@ -21,8 +21,10 @@
 //! overwrite policy; DEF export goes through
 //! [`icstudio_project::DefDesign::from_layout`] and
 //! [`icstudio_project::write_def`]). `layout.import` reads an OASIS, GDSII
-//! or DEF file (DEF import requires a `lef` path: converting a DEF design
-//! to a layout needs a LEF library), renames the parsed layout to the
+//! or DEF file (DEF import resolves its LEF library from an explicit
+//! `lef` path, else the workspace-attached stored technology, else an
+//! error: converting a DEF design to a layout needs a LEF library),
+//! renames the parsed layout to the
 //! requested name (the top cell is unchanged; for DEF the top stays the
 //! DEF design name), and stores it at revision 1 without clobbering an
 //! existing layout of the same name, mirroring the CLI `layout import`
@@ -37,11 +39,13 @@ use std::path::{Component, Path};
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
     DefDesign, Geometry, Layout, LayoutCell, LayoutShape, LayoutStore, LayoutStoreError,
-    PreferredDirection, Rect, RouterOptions, RoutingLayer, Transform, ViaSpec, parse_def,
-    parse_lef, read_gds, read_oasis, route_nets, write_def, write_gds, write_oasis,
+    LefLibrary, PreferredDirection, Rect, RouterOptions, RoutingLayer, TechnologyStore, Transform,
+    ViaSpec, parse_def, parse_lef, read_gds, read_oasis, route_nets, write_def, write_gds,
+    write_oasis,
 };
 use icstudio_schematic::{Schematic, SchematicStore};
 
+use crate::technology::attached_technology_name;
 use crate::tools::{
     json_array, json_string, optional_bool, optional_number, optional_string,
     reject_unknown_fields, required_string, required_u64, tool_result,
@@ -197,11 +201,14 @@ struct LayoutRouteOutcome {
 /// DEF export: `layout.export` with format `"def"` converts the stored
 /// layout with [`DefDesign::from_layout`] and writes it with [`write_def`].
 ///
-/// DEF import: `layout.import` with format `"def"` requires the `lef`
-/// argument (the `layout.import` handler requires `lef` for `def` and
-/// rejects it for `oasis|gds`), parses the DEF with [`parse_def`], the LEF
-/// with [`parse_lef`], and converts with [`DefDesign::to_layout`], which
-/// needs the LEF library. See the `layout.import` handler for exactly what
+/// DEF import: `layout.import` with format `"def"` resolves the LEF
+/// library from the `lef` argument when given, else from the
+/// workspace-attached stored technology (the handler rejects `lef`
+/// for `oasis|gds` and never consults the attachment there), parses
+/// the DEF with [`parse_def`], the LEF with [`parse_lef`] (or opens
+/// the attached technology with [`TechnologyStore::open`]), and
+/// converts with [`DefDesign::to_layout`], which needs the LEF
+/// library. See the `layout.import` handler for exactly what
 /// `to_layout` produces and what renaming the layout to `name` changes.
 /// This mirrors the CLI `LayoutFormat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,7 +241,9 @@ impl LayoutFormat {
 
     /// Parse a `layout.import` `format` value: `oasis|gds|def`. `def`
     /// is accepted here; the `layout.import` handler additionally
-    /// requires `lef` for it (and rejects `lef` for the other formats).
+    /// resolves a LEF library for it (explicit `lef`, else the
+    /// workspace-attached technology, else the requires-`lef` error;
+    /// `lef` is rejected for the other formats).
     fn parse_import(text: &str) -> Result<Self, String> {
         match text {
             "oasis" => Ok(LayoutFormat::Oasis),
@@ -264,7 +273,8 @@ impl LayoutFormat {
 
     /// Bytes-only reader for `oasis|gds` import. DEF import does not go
     /// through this reader: it needs the parsed LEF library, so the
-    /// `layout.import` handler handles `def` via [`def_layout_from_texts`].
+    /// `layout.import` handler handles `def` via
+    /// [`def_layout_from_texts`]/[`def_layout_from_library`].
     /// The `Def` arm is therefore unreachable from `layout.import`
     /// dispatch and stays an error rather than a silent mis-read.
     fn read(self, bytes: &[u8]) -> Result<Layout, icstudio_project::LayoutError> {
@@ -273,7 +283,8 @@ impl LayoutFormat {
             LayoutFormat::Gds => read_gds(bytes),
             LayoutFormat::Def => Err(icstudio_project::LayoutError(
                 "DEF layout import needs a LEF library and is handled by \
-                 `layout.import --format def` with a \"lef\" path, not by the bytes reader"
+                 `layout.import --format def` with a \"lef\" path or the \
+                 workspace-attached technology, not by the bytes reader"
                     .to_string(),
             )),
         }
@@ -301,6 +312,43 @@ fn def_layout_from_texts(
     let library =
         parse_lef(lef_text).map_err(|error| format!("invalid lef library '{lef}': {error}"))?;
     design.to_layout(&library).map_err(|error| {
+        format!("invalid def layout '{path}': cannot convert using lef library '{lef}': {error}")
+    })
+}
+
+/// The requires-`lef` invalid-parameter message for `layout.import`
+/// with format `"def"`, no explicit `lef`, and nothing attached. Kept
+/// in one place so every guard (no active project, nothing attached,
+/// the unreachable fallback guard) reports it byte-identically, as
+/// before the attached-technology fallback existed.
+const DEF_REQUIRES_LEF_MESSAGE: &str = "layout.import --format def requires --lef: format \"def\" requires a \
+     \"lef\" path (the LEF library DefDesign::to_layout converts against)";
+
+/// Converts DEF text against an already-open LEF library for
+/// `layout.import` with format `"def"` and no explicit `lef` (the
+/// workspace-attached stored technology, opened by the caller with
+/// [`TechnologyStore::open`]).
+///
+/// This is the library counterpart of [`def_layout_from_texts`]: the
+/// DEF is parsed and converted with [`DefDesign::to_layout`] exactly
+/// as there, so the result is identical to an explicit `lef` pointing
+/// at the same stored file. `lef` is the label named on a conversion
+/// failure; the caller passes the stored technology's
+/// project-relative path (`.icstudio/technology/<name>.lef`), the
+/// same string an explicit `lef` argument naming that file would
+/// carry. Parse failures name the DEF as given (`invalid def layout
+/// '<path>'`); a conversion failure carries the conversion error
+/// verbatim. Nothing is written by this helper: the caller stores
+/// only on success.
+fn def_layout_from_library(
+    def_text: &str,
+    library: &LefLibrary,
+    path: &str,
+    lef: &str,
+) -> Result<Layout, String> {
+    let design =
+        parse_def(def_text).map_err(|error| format!("invalid def layout '{path}': {error}"))?;
+    design.to_layout(library).map_err(|error| {
         format!("invalid def layout '{path}': cannot convert using lef library '{lef}': {error}")
     })
 }
@@ -2088,21 +2136,40 @@ impl McpServer {
     /// (`-32602`), as are missing or mistyped `name`/`format`/`path` fields,
     /// a mistyped `lef` field, and an unknown format (only `"oasis"`,
     /// `"gds"` and `"def"` are accepted). The optional `lef` argument is a
-    /// project-relative LEF library path validated the same way as `path`:
-    /// format `"def"` requires it (`-32602`), and it is rejected with
-    /// `"oasis"`/`"gds"` (`-32602`, a documented no-silent-ignore,
-    /// mirroring the CLI `--lef` discipline) before any file is read or
-    /// anything is stored. With no active project the tool reports
-    /// `-32003`. A missing file (`cannot read layout '<path>': ...` for the
-    /// DEF input, `cannot read lef library '<lef>': ...` for the LEF),
-    /// malformed bytes or text (`invalid <format> layout '<path>': ...`,
+    /// project-relative LEF library path validated the same way as `path`.
+    /// For format `"def"` the LEF library resolves by precedence:
+    /// an explicit `lef` wins unchanged; with no `lef`, the
+    /// workspace-attached stored technology
+    /// (`<active>/.icstudio/workspace.json` `attachedTechnology`,
+    /// extracted by the same code path as `technology.attached`, so a
+    /// malformed workspace file is the same named `-32001` there) is
+    /// opened with [`TechnologyStore::open`] and converted through
+    /// [`def_layout_from_library`], identically to an explicit `lef`
+    /// pointing at the same stored file; an attached name with
+    /// nothing stored under it is the store's
+    /// `unknown technology '<name>'` (`-32001`, the store-open mapping
+    /// the technology tools use); and with nothing attached the
+    /// requires-`lef` `-32602` is reported exactly as before this
+    /// fallback existed. The attachment is never consulted for
+    /// `"oasis"`/`"gds"`: `lef` there is rejected (`-32602`, a
+    /// documented no-silent-ignore, mirroring the CLI `--lef`
+    /// discipline) before any file is read or anything is stored,
+    /// and no `lef` there needs no library at all. With no active
+    /// project the tool reports `-32003`, except the nothing-attached
+    /// DEF case above, which keeps its requires-`lef` `-32602`
+    /// precedence. A missing file (`cannot read layout '<path>': ...`
+    /// for the DEF input, `cannot read lef library '<lef>': ...` for
+    /// an explicit LEF), malformed bytes or text
+    /// (`invalid <format> layout '<path>': ...`,
     /// `invalid lef library '<lef>': ...`), a DEF-to-layout conversion
-    /// failure (named against both files), an invalid layout after
-    /// renaming, and store failures are execution failures (`-32001`);
-    /// nothing is written in those cases. An existing layout of the same
-    /// name is refused by name (`-32001`) and left unchanged. On success
-    /// the response is the same bounded summary `layout.inspect` returns
-    /// for the stored layout.
+    /// failure (named against both files; for the fallback the LEF is
+    /// named by its stored path `.icstudio/technology/<name>.lef`),
+    /// an invalid layout after renaming, and store failures are
+    /// execution failures (`-32001`); nothing is written in those
+    /// cases. An existing layout of the same name is refused by name
+    /// (`-32001`) and left unchanged. On success the response is the
+    /// same bounded summary `layout.inspect` returns for the stored
+    /// layout.
     pub(crate) fn layout_import_tool(&self, id: &str, arguments: &JsonValue) -> String {
         let name = match required_string(arguments, "name") {
             Ok(name) => name,
@@ -2133,53 +2200,57 @@ impl McpServer {
             return error_response(id, -32602, &message);
         }
         // `lef` discipline, checked before any input is read or anything
-        // is stored: DEF import REQUIRES `lef` (the LEF library
-        // `DefDesign::to_layout` converts against), and `lef` with
-        // `oasis|gds` is an invalid-parameter error rather than a silent
-        // ignore.
-        match (layout_format, &lef) {
-            (LayoutFormat::Def, None) => {
-                return error_response(
-                    id,
-                    -32602,
-                    "layout.import --format def requires --lef: format \"def\" requires a \
-                     \"lef\" path (the LEF library DefDesign::to_layout converts against)",
-                );
-            }
-            (LayoutFormat::Oasis | LayoutFormat::Gds, Some(_)) => {
-                return error_response(
-                    id,
-                    -32602,
-                    "layout.import --lef requires --format def: \"lef\" is only accepted \
-                     with format \"def\"",
-                );
-            }
-            _ => {}
+        // is stored: `lef` with `oasis|gds` is an invalid-parameter
+        // error rather than a silent ignore. (DEF import's LEF source
+        // -- explicit `lef`, else the attached technology, else the
+        // requires-`lef` error -- resolves below, once the active
+        // project is known; the attachment is never consulted for
+        // `oasis|gds` or when `lef` is explicit.)
+        if matches!(layout_format, LayoutFormat::Oasis | LayoutFormat::Gds) && lef.is_some() {
+            return error_response(
+                id,
+                -32602,
+                "layout.import --lef requires --format def: \"lef\" is only accepted \
+                 with format \"def\"",
+            );
         }
         let Some(active) = &self.active_project else {
+            // Preserve today's precedence: DEF without `lef` and with
+            // no active project (hence nothing attached) is the
+            // requires-`lef` `-32602`, not `-32003`.
+            if matches!(layout_format, LayoutFormat::Def) && lef.is_none() {
+                return error_response(id, -32602, DEF_REQUIRES_LEF_MESSAGE);
+            }
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
+        // Attached-technology fallback for DEF without an explicit
+        // `lef`, extracted before any input is read (so "nothing
+        // attached" keeps the requires-`lef` `-32602` precedence over
+        // a missing DEF, exactly as before). The extraction is the
+        // shared `technology.attached` code path: a malformed
+        // workspace file is the same named error, reported `-32001`.
+        let attached_name = if matches!(layout_format, LayoutFormat::Def) && lef.is_none() {
+            match attached_technology_name(active) {
+                Ok(name) => name,
+                Err(message) => return error_response(id, -32001, &message),
+            }
+        } else {
+            None
+        };
+        if matches!(layout_format, LayoutFormat::Def) && lef.is_none() && attached_name.is_none() {
+            return error_response(id, -32602, DEF_REQUIRES_LEF_MESSAGE);
+        }
         let file = active.join(Path::new(&path));
         let mut layout = match layout_format {
             LayoutFormat::Def => {
-                // The discipline check above guarantees `lef` is `Some`
-                // here; keep the invalid-parameter error (not a panic)
-                // as the guard.
-                let Some(lef_path) = lef.as_deref() else {
-                    return error_response(
-                        id,
-                        -32602,
-                        "layout.import --format def requires --lef: format \"def\" requires \
-                         a \"lef\" path (the LEF library DefDesign::to_layout converts \
-                         against)",
-                    );
-                };
                 // Read order per the CLI `layout import` contract: DEF
                 // first (`cannot read layout '<path>': ...`), then the
-                // LEF (`cannot read lef library '<lef>': ...`), then
-                // parse/convert in `def_layout_from_texts`
-                // (`invalid def layout '<path>': ...` /
-                // `invalid lef library '<lef>': ...`).
+                // LEF source -- the explicit `lef` file
+                // (`cannot read lef library '<lef>': ...`) or, for the
+                // fallback, the attached stored technology -- then
+                // parse/convert (`invalid def layout '<path>': ...` /
+                // `invalid lef library '<lef>': ...` on the explicit
+                // path). The explicit-`lef` branch below is unchanged.
                 let def_text = match std::fs::read_to_string(&file) {
                     Ok(text) => text,
                     Err(error) => {
@@ -2190,20 +2261,52 @@ impl McpServer {
                         );
                     }
                 };
-                let lef_file = active.join(Path::new(lef_path));
-                let lef_text = match std::fs::read_to_string(&lef_file) {
-                    Ok(text) => text,
-                    Err(error) => {
-                        return error_response(
-                            id,
-                            -32001,
-                            &format!("cannot read lef library '{lef_path}': {error}"),
-                        );
+                if let Some(lef_path) = lef.as_deref() {
+                    // Explicit `lef` wins, untouched: the attachment
+                    // extracted above is `None` on this branch and is
+                    // never opened.
+                    let lef_file = active.join(Path::new(lef_path));
+                    let lef_text = match std::fs::read_to_string(&lef_file) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            return error_response(
+                                id,
+                                -32001,
+                                &format!("cannot read lef library '{lef_path}': {error}"),
+                            );
+                        }
+                    };
+                    match def_layout_from_texts(&def_text, &lef_text, &path, lef_path) {
+                        Ok(layout) => layout,
+                        Err(message) => return error_response(id, -32001, &message),
                     }
-                };
-                match def_layout_from_texts(&def_text, &lef_text, &path, lef_path) {
-                    Ok(layout) => layout,
-                    Err(message) => return error_response(id, -32001, &message),
+                } else {
+                    // The extraction above guarantees `attached_name`
+                    // is `Some` here (nothing attached returned the
+                    // requires-`lef` error); keep that error (not a
+                    // panic) as the guard.
+                    let Some(attached) = attached_name.as_deref() else {
+                        return error_response(id, -32602, DEF_REQUIRES_LEF_MESSAGE);
+                    };
+                    // Store-open mapping, as in the technology tools:
+                    // an attached-but-deleted name is the store's
+                    // `unknown technology '<name>'`, reported `-32001`
+                    // with nothing stored. Conversion failures name
+                    // the stored file by its project-relative path,
+                    // the string an explicit `lef` for that file
+                    // would carry.
+                    let library = match TechnologyStore::open(active, attached) {
+                        Ok(library) => library,
+                        Err(error) => return error_response(id, -32001, &error.to_string()),
+                    };
+                    let lef_label = Path::new(".icstudio/technology")
+                        .join(format!("{attached}.lef"))
+                        .display()
+                        .to_string();
+                    match def_layout_from_library(&def_text, &library, &path, &lef_label) {
+                        Ok(layout) => layout,
+                        Err(message) => return error_response(id, -32001, &message),
+                    }
                 }
             }
             LayoutFormat::Oasis | LayoutFormat::Gds => {

@@ -12,7 +12,7 @@ use icstudio_mcp::McpServer;
 use icstudio_platform::json::{JsonValue, parse};
 use icstudio_project::{
     DefComponent, DefDesign, Geometry, Instance, Layout, LayoutCell, LayoutShape, LayoutStore,
-    ProjectStore, Rect, Transform, parse_def, read_gds, read_oasis,
+    ProjectStore, Rect, TechnologyStore, Transform, parse_def, parse_lef, read_gds, read_oasis,
 };
 
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
@@ -1473,6 +1473,347 @@ fn layout_import_def_discipline_and_named_failures_store_nothing() {
     // None of the rejected imports stored anything.
     assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
     assert!(LayoutStore::open(&root, "imported-def").is_err());
+}
+
+// --- `layout.import` DEF attached-technology fallback ---------------------
+//
+// Precedence for format `def` with no explicit `lef`: the
+// workspace-attached stored technology
+// (`<active>/.icstudio/workspace.json` `attachedTechnology`, the same
+// record/session semantics `technology.attached` reads) supplies the
+// LEF library; nothing attached keeps the requires-`lef` `-32602`.
+
+/// Records `name` as the workspace-attached technology of `root`
+/// (via `write_workspace_session`, the shared workspace-session
+/// writer below).
+fn attach_technology(root: &std::path::Path, name: &str) {
+    write_workspace_session(root, &format!("{{\"attachedTechnology\":\"{name}\"}}"));
+}
+
+#[test]
+fn layout_import_def_falls_back_to_attached_technology_identical_to_explicit_lef() {
+    // Explicit-`lef` baseline in its own project.
+    let explicit_root = chip_project();
+    std::fs::write(explicit_root.join("design.lef"), DEF_IMPORT_LEF).unwrap();
+    std::fs::write(explicit_root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    let explicit_server = McpServer::new(explicit_root.clone(), Some(explicit_root.clone()));
+    let responses = serve(
+        &explicit_server,
+        &[tool_call(
+            200,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\",\"lef\":\"design.lef\"}",
+        )],
+    );
+    let explicit_summary = structured(&responses[0]).clone();
+    let (explicit_layout, explicit_revision) =
+        LayoutStore::open(&explicit_root, "imported-def").unwrap();
+
+    // Same DEF, no `lef` argument, the same LEF stored as technology
+    // `demo` and attached in the workspace session.
+    let root = chip_project();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    TechnologyStore::save_new(&root, "demo", &parse_lef(DEF_IMPORT_LEF).unwrap()).unwrap();
+    attach_technology(&root, "demo");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[
+            tool_call(
+                201,
+                "layout.import",
+                "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\"}",
+            ),
+            tool_call(202, "layout.inspect", "{\"name\":\"imported-def\"}"),
+        ],
+    );
+    // Identical to the explicit-`lef` result, summary and stored layout.
+    assert_eq!(structured(&responses[0]), &explicit_summary);
+    assert_eq!(structured(&responses[0]), structured(&responses[1]));
+    let (layout, revision) = LayoutStore::open(&root, "imported-def").unwrap();
+    assert_eq!(revision, explicit_revision);
+    assert_eq!(layout, explicit_layout);
+
+    // A conversion failure on the fallback path names the stored file
+    // by its project-relative path, the string an explicit `lef`
+    // pointing at the same stored file would carry, and stores
+    // nothing.
+    std::fs::write(
+        root.join("ghost.def"),
+        "DESIGN top ;\nUNITS DISTANCE MICRONS 1000 ;\nCOMPONENTS 1 ;\n\
+         - U9 GHOST + PLACED ( 0 0 ) N ;\nEND COMPONENTS\nEND DESIGN\n",
+    )
+    .unwrap();
+    let responses = serve(
+        &server,
+        &[tool_call(
+            203,
+            "layout.import",
+            "{\"name\":\"ghost-import\",\"format\":\"def\",\"path\":\"ghost.def\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001);
+    let message = error_message(&responses[0]);
+    assert!(
+        message.contains("invalid def layout 'ghost.def':"),
+        "{message}"
+    );
+    assert!(
+        message.contains("cannot convert using lef library '.icstudio/technology/demo.lef':"),
+        "{message}"
+    );
+    assert!(message.contains("unknown macro 'GHOST'"), "{message}");
+    assert_eq!(
+        LayoutStore::list(&root).unwrap(),
+        vec!["chip".to_string(), "imported-def".to_string()]
+    );
+    assert!(LayoutStore::open(&root, "ghost-import").is_err());
+}
+
+#[test]
+fn layout_import_def_explicit_lef_beats_different_attached_technology() {
+    let root = chip_project();
+    std::fs::write(root.join("design.lef"), DEF_IMPORT_LEF).unwrap();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    // A different stored technology: same macro/layers, but the OBS
+    // rectangle differs, so a conversion against it is observable.
+    let other_lef = DEF_IMPORT_LEF.replace("RECT 0.10 0.10 0.90 0.30", "RECT 0.0 0.0 0.50 0.50");
+    assert_ne!(other_lef, DEF_IMPORT_LEF);
+    TechnologyStore::save_new(&root, "other", &parse_lef(&other_lef).unwrap()).unwrap();
+    attach_technology(&root, "other");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+
+    // Explicit `lef` wins over the (different) attached technology.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            210,
+            "layout.import",
+            "{\"name\":\"explicit-wins\",\"format\":\"def\",\"path\":\"design.def\",\"lef\":\"design.lef\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("name").unwrap().as_str(),
+        Some("explicit-wins"),
+        "{responses:?}"
+    );
+    let (explicit_layout, _) = LayoutStore::open(&root, "explicit-wins").unwrap();
+    assert_eq!(
+        explicit_layout.cells["INVX1"].shapes[0].geometry,
+        Geometry::Rectangle(Rect::new(100, 100, 900, 300).unwrap())
+    );
+
+    // Without `lef`, the attached technology is used instead -- and
+    // converts observably differently, proving the precedence above
+    // was the explicit file, not a coincidence of fixtures.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            211,
+            "layout.import",
+            "{\"name\":\"via-attached\",\"format\":\"def\",\"path\":\"design.def\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("name").unwrap().as_str(),
+        Some("via-attached"),
+        "{responses:?}"
+    );
+    let (attached_layout, _) = LayoutStore::open(&root, "via-attached").unwrap();
+    assert_eq!(
+        attached_layout.cells["INVX1"].shapes[0].geometry,
+        Geometry::Rectangle(Rect::new(0, 0, 500, 500).unwrap())
+    );
+}
+
+#[test]
+fn layout_import_def_attached_but_deleted_is_unknown_technology_and_stores_nothing() {
+    let root = chip_project();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    // Attached in the workspace session, but nothing stored under it.
+    attach_technology(&root, "ghost");
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let responses = serve(
+        &server,
+        &[tool_call(
+            220,
+            "layout.import",
+            "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32001, "{responses:?}");
+    assert_eq!(error_message(&responses[0]), "unknown technology 'ghost'");
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+    assert!(LayoutStore::open(&root, "imported-def").is_err());
+}
+
+#[test]
+fn layout_import_def_nothing_attached_keeps_requires_lef_error() {
+    let root = chip_project();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    let expected = "layout.import --format def requires --lef: format \"def\" requires a \
+                    \"lef\" path (the LEF library DefDesign::to_layout converts against)";
+    // No workspace file at all, and a workspace file whose
+    // `attachedTechnology` is absent, null, or blank (the
+    // `technology.attached` "nothing attached" shapes): the error is
+    // byte-identical to the pre-fallback requires-`lef` message.
+    let cases: [Option<&str>; 5] = [
+        None,
+        Some("{}"),
+        Some("{\"attachedTechnology\":null}"),
+        Some("{\"attachedTechnology\":\"\"}"),
+        Some("{\"attachedTechnology\":\"  \"}"),
+    ];
+    for (index, text) in cases.iter().enumerate() {
+        match text {
+            Some(text) => write_workspace_session(&root, text),
+            None => {
+                let _ = std::fs::remove_file(root.join(".icstudio").join("workspace.json"));
+            }
+        }
+        let responses = serve(
+            &server,
+            &[tool_call(
+                230 + index as u64,
+                "layout.import",
+                "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\"}",
+            )],
+        );
+        assert_eq!(
+            error_code(&responses[0]),
+            -32602,
+            "case {index}: {responses:?}"
+        );
+        assert_eq!(error_message(&responses[0]), expected, "case {index}");
+    }
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+    assert!(LayoutStore::open(&root, "imported-def").is_err());
+}
+
+#[test]
+fn layout_import_def_malformed_attached_workspace_is_named_execution_error() {
+    let root = chip_project();
+    std::fs::write(root.join("design.def"), DEF_IMPORT_DEF).unwrap();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // The extraction is shared with `technology.attached`, so a
+    // malformed workspace file fails the same way (`-32001`, the
+    // workspace loader's wording) instead of falling through to the
+    // requires-`lef` error or silently importing.
+    for (index, (text, needle)) in [
+        (
+            "{\"attachedTechnology\":7}",
+            "attachedTechnology is not a string",
+        ),
+        ("{ broken", "invalid workspace JSON"),
+        ("[1, 2]", "workspace is not an object"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        write_workspace_session(&root, text);
+        let responses = serve(
+            &server,
+            &[tool_call(
+                240 + index as u64,
+                "layout.import",
+                "{\"name\":\"imported-def\",\"format\":\"def\",\"path\":\"design.def\"}",
+            )],
+        );
+        assert_eq!(
+            error_code(&responses[0]),
+            -32001,
+            "case {index}: {responses:?}"
+        );
+        assert!(
+            error_message(&responses[0]).contains(needle),
+            "case {index}"
+        );
+    }
+    assert_eq!(LayoutStore::list(&root).unwrap(), vec!["chip".to_string()]);
+    assert!(LayoutStore::open(&root, "imported-def").is_err());
+}
+
+#[test]
+fn layout_import_gds_never_consults_attached_technology() {
+    let root = chip_project();
+    let server = McpServer::new(root.clone(), Some(root.clone()));
+    // A valid GDS file to import, produced by exporting `chip`.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            250,
+            "layout.export",
+            "{\"name\":\"chip\",\"format\":\"gds\",\"path\":\"chip.gds\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("format").unwrap().as_str(),
+        Some("gds"),
+        "{responses:?}"
+    );
+
+    // An attached-but-deleted technology does not affect GDS import.
+    attach_technology(&root, "ghost");
+    let responses = serve(
+        &server,
+        &[tool_call(
+            251,
+            "layout.import",
+            "{\"name\":\"gds-imported\",\"format\":\"gds\",\"path\":\"chip.gds\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("name").unwrap().as_str(),
+        Some("gds-imported"),
+        "{responses:?}"
+    );
+    assert_eq!(
+        structured(&responses[0]).get("revision").unwrap().as_i64(),
+        Some(1)
+    );
+
+    // `lef` with `gds` is still rejected exactly as before.
+    let responses = serve(
+        &server,
+        &[tool_call(
+            252,
+            "layout.import",
+            "{\"name\":\"gds-with-lef\",\"format\":\"gds\",\"path\":\"chip.gds\",\"lef\":\"chip.lef\"}",
+        )],
+    );
+    assert_eq!(error_code(&responses[0]), -32602, "{responses:?}");
+    assert!(
+        error_message(&responses[0]).contains("layout.import --lef requires --format def"),
+        "{}",
+        error_message(&responses[0])
+    );
+    assert!(LayoutStore::open(&root, "gds-with-lef").is_err());
+
+    // Even a malformed workspace session file is never read: GDS
+    // import succeeds unchanged (the extraction is not consulted).
+    write_workspace_session(&root, "{ broken");
+    let responses = serve(
+        &server,
+        &[tool_call(
+            253,
+            "layout.import",
+            "{\"name\":\"gds-imported-2\",\"format\":\"gds\",\"path\":\"chip.gds\"}",
+        )],
+    );
+    assert_eq!(
+        structured(&responses[0]).get("name").unwrap().as_str(),
+        Some("gds-imported-2"),
+        "{responses:?}"
+    );
+    assert_eq!(
+        LayoutStore::list(&root).unwrap(),
+        vec![
+            "chip".to_string(),
+            "gds-imported".to_string(),
+            "gds-imported-2".to_string()
+        ]
+    );
 }
 
 // --- `layout.route` -------------------------------------------------------

@@ -29,6 +29,62 @@ use crate::lef::{lef_summary_json, load_lef_library, validate_lef_path};
 use crate::tools::{json_string, required_string, required_u64, tool_result};
 use crate::{McpServer, error_response};
 
+/// The stored-technology name recorded as attached in the workspace
+/// session of `active`, read from `<active>/.icstudio/workspace.json`
+/// (`attachedTechnology`).
+///
+/// This is the single extraction shared by `technology.attached` and
+/// the `layout.import` DEF fallback (`layout.rs`): both must mirror
+/// the GUI field semantics exactly, so neither invents its own
+/// malformed-workspace handling. `None` when the workspace file is
+/// missing, or its `attachedTechnology` key is absent, null, or an
+/// empty/whitespace-only string; a non-blank name is returned
+/// verbatim. Only that key is extracted (no `schemaVersion`/dock
+/// validation). A file that cannot be read (other than not-found),
+/// is not valid JSON, is not a JSON object, or carries a non-string
+/// `attachedTechnology` is an `Err` carrying the workspace loader's
+/// wording (`cannot read '<path>': ...`, `<path>: invalid workspace
+/// JSON: ...`, `<path>: workspace is not an object`,
+/// `<path>: attachedTechnology is not a string`); callers report it
+/// as `-32001`.
+pub(crate) fn attached_technology_name(active: &Path) -> Result<Option<String>, String> {
+    let path = active.join(".icstudio").join("workspace.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(format!("cannot read '{}': {error}", path.display()));
+        }
+    };
+    let value = match parse(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            return Err(format!(
+                "{}: invalid workspace JSON: {error}",
+                path.display()
+            ));
+        }
+    };
+    if !matches!(value, JsonValue::Object(_)) {
+        return Err(format!("{}: workspace is not an object", path.display()));
+    }
+    // Absent or null predates the attached-technology session field
+    // and loads as "nothing attached"; an empty/whitespace string
+    // loads as `None`, and a present non-string is corrupt -- exactly
+    // the GUI `WorkspaceFile::parse` discipline for this key.
+    match value.get("attachedTechnology") {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(other) => match other.as_str() {
+            Some(text) if !text.trim().is_empty() => Ok(Some(text.to_string())),
+            Some(_) => Ok(None),
+            None => Err(format!(
+                "{}: attachedTechnology is not a string",
+                path.display()
+            )),
+        },
+    }
+}
+
 impl McpServer {
     /// `technology.list`: the sorted names of the technologies stored
     /// under the active project (`.icstudio/technology/<name>.lef`),
@@ -85,10 +141,12 @@ impl McpServer {
     ///
     /// Session state only, mirroring the workspace file's own bound: this
     /// is a project/workspace-session attachment record only. It is NOT a
-    /// per-library or per-cell attachment, it never enters the
-    /// authoritative project model, and no engine or library consumes it
-    /// -- it only records which stored technology the user attached in
-    /// the workbench session. The result is always the uniform shape
+    /// per-library or per-cell attachment and it never enters the
+    /// authoritative project model -- it only records which stored
+    /// technology the user attached in the workbench session (the one
+    /// consumer is the `layout.import` DEF fallback, which reads the
+    /// same record through `attached_technology_name` without
+    /// persisting it anywhere). The result is always the uniform shape
     /// `{attached, exists}`: `attached` is the recorded name, or `null`
     /// when nothing is attached, and `exists` is whether
     /// [`TechnologyStore::list`] contains that name (`false` when nothing
@@ -117,54 +175,12 @@ impl McpServer {
         let Some(active) = &self.active_project else {
             return error_response(id, -32003, "ICSTUDIO_ACTIVE_PROJECT is not configured");
         };
-        let path = active.join(".icstudio").join("workspace.json");
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return tool_result(id, "{\"attached\":null,\"exists\":false}");
-            }
-            Err(error) => {
-                return error_response(
-                    id,
-                    -32001,
-                    &format!("cannot read '{}': {error}", path.display()),
-                );
-            }
-        };
-        let value = match parse(&text) {
-            Ok(value) => value,
-            Err(error) => {
-                return error_response(
-                    id,
-                    -32001,
-                    &format!("{}: invalid workspace JSON: {error}", path.display()),
-                );
-            }
-        };
-        if !matches!(value, JsonValue::Object(_)) {
-            return error_response(
-                id,
-                -32001,
-                &format!("{}: workspace is not an object", path.display()),
-            );
-        }
-        // Absent or null predates the attached-technology session field
-        // and loads as "nothing attached"; an empty/whitespace string
-        // loads as `None`, and a present non-string is corrupt -- exactly
-        // the GUI `WorkspaceFile::parse` discipline for this key.
-        let attached = match value.get("attachedTechnology") {
-            None | Some(JsonValue::Null) => None,
-            Some(other) => match other.as_str() {
-                Some(text) if !text.trim().is_empty() => Some(text.to_string()),
-                Some(_) => None,
-                None => {
-                    return error_response(
-                        id,
-                        -32001,
-                        &format!("{}: attachedTechnology is not a string", path.display()),
-                    );
-                }
-            },
+        // Extraction is shared with the `layout.import` DEF fallback
+        // via `attached_technology_name`, so both report the same
+        // named `-32001` for exactly the same malformed files.
+        let attached = match attached_technology_name(active) {
+            Ok(attached) => attached,
+            Err(message) => return error_response(id, -32001, &message),
         };
         let Some(name) = attached else {
             return tool_result(id, "{\"attached\":null,\"exists\":false}");
