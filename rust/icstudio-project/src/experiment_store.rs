@@ -3,7 +3,8 @@
 //! Each setup is the document `{"kind":KIND,"spec":{...}}`, where `spec`
 //! uses the MCP tool argument names per kind:
 //!
-//! - corners: `{schematic, param, values:[strings], measure, persist?}`
+//! - corners: `{schematic, param, values:[strings], measure,
+//!   temperatureCelsius?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], persist?}`
@@ -24,6 +25,24 @@
 //! `'persist' must be a boolean` error rather than stored and silently
 //! dropped at run time.
 //!
+//! A corners spec may also carry the optional numeric
+//! `temperatureCelsius`: when present it must be a finite JSON number
+//! greater than -273.15 degrees Celsius (kelvin > 0 after +273.15, the
+//! exclusive bound the spice/CLI/MCP surfaces enforce). A wrong-typed or
+//! non-finite value is refused at save (and at read) with
+//! `'temperatureCelsius' must be a finite number` (the wording of every
+//! other numeric field here); an at/below-absolute-zero value is refused
+//! with the CLI synthesis wording `'temperatureCelsius' must be greater
+//! than -273.15 degrees Celsius (kelvin > 0), found '<text>'`. An absent
+//! key stays valid everywhere (byte-identical legacy specs). The check
+//! is corners-only -- the only kind whose surfaces accept the key: on
+//! every other kind `temperatureCelsius` remains an unknown key, and
+//! unknown keys there are tolerated exactly as before. The CLI/MCP
+//! synthesis still defensively refuses a bad stored value by name
+//! (defence in depth, for a spec that ever reaches synthesis
+//! unvalidated), but in integrated flows the store's save/read refusal
+//! above fires first.
+//!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
 //! (`"experiment"`, 1..=128 bytes of `[A-Za-z0-9_.-]`, never `.` or `..`),
@@ -41,7 +60,9 @@
 //! right JSON types (strings where strings belong, finite numbers where
 //! numbers belong, unsigned integers for `seed`/`samples`/`maxIterations`,
 //! arrays of the right element type, exactly one of `uniform`/`normal`
-//! per variation, and an optional boolean `persist` on every kind). Full
+//! per variation, an optional boolean `persist` on every kind, and --
+//! on corners only -- an optional finite `temperatureCelsius` above
+//! absolute zero). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -54,7 +75,9 @@
 //! [`experiment_canonical_json`] re-emits compact JSON with object keys
 //! sorted recursively and number text preserved exactly (full precision, no
 //! rounding). Extra keys in the spec are preserved in the stored document
-//! and ignored at run time, except the validated `persist` handling above.
+//! and ignored at run time, except the validated `persist` handling and
+//! the validated corners `temperatureCelsius` handling above; on other
+//! kinds a `temperatureCelsius` key is just such a tolerated extra key.
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1009,6 +1032,34 @@ pub fn experiment_optional_bool(spec: &JsonValue, field: &str) -> Result<Option<
     }
 }
 
+/// Optional corners-only `temperatureCelsius`: absent is valid (the
+/// legacy default temperature); a present value must be a finite JSON
+/// number ([`experiment_number_value`]'s `'temperatureCelsius' must be
+/// a finite number`, the wording of every other numeric field here --
+/// a present `null`, boolean, or string is wrong-typed, and a number
+/// text such as `1e999` is non-finite) greater than -273.15 degrees
+/// Celsius (kelvin > 0 after +273.15, the exclusive bound the
+/// spice/CLI/MCP discipline enforces), refused with the CLI synthesis
+/// wording naming the stored text. Only the corners branch calls this;
+/// on every other kind the key stays a tolerated unknown key.
+fn experiment_validate_optional_temperature_celsius(spec: &JsonValue) -> Result<(), String> {
+    if let Some(value) = spec.get("temperatureCelsius") {
+        let text = experiment_number_value(value, "temperatureCelsius")?;
+        // `experiment_number_value` already proved the text is a finite
+        // number; the kelvin bound is the same one the CLI synthesis
+        // (`experiment_setup_argv`) and the direct
+        // `--temperature-celsius` parser enforce.
+        let celsius = text.parse::<f64>().unwrap_or(f64::NAN);
+        if !celsius.is_finite() || celsius + 273.15 <= 0.0 {
+            return Err(format!(
+                "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                 (kelvin > 0), found '{text}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1143,6 +1194,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
                 }
             }
             experiment_spec_string(spec, "measure")?;
+            experiment_validate_optional_temperature_celsius(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1768,6 +1820,154 @@ mod tests {
                 .contains("invalid spec for kind 'optimize': 'persist' must be a boolean"),
             "{error}"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corners_temperature_celsius_is_validated_at_save_and_open() {
+        // Valid numeric values round-trip save/open with their exact
+        // stored text, including the boundary-adjacent -273.14
+        // (kelvin 0.01 > 0) and 125.
+        let root = temporary("temperature-ok");
+        for (name, value) in [("hot", "125"), ("near-zero", "-273.14"), ("room", "27")] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}"#
+            ))
+            .unwrap();
+            assert!(
+                experiment_validate_spec("corners", &spec).is_ok(),
+                "{value}"
+            );
+            ExperimentStore::save_new(&root, name, "corners", &spec).unwrap();
+            let text =
+                std::fs::read_to_string(ExperimentStore::path(&root, name).unwrap()).unwrap();
+            assert!(
+                text.contains(&format!("\"temperatureCelsius\":{value}")),
+                "{text}"
+            );
+            let opened = ExperimentStore::open(&root, name).unwrap();
+            assert_eq!(
+                experiment_canonical_json(&opened.spec),
+                experiment_canonical_json(&spec),
+                "{value}"
+            );
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // An absent key stays valid (byte-identical legacy specs; the
+        // pre-existing corners tests exercise this throughout).
+        assert!(experiment_validate_spec("corners", &corners_spec()).is_ok());
+
+        // Wrong-typed (string, boolean, present null) and non-finite
+        // (`1e999` parses as raw number text, then to a non-finite
+        // f64) values are the named finite-number error at validation
+        // and at save_new, storing nothing.
+        for value in ["\"hot\"", "true", "null", "1e999"] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}"#
+            ))
+            .unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                "'temperatureCelsius' must be a finite number",
+                "{value}"
+            );
+            let directory = temporary("temperature-wrong-type");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "'temperatureCelsius' must be a finite number",
+                "{value}"
+            );
+            assert!(!ExperimentStore::root(&directory).exists(), "{value}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // At/below absolute zero is the named kelvin-bound error (the
+        // CLI synthesis wording, found text included) at validation
+        // and at save_new, storing nothing. -273.15 is exclusive:
+        // kelvin exactly 0 refuses.
+        for value in ["-273.15", "-300"] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}"#
+            ))
+            .unwrap();
+            let needle = format!(
+                "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                 (kelvin > 0), found '{value}'"
+            );
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                needle,
+                "{value}"
+            );
+            let directory = temporary("temperature-out-of-range");
+            let error = ExperimentStore::save_new(&directory, "bad", "corners", &spec).unwrap_err();
+            assert_eq!(error.to_string(), needle, "{value}");
+            assert!(!ExperimentStore::root(&directory).exists(), "{value}");
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+
+        // The same refusals fire at open of a hand-written stored file,
+        // named as a corrupt setup; a valid hand-written value opens.
+        let root = temporary("temperature-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        std::fs::write(
+            ExperimentStore::root(&root).join("good.json"),
+            r#"{"kind":"corners","spec":{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":125}}"#,
+        )
+        .unwrap();
+        assert!(ExperimentStore::open(&root, "good").is_ok());
+        for (name, value, needle) in [
+            (
+                "badtype",
+                "\"hot\"",
+                "'temperatureCelsius' must be a finite number",
+            ),
+            (
+                "badnull",
+                "null",
+                "'temperatureCelsius' must be a finite number",
+            ),
+            (
+                "badfinite",
+                "1e999",
+                "'temperatureCelsius' must be a finite number",
+            ),
+            (
+                "badrange",
+                "-300",
+                "'temperatureCelsius' must be greater than -273.15 degrees Celsius \
+                 (kelvin > 0), found '-300'",
+            ),
+        ] {
+            std::fs::write(
+                ExperimentStore::root(&root).join(format!("{name}.json")),
+                format!(
+                    r#"{{"kind":"corners","spec":{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","temperatureCelsius":{value}}}}}"#
+                ),
+            )
+            .unwrap();
+            let error = ExperimentStore::open(&root, name).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("invalid spec for kind 'corners': {needle}")),
+                "{name}: {error}"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Scope is corners-only: on another kind the key remains a
+        // tolerated unknown key, exactly as before, even wrong-typed.
+        let montecarlo = parse(
+            r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"temperatureCelsius":"hot"}"#,
+        )
+        .unwrap();
+        assert!(experiment_validate_spec("montecarlo", &montecarlo).is_ok());
+        let root = temporary("temperature-other-kind");
+        ExperimentStore::save_new(&root, "mc", "montecarlo", &montecarlo).unwrap();
+        assert!(ExperimentStore::open(&root, "mc").is_ok());
         std::fs::remove_dir_all(root).unwrap();
     }
 
