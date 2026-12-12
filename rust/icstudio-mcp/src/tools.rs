@@ -669,6 +669,35 @@ impl McpServer {
     /// spice identity folds `Some(temperature)` in and adds nothing for
     /// `None`).
     ///
+    /// The `pss` analysis is bounded driven periodic steady state by
+    /// shooting (see the `icstudio-spice` `pss` module): the circuit
+    /// must carry a periodic source, and the engine integrates one
+    /// user `period` (seconds) on a fixed `timeStep` grid, seeded from
+    /// the operating point, until the period flow closes. `period` and
+    /// `timeStep` are both required and must be finite positive
+    /// numbers (the CLI `pss` arm validates the same pair positively);
+    /// a missing, wrong-typed, non-finite, or non-positive value for
+    /// either is `-32602` naming the field, checked before the
+    /// active-project `-32003`. A `period` present
+    /// with any other analysis is `-32602` naming `period` (the CLI
+    /// refuses a leftover `--period` the same way). The existing
+    /// adaptive guard rejects `pss` with `adaptive` as `-32602`
+    /// ("adaptive is only supported for tran analysis"), before the
+    /// `-32003`. Core named refusals surface through the shared
+    /// runner unchanged: no periodic source (autonomous PSS needs a
+    /// period plus a phase condition, not supported), a damped sine,
+    /// a PWL source, a single-shot pulse, a Verilog-A element (`idt`
+    /// state is not part of the shooting unknown), a period that is
+    /// not an integer multiple of a source fundamental or of
+    /// `timeStep`, and shooting-budget exhaustion without
+    /// convergence. Accuracy, solver, temperature, `verilogA`, and
+    /// package arguments compose exactly as for `tran` on every
+    /// branch (schematic, `parameters`-override flattened, and
+    /// `netlist`), because all branches share the one analysis value
+    /// through the same request/wrapper chain. A `pss` summary
+    /// carries the `pss` counters block; every legacy summary is
+    /// byte-identical and carries no such block.
+    ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
     /// `simulate --param` discipline: it is a named `-32602` refusal with
@@ -903,6 +932,20 @@ impl McpServer {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
         };
+        // `period` belongs to `pss` alone: present with a known legacy
+        // analysis it is refused by name here (before the `-32003`),
+        // mirroring the CLI's refusal of a leftover `--period`. An
+        // unknown analysis name falls through to the unsupported-
+        // analysis refusal below.
+        if matches!(analysis.as_str(), "op" | "dc" | "tran" | "ac" | "noise")
+            && arguments.get("period").is_some()
+        {
+            return error_response(
+                id,
+                -32602,
+                "invalid 'period': 'period' is only supported for pss analysis",
+            );
+        }
         let package_name = match optional_string(arguments, "package") {
             Ok(Some(package)) => package,
             Ok(None) => "sky130_style".to_string(),
@@ -1029,6 +1072,17 @@ impl McpServer {
                     stop_time,
                 }
             }
+            "pss" => {
+                let period = match required_positive_finite_number(arguments, "period") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let time_step = match required_positive_finite_number(arguments, "timeStep") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Pss { period, time_step }
+            }
             "ac" => {
                 let start_frequency = match required_number(arguments, "startFrequency") {
                     Ok(value) => value,
@@ -1082,7 +1136,7 @@ impl McpServer {
                     id,
                     -32602,
                     &format!(
-                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', or 'noise'"
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', or 'pss'"
                     ),
                 );
             }
@@ -5936,6 +5990,27 @@ fn required_number(object: &JsonValue, key: &str) -> Result<f64, String> {
     }
 }
 
+/// Reads a required finite positive number member (the `pss` `period`
+/// and `timeStep`, in seconds), naming `key` on every refusal: missing, wrong-typed
+/// (including `null`), non-finite (such as `1e999`), or at/below zero.
+/// Mirrors the core PSS scalar validation wording, but at this
+/// boundary so the refusal is `-32602` before the active-project
+/// check, like the neighbouring argument validations.
+fn required_positive_finite_number(object: &JsonValue, key: &str) -> Result<f64, String> {
+    match object.get(key) {
+        Some(value) => match value.as_f64() {
+            Some(number) if number.is_finite() && number > 0.0 => Ok(number),
+            Some(number) => Err(format!(
+                "invalid '{key}' {number}: must be finite and positive (seconds)"
+            )),
+            None => Err(format!(
+                "invalid '{key}': must be a finite number (seconds)"
+            )),
+        },
+        None => Err(format!("missing JSON number field '{key}'")),
+    }
+}
+
 pub(crate) fn optional_bool(object: &JsonValue, key: &str) -> Result<bool, String> {
     match object.get(key) {
         Some(JsonValue::Bool(value)) => Ok(*value),
@@ -8123,5 +8198,324 @@ mod simulate_device_package_tests {
         );
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Stored sine-RC schematic: 1 kHz unit sine through 1 k into 1 uF
+    /// (tau = 1 ms, stimulus period = tau), mirroring the `icstudio-spice`
+    /// PSS end-to-end fixture.
+    fn rcsine() -> Schematic {
+        Schematic::new("rcsine")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("V1", DeviceKind::VoltageSource, nets(&["in", "0"]), "0")
+                    .unwrap()
+                    .with_parameter("waveform", "sine:0,1,1k,0,0")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("R1", DeviceKind::Resistor, nets(&["in", "out"]), "1k")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("C1", DeviceKind::Capacitor, nets(&["out", "0"]), "1u")
+                    .unwrap(),
+            )
+            .unwrap()
+    }
+
+    fn rcsine_project(label: &str) -> PathBuf {
+        let root = unique_temp(label);
+        icstudio_project::ProjectStore::create(
+            &root,
+            "simulate-pss-demo",
+            icstudio_project::ObjectId::new(0x2222_3333_4444_5555, 0x6666_7777_8888_9999),
+        )
+        .unwrap();
+        let saved = SchematicStore::save(&root, 0, &rcsine()).unwrap();
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    /// Asserts the bounded `pss` summary of the sine-RC fixture against
+    /// the analytic steady state. With omega*tau = 2*pi (1 kHz into
+    /// tau = 1 ms) the exact output is
+    /// `sin(omega*t - atan(omega*tau)) / sqrt(1 + (omega*tau)^2)`. The
+    /// run uses 500 steps per period (h/tau = 2e-3): backward Euler's
+    /// global error is a few times h/tau times the 0.157 gain -- far
+    /// under the asserted 1e-2 band -- on top of the 1e-6-relative
+    /// Newton tolerance, mirroring the `icstudio-spice` PSS derivation.
+    fn assert_rcsine_pss_analytic(summary: &JsonValue) {
+        assert_eq!(
+            summary.get("analysis").and_then(JsonValue::as_str),
+            Some("pss"),
+            "{summary:?}"
+        );
+        let pss = summary.get("pss").expect("pss counters block");
+        let period = pss
+            .get("period")
+            .and_then(JsonValue::as_f64)
+            .expect("pss period");
+        assert!((period - 1e-3).abs() <= 1e-9 * 1e-3, "period {period}");
+        for key in ["shootingIterations", "periodEvaluations", "residualRatio"] {
+            assert!(pss.get(key).is_some(), "pss block missing '{key}'");
+        }
+        let residual = pss
+            .get("residualRatio")
+            .and_then(JsonValue::as_f64)
+            .expect("residual ratio");
+        assert!(residual <= 1.0, "residual ratio {residual}");
+        let signals = summary
+            .get("signals")
+            .and_then(JsonValue::as_array)
+            .expect("signals");
+        let out = signals
+            .iter()
+            .find(|signal| signal.get("name").and_then(JsonValue::as_str) == Some("out"))
+            .expect("out signal");
+        let omega = 2.0 * std::f64::consts::PI * 1e3;
+        let omega_tau = omega * 1e-3;
+        let gain = 1.0 / (1.0 + omega_tau * omega_tau).sqrt();
+        let phase = -omega_tau.atan();
+        let minimum = out.get("min").and_then(JsonValue::as_f64).expect("out min");
+        let maximum = out.get("max").and_then(JsonValue::as_f64).expect("out max");
+        assert!((minimum + gain).abs() <= 1e-2, "min {minimum} vs {}", -gain);
+        assert!((maximum - gain).abs() <= 1e-2, "max {maximum} vs {gain}");
+        let preview = out
+            .get("preview")
+            .and_then(JsonValue::as_array)
+            .expect("out preview");
+        assert!(preview.len() > 1, "preview points: {preview:?}");
+        for point in preview {
+            let pair = point.as_array().expect("preview [axis, value]");
+            let axis = pair[0].as_f64().expect("preview axis");
+            let value = pair[1].as_f64().expect("preview value");
+            let exact = gain * (omega * axis + phase).sin();
+            assert!(
+                (value - exact).abs() <= 1e-2,
+                "tau={axis:e} value={value} exact={exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulate_pss_sine_rc_matches_analytic_steady_state_in_all_modes() {
+        let root = rcsine_project("pss-rcsine");
+        std::fs::write(
+            root.join("rcsine.spice"),
+            "rcsine\n\
+             .subckt rcsine in out\n\
+             V1 in 0 0 waveform=sine:0,1,1k,0,0\n\
+             R1 in out 1k\n\
+             C1 out 0 1u\n\
+             .ends rcsine\n",
+        )
+        .unwrap();
+        let server = McpServer::new(root.clone(), Some(root.clone()));
+
+        // Schematic mode: analytic steady state, pss block, stable run.
+        let schematic_args =
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\"timeStep\":2e-6}";
+        let response = call(&server, 1, "simulate", schematic_args);
+        let first = structured(&response).clone();
+        assert_rcsine_pss_analytic(&first);
+        let response = call(&server, 2, "simulate", schematic_args);
+        assert_eq!(structured(&response), &first, "pss run is not stable");
+
+        // Netlist mode runs through the same wrapper chain.
+        let response = call(
+            &server,
+            3,
+            "simulate",
+            "{\"netlist\":\"rcsine.spice\",\"analysis\":\"pss\",\
+             \"period\":1e-3,\"timeStep\":2e-6}",
+        );
+        assert_rcsine_pss_analytic(structured(&response));
+
+        // The parameters-override (flattened netlist) branch composes too.
+        let response = call(
+            &server,
+            4,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\
+             \"timeStep\":2e-6,\"parameters\":{\"unused\":\"1\"}}",
+        );
+        assert_rcsine_pss_analytic(structured(&response));
+
+        // Legacy tran carries no pss block.
+        let response = call(
+            &server,
+            5,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"tran\",\"timeStep\":2e-6,\"stopTime\":1e-3}",
+        );
+        let tran = structured(&response);
+        assert_eq!(
+            tran.get("analysis").and_then(JsonValue::as_str),
+            Some("tran"),
+            "{tran:?}"
+        );
+        assert!(tran.get("pss").is_none(), "legacy tran gained a pss block");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_pss_arguments_are_32602_before_the_active_project_check() {
+        let unconfigured = McpServer::new(unique_temp("pss-unconfigured"), None);
+        // Missing period (timeStep present).
+        let response = call(
+            &unconfigured,
+            1,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"timeStep\":2e-6}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("period"),
+            "{}",
+            error_message(&response)
+        );
+        // Invalid period shapes: string, null, zero, negative, non-finite.
+        for arguments in [
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":\"1ms\",\"timeStep\":2e-6}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":null,\"timeStep\":2e-6}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":0,\"timeStep\":2e-6}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":-1,\"timeStep\":2e-6}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e999,\"timeStep\":2e-6}",
+        ] {
+            let response = call(&unconfigured, 2, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            assert!(
+                error_message(&response).contains("'period'"),
+                "{arguments}: {}",
+                error_message(&response)
+            );
+        }
+        // Missing timeStep with a valid period names timeStep (the
+        // tran arm's required-number missing-field message).
+        let response = call(
+            &unconfigured,
+            3,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("timeStep"),
+            "{}",
+            error_message(&response)
+        );
+        // Invalid timeStep shapes (string, null, zero, negative,
+        // non-finite) are -32602 naming timeStep, like period and
+        // like the CLI pss arm's positive validation.
+        for arguments in [
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\"timeStep\":\"2us\"}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\"timeStep\":null}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\"timeStep\":0}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\"timeStep\":-1}",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\"timeStep\":1e999}",
+        ] {
+            let response = call(&unconfigured, 4, "simulate", arguments);
+            assert_eq!(error_code(&response), -32602, "{arguments}: {response:?}");
+            assert!(
+                error_message(&response).contains("'timeStep'"),
+                "{arguments}: {}",
+                error_message(&response)
+            );
+        }
+        // Adaptive stays tran-only: the existing guard rejects pss.
+        let response = call(
+            &unconfigured,
+            5,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\
+             \"timeStep\":2e-6,\"adaptive\":true}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("adaptive is only supported for tran"),
+            "{}",
+            error_message(&response)
+        );
+        // A period with a legacy analysis is refused by name (aligned
+        // with the CLI's leftover-flag refusal).
+        let response = call(
+            &unconfigured,
+            6,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"op\",\"period\":1e-3}",
+        );
+        assert_eq!(error_code(&response), -32602, "{response:?}");
+        assert!(
+            error_message(&response).contains("'period'"),
+            "{}",
+            error_message(&response)
+        );
+        // Well-formed pss arguments without an active project are -32003.
+        let response = call(
+            &unconfigured,
+            7,
+            "simulate",
+            "{\"name\":\"rcsine\",\"analysis\":\"pss\",\"period\":1e-3,\"timeStep\":2e-6}",
+        );
+        assert_eq!(error_code(&response), -32003, "{response:?}");
+    }
+
+    #[test]
+    fn tools_list_advertises_simulate_pss_period_without_requiring_it() {
+        let server = McpServer::new(unique_temp("tools-list-pss"), None);
+        let response = serve(
+            &server,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n",
+        );
+        let tools = response
+            .get("result")
+            .unwrap()
+            .get("tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        let simulate = tools
+            .iter()
+            .find(|tool| tool.get("name").and_then(JsonValue::as_str) == Some("simulate"))
+            .expect("simulate listed");
+        let schema = simulate.get("inputSchema").unwrap();
+        let analyses: Vec<&str> = schema
+            .get("properties")
+            .unwrap()
+            .get("analysis")
+            .unwrap()
+            .get("enum")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(JsonValue::as_str)
+            .collect();
+        assert!(analyses.contains(&"pss"), "analyses {analyses:?}");
+        let properties = schema.get("properties").unwrap();
+        assert_eq!(
+            properties
+                .get("period")
+                .and_then(|property| property.get("type"))
+                .and_then(JsonValue::as_str),
+            Some("number"),
+            "period advertised as a number property"
+        );
+        let required: Vec<&str> = schema
+            .get("required")
+            .and_then(JsonValue::as_array)
+            .map(|items| items.iter().filter_map(JsonValue::as_str).collect())
+            .unwrap_or_default();
+        assert!(
+            !required.contains(&"period"),
+            "period must not be schema-required: {required:?}"
+        );
     }
 }
