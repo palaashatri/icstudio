@@ -65,14 +65,18 @@
 //! instance centre (see [`orient_point`]): the quarter-turn cycles
 //! counter-clockwise on the canvas and the mirror bit flips the
 //! offset before rotating. The instance box itself stays the same
-//! axis-aligned rectangle at its placed origin, and the device
-//! symbol drawn inside it keeps its classification and shapes; only
-//! the anchors (and so routed/graphical wires and bus glyphs, which
-//! follow the anchors) move. Because the box does not rotate with
-//! its anchors, a rotated instance's anchors keep their original
-//! distance from the centre and can lie outside the box outline —
-//! on the top/bottom rays for a quarter turn of a side pin, for
-//! example — rather than being re-projected onto the box.
+//! axis-aligned rectangle at its placed origin, and the hardcoded
+//! device glyph drawn inside it keeps its classification and shapes;
+//! only the anchors (and so routed/graphical wires and bus glyphs,
+//! which follow the anchors) move. Because the box does not rotate
+//! with its anchors, a rotated instance's anchors keep their
+//! original distance from the centre and can lie outside the box
+//! outline — on the top/bottom rays for a quarter turn of a side
+//! pin, for example — rather than being re-projected onto the box.
+//! A bound stored symbol is the exception for its body: its body
+//! and pin-body shapes rotate with the orientation around the
+//! centre (see the bound-symbol paragraph below), while its
+//! connectors still end exactly on the rotated anchors.
 //!
 //! An instance whose name appears in the bound-symbol map of
 //! [`layout_with_bound_symbols`](SchematicScene::layout_with_bound_symbols)
@@ -81,19 +85,25 @@
 //! renders its stored symbol instead of the hardcoded kind glyph: the
 //! symbol's coordinate bounds are uniformly scaled (aspect preserved,
 //! centred) into the instance box with +y flipped onto the canvas, then
-//! its graphics (axis-aligned lines, rects honouring `filled`, circles)
-//! paint in drawing order, followed per pin — in pin order, the order
-//! the binding pairs pin `i` with terminal `i` — by the pin body
-//! (anchor to endpoint, the IR +x rule) and an orthogonal connector
-//! from that endpoint to the terminal's [`ScenePin`] position, so the
-//! connector's outer end is exactly the point wires attach to, under
-//! every orientation (the body shapes themselves follow the glyph
-//! convention above: unrotated inside the box, only anchors move). A
-//! bound symbol that cannot render whole — pin-count mismatch with the
-//! instance, a text or diagonal-line graphic (the gpui canvas paints
-//! only axis-aligned strokes), or a degenerate single-point extent —
-//! falls back to the hardcoded glyph for that instance; instances with
-//! no bound entry keep the glyphs exactly as before.
+//! its graphics (lines — axis-aligned or diagonal — rects honouring
+//! `filled`, circles) paint in drawing order, followed per pin — in pin
+//! order, the order the binding pairs pin `i` with terminal `i` — by
+//! the pin body (anchor to endpoint, the IR +x rule) and an orthogonal
+//! connector from that endpoint to the terminal's [`ScenePin`]
+//! position, so the connector's outer end is exactly the point wires
+//! attach to, under every orientation. The graphics and pin bodies
+//! rotate with the instance orientation around the box centre
+//! (reusing the [`orient_point`] dihedral mapping, so `R0` is
+//! byte-identical to the unrotated mapping); the connectors are then
+//! recomputed from each rotated endpoint to the (already rotated)
+//! terminal, so they keep following the terminals exactly as before.
+//! A text graphic is skipped on its own (see
+//! `stored_symbol_shapes`): the scene shape model has no text
+//! variant, so only the text is dropped and every renderable graphic
+//! still paints. Only a bound symbol with no renderable graphic at
+//! all, a pin-count mismatch with the instance, or a degenerate
+//! extent falls back to the hardcoded glyph for that instance;
+//! instances with no bound entry keep the glyphs exactly as before.
 //!
 //! Consecutive pins whose terminals parse (via
 //! [`NetRef`](icstudio_schematic::NetRef)) to bit-selects or bus ranges
@@ -465,10 +475,13 @@ impl SymbolKind {
     }
 }
 
-/// One axis-aligned paint primitive of a device symbol.
+/// One paint primitive of a device symbol.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SymbolShape {
-    /// Horizontal or vertical stroke.
+    /// Straight segment stroke. The hardcoded glyphs are horizontal
+    /// or vertical; a bound stored symbol may also carry a diagonal
+    /// segment here, which the draw list paints as a two-point
+    /// polyline between the same endpoints.
     Line {
         /// Stroke start.
         from: Point,
@@ -742,9 +755,11 @@ impl SceneInstance {
     }
 
     /// Graphical orientation of the instance (`R0` when the schematic
-    /// carries no orientation record for it). The box and the device
-    /// symbol keep their axis-aligned shapes; the orientation is
-    /// reflected in the pin anchors (see the module docs).
+    /// carries no orientation record for it). The box stays the same
+    /// axis-aligned rectangle and the hardcoded glyph keeps its
+    /// shapes; the orientation is reflected in the pin anchors, and
+    /// a bound stored symbol's body shapes rotate with it (see the
+    /// module docs).
     pub fn orientation(&self) -> Orientation {
         self.orientation
     }
@@ -1794,7 +1809,7 @@ fn layout_instances(
             let pins = layout_pins(instance.terminals(), rect, orientation);
             let stored_shapes = bound
                 .get(instance.name())
-                .and_then(|symbol| stored_symbol_shapes(symbol, &pins, rect));
+                .and_then(|symbol| stored_symbol_shapes(symbol, &pins, rect, orientation));
             SceneInstance {
                 name: instance.name().to_string(),
                 symbol: SymbolKind::of(&master),
@@ -1818,16 +1833,42 @@ fn layout_instances(
 /// proved, and with `pins[i]` by construction here, so the connector
 /// endpoint cannot drift from the wire attach point.
 ///
-/// `None` (the caller then keeps the hardcoded glyph) when the symbol
-/// cannot render whole: a pin-count mismatch, no extent or a
-/// degenerate (zero-width or zero-height) extent to scale, a text
-/// graphic, or a diagonal line graphic (the gpui canvas paints only
-/// axis-aligned strokes; a diagonal would misrender there).
+/// The graphics and the pin bodies rotate by `orientation` around
+/// the box centre, reusing [`orient_point`] (the same dihedral
+/// mapping `layout_pins` applies to the terminals: `R90` is
+/// `(dy, -dx)`, `MX` is `(-dx, dy)`, and so on). Rects rotate by
+/// their two mapped corners and renormalize to an axis-aligned
+/// rect; a circle's centre rotates and its radius is unchanged.
+/// The connectors are recomputed from each rotated endpoint to the
+/// terminal exactly as before, so their outer end still lands on
+/// the wire attach point. `R0` takes the identity branch in
+/// `orient` below, so its output is byte-identical to the
+/// unrotated mapping.
+///
+/// A diagonal line graphic renders as a [`SymbolShape::Line`]
+/// segment between its mapped endpoints instead of rejecting the
+/// whole instance: `Line` is already segment-capable in the scene
+/// and the draw list paints any `Line` as a two-point polyline
+/// (the stored graphic carries only its endpoints — no thickness
+/// or colour field to preserve). A text graphic is skipped on its
+/// own, not fatal: the scene [`SymbolShape`] model has no text
+/// variant (only `Line`/`Rect`/`Circle`), the stored text carries
+/// only a position and the string (no size to honour), and the
+/// draw list's text primitive sits downstream of the scene shapes,
+/// so a text graphic cannot flow through the scene without a new
+/// scene variant. All renderable graphics still paint.
+///
+/// `None` (the caller then keeps the hardcoded glyph) only when
+/// the symbol cannot render at all: a pin-count mismatch, no
+/// extent or a degenerate (zero-width or zero-height) extent to
+/// scale, or no renderable graphic (every graphic is text, or
+/// there are none).
 #[inline(never)]
 fn stored_symbol_shapes(
     symbol: &StoredSymbol,
     pins: &[ScenePin],
     rect: Rect,
+    orientation: Orientation,
 ) -> Option<Vec<SymbolShape>> {
     if symbol.pins().len() != pins.len() {
         return None;
@@ -1853,21 +1894,32 @@ fn stored_symbol_shapes(
             inset_y + (max_y - y) as f32 * scale,
         )
     };
+    // Rotate a mapped body point by the instance orientation around
+    // the box centre. `R0` is the identity (no arithmetic), which
+    // keeps the unrotated output byte-identical.
+    let center = rect.center();
+    let orient = |point: Point| {
+        if orientation == Orientation::R0 {
+            point
+        } else {
+            orient_point(center, point, orientation)
+        }
+    };
     let mut shapes = Vec::new();
+    let mut has_renderable_graphic = false;
     for graphic in symbol.graphics() {
         match graphic {
             StoredShape::Line { a, b } => {
-                if a.0 != b.0 && a.1 != b.1 {
-                    return None;
-                }
+                has_renderable_graphic = true;
                 shapes.push(SymbolShape::Line {
-                    from: map(a.0, a.1),
-                    to: map(b.0, b.1),
+                    from: orient(map(a.0, a.1)),
+                    to: orient(map(b.0, b.1)),
                 });
             }
             StoredShape::Rect { a, b, filled } => {
-                let first = map(a.0, a.1);
-                let second = map(b.0, b.1);
+                has_renderable_graphic = true;
+                let first = orient(map(a.0, a.1));
+                let second = orient(map(b.0, b.1));
                 shapes.push(SymbolShape::Rect {
                     rect: Rect::new(
                         first.x.min(second.x),
@@ -1878,16 +1930,26 @@ fn stored_symbol_shapes(
                     filled: *filled,
                 });
             }
-            StoredShape::Circle { center, radius } => shapes.push(SymbolShape::Circle {
-                center: map(center.0, center.1),
-                radius: *radius as f32 * scale,
-            }),
-            StoredShape::Text { .. } => return None,
+            StoredShape::Circle { center, radius } => {
+                has_renderable_graphic = true;
+                shapes.push(SymbolShape::Circle {
+                    center: orient(map(center.0, center.1)),
+                    radius: *radius as f32 * scale,
+                });
+            }
+            // Skip only the text graphic (see the doc comment
+            // above): every renderable graphic around it still
+            // paints, and the whole-instance glyph fallback below
+            // applies only when no renderable graphic remains.
+            StoredShape::Text { .. } => {}
         }
     }
+    if !has_renderable_graphic {
+        return None;
+    }
     for (symbol_pin, pin) in symbol.pins().iter().zip(pins) {
-        let anchor = map(symbol_pin.anchor().0, symbol_pin.anchor().1);
-        let endpoint = map(symbol_pin.endpoint().0, symbol_pin.endpoint().1);
+        let anchor = orient(map(symbol_pin.anchor().0, symbol_pin.anchor().1));
+        let endpoint = orient(map(symbol_pin.endpoint().0, symbol_pin.endpoint().1));
         shapes.push(SymbolShape::Line {
             from: anchor,
             to: endpoint,
@@ -4816,23 +4878,35 @@ mod tests {
 
     #[test]
     fn unrenderable_bound_symbols_fall_back_to_the_glyph() {
+        // Only pin-count mismatch and degenerate extent fall back
+        // as a whole instance now: a diagonal line renders as a
+        // segment and a text graphic is skipped on its own (see
+        // `diagonal_line_stored_symbol_renders_segment_without_glyph`
+        // and `text_graphic_is_skipped_but_renderable_graphics_paint`
+        // below; a text-only symbol still falls back, see
+        // `text_only_stored_symbol_falls_back_to_the_glyph`).
         let schematic = stored_inv_schematic();
         let glyph = symbol_shapes(
             SymbolKind::Subcircuit,
             Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
         );
-        let with_text = stored_inv_symbol()
-            .with_shape(StoredShape::Text {
-                position: (0, 0),
-                text: "hi".to_string(),
+        let degenerate = StoredSymbol::new("buscell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 0), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, 0), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(StoredShape::Rect {
+                a: (-100, 0),
+                b: (540, 0),
+                filled: true,
             })
-            .expect("text");
-        let with_diagonal = stored_inv_symbol()
-            .with_shape(StoredShape::Line {
-                a: (0, 0),
-                b: (100, 100),
-            })
-            .expect("diagonal");
+            .expect("rect");
         let wrong_pin_count = StoredSymbol::new("buscell")
             .expect("symbol")
             .with_pin(
@@ -4855,8 +4929,7 @@ mod tests {
             })
             .expect("rect");
         for (label, symbol) in [
-            ("text graphic", with_text),
-            ("diagonal line", with_diagonal),
+            ("degenerate extent", degenerate),
             ("pin-count mismatch", wrong_pin_count),
         ] {
             let bound = BTreeMap::from([("X1".to_string(), symbol)]);
@@ -4873,11 +4946,14 @@ mod tests {
 
     #[test]
     fn bound_stored_symbol_connectors_follow_rotated_terminals() {
-        // Existing orientation convention: body shapes keep their
-        // unrotated box geometry (as the glyphs do in
-        // `orientation_keeps_device_symbol_classification_and_shapes`)
-        // while pin anchors rotate — the stored connectors must still
-        // end exactly on the rotated terminal points.
+        // The stored body shapes rotate with the orientation
+        // around the box centre (the full-image rect therefore
+        // becomes a 72x160 rect centred on the same centre below),
+        // while pin anchors rotate as before — the stored
+        // connectors must still end exactly on the rotated
+        // terminal points. The hardcoded glyphs keep their
+        // unrotated shapes (see
+        // `orientation_keeps_device_symbol_classification_and_shapes`).
         let schematic = stored_inv_schematic()
             .with_orientation("X1", Orientation::R90)
             .expect("orientation X1");
@@ -4889,10 +4965,217 @@ mod tests {
         assert_eq!(
             instance.symbol_shapes()[0],
             SymbolShape::Rect {
-                rect: Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+                rect: Rect::new(
+                    MARGIN + 44.0,
+                    MARGIN - 44.0,
+                    INSTANCE_HEIGHT,
+                    INSTANCE_WIDTH,
+                ),
                 filled: true,
             }
         );
         assert_pin_connectors_end_at_terminals(instance);
+    }
+
+    #[test]
+    fn diagonal_line_stored_symbol_renders_segment_without_glyph() {
+        // The diagonal (0,0)-(100,100) lies inside the fixture
+        // extent, so the 0.25 scale is unchanged: it maps to
+        // (49,71)-(74,46) in canvas coordinates (see
+        // `stored_inv_symbol`).
+        let schematic = stored_inv_schematic();
+        let symbol = stored_inv_symbol()
+            .with_shape(StoredShape::Line {
+                a: (0, 0),
+                b: (100, 100),
+            })
+            .expect("diagonal");
+        let bound = BTreeMap::from([("X1".to_string(), symbol)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let instance = scene.instance("X1").expect("X1");
+        assert!(instance.uses_stored_symbol());
+        let shapes = instance.symbol_shapes();
+        assert!(
+            shapes.contains(&SymbolShape::Line {
+                from: Point::new(MARGIN + 25.0, MARGIN + 47.0),
+                to: Point::new(MARGIN + 50.0, MARGIN + 22.0),
+            }),
+            "diagonal segment missing: {shapes:?}"
+        );
+        assert_ne!(
+            shapes,
+            symbol_shapes(SymbolKind::Subcircuit, instance.rect())
+        );
+        assert_pin_connectors_end_at_terminals(instance);
+    }
+
+    #[test]
+    fn text_graphic_is_skipped_but_renderable_graphics_paint() {
+        // Skip branch (see `stored_symbol_shapes`): the scene
+        // shape model has no text variant, so only the text
+        // graphic is dropped. The mixed symbol renders exactly
+        // the shapes of the same symbol without the text.
+        let schematic = stored_inv_schematic();
+        let plain_bound = BTreeMap::from([("X1".to_string(), stored_inv_symbol())]);
+        let plain =
+            SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &plain_bound);
+        let with_text = stored_inv_symbol()
+            .with_shape(StoredShape::Text {
+                position: (0, 0),
+                text: "hi".to_string(),
+            })
+            .expect("text");
+        let bound = BTreeMap::from([("X1".to_string(), with_text)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let instance = scene.instance("X1").expect("X1");
+        assert!(instance.uses_stored_symbol());
+        assert_eq!(
+            instance.symbol_shapes(),
+            plain.instance("X1").expect("X1 plain").symbol_shapes()
+        );
+        assert_pin_connectors_end_at_terminals(instance);
+    }
+
+    #[test]
+    fn text_only_stored_symbol_falls_back_to_the_glyph() {
+        // No renderable graphic remains (the only graphic is
+        // text), so the whole instance keeps the hardcoded glyph
+        // even though the pins alone give a non-degenerate extent.
+        let schematic = stored_inv_schematic();
+        let symbol = StoredSymbol::new("buscell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, -100), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(StoredShape::Text {
+                position: (0, 0),
+                text: "hi".to_string(),
+            })
+            .expect("text");
+        let bound = BTreeMap::from([("X1".to_string(), symbol)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let instance = scene.instance("X1").expect("X1");
+        assert!(!instance.uses_stored_symbol());
+        assert_eq!(
+            instance.symbol_shapes(),
+            symbol_shapes(SymbolKind::Subcircuit, instance.rect())
+        );
+    }
+
+    #[test]
+    fn rotated_stored_body_shapes_have_rotated_endpoints() {
+        // Unrotated fixture shapes (canvas, box origin (24,24),
+        // scale 0.25): the body line (49,71)-(159,71), pin A body
+        // (49,46)-(74,46), pin Y body (149,96)-(174,96), full-box
+        // rect. Centre is (104,60). Expected endpoints below are
+        // those points rotated around the centre by each
+        // orientation (R90 (dy,-dx), R180 (-dx,-dy), MX (-dx,dy)),
+        // computed by hand, not via `orient_point`.
+        let cases: [(Orientation, Rect, SymbolShape, SymbolShape, SymbolShape); 3] = [
+            (
+                Orientation::R90,
+                Rect::new(
+                    MARGIN + 44.0,
+                    MARGIN - 44.0,
+                    INSTANCE_HEIGHT,
+                    INSTANCE_WIDTH,
+                ),
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 91.0, MARGIN + 91.0),
+                    to: Point::new(MARGIN + 91.0, MARGIN - 19.0),
+                },
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 66.0, MARGIN + 91.0),
+                    to: Point::new(MARGIN + 66.0, MARGIN + 66.0),
+                },
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 116.0, MARGIN - 9.0),
+                    to: Point::new(MARGIN + 116.0, MARGIN - 34.0),
+                },
+            ),
+            (
+                Orientation::R180,
+                Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 135.0, MARGIN + 25.0),
+                    to: Point::new(MARGIN + 25.0, MARGIN + 25.0),
+                },
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 135.0, MARGIN + 50.0),
+                    to: Point::new(MARGIN + 110.0, MARGIN + 50.0),
+                },
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 35.0, MARGIN + 0.0),
+                    to: Point::new(MARGIN + 10.0, MARGIN + 0.0),
+                },
+            ),
+            (
+                Orientation::MX,
+                Rect::new(MARGIN, MARGIN, INSTANCE_WIDTH, INSTANCE_HEIGHT),
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 135.0, MARGIN + 47.0),
+                    to: Point::new(MARGIN + 25.0, MARGIN + 47.0),
+                },
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 135.0, MARGIN + 22.0),
+                    to: Point::new(MARGIN + 110.0, MARGIN + 22.0),
+                },
+                SymbolShape::Line {
+                    from: Point::new(MARGIN + 35.0, MARGIN + 72.0),
+                    to: Point::new(MARGIN + 10.0, MARGIN + 72.0),
+                },
+            ),
+        ];
+        for (orientation, rect, body_line, pin_a_body, pin_y_body) in cases {
+            let schematic = stored_inv_schematic()
+                .with_orientation("X1", orientation)
+                .expect("orientation X1");
+            let bound = BTreeMap::from([("X1".to_string(), stored_inv_symbol())]);
+            let scene =
+                SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+            let instance = scene.instance("X1").expect("X1");
+            assert!(instance.uses_stored_symbol(), "{orientation}");
+            let shapes = instance.symbol_shapes();
+            assert_eq!(
+                shapes[0],
+                SymbolShape::Rect { rect, filled: true },
+                "{orientation} background rect"
+            );
+            assert!(
+                shapes.contains(&body_line),
+                "{orientation} body line {body_line:?} missing: {shapes:?}"
+            );
+            assert!(
+                shapes.contains(&pin_a_body),
+                "{orientation} pin A body {pin_a_body:?} missing: {shapes:?}"
+            );
+            assert!(
+                shapes.contains(&pin_y_body),
+                "{orientation} pin Y body {pin_y_body:?} missing: {shapes:?}"
+            );
+            assert_pin_connectors_end_at_terminals(instance);
+        }
+
+        // R0 stays byte-identical to the unrotated mapping (also
+        // covered by `bound_stored_symbol_replaces_glyph_at_scaled_coords`).
+        let schematic = stored_inv_schematic()
+            .with_orientation("X1", Orientation::R0)
+            .expect("orientation X1");
+        let bound = BTreeMap::from([("X1".to_string(), stored_inv_symbol())]);
+        let rotated_r0 =
+            SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        let plain_bound = BTreeMap::from([("X1".to_string(), stored_inv_symbol())]);
+        let plain = SchematicScene::layout_with_bound_symbols(
+            &stored_inv_schematic(),
+            &BTreeMap::new(),
+            &plain_bound,
+        );
+        assert_eq!(rotated_r0, plain);
     }
 }

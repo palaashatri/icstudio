@@ -1183,6 +1183,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bound_diagonal_stored_line_paints_as_a_polyline_segment() {
+        // A diagonal stored line is a scene `Line` segment; the
+        // draw list paints it as a two-point polyline between the
+        // mapped endpoints instead of falling back to the glyph.
+        // The 640x288 extent scaled into the first grid slot is
+        // 0.25 with no inset, so (0,0)-(100,100) maps to
+        // (49,71)-(74,46).
+        let x1 = Instance::subcircuit("X1", "invcell", vec!["a".to_string(), "y".to_string()])
+            .expect("X1");
+        let schematic = Schematic::new("bounddiag")
+            .expect("schematic")
+            .with_instance(x1)
+            .expect("add X1");
+        let symbol = Symbol::new("invcell")
+            .expect("symbol")
+            .with_pin(
+                SymbolPin::new("A", PinDirection::Input, (0, 100), 100, PinShape::Line).expect("A"),
+            )
+            .expect("add A")
+            .with_pin(
+                SymbolPin::new("Y", PinDirection::Output, (400, -100), 100, PinShape::Line)
+                    .expect("Y"),
+            )
+            .expect("add Y")
+            .with_shape(SymbolShape::Rect {
+                a: (-100, -100),
+                b: (540, 188),
+                filled: false,
+            })
+            .expect("rect")
+            .with_shape(SymbolShape::Line {
+                a: (0, 0),
+                b: (100, 100),
+            })
+            .expect("diagonal");
+        let bound = BTreeMap::from([("X1".to_string(), symbol)]);
+        let scene = SchematicScene::layout_with_bound_symbols(&schematic, &BTreeMap::new(), &bound);
+        assert!(
+            scene.instance("X1").expect("X1").uses_stored_symbol(),
+            "diagonal stored symbol fell back to the glyph"
+        );
+        let list = schematic_draw_list(&scene);
+        let margin = crate::schematic_scene::MARGIN;
+        assert!(
+            list.primitives().iter().any(|primitive| {
+                matches!(
+                    primitive,
+                    DrawPrimitive::Polyline { points, width, color, label }
+                        if points.as_slice()
+                            == [
+                                (margin + 25.0, margin + 47.0),
+                                (margin + 50.0, margin + 22.0),
+                            ]
+                            && *width == 1.0
+                            && *color == SCHEMATIC_SYMBOL_COLOR
+                            && label == "X1 symbol 1 line"
+                )
+            }),
+            "diagonal segment polyline missing from draw list: {:?}",
+            list.primitives(),
+        );
+    }
+
     fn label_position_x() -> f32 {
         crate::schematic_scene::MARGIN + 150.0
     }
