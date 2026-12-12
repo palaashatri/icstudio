@@ -7816,6 +7816,87 @@ fn resolve_simulate_independent_source(
     }
 }
 
+/// Resolves a caller-typed independent-source name against one
+/// flattened netlist top circuit to its bound element name -- the
+/// session-side mirror of [`resolve_simulate_independent_source`]
+/// with the supply resolver's matching rule
+/// ([`resolve_simulate_corners_supply_source`], the rule the
+/// experiment DC measure applies per evaluation in
+/// `measure_op_with_overrides_persisted`): an exact flattened
+/// (bound) name among the independent sources wins; otherwise the
+/// unique independent source whose instance path (the bound name
+/// minus its designator prefix) is exactly the requested name
+/// resolves. Only voltage/current-source instances participate, as
+/// in the stored resolver. `Ok(None)` is "this circuit found
+/// nothing" (the caller falls back to stored resolution); an
+/// ambiguous instance-path match is the same named
+/// ambiguous-independent-source error the stored resolver reports.
+fn resolve_simulate_independent_source_in_top_circuit(
+    top_circuit: &icstudio_netlist::Circuit,
+    requested: &str,
+) -> Result<Option<String>, String> {
+    let mut matches = Vec::new();
+    for (name, instance) in top_circuit.instances() {
+        if !matches!(
+            instance.kind,
+            icstudio_netlist::DeviceKind::VoltageSource
+                | icstudio_netlist::DeviceKind::CurrentSource
+        ) {
+            continue;
+        }
+        if name == requested {
+            return Ok(Some(name.clone()));
+        }
+        if name.split_once('_').map_or(name.as_str(), |(_, rest)| rest) == requested {
+            matches.push(name.clone());
+        }
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [only] => Ok(Some(only.clone())),
+        many => Err(format!(
+            "ambiguous independent source '{requested}'; matches: {}",
+            bounded_store_names(many)
+        )),
+    }
+}
+
+/// Resolves a caller-typed independent-source name against the
+/// SESSION schematic (flattened over the project library with the
+/// named schematic replaced by its session copy -- the same
+/// construction the parameter-override and experiment runners use),
+/// for the Simulate handler's session-first lookup.
+///
+/// `Ok(None)` means the session lookup found nothing usable --
+/// including a library/flatten failure, which falls through to
+/// stored resolution exactly as a miss does (the stored load then
+/// surfaces its own named error when it also fails). `Err` is the
+/// session-side ambiguous match only. `Some(bound)` is the bound
+/// element name on the session-flattened circuit.
+fn resolve_simulate_independent_source_against_session(
+    root: &Path,
+    session_schematic: &Schematic,
+    devices: &DevicePackage,
+    requested: &str,
+) -> Result<Option<String>, String> {
+    let Ok(mut library) = icstudio_spice::schematic_library(root) else {
+        return Ok(None);
+    };
+    library.insert(
+        session_schematic.name().to_string(),
+        session_schematic.clone(),
+    );
+    let Ok(flattened) =
+        icstudio_schematic::netlist_with_package(session_schematic, &library, Some(devices))
+    else {
+        return Ok(None);
+    };
+    let Some(top_circuit) = flattened.circuits().get(flattened.top()) else {
+        return Ok(None);
+    };
+    resolve_simulate_independent_source_in_top_circuit(top_circuit, requested)
+}
+
 /// Sweeps one declared parameter of the session schematic over `values`
 /// and measures one node per value, mirroring CLI `experiment corners`
 /// (`experiment_corners_command` in `icstudio-cli`).
@@ -21235,12 +21316,23 @@ impl Workbench {
     /// failure records the plain params and keeps the previous
     /// readout -- the PSS discipline. The DC source text and a
     /// non-blank noise input-source text are then resolved to their
-    /// bound (flattened) element names against the loaded circuit
-    /// (`resolve_simulate_independent_source`, the CLI
+    /// bound (flattened) element names session-first
+    /// (`resolve_simulate_independent_source_against_session`, the
+    /// experiment/supply resolver's rule over the session-flattened
+    /// circuit: a typed instance name `V1` binds as `V_V1`, an
+    /// ambiguous session match names itself in the same slot), and
+    /// only when the session lookup finds nothing does the stored
+    /// resolution run (`resolve_simulate_independent_source`, the CLI
     /// `simulate` arm's resolution of `--source`/`--input-source`
-    /// verbatim: a typed instance name `V1` sweeps the bound `V_V1`,
-    /// an unknown or ambiguous name names itself in the same slot,
-    /// still before argv construction); the noise output node rides
+    /// verbatim, its unknown-source error preserved when neither
+    /// side resolves), still before argv construction. The plain
+    /// no-override branch below simulates the stored schematic, so
+    /// when the session bound name differs from the stored one (a
+    /// session-only source, or an edited instance) the session
+    /// bound name wins and that run routes through the session
+    /// runner -- the bound name must match the circuit actually
+    /// simulated; identical bound names keep the legacy stored run.
+    /// The noise output node rides
     /// verbatim (the core validates it against the circuit's node
     /// names at run time). Adaptive is cleared by selecting any of
     /// the three (the non-Tran precedent) and the requests go
@@ -21672,62 +21764,161 @@ impl Workbench {
         };
         // DC source / noise input-source resolution after the
         // structural selection (its validation package threads into
-        // the load) and before argv construction: the typed instance
-        // names resolve to their bound element names against the
-        // loaded stored circuit (`resolve_simulate_independent_source`,
-        // the CLI `simulate` arm's rule for `--source` /
-        // `--input-source`), exactly one of the two can be present
-        // (one chip selected), and an unknown/ambiguous name -- or a
-        // circuit load failure -- lands in the same error slot with
-        // the plain params recorded, previous readout kept, the
-        // parse-failure discipline. The replay argv below still
-        // carries the typed texts verbatim (the CLI arm resolves
-        // them the same way on replay).
+        // the loads) and before argv construction: the typed instance
+        // names resolve session-first against the session-flattened
+        // circuit (`resolve_simulate_independent_source_against_session`),
+        // falling back to the loaded stored circuit
+        // (`resolve_simulate_independent_source`, the CLI `simulate`
+        // arm's rule for `--source` / `--input-source`) only when the
+        // session lookup finds nothing; exactly one of the two can be
+        // present (one chip selected). An ambiguous session match, an
+        // unknown name on both sides (the stored resolver's verbatim
+        // error), or -- when stored resolution is needed -- a circuit
+        // load failure lands in the same error slot with the plain
+        // params recorded, previous readout kept, the parse-failure
+        // discipline. The replay argv below still carries the typed
+        // texts verbatim (the CLI arm resolves them the same way on
+        // replay).
         let needs_source_resolution =
             dc_sweep.is_some() || matches!(&noise_sweep, Some((_, _, _, _, Some(_))));
+        // Set when the session bound name is the resolved one and
+        // differs from the stored circuit's (or the stored circuit
+        // cannot be loaded): the plain no-override branch below
+        // simulates the STORED schematic, where that bound name does
+        // not exist, so such a run routes through the session runner
+        // instead -- the bound name must match the circuit actually
+        // simulated. Identical bound names keep the legacy stored run.
+        let mut run_session_for_resolved_source = false;
         if needs_source_resolution {
-            let circuit = match icstudio_spice::load_circuit_with_device_package(
+            let dc_typed_source = dc_sweep.as_ref().map(|sweep| sweep.0.clone());
+            let noise_typed_input = noise_sweep.as_ref().and_then(|sweep| sweep.4.clone());
+            let dc_session_bound = match dc_typed_source.as_deref().map(|typed| {
+                resolve_simulate_independent_source_against_session(
+                    &root,
+                    &session_schematic,
+                    &structural_devices,
+                    typed,
+                )
+            }) {
+                Some(Ok(bound)) => bound,
+                Some(Err(error)) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+                None => None,
+            };
+            let noise_session_bound = match noise_typed_input.as_deref().map(|typed| {
+                resolve_simulate_independent_source_against_session(
+                    &root,
+                    &session_schematic,
+                    &structural_devices,
+                    typed,
+                )
+            }) {
+                Some(Ok(bound)) => bound,
+                Some(Err(error)) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+                None => None,
+            };
+            // The stored circuit serves the fallback resolution and
+            // the routing comparison. Its load failure is named
+            // exactly as before when a session miss needs it; a
+            // session-resolved name runs the session circuit instead.
+            let stored_circuit = match icstudio_spice::load_circuit_with_device_package(
                 &root,
                 &name,
                 controls.structural_package.name(),
                 controls.model_package.name(),
                 Some(&structural_devices),
             ) {
-                Ok(circuit) => circuit,
+                Ok(circuit) => Some(circuit),
                 Err(error) => {
-                    let error = error.message().to_string();
-                    self.last_error = Some(error.clone());
-                    self.record_console_action("simulate", &console_params, "error", &error);
-                    return;
-                }
-            };
-            let dc_typed_source = dc_sweep.as_ref().map(|sweep| sweep.0.clone());
-            if let Some(typed_source) = dc_typed_source {
-                match resolve_simulate_independent_source(&circuit, &typed_source) {
-                    Ok(bound_source) => {
-                        if let Some(sweep) = dc_sweep.as_mut() {
-                            sweep.0 = bound_source;
-                        }
-                    }
-                    Err(error) => {
+                    if (dc_typed_source.is_some() && dc_session_bound.is_none())
+                        || (noise_typed_input.is_some() && noise_session_bound.is_none())
+                    {
+                        let error = error.message().to_string();
                         self.last_error = Some(error.clone());
                         self.record_console_action("simulate", &console_params, "error", &error);
                         return;
+                    }
+                    None
+                }
+            };
+            if let Some(typed_source) = &dc_typed_source {
+                match &dc_session_bound {
+                    Some(bound_source) => {
+                        if let Some(sweep) = dc_sweep.as_mut() {
+                            sweep.0 = bound_source.clone();
+                        }
+                        let stored_bound = stored_circuit.as_ref().and_then(|circuit| {
+                            resolve_simulate_independent_source(circuit, typed_source).ok()
+                        });
+                        if stored_bound.as_deref() != Some(bound_source.as_str()) {
+                            run_session_for_resolved_source = true;
+                        }
+                    }
+                    None => {
+                        // The stored circuit loaded above (a load
+                        // failure with a session miss returned there).
+                        if let Some(circuit) = stored_circuit.as_ref() {
+                            match resolve_simulate_independent_source(circuit, typed_source) {
+                                Ok(bound_source) => {
+                                    if let Some(sweep) = dc_sweep.as_mut() {
+                                        sweep.0 = bound_source;
+                                    }
+                                }
+                                Err(error) => {
+                                    self.last_error = Some(error.clone());
+                                    self.record_console_action(
+                                        "simulate",
+                                        &console_params,
+                                        "error",
+                                        &error,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
             }
-            let noise_typed_input = noise_sweep.as_ref().and_then(|sweep| sweep.4.clone());
-            if let Some(typed_input) = noise_typed_input {
-                match resolve_simulate_independent_source(&circuit, &typed_input) {
-                    Ok(bound_input) => {
+            if let Some(typed_input) = &noise_typed_input {
+                match &noise_session_bound {
+                    Some(bound_input) => {
                         if let Some(sweep) = noise_sweep.as_mut() {
-                            sweep.4 = Some(bound_input);
+                            sweep.4 = Some(bound_input.clone());
+                        }
+                        let stored_bound = stored_circuit.as_ref().and_then(|circuit| {
+                            resolve_simulate_independent_source(circuit, typed_input).ok()
+                        });
+                        if stored_bound.as_deref() != Some(bound_input.as_str()) {
+                            run_session_for_resolved_source = true;
                         }
                     }
-                    Err(error) => {
-                        self.last_error = Some(error.clone());
-                        self.record_console_action("simulate", &console_params, "error", &error);
-                        return;
+                    None => {
+                        if let Some(circuit) = stored_circuit.as_ref() {
+                            match resolve_simulate_independent_source(circuit, typed_input) {
+                                Ok(bound_input) => {
+                                    if let Some(sweep) = noise_sweep.as_mut() {
+                                        sweep.4 = Some(bound_input);
+                                    }
+                                }
+                                Err(error) => {
+                                    self.last_error = Some(error.clone());
+                                    self.record_console_action(
+                                        "simulate",
+                                        &console_params,
+                                        "error",
+                                        &error,
+                                    );
+                                    return;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -21794,7 +21985,7 @@ impl Workbench {
             }
         }
         .with_temperature_k(temperature_k);
-        let result = if overrides.is_empty() {
+        let result = if overrides.is_empty() && !run_session_for_resolved_source {
             // The package-aware stored-schematic entry: the
             // request's named scaffold (the controls chip) still
             // selects binding inside spice, and the resolved
@@ -21811,6 +22002,11 @@ impl Workbench {
             )
             .map_err(|error| error.message().to_string())
         } else {
+            // The session runner: either parameter overrides are
+            // present (the historical branch) or a DC/noise source
+            // resolved session-side to a bound name the stored
+            // circuit does not carry (`run_session_for_resolved_source`),
+            // so the session circuit is the one simulated.
             run_simulation_with_parameter_overrides(
                 &root,
                 &name,
@@ -62274,6 +62470,42 @@ mod tests {
         (root, window, content)
     }
 
+    /// Replaces the session schematic's voltage source `from` with an
+    /// identical one named `to` driving the same nets, WITHOUT saving:
+    /// the stored schematic keeps `from`. This constructs the
+    /// session-only divergence the DC source resolution tests
+    /// exercise directly (production palette placement commits
+    /// through the revision-checked store, so the divergence is
+    /// built by swapping the session copy in tests).
+    fn rename_session_voltage_source<C: AppContext>(
+        content: &Entity<Workbench>,
+        cx: &mut C,
+        from: &str,
+        to: &str,
+    ) {
+        content.update(cx, |workbench, _cx| {
+            let session = workbench
+                .schematic
+                .as_mut()
+                .and_then(|canvas| canvas.session.as_mut())
+                .expect("session schematic");
+            let renamed = Instance::primitive(
+                to,
+                DeviceKind::VoltageSource,
+                vec!["in".to_string(), "0".to_string()],
+                "1",
+            )
+            .expect("renamed source");
+            let next = SchematicPatch::new(vec![
+                PatchOp::remove_instance(from).expect("remove op"),
+                PatchOp::AddInstance(renamed),
+            ])
+            .apply(&session.schematic)
+            .expect("rename patch");
+            session.schematic = next;
+        });
+    }
+
     #[test]
     fn simulate_dc_request_mirrors_setters_and_clears_adaptive() {
         // Adaptive on under Tran, then Dc selected: cleared (the
@@ -63169,6 +63401,100 @@ mod tests {
                 Some(kept_run),
                 "zero step must keep the previous readout"
             );
+        })
+        .unwrap();
+    }
+
+    /// DC chip source resolution is session-first: a name unknown in
+    /// both session and stored circuits keeps the stored resolver's
+    /// verbatim unknown-source error (readout kept); after the
+    /// session source is renamed `V1` -> `V9` without saving (the
+    /// stored schematic still carries `V1`), the typed `V9` resolves
+    /// session-side and the run simulates the session circuit, so
+    /// the divider endpoint at the 2 V stop is the analytic 1.0 V
+    /// under the bound name `V_V9`. Before session-first resolution
+    /// the typed `V9` named-failed against the stored circuit.
+    #[gpui_kit::test]
+    fn simulate_dc_resolves_session_only_source_and_names_unknown_in_both(cx: &mut TestAppContext) {
+        let (root, window, content) = divider_workbench(cx, "simulate-dc-session-source-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the unknown-source failure must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: divider-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-dc", cx);
+            let source_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_dc_source.clone())
+                .expect("dc source field");
+            type_into(window, cx, "inspector-simulate-dc-source-input", "VNOPE");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "1");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("unknown source error")
+                .to_string();
+            assert!(
+                error.contains("unknown independent source 'VNOPE'; available: V_V1"),
+                "{error}"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-run")
+                    .value()
+                    .map(|value| value.to_string()),
+                Some(kept_run.clone()),
+                "unknown source in both circuits must keep the previous readout"
+            );
+
+            // Session-only source: rename in the session copy only.
+            rename_session_voltage_source(&content, cx, "V1", "V9");
+            set_input_value(window, cx, &source_state, "V9");
+            window.click("simulate-schematic", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("dc run label")
+                .to_string();
+            assert!(run.starts_with("run: divider-dc-"), "{run}");
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored dc summary");
+            let dc = summary.dc().expect("dc summary");
+            assert_eq!(dc.source, "V_V9");
+            assert_eq!(dc.swept_node, "in");
+            let out = dc
+                .outputs
+                .iter()
+                .find(|signal| signal.name == "out")
+                .expect("out output trace");
+            assert!((out.last - 1.0).abs() <= 1e-6, "out endpoint {}", out.last);
+
+            // The rename never reached the store: stored still has V1.
+            let stored_schematic =
+                SchematicStore::open(root.path(), "divider").expect("reopen divider");
+            assert!(stored_schematic.instances().contains_key("V1"));
+            assert!(!stored_schematic.instances().contains_key("V9"));
         })
         .unwrap();
     }
@@ -67288,6 +67614,79 @@ mod tests {
                 Some(dc_hash.as_str()),
                 "dc run hashes with the trailing dc quad"
             );
+        })
+        .unwrap();
+    }
+
+    /// Experiment DC measure resolves its source per evaluation
+    /// against the SESSION-flattened circuit (the measure helper's
+    /// flattened top circuit), so a session-only source -- renamed
+    /// `V1` -> `V9` in the session copy without saving, stored still
+    /// `V1` -- sweeps and measures the closed-form divider endpoint
+    /// per corner exactly as the stored-name runs above do. This
+    /// pins that the experiment arms never had the Simulate chip's
+    /// stored-only resolution limitation.
+    ///
+    /// Tall-window rationale: `dc_divider_workbench`'s.
+    #[gpui_kit::test]
+    fn simulate_corners_dc_measure_resolves_session_only_source(cx: &mut TestAppContext) {
+        let (root, window, content) = dc_divider_workbench(cx, "experiment-dc-session-source-demo");
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (param_state, values_state, measure_state) = {
+                let form = content
+                    .read(cx)
+                    .schematic
+                    .as_ref()
+                    .expect("schematic")
+                    .session
+                    .as_ref()
+                    .expect("session")
+                    .form
+                    .as_ref()
+                    .expect("form");
+                (
+                    form.corners_param.clone(),
+                    form.corners_values.clone(),
+                    form.corners_measure.clone(),
+                )
+            };
+            set_input_value(window, cx, &param_state, "rval");
+            set_input_value(window, cx, &values_state, "1k,3k");
+            set_input_value(window, cx, &measure_state, "out");
+
+            rename_session_voltage_source(&content, cx, "V1", "V9");
+            window.click("inspector-experiment-dc-toggle", cx);
+            type_into(window, cx, "inspector-simulate-dc-source-input", "V9");
+            type_into(window, cx, "inspector-simulate-dc-start-input", "0");
+            type_into(window, cx, "inspector-simulate-dc-stop-input", "2");
+            type_into(window, cx, "inspector-simulate-dc-step-input", "0.5");
+            window.click("inspector-simulate-corners-button", cx);
+            assert!(window.try_find("inspector-error").is_none());
+            let readout = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .expect("schematic")
+                .simulation_corners
+                .clone()
+                .expect("dc corners readout");
+            for ((name, result), ohms) in readout.corners.iter().zip([1000.0, 3000.0]) {
+                let value = *result.as_ref().expect("dc corner ok");
+                let exact = dc_divider_endpoint_exact(ohms, 2.0);
+                assert!(
+                    (value - exact).abs() <= 1e-6,
+                    "dc {name} endpoint {value} vs closed-form divider {exact} (1e-6 band)"
+                );
+            }
+            assert!(readout.summary.is_some());
+
+            // The rename never reached the store: stored still has V1.
+            let stored_schematic =
+                SchematicStore::open(root.path(), "divider").expect("reopen divider");
+            assert!(stored_schematic.instances().contains_key("V1"));
+            assert!(!stored_schematic.instances().contains_key("V9"));
         })
         .unwrap();
     }
