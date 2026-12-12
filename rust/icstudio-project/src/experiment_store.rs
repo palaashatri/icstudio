@@ -5,23 +5,23 @@
 //!
 //! - corners: `{schematic, param, values:[strings], measure,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
 //! - montecarlo: `{schematic, measure, seed, samples,
 //!   variations:[{parameter, uniform:{low,high}} |
 //!   {parameter, normal:{mean,stddev}}], temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
 //! - optimize: `{schematic, measure, target,
 //!   parameters:[{name,low,high,start?}], maxIterations?, tolerance?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
 //! - sensitivity: `{schematic, measure, parameters:[names], stepScale?,
 //!   temperatureCelsius?, modelPackage?, supplySource?, supplyVolts?,
-//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
+//!   devicePackage?, pdkRegistry?, pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
 //! - yield: `{schematic, measure, seed, samples, variations:[...],
 //!   spec:{low,high}, temperatureCelsius?, modelPackage?,
 //!   supplySource?, supplyVolts?, devicePackage?, pdkRegistry?,
-//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, persist?}`
+//!   pssPeriod?, pssTimeStep?, pssAutoPeriod?, pssAutoTimeStep?, hbPeriod?, hbHarmonics?, persist?}`
 //!   (variations in the montecarlo shape)
 //!
 //! Every kind may carry the optional boolean `persist`: when true, a run
@@ -124,7 +124,7 @@
 //! optimize, sensitivity, and yield), at the same point in each
 //! branch's ordering after the supply pair and before `persist`:
 //! temperature, then `modelPackage`, then supply, then
-//! device-package pair, then the PSS pair, then the autonomous PSS pair, then `persist`. The store
+//! device-package pair, then the PSS pair, then the autonomous PSS pair, then the HB pair, then `persist`. The store
 //! checks only the non-empty-string shape and the pairing: whether the
 //! name is a
 //! known scaffold or a registered pack is the surfaces' business at
@@ -152,7 +152,7 @@
 //! yield), at the same point in each branch's ordering after the
 //! device-package pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! PSS pair, then the autonomous PSS pair, then `persist`.
+//! PSS pair, then the autonomous PSS pair, then the HB pair, then `persist`.
 //!
 //! A spec of any kind may also carry the paired optional keys
 //! `pssAutoPeriod` and `pssAutoTimeStep`: an autonomous (solved-period)
@@ -179,7 +179,43 @@
 //! yield), at the same point in each branch's ordering after the
 //! driven PSS pair and before `persist`: temperature, then
 //! `modelPackage`, then supply, then device-package pair, then the
-//! driven PSS pair, then the autonomous PSS pair, then `persist`.
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair, then `persist`.
+//!
+//! A spec of any kind may also carry the paired optional keys
+//! `hbPeriod` and `hbHarmonics`: a harmonic-balance (HB) stimulus
+//! period in seconds and retained harmonic count, threaded into every
+//! measure evaluation by the surfaces as a harmonic-balance run whose
+//! measure value is the measure node's trace value at the end of the
+//! period. The two keys must be given together, with the same
+//! pairing-before-values wordings as the PSS pairs naming the HB keys
+//! (`'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must
+//! be given together`, or the mirrored wording naming `hbHarmonics`
+//! first); that presence pairing is checked before either HB value.
+//! When both are present, `hbPeriod` must be a finite, positive number
+//! (`'hbPeriod' must be a finite number` / `'hbPeriod' must be
+//! positive, found '<text>'`) and `hbHarmonics` must be an integer in
+//! `1..=10` (the [`experiment_integer_value`] mechanism of
+//! `seed`/`samples`/`maxIterations`: a present string, `null`,
+//! boolean, non-finite number text such as `1e999`, or non-integer
+//! number is `'hbHarmonics' must be an unsigned 64-bit integer`; an
+//! integral value outside the range is `'hbHarmonics' must be between
+//! 1 and 10, found '<text>'`). The HB pair is mutually exclusive with
+//! either PSS pair: after the driven and autonomous pairs above have
+//! been validated, a spec carrying any of `pssPeriod`, `pssTimeStep`,
+//! `pssAutoPeriod`, or `pssAutoTimeStep` together with any of
+//! `hbPeriod` or `hbHarmonics` is refused at save (and at read) with
+//! `'pssPeriod'/'hbPeriod' are mutually exclusive; pssPeriod/pssTimeStep
+//! and hbPeriod/hbHarmonics must not be given together` (or the
+//! autonomous analog naming `pssAutoPeriod`/`pssAutoTimeStep`),
+//! before the HB pair's own pairing or values are examined and before
+//! `persist`. Both HB keys absent (and both PSS pairs absent) stays
+//! valid everywhere (byte-identical legacy specs). The check applies
+//! on every kind (corners, montecarlo, optimize, sensitivity, and
+//! yield), at the same point in each branch's ordering after the
+//! autonomous PSS pair and before `persist`: temperature, then
+//! `modelPackage`, then supply, then device-package pair, then the
+//! driven PSS pair, then the autonomous PSS pair, then the HB pair,
+//! then `persist`.
 //!
 //! This store mirrors the neighbouring [`crate::TechnologyStore`]
 //! conventions: names are validated with `ProjectNames::component`
@@ -208,7 +244,10 @@
 //! positive finite `pssPeriod`/`pssTimeStep` on every kind, and a
 //! paired optional positive finite
 //! `pssAutoPeriod`/`pssAutoTimeStep` on every kind, mutually
-//! exclusive with the driven pair). Full
+//! exclusive with the driven pair, and a paired optional
+//! `hbPeriod`/`hbHarmonics` on every kind (finite positive period,
+//! integer harmonics in `1..=10`), mutually exclusive with either
+//! PSS pair). Full
 //! semantic validation (declared parameters, bounds
 //! ordering, sample ranges, duplicates, finite targets) happens at run
 //! time through the per-kind execution paths, exactly as a direct
@@ -229,7 +268,9 @@
 //! the validated paired `pssPeriod`/`pssTimeStep` handling (also on
 //! every kind), and the validated paired
 //! `pssAutoPeriod`/`pssAutoTimeStep` handling (also on every kind,
-//! mutually exclusive with the driven pair).
+//! mutually exclusive with the driven pair), and the validated paired
+//! `hbPeriod`/`hbHarmonics` handling (also on every kind, mutually
+//! exclusive with either PSS pair).
 //!
 //! Both the canonical stored document at save time and the stored file at
 //! read time are capped at [`MAX_EXPERIMENT_SETUP_BYTES`]; an oversized
@@ -1432,6 +1473,93 @@ fn experiment_validate_optional_pss_auto_pair(spec: &JsonValue) -> Result<(), St
     }
 }
 
+/// Paired optional `hbPeriod`/`hbHarmonics` on every kind, mutually
+/// exclusive with either PSS pair: both absent is valid (the legacy
+/// non-HB measure, byte-identical specs when both PSS pairs are also
+/// absent); any HB key present alongside any driven or autonomous PSS
+/// key is refused by name before the HB pair's own pairing or values
+/// are examined -- `'pssPeriod'/'hbPeriod' are mutually exclusive;
+/// pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be given
+/// together` when a driven key is present, or the autonomous analog
+/// `'pssAutoPeriod'/'hbPeriod' are mutually exclusive;
+/// pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be
+/// given together` when only an autonomous key is present. Every kind
+/// branch calls this immediately after
+/// [`experiment_validate_optional_pss_auto_pair`], so the driven pair,
+/// the driven/autonomous mutual exclusion, and the autonomous pair
+/// (pairing and values) all win over the PSS/HB mutual exclusion, and
+/// the PSS/HB mutual exclusion wins over the HB pair's pairing/value
+/// errors and over `persist`. Exactly one HB key present (with no PSS
+/// key) is refused by name before either HB value is examined --
+/// `'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must
+/// be given together`, or the mirrored wording -- mirroring
+/// [`experiment_validate_optional_pss_pair`]'s pairing. When both HB
+/// keys are present, `hbPeriod` must be a finite number
+/// ([`experiment_number_value`]'s `'hbPeriod' must be a finite
+/// number`) and positive (`'hbPeriod' must be positive, found
+/// '<text>'`, naming the stored number text), and `hbHarmonics` must
+/// be an integer in `1..=10` through [`experiment_integer_value`]
+/// (`'hbHarmonics' must be an unsigned 64-bit integer` for a present
+/// string, `null`, boolean, non-finite number text such as `1e999`, or
+/// non-integer number), with an integral out-of-range value refused
+/// as `'hbHarmonics' must be between 1 and 10, found '<text>'`. A
+/// present `null` counts as present for the pairing and the mutual
+/// exclusion and is then wrong-typed.
+fn experiment_validate_optional_hb_pair(spec: &JsonValue) -> Result<(), String> {
+    let hb_period = spec.get("hbPeriod");
+    let hb_harmonics = spec.get("hbHarmonics");
+    if hb_period.is_some() || hb_harmonics.is_some() {
+        if spec.get("pssPeriod").is_some() || spec.get("pssTimeStep").is_some() {
+            return Err("'pssPeriod'/'hbPeriod' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+                 given together"
+                .to_string());
+        }
+        if spec.get("pssAutoPeriod").is_some() || spec.get("pssAutoTimeStep").is_some() {
+            return Err("'pssAutoPeriod'/'hbPeriod' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
+                 given together"
+                .to_string());
+        }
+    }
+    match (hb_period, hb_harmonics) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err(
+            "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+             given together"
+                .to_string(),
+        ),
+        (None, Some(_)) => Err(
+            "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+             given together"
+                .to_string(),
+        ),
+        (Some(period), Some(harmonics)) => {
+            let text = experiment_number_value(period, "hbPeriod")?;
+            // `experiment_number_value` already proved the text is a
+            // finite number; the positivity bound is this pair's own.
+            let seconds = text.parse::<f64>().unwrap_or(f64::NAN);
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return Err(format!("'hbPeriod' must be positive, found '{text}'"));
+            }
+            let harmonics_value = experiment_integer_value(harmonics, "hbHarmonics")?;
+            if !(1..=10).contains(&harmonics_value) {
+                // `experiment_integer_value` already proved the value
+                // is a JSON number, so its stored text is available
+                // for the named range refusal.
+                let found = match harmonics {
+                    JsonValue::Number(raw) => raw.as_str(),
+                    _ => return Err("'hbHarmonics' must be an unsigned 64-bit integer".to_string()),
+                };
+                return Err(format!(
+                    "'hbHarmonics' must be between 1 and 10, found '{found}'"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Finite JSON number, returned as its exact source text (full precision).
 pub fn experiment_number_value<'a>(value: &'a JsonValue, label: &str) -> Result<&'a str, String> {
     match value {
@@ -1572,6 +1700,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
+            experiment_validate_optional_hb_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1587,6 +1716,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
+            experiment_validate_optional_hb_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             if kind == "yield" {
                 let yield_spec = experiment_required(spec, "spec", "spec")?;
@@ -1643,6 +1773,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
+            experiment_validate_optional_hb_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -1662,6 +1793,7 @@ pub fn experiment_validate_spec(kind: &str, spec: &JsonValue) -> Result<(), Stri
             experiment_validate_optional_device_package_pair(spec)?;
             experiment_validate_optional_pss_pair(spec)?;
             experiment_validate_optional_pss_auto_pair(spec)?;
+            experiment_validate_optional_hb_pair(spec)?;
             experiment_optional_bool(spec, "persist")?;
             Ok(())
         }
@@ -3979,6 +4111,431 @@ mod tests {
                     "zero-auto-step",
                     r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":0"#.to_string(),
                     "'pssAutoTimeStep' must be positive, found '0'".to_string(),
+                ),
+            ] {
+                let name = format!("{case}-{kind}");
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let error = ExperimentStore::open(&root, &name).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("invalid spec for kind '{kind}': {needle}")),
+                    "{name}: {error}"
+                );
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hb_period_and_harmonics_are_validated_on_every_kind() {
+        let templates: &[(&str, &str)] = &[
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out"__EXTRA__}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}]__EXTRA__}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000}]__EXTRA__}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"]__EXTRA__}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"spec":{"low":0.25,"high":0.5}__EXTRA__}"#,
+            ),
+        ];
+        const MUTUAL_DRIVEN: &str = "'pssPeriod'/'hbPeriod' are mutually exclusive; \
+             pssPeriod/pssTimeStep and hbPeriod/hbHarmonics must not be \
+             given together";
+        const MUTUAL_AUTO: &str = "'pssAutoPeriod'/'hbPeriod' are mutually exclusive; \
+             pssAutoPeriod/pssAutoTimeStep and hbPeriod/hbHarmonics must not be \
+             given together";
+        const MUTUAL_DRIVEN_AUTO: &str = "'pssPeriod'/'pssAutoPeriod' are mutually \
+             exclusive; pssPeriod/pssTimeStep and pssAutoPeriod/pssAutoTimeStep must not be \
+             given together";
+
+        // Absent and the valid HB pair round-trip save/open on every
+        // kind with their exact number texts preserved.
+        let root = temporary("hb-pair-ok");
+        for (kind, template) in templates {
+            for (suffix, extra) in [
+                ("absent", ""),
+                ("pair", r#","hbPeriod":1.25e-3,"hbHarmonics":5"#),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert!(
+                    experiment_validate_spec(kind, &spec).is_ok(),
+                    "{kind} {suffix}"
+                );
+                let name = format!("{kind}-hb-{suffix}");
+                ExperimentStore::save_new(&root, &name, kind, &spec).unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{kind} {suffix}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&spec),
+                    "{kind} {suffix}"
+                );
+                if suffix == "pair" {
+                    let text =
+                        std::fs::read_to_string(ExperimentStore::path(&root, &name).unwrap())
+                            .unwrap();
+                    assert!(text.contains("\"hbPeriod\":1.25e-3"), "{kind}: {text}");
+                    assert!(text.contains("\"hbHarmonics\":5"), "{kind}: {text}");
+                }
+            }
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Boundary harmonics (1 and 10) and the integral `5.0`
+        // spelling the integer precedent accepts for `seed` are valid
+        // (corners exemplar; the per-kind loop above covers the pair).
+        for harmonics in ["1", "10", "5.0"] {
+            let spec = parse(&format!(
+                r#"{{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":{harmonics}}}"#
+            ))
+            .unwrap();
+            assert!(
+                experiment_validate_spec("corners", &spec).is_ok(),
+                "{harmonics}"
+            );
+        }
+
+        // Exactly one HB key present (a present `null` counts as
+        // present) is the named pairing refusal on every kind, at
+        // validation and at save_new, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","hbPeriod":1.25e-3"#,
+                    "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                     given together",
+                ),
+                (
+                    r#","hbPeriod":null"#,
+                    "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                     given together",
+                ),
+                (
+                    r#","hbHarmonics":5"#,
+                    "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                     given together",
+                ),
+                (
+                    r#","hbHarmonics":null"#,
+                    "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                     given together",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("hb-pair-unpaired");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Bad `hbPeriod` values (non-positive, wrong-typed, and
+        // non-finite) are the named refusals on every kind, storing
+        // nothing. Each case carries a valid `hbHarmonics`.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","hbPeriod":0,"hbHarmonics":5"#,
+                    "'hbPeriod' must be positive, found '0'",
+                ),
+                (
+                    r#","hbPeriod":-0,"hbHarmonics":5"#,
+                    "'hbPeriod' must be positive, found '-0'",
+                ),
+                (
+                    r#","hbPeriod":-1.25e-3,"hbHarmonics":5"#,
+                    "'hbPeriod' must be positive, found '-1.25e-3'",
+                ),
+                (
+                    r#","hbPeriod":"1.25e-3","hbHarmonics":5"#,
+                    "'hbPeriod' must be a finite number",
+                ),
+                (
+                    r#","hbPeriod":null,"hbHarmonics":5"#,
+                    "'hbPeriod' must be a finite number",
+                ),
+                (
+                    r#","hbPeriod":true,"hbHarmonics":5"#,
+                    "'hbPeriod' must be a finite number",
+                ),
+                (
+                    r#","hbPeriod":1e999,"hbHarmonics":5"#,
+                    "'hbPeriod' must be a finite number",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("hb-pair-bad-period");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Bad `hbHarmonics` values are the named refusals on every
+        // kind, storing nothing: integral out-of-range values name
+        // the range and the stored text; strings, `null`, booleans,
+        // non-finite number text, and non-integers take the integer
+        // precedent's wording. Each case carries a valid `hbPeriod`.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":0"#,
+                    "'hbHarmonics' must be between 1 and 10, found '0'",
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":11"#,
+                    "'hbHarmonics' must be between 1 and 10, found '11'",
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":1.5"#,
+                    "'hbHarmonics' must be an unsigned 64-bit integer",
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":"5""#,
+                    "'hbHarmonics' must be an unsigned 64-bit integer",
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":true"#,
+                    "'hbHarmonics' must be an unsigned 64-bit integer",
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":null"#,
+                    "'hbHarmonics' must be an unsigned 64-bit integer",
+                ),
+                (
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":1e999"#,
+                    "'hbHarmonics' must be an unsigned 64-bit integer",
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("hb-pair-bad-harmonics");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Either PSS pair (each fully given and valid) together with
+        // the HB pair is the named mutual-exclusion refusal on every
+        // kind, storing nothing.
+        for (kind, template) in templates {
+            for (extra, needle) in [
+                (
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5"#,
+                    MUTUAL_DRIVEN,
+                ),
+                (
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"hbPeriod":1.25e-3,"hbHarmonics":5"#,
+                    MUTUAL_AUTO,
+                ),
+            ] {
+                let spec = parse(&template.replace("__EXTRA__", extra)).unwrap();
+                assert_eq!(
+                    experiment_validate_spec(kind, &spec).unwrap_err(),
+                    needle,
+                    "{kind} {extra}"
+                );
+                let directory = temporary("hb-pair-mutual");
+                let error = ExperimentStore::save_new(&directory, "bad", kind, &spec).unwrap_err();
+                assert_eq!(error.to_string(), needle, "{kind} {extra}");
+                assert!(
+                    !ExperimentStore::root(&directory).exists(),
+                    "{kind} {extra}"
+                );
+                std::fs::remove_dir_all(directory).unwrap();
+            }
+        }
+
+        // Ordering (corners exemplars): supply, device-package,
+        // driven, and autonomous errors all win over HB; the
+        // driven/autonomous mutual exclusion still wins over the
+        // PSS/HB mutual exclusion; the PSS/HB mutual exclusion wins
+        // over HB pairing; and HB errors win over a bad `persist`.
+        let ordering: &[(&str, &str)] = &[
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","supplySource":"vdd","hbPeriod":1.25e-3}"#,
+                "'supplySource' requires 'supplyVolts'; supplySource and supplyVolts must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pdkRegistry":"pdk-registry","hbPeriod":1.25e-3}"#,
+                "'pdkRegistry' requires 'devicePackage'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"hbPeriod":1.25e-3,"hbHarmonics":5}"#,
+                "'pssPeriod' requires 'pssTimeStep'; pssPeriod and pssTimeStep must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":0,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5}"#,
+                "'pssPeriod' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":8e-9,"hbPeriod":1.25e-3,"hbHarmonics":5}"#,
+                "'pssAutoPeriod' requires 'pssAutoTimeStep'; pssAutoPeriod and \
+                 pssAutoTimeStep must be given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":0,"pssAutoTimeStep":4e-11,"hbPeriod":1.25e-3,"hbHarmonics":5}"#,
+                "'pssAutoPeriod' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"hbPeriod":1.25e-3,"hbHarmonics":5}"#,
+                MUTUAL_DRIVEN_AUTO,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3}"#,
+                MUTUAL_DRIVEN,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"hbHarmonics":5}"#,
+                MUTUAL_AUTO,
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"persist":"yes"}"#,
+                "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                 given together",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":0,"hbHarmonics":5,"persist":"yes"}"#,
+                "'hbPeriod' must be positive, found '0'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1.25e-3,"hbHarmonics":11,"persist":"yes"}"#,
+                "'hbHarmonics' must be between 1 and 10, found '11'",
+            ),
+            (
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5,"persist":"yes"}"#,
+                MUTUAL_DRIVEN,
+            ),
+        ];
+        for (text, needle) in ordering {
+            let spec = parse(text).unwrap();
+            assert_eq!(
+                experiment_validate_spec("corners", &spec).unwrap_err(),
+                *needle,
+                "{text}"
+            );
+        }
+
+        // The same refusals fire at open of a hand-written stored file
+        // on every kind; absent and valid HB specs (exact text
+        // preserved) open.
+        let root = temporary("hb-pair-corrupt");
+        std::fs::create_dir_all(ExperimentStore::root(&root)).unwrap();
+        for (kind, template) in templates {
+            for (name, extra) in [
+                (format!("good-absent-{kind}"), "".to_string()),
+                (
+                    format!("good-hb-{kind}"),
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":5"#.to_string(),
+                ),
+            ] {
+                let spec_text = template.replace("__EXTRA__", &extra);
+                std::fs::write(
+                    ExperimentStore::root(&root).join(format!("{name}.json")),
+                    format!(r#"{{"kind":"{kind}","spec":{spec_text}}}"#),
+                )
+                .unwrap();
+                let opened = ExperimentStore::open(&root, &name).unwrap();
+                assert_eq!(opened.kind, *kind, "{name}");
+                assert_eq!(
+                    experiment_canonical_json(&opened.spec),
+                    experiment_canonical_json(&parse(&spec_text).unwrap()),
+                    "{name}"
+                );
+            }
+            for (case, extra, needle) in [
+                (
+                    "only-hb-period",
+                    r#","hbPeriod":1.25e-3"#.to_string(),
+                    "'hbPeriod' requires 'hbHarmonics'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ),
+                (
+                    "only-hb-harmonics",
+                    r#","hbHarmonics":5"#.to_string(),
+                    "'hbHarmonics' requires 'hbPeriod'; hbPeriod and hbHarmonics must be \
+                     given together"
+                        .to_string(),
+                ),
+                (
+                    "zero-hb-period",
+                    r#","hbPeriod":0,"hbHarmonics":5"#.to_string(),
+                    "'hbPeriod' must be positive, found '0'".to_string(),
+                ),
+                (
+                    "zero-harmonics",
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":0"#.to_string(),
+                    "'hbHarmonics' must be between 1 and 10, found '0'".to_string(),
+                ),
+                (
+                    "eleven-harmonics",
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":11"#.to_string(),
+                    "'hbHarmonics' must be between 1 and 10, found '11'".to_string(),
+                ),
+                (
+                    "fractional-harmonics",
+                    r#","hbPeriod":1.25e-3,"hbHarmonics":1.5"#.to_string(),
+                    "'hbHarmonics' must be an unsigned 64-bit integer".to_string(),
+                ),
+                (
+                    "driven-and-hb",
+                    r#","pssPeriod":1.25e-3,"pssTimeStep":2.5e-6,"hbPeriod":1.25e-3,"hbHarmonics":5"#
+                        .to_string(),
+                    MUTUAL_DRIVEN.to_string(),
+                ),
+                (
+                    "auto-and-hb",
+                    r#","pssAutoPeriod":8e-9,"pssAutoTimeStep":4e-11,"hbPeriod":1.25e-3,"hbHarmonics":5"#
+                        .to_string(),
+                    MUTUAL_AUTO.to_string(),
                 ),
             ] {
                 let name = format!("{case}-{kind}");
