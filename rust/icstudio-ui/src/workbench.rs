@@ -1104,12 +1104,35 @@ fn route_options_for_stack_with(
 /// routes exactly as before. With an attachment that derivation
 /// failing is the named `{action}: …` error the caller records in
 /// `last_error`, and nothing is routed.
+#[cfg(test)]
 fn attached_lef_dbu_per_micron(
     layout: &Layout,
     library: Option<&LefLibrary>,
     action: &str,
 ) -> Result<Option<i64>, String> {
     if library.is_none() {
+        return Ok(None);
+    }
+    icstudio_project::layout_dbu_per_micron(layout)
+        .map(Some)
+        .map_err(|error| format!("{action}: {error}"))
+}
+
+/// DBU-per-micron for scaling attached-canonical per-layer
+/// widths/clearances into the open `layout`'s database units, or
+/// `None` when no attached technology (either rung) supplies the
+/// route. The canonical counterpart of
+/// [`attached_lef_dbu_per_micron`], with the same only-when-attached
+/// derivation rule: a canonical attachment (on the rung selected by
+/// [`Workbench::attached_route_technology`]) derives the DBU and a
+/// non-integer layout DBU is the named `{action}: …` error before
+/// anything routes, while no attachment never consults the DBU.
+fn attached_route_technology_dbu_per_micron(
+    layout: &Layout,
+    attached: Option<&RouteAttachedTechnology>,
+    action: &str,
+) -> Result<Option<i64>, String> {
+    if attached.is_none() {
         return Ok(None);
     }
     icstudio_project::layout_dbu_per_micron(layout)
@@ -1238,6 +1261,307 @@ fn route_options_for_stack_with_lef(
         bend_penalty: ROUTE_BEND_PENALTY,
         max_expansions: ROUTE_MAX_EXPANSIONS,
         max_ripup_iterations: options.max_ripup_iterations,
+    }
+}
+
+/// File extension of the canonical-technology sibling consulted by
+/// [`Workbench::attached_route_technology`]: `<name>.ictech` next to
+/// the LEF store's `<name>.lef>` in the same technology directory
+/// ([`TechnologyStore::root`]), holding `icstudio_pdk::PdkCodec`
+/// text. Mirrors the CLI constant of the same name in
+/// `icstudio-cli`'s `effective_route_technology` (the spec for this
+/// rung); no GUI surface writes this file (read-only rung).
+const CANONICAL_TECHNOLOGY_EXTENSION: &str = "ictech";
+
+/// The effective attached technology of one GUI routing action:
+/// exactly one rung applies, selected by
+/// [`Workbench::attached_route_technology`] for the effective name —
+/// the stored LEF library when `<name>.lef>` is present, otherwise
+/// the canonical `icstudio_pdk::Technology` from the
+/// `<name>.ictech>` sibling. Mirrors the CLI's
+/// `EffectiveRouteTechnology` / `effective_route_technology` in
+/// `icstudio-cli` (the spec); the GUI duplicates that loader and
+/// the `canonical_*` helpers below because the CLI helpers are
+/// CLI-private and `icstudio-project`, which owns the router types,
+/// cannot import the canonical type (`icstudio-pdk` depends on
+/// `icstudio-project`), while this crate depends on both.
+#[derive(Debug)]
+enum RouteAttachedTechnology {
+    Lef(LefLibrary),
+    Canonical(icstudio_pdk::Technology),
+}
+
+/// Map one canonical preferred-direction token to a router
+/// preference, mirroring the CLI `canonical_preferred_direction`
+/// exactly: trimmed, case-insensitive `HORIZONTAL`/`VERTICAL` map
+/// to the matching [`PreferredDirection`]; absent values, `ANY`
+/// and every other token yield `None`, leaving the synthesized
+/// alternation in place.
+fn canonical_preferred_direction(direction: Option<&str>) -> Option<PreferredDirection> {
+    let direction = direction?.trim();
+    if direction.eq_ignore_ascii_case("HORIZONTAL") {
+        Some(PreferredDirection::Horizontal)
+    } else if direction.eq_ignore_ascii_case("VERTICAL") {
+        Some(PreferredDirection::Vertical)
+    } else {
+        None
+    }
+}
+
+/// Scale one optional canonical micrometre field to DBU, mirroring
+/// the CLI `canonical_scaled_positive_dbu` (and the LEF stack
+/// helpers' private scaling) exactly: `Some` only when the field
+/// is present, `dbu_per_micron` is positive, the product is
+/// finite and within `i64` range before rounding, and it rounds
+/// (nearest) to a strictly positive DBU value. Zero (including
+/// sub-half-DBU rounding), negative, non-finite, out-of-range and
+/// absent fields are all `None`.
+fn canonical_scaled_positive_dbu(value: Option<f64>, dbu_per_micron: i64) -> Option<i64> {
+    let value = value?;
+    if dbu_per_micron <= 0 {
+        return None;
+    }
+    let scaled = value * dbu_per_micron as f64;
+    if !scaled.is_finite() || scaled.abs() > i64::MAX as f64 {
+        return None;
+    }
+    let scaled = scaled.round() as i64;
+    (scaled > 0).then_some(scaled)
+}
+
+/// Whether a canonical layer is a MASTERSLICE layer for routing
+/// purposes, mirroring the CLI `canonical_is_masterslice_layer`:
+/// the canonical `icstudio_pdk::Layer` carries no LEF type, so a
+/// layer NAMED `masterslice` (case-insensitive) or with purpose
+/// `masterslice` is excluded exactly as a LEF masterslice layer
+/// is — it matches no stack pair (bridge-derived canonical
+/// technologies never contain one: the bridge already excluded
+/// them before numbering).
+fn canonical_is_masterslice_layer(layer: &icstudio_pdk::Layer) -> bool {
+    layer.name.eq_ignore_ascii_case("masterslice")
+        || layer.purpose.eq_ignore_ascii_case("masterslice")
+}
+
+/// Whether a canonical layer is a routing layer, mirroring the
+/// CLI `canonical_is_routing_layer`: purpose `drawing`
+/// (case-insensitive), the purpose the LEF bridge assigns
+/// `ROUTING` layers. CUT layers (purpose `cut`) and every other
+/// purpose never qualify for direction/width/clearance overrides,
+/// exactly as LEF CUT layers do not.
+fn canonical_is_routing_layer(layer: &icstudio_pdk::Layer) -> bool {
+    layer.purpose.eq_ignore_ascii_case("drawing")
+}
+
+/// The canonical layer stored at exact GDS pair `pair`, or `None`,
+/// mirroring the CLI `canonical_layer_for_pair`: masterslice-named
+/// layers never match, matching is by the layer's STORED
+/// `(gds_layer, gds_datatype)` pair (for a bridge-derived
+/// technology those pairs already encode the LEF included order),
+/// and only routing (`drawing`) layers qualify. GDS pairs are
+/// unique in an admitted `icstudio_pdk::Technology`, so at most
+/// one layer matches.
+fn canonical_layer_for_pair(
+    technology: &icstudio_pdk::Technology,
+    pair: (u16, u16),
+) -> Option<&icstudio_pdk::Layer> {
+    technology
+        .layers()
+        .values()
+        .find(|layer| {
+            layer.gds_layer == pair.0
+                && layer.gds_datatype == pair.1
+                && !canonical_is_masterslice_layer(layer)
+        })
+        .filter(|layer| canonical_is_routing_layer(layer))
+}
+
+/// Preferred-direction overrides from a canonical
+/// `icstudio_pdk::Technology` for a router stack of
+/// `(gds_layer, gds_datatype)` pairs, aligned positionally with
+/// `stack` (the canonical counterpart of
+/// [`LefLibrary::preferred_directions_for_stack`], mirroring the
+/// CLI `canonical_preferred_directions_for_stack`): `Some` only
+/// for an exact-pair routing layer whose token maps per
+/// [`canonical_preferred_direction`]; unmapped pairs, CUT layers,
+/// masterslice-named layers, foreign pairs and absent/`ANY`/
+/// unrecognized tokens are `None`. `pitch_um` is never read.
+fn canonical_preferred_directions_for_stack(
+    technology: &icstudio_pdk::Technology,
+    stack: &[(u16, u16)],
+) -> Vec<Option<PreferredDirection>> {
+    stack
+        .iter()
+        .map(|&pair| {
+            canonical_layer_for_pair(technology, pair).and_then(|layer| {
+                canonical_preferred_direction(layer.preferred_direction.as_deref())
+            })
+        })
+        .collect()
+}
+
+/// Per-layer wire-width overrides (DBU) from a canonical
+/// `icstudio_pdk::Technology` (counterpart of
+/// [`LefLibrary::widths_for_stack`], mirroring the CLI
+/// `canonical_widths_for_stack`): `Some` only for an exact-pair
+/// routing layer with a present `width_um` that scales per
+/// [`canonical_scaled_positive_dbu`] at the caller-supplied
+/// `dbu_per_micron`. `width_um` is a minimum used as the emitted
+/// width, as on the LEF path.
+fn canonical_widths_for_stack(
+    technology: &icstudio_pdk::Technology,
+    stack: &[(u16, u16)],
+    dbu_per_micron: i64,
+) -> Vec<Option<i64>> {
+    stack
+        .iter()
+        .map(|&pair| {
+            canonical_layer_for_pair(technology, pair)
+                .and_then(|layer| canonical_scaled_positive_dbu(layer.width_um, dbu_per_micron))
+        })
+        .collect()
+}
+
+/// Per-layer clearance overrides (DBU) from a canonical
+/// `icstudio_pdk::Technology` (counterpart of
+/// [`LefLibrary::clearances_for_stack`], mirroring the CLI
+/// `canonical_clearances_for_stack`): the layer's `spacing_um`
+/// mapped exactly as [`canonical_widths_for_stack`] maps
+/// `width_um`.
+fn canonical_clearances_for_stack(
+    technology: &icstudio_pdk::Technology,
+    stack: &[(u16, u16)],
+    dbu_per_micron: i64,
+) -> Vec<Option<i64>> {
+    stack
+        .iter()
+        .map(|&pair| {
+            canonical_layer_for_pair(technology, pair)
+                .and_then(|layer| canonical_scaled_positive_dbu(layer.spacing_um, dbu_per_micron))
+        })
+        .collect()
+}
+
+/// Via-size overrides from a canonical `icstudio_pdk::Technology`
+/// for adjacent pairs of a router stack, mirroring the CLI
+/// `canonical_via_sizes_for_stack`: always `None`, aligned with
+/// `stack.windows(2)`. Via sizes on the LEF path come from
+/// CUT-layer rectangle geometry and the canonical type carries
+/// none, so no via size is ever fabricated here — every pair keeps
+/// the synthesized typed-width size.
+fn canonical_via_sizes_for_stack(stack: &[(u16, u16)]) -> Vec<Option<i64>> {
+    vec![None; stack.len().saturating_sub(1)]
+}
+
+/// Router options for one `stack` from [`routing_stack`] with the
+/// EFFECTIVE attached technology (`attached`), mirroring the CLI
+/// `layout route` precedence exactly (see
+/// [`Workbench::attached_route_technology`]):
+///
+/// - `Some(RouteAttachedTechnology::Lef(library))` delegates to
+///   [`route_options_for_stack_with_lef`] verbatim, so attached-LEF
+///   routing (directions, CUT via sizes, per-layer
+///   widths/clearances) is byte-identical to the historical
+///   builder;
+/// - `Some(RouteAttachedTechnology::Canonical(technology))` is the
+///   canonical rung: attribute refinement ONLY onto the stack the
+///   GUI already builds — `Some` canonical directions replace the
+///   alternation (including index 0), `Some` `width_um`/`spacing_um`
+///   scaled at `dbu_per_micron` replace the entries' `None`
+///   width/clearance, and via sizes are always `None`
+///   ([`canonical_via_sizes_for_stack`], so vias keep the
+///   synthesized typed width; `pitch_um` is unread). Stack
+///   membership/order/cap/active-first and typed
+///   [`RouteNetOptions`] resolution are unchanged;
+/// - `None` is exactly the historical builder (legacy synthesized
+///   stack, byte-identical).
+///
+/// The one-layer legacy mapping (empty `layers`, `vias: []`,
+/// `via_cost: 0`) is kept on every rung, so a one-layer stack
+/// routes bit-identically with or without an attachment.
+fn route_options_for_stack_with_attached(
+    active: (u16, u16),
+    stack: &[RoutingLayer],
+    options: &RouteNetOptions,
+    attached: Option<&RouteAttachedTechnology>,
+    dbu_per_micron: Option<i64>,
+) -> RouterOptions {
+    match attached {
+        Some(RouteAttachedTechnology::Lef(library)) => {
+            route_options_for_stack_with_lef(active, stack, options, Some(library), dbu_per_micron)
+        }
+        None => route_options_for_stack_with_lef(active, stack, options, None, None),
+        Some(RouteAttachedTechnology::Canonical(technology)) => {
+            let pairs: Vec<(u16, u16)> = stack
+                .iter()
+                .map(|entry| (entry.layer, entry.datatype))
+                .collect();
+            let mut effective_stack = stack.to_vec();
+            for (entry, direction) in effective_stack
+                .iter_mut()
+                .zip(canonical_preferred_directions_for_stack(technology, &pairs))
+            {
+                if let Some(direction) = direction {
+                    entry.preferred_direction = direction;
+                }
+            }
+            if let Some(dbu_per_micron) = dbu_per_micron {
+                for (entry, width) in effective_stack.iter_mut().zip(canonical_widths_for_stack(
+                    technology,
+                    &pairs,
+                    dbu_per_micron,
+                )) {
+                    if let Some(width) = width {
+                        entry.width = Some(width);
+                    }
+                }
+                for (entry, clearance) in
+                    effective_stack
+                        .iter_mut()
+                        .zip(canonical_clearances_for_stack(
+                            technology,
+                            &pairs,
+                            dbu_per_micron,
+                        ))
+                {
+                    if let Some(clearance) = clearance {
+                        entry.clearance = Some(clearance);
+                    }
+                }
+            }
+            let via_sizes = canonical_via_sizes_for_stack(&pairs);
+            let vias: Vec<ViaSpec> = effective_stack
+                .windows(2)
+                .enumerate()
+                .map(|(index, pair)| ViaSpec {
+                    from_layer: pair[0].layer,
+                    to_layer: pair[1].layer,
+                    size: via_sizes
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(options.width),
+                    spacing: options.clearance,
+                })
+                .collect();
+            let (via_cost, layers) = if vias.is_empty() {
+                (0, Vec::new())
+            } else {
+                (options.via_cost, effective_stack)
+            };
+            RouterOptions {
+                layer: active.0,
+                datatype: active.1,
+                layers,
+                vias,
+                via_cost,
+                grid: options.grid,
+                width: options.width,
+                clearance: options.clearance,
+                bend_penalty: ROUTE_BEND_PENALTY,
+                max_expansions: ROUTE_MAX_EXPANSIONS,
+                max_ripup_iterations: options.max_ripup_iterations,
+            }
+        }
     }
 }
 
@@ -16006,6 +16330,86 @@ impl Workbench {
             })
     }
 
+    /// The EFFECTIVE attached technology for ROUTING (see
+    /// [`Workbench::effective_attached_technology_name`] for the
+    /// name resolution — sidecar, then per-cell, then per-library,
+    /// then the workspace record), in the precedence the CLI
+    /// `layout route` command documents and this loader mirrors
+    /// (`effective_route_technology` in `icstudio-cli`, the spec):
+    /// stored LEF before canonical sibling.
+    ///
+    /// * `<name>.lef>` present in the technology store (under
+    ///   [`Workbench::attached_technology_root`], the same root
+    ///   [`Workbench::attached_lef_library`] opens from): opened
+    ///   exactly as there, and the canonical sibling is NOT
+    ///   consulted — a corrupt LEF never falls back, and attached-
+    ///   LEF routing stays byte-identical.
+    /// * no `<name>.lef>`: the canonical sibling `<name>.ictech>`
+    ///   ([`CANONICAL_TECHNOLOGY_EXTENSION`]) in the same store
+    ///   directory, when present, is read and decoded with
+    ///   `icstudio_pdk::PdkCodec::deserialize`. A read failure is
+    ///   the named `cannot read canonical technology '<path>': …`
+    ///   failure and a decode failure carries the PDK wording, both
+    ///   under this loader's routing prefix
+    ///   `attached technology '<name>' cannot be opened for
+    ///   routing: …` (the same shape as the LEF-load failures
+    ///   above), with nothing routed. The name recorded inside the
+    ///   file need not equal the store name (matching is by stored
+    ///   GDS pairs).
+    /// * neither file: the store's named `unknown technology
+    ///   '<name>'` error, byte-identical to the LEF-only load. A
+    ///   broken effective attachment never falls back to another
+    ///   rung or to legacy routing.
+    ///
+    /// `Ok(None)` when no rung attaches anything (legacy routing).
+    /// This is a read-only rung: no .ictech writer exists in the
+    /// GUI (or CLI), and attach flows are unchanged. Only the two
+    /// route actions consume this loader; the LSW-name refresh and
+    /// the signoff from-attached path keep using the LEF-only
+    /// [`Workbench::attached_lef_library`].
+    fn attached_route_technology(&self) -> Result<Option<RouteAttachedTechnology>, String> {
+        let Some(name) = self.effective_attached_technology_name()? else {
+            return Ok(None);
+        };
+        let Some(root) = self.attached_technology_root() else {
+            return Err(format!(
+                "attached technology '{name}' cannot be opened for routing: \
+                 no project root is open"
+            ));
+        };
+        let prefix = format!("attached technology '{name}' cannot be opened for routing");
+        // `TechnologyStore::path` validates the name and yields the
+        // `<name>.lef>` location; the canonical sibling is that
+        // path with the extension swapped, so both files share the
+        // one validated stem (names containing dots keep their
+        // stem) — exactly the CLI loader's derivation.
+        let lef_path =
+            TechnologyStore::path(&root, &name).map_err(|error| format!("{prefix}: {error}"))?;
+        if lef_path.exists() {
+            return TechnologyStore::open(&root, &name)
+                .map(|library| Some(RouteAttachedTechnology::Lef(library)))
+                .map_err(|error| format!("{prefix}: {error}"));
+        }
+        let canonical_path = lef_path.with_extension(CANONICAL_TECHNOLOGY_EXTENSION);
+        if canonical_path.exists() {
+            let text = std::fs::read_to_string(&canonical_path).map_err(|error| {
+                format!(
+                    "{prefix}: cannot read canonical technology '{}': {error}",
+                    canonical_path.display()
+                )
+            })?;
+            let technology = icstudio_pdk::PdkCodec::deserialize(&text)
+                .map_err(|error| format!("{prefix}: {error}"))?;
+            return Ok(Some(RouteAttachedTechnology::Canonical(technology)));
+        }
+        // Neither file is stored under this name: surface the LEF
+        // store's named unknown-technology error unchanged (under
+        // the routing prefix, as in `attached_lef_library`).
+        TechnologyStore::open(&root, &name)
+            .map(|library| Some(RouteAttachedTechnology::Lef(library)))
+            .map_err(|error| format!("{prefix}: {error}"))
+    }
+
     /// Refreshes the cached attached-LEF LSW names
     /// (`attached_lef_layer_names`) and the cached open-layout
     /// sidecar name (`technology_attached_to_open_layout`) from the
@@ -16098,9 +16502,11 @@ impl Workbench {
     /// When an effective technology is attached (the open layout's
     /// sidecar, then its per-library assignment, then the session
     /// workspace attachment; see
-    /// [`Workbench::attached_lef_library`]), its LEF library is
+    /// [`Workbench::attached_route_technology`]), its LEF library is
     /// loaded once via that resolver before the router runs and
-    /// consumed through [`route_options_for_stack_with_lef`]: a
+    /// consumed through [`route_options_for_stack_with_attached`]
+    /// (the LEF rung delegating to
+    /// [`route_options_for_stack_with_lef`] verbatim): a
     /// `Some` preferred direction replaces [`routing_stack`]'s
     /// alternation at that stack index (including `stack[0]`), a
     /// `Some` CUT via size replaces the synthesized via size (via
@@ -16109,9 +16515,18 @@ impl Workbench {
     /// minima — scaled to DBU by
     /// `icstudio_project::layout_dbu_per_micron` of the open layout,
     /// derived only because a library is present (see
-    /// [`attached_lef_dbu_per_micron`]) — replace the stack entries'
-    /// `None` width/clearance, so only layers without LEF evidence
-    /// fall back to the typed globals. Stack
+    /// [`attached_route_technology_dbu_per_micron`]) — replace the
+    /// stack entries' `None` width/clearance, so only layers
+    /// without LEF evidence fall back to the typed globals. When
+    /// no `<name>.lef>` is stored for the effective name, the
+    /// canonical `<name>.ictech>` sibling rung applies instead
+    /// (the CLI precedence): directions (`HORIZONTAL`/`VERTICAL`
+    /// tokens), `width_um` and `spacing_um` refine the same stack
+    /// at the same slot, via sizes stay synthesized (`None` — the
+    /// canonical type carries no CUT geometry) and `pitch_um` is
+    /// unread; a corrupt `.ictech` is the same named `last_error`
+    /// shape with nothing routed. This rung is read-only — no GUI
+    /// writer for `.ictech>` exists. Stack
     /// membership/order/cap/active-first and the typed
     /// [`RouteNetOptions`] resolution are unchanged. With no
     /// effective attachment the library is `None`, no DBU is derived,
@@ -16226,27 +16641,32 @@ impl Workbench {
             // here (nothing is committed). A one-layer stack yields the
             // legacy options exactly (see `route_options_for_stack_with`).
             let stack = routing_stack(layout, (layer, datatype))?;
-            // Effective attached-technology LEF overrides (open
+            // Effective attached-technology overrides (open
             // layout's sidecar, then per-library, then the session
             // workspace attachment, re-resolved fresh at route
-            // time), loaded once and
+            // time; stored LEF before the canonical `.ictech`
+            // sibling), loaded once and
             // before the router runs: no effective attachment keeps
             // the legacy options byte-identically, while a broken
             // effective attachment is the named error above and routes
-            // nothing (see `attached_lef_library`).
-            let attached_library = self.attached_lef_library()?;
-            // Layout DBU scaling for the LEF widths/clearances, derived
-            // only when a library is present: a non-integer DBU layout
-            // with an attachment is the named error above (nothing
-            // routed), while no attachment never consults the DBU and
-            // keeps the legacy options byte-identically.
-            let attached_dbu_per_micron =
-                attached_lef_dbu_per_micron(layout, attached_library.as_ref(), "route net")?;
-            let options = route_options_for_stack_with_lef(
+            // nothing (see `attached_route_technology`).
+            let attached_technology = self.attached_route_technology()?;
+            // Layout DBU scaling for the attached per-layer
+            // widths/clearances, derived only when a technology is
+            // present (either rung): a non-integer DBU layout with
+            // an attachment is the named error above (nothing
+            // routed), while no attachment never consults the DBU
+            // and keeps the legacy options byte-identically.
+            let attached_dbu_per_micron = attached_route_technology_dbu_per_micron(
+                layout,
+                attached_technology.as_ref(),
+                "route net",
+            )?;
+            let options = route_options_for_stack_with_attached(
                 (layer, datatype),
                 &stack,
                 &self.route_net_options,
-                attached_library.as_ref(),
+                attached_technology.as_ref(),
                 attached_dbu_per_micron,
             );
             // Previously routed geometry already lives in the routing
@@ -16350,12 +16770,15 @@ impl Workbench {
     ///
     /// # Attached-technology LEF overrides (whole-action pre-flight)
     ///
-    /// The EFFECTIVE attached technology's LEF library (open layout's
+    /// The EFFECTIVE attached technology (open layout's
     /// sidecar, then per-library, then the session workspace
-    /// attachment) is loaded ONCE
-    /// per action, through [`Workbench::attached_lef_library`],
-    /// before the one `route_nets` batch call routes any net, and
-    /// consumed through [`route_options_for_stack_with_lef`] exactly
+    /// attachment; stored LEF before the canonical `.ictech`
+    /// sibling — see [`Workbench::attached_route_technology`]) is
+    /// loaded ONCE
+    /// per action, before the one `route_nets` batch call routes
+    /// any net, and
+    /// consumed through [`route_options_for_stack_with_attached`]
+    /// exactly
     /// as in single-net routing (direction overrides replace the
     /// alternation per stack index including `stack[0]`; via-size
     /// overrides replace the synthesized size while `spacing` stays
@@ -16363,7 +16786,12 @@ impl Workbench {
     /// the LEF `WIDTH`/`SPACING` minima, scaled by the open layout's
     /// DBU-per-micron derived only because a library is present,
     /// replace the stack entries' `None` values; stack derivation
-    /// and typed [`RouteNetOptions`] resolution are unchanged). With
+    /// and typed [`RouteNetOptions`] resolution are unchanged). On
+    /// the canonical rung (no LEF stored for the effective name)
+    /// the same slots take the canonical directions and
+    /// `width_um`/`spacing_um`, via sizes stay synthesized, and
+    /// `pitch_um` is unread — exactly as in single-net routing.
+    /// With
     /// no effective attachment no DBU is derived and the batch is
     /// byte-identical to before (including on a non-integer-DBU
     /// layout). A broken effective attachment (corrupt sidecar, or
@@ -16505,27 +16933,32 @@ impl Workbench {
             }
 
             let stack = routing_stack(layout, (layer, datatype))?;
-            // Attached LEF library, loaded ONCE for the whole action
+            // Attached technology (stored LEF, else the canonical
+            // `.ictech` sibling), loaded ONCE for the whole action
             // and before the batch call below routes any net: a
             // missing/unopenable attachment is this action's
             // pre-flight named error (nothing routed or committed),
             // never a partial batch followed by failure. No
             // attachment keeps the legacy options byte-identically.
-            let attached_library = self.attached_lef_library()?;
-            // Layout DBU scaling for the LEF widths/clearances, derived
-            // only when a library is present, before the batch call
+            let attached_technology = self.attached_route_technology()?;
+            // Layout DBU scaling for the attached per-layer
+            // widths/clearances, derived only when a technology is
+            // present (either rung), before the batch call
             // routes any net: a non-integer DBU layout with an
             // attachment is this action's pre-flight named error
             // (nothing routed or committed), while no attachment
             // never consults the DBU and keeps the legacy options
             // byte-identically.
-            let attached_dbu_per_micron =
-                attached_lef_dbu_per_micron(layout, attached_library.as_ref(), "route all nets")?;
-            let options = route_options_for_stack_with_lef(
+            let attached_dbu_per_micron = attached_route_technology_dbu_per_micron(
+                layout,
+                attached_technology.as_ref(),
+                "route all nets",
+            )?;
+            let options = route_options_for_stack_with_attached(
                 (layer, datatype),
                 &stack,
                 &self.route_net_options,
-                attached_library.as_ref(),
+                attached_technology.as_ref(),
                 attached_dbu_per_micron,
             );
             let nets: Vec<Vec<(i64, i64)>> = enumeration
@@ -89007,6 +89440,81 @@ END LIBRARY
         store_show_and_attach_tech1(workbench);
     }
 
+    /// Hand-built canonical technology mirroring the
+    /// [`ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES`] layering and values
+    /// (metal1 `(1, 0)` VERTICAL 0.04/0.03 um, CUT `(2, 1)`, metal2
+    /// `(3, 2)` HORIZONTAL 0.06/0.07 um) as a canonical
+    /// `icstudio_pdk::Technology`, with pitches present to prove
+    /// they are ignored en route. At the diagonal fixture layout's
+    /// 1000 DBU/um the widths scale to the `ROUTE_LEF_*_DBU`
+    /// constants (40/60).
+    fn route_canonical_technology_gui() -> icstudio_pdk::Technology {
+        let mut technology =
+            icstudio_pdk::Technology::create("tech1", 1000).expect("create technology");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("metal1", "drawing", 1, 0).with_routing_attributes(
+                    Some("VERTICAL".to_string()),
+                    Some(0.04),
+                    Some(0.03),
+                    Some(0.40),
+                ),
+            )
+            .expect("add metal1");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("via1", "cut", 2, 1).with_routing_attributes(
+                    None,
+                    Some(0.10),
+                    Some(0.10),
+                    None,
+                ),
+            )
+            .expect("add via1");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("metal2", "drawing", 3, 2).with_routing_attributes(
+                    Some("HORIZONTAL".to_string()),
+                    Some(0.06),
+                    Some(0.07),
+                    Some(0.35),
+                ),
+            )
+            .expect("add metal2");
+        technology
+    }
+
+    /// Writes `technology` as the canonical sibling
+    /// `<root>/.icstudio/technology/<name>.ictech` (PdkCodec text)
+    /// — the canonical-only fixture state: no `<name>.lef` is
+    /// stored, so only the canonical rung can apply.
+    fn write_canonical_route_technology_gui(
+        root: &TempRoot,
+        name: &str,
+        technology: &icstudio_pdk::Technology,
+    ) {
+        let directory = TechnologyStore::root(root.path());
+        std::fs::create_dir_all(&directory).expect("create technology store directory");
+        let text = icstudio_pdk::PdkCodec::serialize(technology).expect("serialize canonical");
+        std::fs::write(directory.join(format!("{name}.ictech")), text)
+            .expect("write canonical sibling");
+    }
+
+    /// Stores ONLY the canonical sibling for `tech1` (no LEF) and
+    /// attaches it through the workspace record, direct-set as in
+    /// the sidecar/attached-library tests (the LEF import route
+    /// cannot store a canonical-only technology).
+    fn write_and_attach_route_canonical(workbench: &mut Workbench, root: &TempRoot) {
+        write_canonical_route_technology_gui(root, "tech1", &route_canonical_technology_gui());
+        assert!(
+            !TechnologyStore::path(root.path(), "tech1")
+                .expect("technology path")
+                .exists(),
+            "fixture is canonical-only: no LEF stored"
+        );
+        workbench.technology_attached = Some("tech1".to_string());
+    }
+
     /// Diagonal routing fixture on the convention pairs: pads on
     /// (3, 2) centred at (50, 50) and (450, 350), one far-away (1, 0)
     /// shape so the active pair is present. With a zero via cost the
@@ -89446,6 +89954,760 @@ END LIBRARY
             "{error}"
         );
         assert!(error.contains("unknown technology 'tech1'"), "{error}");
+    }
+
+    /// Canonical/LEF equivalence at helper level, mirroring the CLI
+    /// `canonical_route_attributes_match_lef_stack_helpers` test:
+    /// the same fixture through the LEF helpers and through the
+    /// canonical bridge agrees on directions/widths/clearances,
+    /// while via sizes diverge by design (`None` canonical).
+    #[test]
+    fn canonical_route_attributes_match_lef_stack_helpers_gui() {
+        let lef =
+            parse_lef(ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES).expect("parse routing LEF fixture");
+        let canonical = icstudio_pdk::Technology::from_lef_technology(&lef.to_technology("demo"))
+            .expect("bridge to canonical technology");
+        let stack = [(1, 0), (2, 1), (3, 2), (99, 98), (1, 1), (3, 0), (1, 0)];
+        assert_eq!(
+            canonical_preferred_directions_for_stack(&canonical, &stack),
+            lef.preferred_directions_for_stack(&stack),
+            "canonical directions equal LEF directions"
+        );
+        assert_eq!(
+            canonical_preferred_directions_for_stack(&canonical, &stack),
+            vec![
+                Some(PreferredDirection::Vertical),
+                None,
+                Some(PreferredDirection::Horizontal),
+                None,
+                None,
+                None,
+                Some(PreferredDirection::Vertical),
+            ]
+        );
+        for dbu_per_micron in [1000, 2000, 0, -5] {
+            assert_eq!(
+                canonical_widths_for_stack(&canonical, &stack, dbu_per_micron),
+                lef.widths_for_stack(&stack, dbu_per_micron),
+                "canonical widths equal LEF widths at {dbu_per_micron} DBU/um"
+            );
+            assert_eq!(
+                canonical_clearances_for_stack(&canonical, &stack, dbu_per_micron),
+                lef.clearances_for_stack(&stack, dbu_per_micron),
+                "canonical clearances equal LEF clearances at {dbu_per_micron} DBU/um"
+            );
+        }
+        assert_eq!(
+            canonical_widths_for_stack(&canonical, &stack, 1000),
+            vec![
+                Some(ROUTE_LEF_METAL1_WIDTH_DBU),
+                None,
+                Some(ROUTE_LEF_METAL2_WIDTH_DBU),
+                None,
+                None,
+                None,
+                Some(ROUTE_LEF_METAL1_WIDTH_DBU),
+            ]
+        );
+        assert_eq!(
+            canonical_clearances_for_stack(&canonical, &stack, 1000),
+            vec![
+                Some(ROUTE_LEF_METAL1_CLEARANCE_DBU),
+                None,
+                Some(ROUTE_LEF_METAL2_CLEARANCE_DBU),
+                None,
+                None,
+                None,
+                Some(ROUTE_LEF_METAL1_CLEARANCE_DBU),
+            ]
+        );
+        // Via sizes are the documented divergence: LEF derives 100
+        // from the CUT rect at 1000 DBU/um, canonical yields `None`
+        // (synthesized typed width) for every adjacent pair.
+        assert_eq!(lef.via_sizes_for_stack(&[(1, 0), (3, 2)]), vec![Some(100)]);
+        assert_eq!(canonical_via_sizes_for_stack(&[(1, 0), (3, 2)]), vec![None]);
+        assert_eq!(canonical_via_sizes_for_stack(&stack).len(), stack.len() - 1);
+        assert_eq!(
+            canonical_via_sizes_for_stack(&[]),
+            Vec::<Option<i64>>::new()
+        );
+        assert_eq!(
+            canonical_via_sizes_for_stack(&[(1, 0)]),
+            Vec::<Option<i64>>::new()
+        );
+    }
+
+    /// Hand-built canonical technology mapping, mirroring the CLI
+    /// `canonical_hand_built_technology_flows_and_excludes_masterslice`
+    /// test: H/V tokens map, `ANY`/other/absent map to `None`,
+    /// `width_um`/`spacing_um` flow, CUT and masterslice-named
+    /// layers never match, exact-pair matching only.
+    #[test]
+    fn canonical_hand_built_technology_flows_and_excludes_masterslice_gui() {
+        assert_eq!(
+            canonical_preferred_direction(Some(" horizontal ")),
+            Some(PreferredDirection::Horizontal),
+            "trimmed, case-insensitive HORIZONTAL maps"
+        );
+        assert_eq!(
+            canonical_preferred_direction(Some("ANY")),
+            None,
+            "ANY maps to None (alternation kept)"
+        );
+        assert_eq!(canonical_preferred_direction(None), None);
+
+        let mut technology =
+            icstudio_pdk::Technology::create("hand", 1000).expect("create technology");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("metal1", "drawing", 68, 20).with_routing_attributes(
+                    Some("Horizontal".to_string()),
+                    Some(0.25),
+                    Some(0.10),
+                    Some(0.50),
+                ),
+            )
+            .expect("add metal1");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("via1", "cut", 69, 20).with_routing_attributes(
+                    Some("VERTICAL".to_string()),
+                    Some(0.30),
+                    Some(0.30),
+                    None,
+                ),
+            )
+            .expect("add cut");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("metal2", "drawing", 70, 20).with_routing_attributes(
+                    Some("ANY".to_string()),
+                    None,
+                    Some(0.20),
+                    None,
+                ),
+            )
+            .expect("add metal2");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("MASTERSLICE", "drawing", 71, 20).with_routing_attributes(
+                    Some("HORIZONTAL".to_string()),
+                    Some(0.90),
+                    Some(0.90),
+                    None,
+                ),
+            )
+            .expect("add masterslice-named");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("ovl", "masterslice", 67, 20).with_routing_attributes(
+                    Some("VERTICAL".to_string()),
+                    Some(0.90),
+                    Some(0.90),
+                    None,
+                ),
+            )
+            .expect("add masterslice-purpose");
+        technology
+            .add_layer(
+                icstudio_pdk::Layer::new("zero", "drawing", 73, 20).with_routing_attributes(
+                    Some("DIAGONAL".to_string()),
+                    Some(0.0),
+                    Some(0.0004),
+                    None,
+                ),
+            )
+            .expect("add zero");
+
+        let stack = [
+            (68, 20),
+            (69, 20),
+            (70, 20),
+            (71, 20),
+            (67, 20),
+            (73, 20),
+            (68, 21),
+        ];
+        assert_eq!(
+            canonical_preferred_directions_for_stack(&technology, &stack),
+            vec![
+                Some(PreferredDirection::Horizontal),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            ],
+            "H/V map; ANY/other/cut/masterslice/wrong-datatype are None"
+        );
+        assert_eq!(
+            canonical_widths_for_stack(&technology, &stack, 1000),
+            vec![Some(250), None, None, None, None, None, None],
+            "width_um flows; cut/masterslice/absent/zero/wrong-pair are None"
+        );
+        assert_eq!(
+            canonical_clearances_for_stack(&technology, &stack, 1000),
+            vec![Some(100), None, Some(200), None, None, None, None],
+            "spacing_um flows to clearance; sub-half-DBU 0.0004um is None"
+        );
+        assert_eq!(
+            canonical_widths_for_stack(&technology, &stack, 0),
+            vec![None; 7],
+            "non-positive DBU scales nothing, as on the LEF path"
+        );
+    }
+
+    /// The canonical builder rung: directions and per-layer
+    /// widths/clearances refine the stack (including index 0),
+    /// via sizes stay synthesized at the typed width, the LEF rung
+    /// delegates byte-identically, `None` is the legacy builder,
+    /// and a one-layer stack stays on the legacy mapping.
+    #[test]
+    fn canonical_route_options_refine_stack_and_synthesize_vias_gui() {
+        let stack = vec![
+            RoutingLayer {
+                layer: 1,
+                datatype: 0,
+                preferred_direction: PreferredDirection::Horizontal,
+                width: None,
+                clearance: None,
+            },
+            RoutingLayer {
+                layer: 3,
+                datatype: 2,
+                preferred_direction: PreferredDirection::Vertical,
+                width: None,
+                clearance: None,
+            },
+        ];
+        let custom = RouteNetOptions {
+            width: 25,
+            clearance: 15,
+            grid: 25,
+            via_cost: 7,
+            max_ripup_iterations: 3,
+        };
+        let canonical = RouteAttachedTechnology::Canonical(route_canonical_technology_gui());
+        let options = route_options_for_stack_with_attached(
+            (1, 0),
+            &stack,
+            &custom,
+            Some(&canonical),
+            Some(1000),
+        );
+        assert_eq!(
+            options
+                .layers
+                .iter()
+                .map(|entry| entry.preferred_direction)
+                .collect::<Vec<_>>(),
+            vec![PreferredDirection::Vertical, PreferredDirection::Horizontal]
+        );
+        assert_eq!(
+            options
+                .layers
+                .iter()
+                .map(|entry| (entry.width, entry.clearance))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some(ROUTE_LEF_METAL1_WIDTH_DBU),
+                    Some(ROUTE_LEF_METAL1_CLEARANCE_DBU)
+                ),
+                (
+                    Some(ROUTE_LEF_METAL2_WIDTH_DBU),
+                    Some(ROUTE_LEF_METAL2_CLEARANCE_DBU)
+                ),
+            ]
+        );
+        assert_eq!(
+            options.vias,
+            vec![ViaSpec {
+                from_layer: 1,
+                to_layer: 3,
+                size: 25,
+                spacing: 15,
+            }],
+            "canonical via size is synthesized typed width, never fabricated CUT geometry"
+        );
+        assert_eq!(options.width, 25);
+        assert_eq!(options.clearance, 15);
+        assert_eq!(options.grid, 25);
+        assert_eq!(options.via_cost, 7);
+        assert_eq!(options.max_ripup_iterations, 3);
+
+        // Without a caller DBU, directions still refine and the
+        // per-layer width/clearance entries stay None.
+        let no_dbu =
+            route_options_for_stack_with_attached((1, 0), &stack, &custom, Some(&canonical), None);
+        assert!(
+            no_dbu
+                .layers
+                .iter()
+                .all(|entry| entry.width.is_none() && entry.clearance.is_none())
+        );
+
+        // The LEF rung delegates to the historical builder exactly,
+        // and `None` is exactly the legacy builder.
+        let library =
+            parse_lef(ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES).expect("parse routing LEF fixture");
+        let expected_lef =
+            route_options_for_stack_with_lef((1, 0), &stack, &custom, Some(&library), Some(1000));
+        let lef_attached = RouteAttachedTechnology::Lef(library);
+        assert_eq!(
+            route_options_for_stack_with_attached(
+                (1, 0),
+                &stack,
+                &custom,
+                Some(&lef_attached),
+                Some(1000)
+            ),
+            expected_lef
+        );
+        assert_eq!(
+            route_options_for_stack_with_attached((1, 0), &stack, &custom, None, None),
+            route_options_for_stack_with((1, 0), &stack, &custom)
+        );
+
+        // One layer stays on the legacy mapping on the canonical rung.
+        let single = vec![RoutingLayer {
+            layer: 1,
+            datatype: 0,
+            preferred_direction: PreferredDirection::Horizontal,
+            width: None,
+            clearance: None,
+        }];
+        assert_eq!(
+            route_options_for_stack_with_attached(
+                (1, 0),
+                &single,
+                &custom,
+                Some(&canonical),
+                Some(1000)
+            ),
+            route_options_for_stack_with((1, 0), &single, &custom)
+        );
+
+        // DBU derivation follows attachment presence on this rung:
+        // a non-integer layout with a canonical attachment names
+        // the derivation error; no attachment never consults it.
+        let mut non_integer_layout = route_layout_lef_diagonal();
+        non_integer_layout.dbu_in_meters = 3e-9;
+        let error = attached_route_technology_dbu_per_micron(
+            &non_integer_layout,
+            Some(&canonical),
+            "route net",
+        )
+        .unwrap_err();
+        assert!(
+            error.starts_with("route net: cannot derive dbu_per_micron for layout 'route'"),
+            "{error}"
+        );
+        assert_eq!(
+            attached_route_technology_dbu_per_micron(&non_integer_layout, None, "route net")
+                .expect("no attachment never consults the DBU"),
+            None
+        );
+    }
+
+    /// Loader rungs for [`Workbench::attached_route_technology`]:
+    /// absent/blank is `None`, canonical-only loads the sibling,
+    /// a corrupt sibling names the routing-prefix error with no
+    /// fallback, a stored LEF wins over (even a corrupt) sibling,
+    /// and neither file surfaces `unknown technology`.
+    #[test]
+    fn attached_route_technology_loader_rungs_gui() {
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+
+        assert!(
+            workbench
+                .attached_route_technology()
+                .expect("no attachment")
+                .is_none(),
+            "absent attachment is the legacy signal"
+        );
+        workbench.technology_attached = Some("   ".to_string());
+        assert!(
+            workbench
+                .attached_route_technology()
+                .expect("blank attachment")
+                .is_none()
+        );
+
+        // Canonical-only: `<tech1>.ictech` stored, no LEF.
+        write_and_attach_route_canonical(&mut workbench, &root);
+        match workbench
+            .attached_route_technology()
+            .expect("canonical sibling loads")
+        {
+            Some(RouteAttachedTechnology::Canonical(technology)) => {
+                assert_eq!(
+                    canonical_preferred_directions_for_stack(&technology, &[(1, 0), (3, 2)]),
+                    vec![
+                        Some(PreferredDirection::Vertical),
+                        Some(PreferredDirection::Horizontal)
+                    ]
+                );
+                assert_eq!(
+                    canonical_widths_for_stack(&technology, &[(1, 0), (3, 2)], 1000),
+                    vec![
+                        Some(ROUTE_LEF_METAL1_WIDTH_DBU),
+                        Some(ROUTE_LEF_METAL2_WIDTH_DBU)
+                    ]
+                );
+            }
+            other => panic!("expected canonical rung, got {other:?}"),
+        }
+
+        // Corrupt canonical sibling (still no LEF): named error,
+        // routing prefix, PDK wording, no fallback.
+        let canonical_path = TechnologyStore::root(root.path()).join("tech1.ictech");
+        std::fs::write(&canonical_path, "not a canonical technology\n")
+            .expect("write corrupt sibling");
+        let error = workbench.attached_route_technology().unwrap_err();
+        assert!(
+            error.contains("attached technology 'tech1' cannot be opened for routing"),
+            "{error}"
+        );
+        assert!(error.contains("unsupported PDK header"), "{error}");
+
+        // Stored LEF plus corrupt sibling: LEF wins and the
+        // canonical file is never read.
+        let library =
+            parse_lef(ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES).expect("parse routing LEF fixture");
+        TechnologyStore::save_new(root.path(), "tech1", &library).expect("store routing LEF");
+        match workbench
+            .attached_route_technology()
+            .expect("LEF rung loads despite corrupt sibling")
+        {
+            Some(RouteAttachedTechnology::Lef(opened)) => {
+                assert_eq!(
+                    opened.widths_for_stack(&[(1, 0), (3, 2)], 1000),
+                    vec![
+                        Some(ROUTE_LEF_METAL1_WIDTH_DBU),
+                        Some(ROUTE_LEF_METAL2_WIDTH_DBU)
+                    ]
+                );
+            }
+            other => panic!("expected LEF rung, got {other:?}"),
+        }
+
+        // Neither file under the attached name: the store's named
+        // unknown-technology error under the routing prefix.
+        std::fs::remove_file(TechnologyStore::path(root.path(), "tech1").expect("lef path"))
+            .expect("delete stored LEF");
+        std::fs::remove_file(&canonical_path).expect("delete canonical sibling");
+        workbench.technology_attached = Some("ghosttech".to_string());
+        let error = workbench.attached_route_technology().unwrap_err();
+        assert!(
+            error.contains("attached technology 'ghosttech' cannot be opened for routing"),
+            "{error}"
+        );
+        assert!(error.contains("unknown technology 'ghosttech'"), "{error}");
+    }
+
+    /// Canonical-only routing through `route_selected_net` on the
+    /// diagonal fixture (the LEF test's shape): canonical
+    /// directions force the vertical run onto 1/0 and the
+    /// horizontal run onto 3/2, committed paths carry the
+    /// canonical per-layer widths, and via rectangles keep the
+    /// SYNTHESIZED typed width (no CUT geometry on this rung).
+    #[test]
+    fn route_net_with_canonical_only_attachment_uses_canonical_widths_and_directions() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        write_and_attach_route_canonical(&mut workbench, &root);
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        workbench
+            .route_selected_net()
+            .expect("route with canonical-only attachment");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut via_rectangles = 0usize;
+        let mut vertical_on_active: i64 = 0;
+        let mut horizontal_on_second: i64 = 0;
+        let mut paths_on_active = 0usize;
+        let mut paths_on_second = 0usize;
+        let mut points: Vec<(i64, i64)> = Vec::new();
+        for shape in routed {
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    via_rectangles += 1;
+                    // The via square is the SYNTHESIZED typed width
+                    // (20 DBU): the canonical type carries no CUT
+                    // geometry, unlike the LEF rung's 100 DBU.
+                    assert_eq!(rect.max_x - rect.min_x, ROUTE_WIDTH_DBU, "{shape:?}");
+                    assert_eq!(rect.max_y - rect.min_y, ROUTE_WIDTH_DBU, "{shape:?}");
+                }
+                Geometry::Path {
+                    points: segment,
+                    width,
+                } => {
+                    points.extend(segment.iter().copied());
+                    if (shape.layer, shape.datatype) == (1, 0) {
+                        paths_on_active += 1;
+                        assert_eq!(
+                            *width, ROUTE_LEF_METAL1_WIDTH_DBU,
+                            "active-layer wire carries canonical width_um: {shape:?}"
+                        );
+                        for pair in segment.windows(2) {
+                            assert_eq!(
+                                (pair[0].0 - pair[1].0).abs(),
+                                0,
+                                "canonical Vertical on the active layer: {shape:?}"
+                            );
+                            vertical_on_active += (pair[0].1 - pair[1].1).abs();
+                        }
+                    } else if (shape.layer, shape.datatype) == (3, 2) {
+                        paths_on_second += 1;
+                        assert_eq!(
+                            *width, ROUTE_LEF_METAL2_WIDTH_DBU,
+                            "second-layer wire carries canonical width_um: {shape:?}"
+                        );
+                        for pair in segment.windows(2) {
+                            assert_eq!(
+                                (pair[0].1 - pair[1].1).abs(),
+                                0,
+                                "canonical Horizontal on the second layer: {shape:?}"
+                            );
+                            horizontal_on_second += (pair[0].0 - pair[1].0).abs();
+                        }
+                    } else {
+                        panic!("routed shape on unexpected layer: {shape:?}");
+                    }
+                }
+                geometry => panic!("unexpected routed geometry: {geometry:?}"),
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+        assert!(
+            paths_on_active > 0 && paths_on_second > 0,
+            "both layers' canonical widths exercised: {routed:?}"
+        );
+        assert_eq!(vertical_on_active, 300, "points: {points:?}");
+        assert_eq!(horizontal_on_second, 400, "points: {points:?}");
+        assert!(points.contains(&(50, 50)), "first terminal: {points:?}");
+        assert!(points.contains(&(450, 350)), "second terminal: {points:?}");
+        assert!(points.contains(&(450, 50)), "the bend corner: {points:?}");
+    }
+
+    /// "Route all nets" takes the same canonical rung: canonical
+    /// per-layer widths on the diagonal fixture, synthesized
+    /// typed-width vias.
+    #[test]
+    fn route_all_with_canonical_only_attachment_applies_canonical_widths() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        write_and_attach_route_canonical(&mut workbench, &root);
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        workbench
+            .route_all_nets()
+            .expect("route all with canonical-only attachment");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "the batch commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut via_rectangles = 0usize;
+        let mut paths_on_active = 0usize;
+        let mut paths_on_second = 0usize;
+        for shape in routed {
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    via_rectangles += 1;
+                    assert_eq!(rect.max_x - rect.min_x, ROUTE_WIDTH_DBU, "{shape:?}");
+                    assert_eq!(rect.max_y - rect.min_y, ROUTE_WIDTH_DBU, "{shape:?}");
+                }
+                Geometry::Path { width, .. } => {
+                    if (shape.layer, shape.datatype) == (1, 0) {
+                        paths_on_active += 1;
+                        assert_eq!(*width, ROUTE_LEF_METAL1_WIDTH_DBU, "{shape:?}");
+                    } else if (shape.layer, shape.datatype) == (3, 2) {
+                        paths_on_second += 1;
+                        assert_eq!(*width, ROUTE_LEF_METAL2_WIDTH_DBU, "{shape:?}");
+                    } else {
+                        panic!("routed shape on unexpected layer: {shape:?}");
+                    }
+                }
+                geometry => panic!("unexpected routed geometry: {geometry:?}"),
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+        assert!(
+            paths_on_active > 0 && paths_on_second > 0,
+            "both layers' canonical widths exercised: {routed:?}"
+        );
+    }
+
+    /// Both files stored under the effective name: the LEF rung
+    /// applies byte-identically (LEF widths, CUT-derived via 100)
+    /// and the differing canonical sibling (widths 990/880) is
+    /// not consulted.
+    #[test]
+    fn route_net_with_lef_and_canonical_sibling_uses_lef_gui() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let library =
+            parse_lef(ROUTE_LEF_WIDTH_CLEARANCE_OVERRIDES).expect("parse routing LEF fixture");
+        TechnologyStore::save_new(root.path(), "tech1", &library).expect("store routing LEF");
+        let mut differing =
+            icstudio_pdk::Technology::create("tech1", 1000).expect("create technology");
+        differing
+            .add_layer(
+                icstudio_pdk::Layer::new("metal1", "drawing", 1, 0).with_routing_attributes(
+                    Some("HORIZONTAL".to_string()),
+                    Some(0.99),
+                    Some(0.05),
+                    None,
+                ),
+            )
+            .expect("add differing metal1");
+        differing
+            .add_layer(
+                icstudio_pdk::Layer::new("metal2", "drawing", 3, 2).with_routing_attributes(
+                    Some("VERTICAL".to_string()),
+                    Some(0.88),
+                    Some(0.08),
+                    None,
+                ),
+            )
+            .expect("add differing metal2");
+        write_canonical_route_technology_gui(&root, "tech1", &differing);
+
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.technology_attached = Some("tech1".to_string());
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        workbench
+            .route_selected_net()
+            .expect("route with LEF plus canonical sibling");
+
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 2, "routing commits exactly one revision");
+        let routed = &on_disk.cells["TOP"].shapes[1..];
+        assert!(!routed.is_empty(), "route shapes were committed");
+        let mut via_rectangles = 0usize;
+        let mut paths_on_active = 0usize;
+        let mut paths_on_second = 0usize;
+        for shape in routed {
+            match &shape.geometry {
+                Geometry::Rectangle(rect) => {
+                    via_rectangles += 1;
+                    assert_eq!(
+                        rect.max_x - rect.min_x,
+                        ROUTE_LEF_VIA_SIZE_DBU,
+                        "LEF CUT size wins over the canonical sibling: {shape:?}"
+                    );
+                    assert_eq!(rect.max_y - rect.min_y, ROUTE_LEF_VIA_SIZE_DBU, "{shape:?}");
+                }
+                Geometry::Path { width, .. } => {
+                    if (shape.layer, shape.datatype) == (1, 0) {
+                        paths_on_active += 1;
+                        assert_eq!(
+                            *width, ROUTE_LEF_METAL1_WIDTH_DBU,
+                            "LEF WIDTH wins over canonical 990: {shape:?}"
+                        );
+                    } else if (shape.layer, shape.datatype) == (3, 2) {
+                        paths_on_second += 1;
+                        assert_eq!(
+                            *width, ROUTE_LEF_METAL2_WIDTH_DBU,
+                            "LEF WIDTH wins over canonical 880: {shape:?}"
+                        );
+                    } else {
+                        panic!("routed shape on unexpected layer: {shape:?}");
+                    }
+                }
+                geometry => panic!("unexpected routed geometry: {geometry:?}"),
+            }
+        }
+        assert!(via_rectangles > 0, "the route hops layers: {routed:?}");
+        assert!(
+            paths_on_active > 0 && paths_on_second > 0,
+            "both layers' LEF widths exercised: {routed:?}"
+        );
+    }
+
+    /// A corrupt canonical sibling (no LEF stored) is the named
+    /// error on both route actions: recorded in `last_error`,
+    /// nothing routed, revision unchanged, never a fallback.
+    #[test]
+    fn route_with_corrupt_canonical_sibling_is_named_error_without_a_commit() {
+        let root = TempRoot::new();
+        LayoutStore::save_at(root.path(), 0, &route_layout_lef_diagonal()).expect("save layout");
+        let mut workbench = Workbench::open_layout(root.path(), "route").expect("open layout");
+        workbench.install_schematic(root.path(), "probe", cross_probe_schematic());
+        let directory = TechnologyStore::root(root.path());
+        std::fs::create_dir_all(&directory).expect("create technology store directory");
+        std::fs::write(
+            directory.join("tech1.ictech"),
+            "not a canonical technology\n",
+        )
+        .expect("write corrupt sibling");
+        workbench.technology_attached = Some("tech1".to_string());
+        workbench.probed_net = Some("out".to_string());
+        workbench
+            .layout
+            .as_mut()
+            .expect("layout canvas")
+            .active_layer = Some((1, 0));
+        workbench.route_net_options.via_cost = 0;
+
+        let error = workbench.route_selected_net().unwrap_err();
+        assert!(
+            error.contains("attached technology 'tech1' cannot be opened for routing"),
+            "{error}"
+        );
+        assert!(error.contains("unsupported PDK header"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "corrupt canonical sibling routes nothing");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            1,
+            "only the far obstacle"
+        );
+
+        let error = workbench.route_all_nets().unwrap_err();
+        assert!(
+            error.contains("attached technology 'tech1' cannot be opened for routing"),
+            "{error}"
+        );
+        assert!(error.contains("unsupported PDK header"), "{error}");
+        assert_eq!(workbench.last_error.as_deref(), Some(error.as_str()));
+        let (on_disk, revision) = LayoutStore::open(root.path(), "route").expect("reopen");
+        assert_eq!(revision, 1, "the batch also routes nothing");
+        assert_eq!(
+            on_disk.cells["TOP"].shapes.len(),
+            1,
+            "only the far obstacle"
+        );
     }
 
     #[test]
