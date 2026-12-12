@@ -58,11 +58,11 @@ Commands:\n\
 \x20   noise: [--output-node NODE] [--input-source SOURCE]\n\
 \x20   [--package PACKAGE] [--device-package NAME] [--pdk-registry DIR] [--solver dense|sparse] [--adaptive] [--temperature-celsius CELSIUS]\n\
 \x20   --adaptive: adaptive LTE step control (tran only)\n\
-\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
-\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
-\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
-\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
-\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]\n\
+\x20 experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
+\x20 experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
+\x20 experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
+\x20 experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
+\x20 experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]\n\
 \x20 experiment save --path PATH --name NAME --kind KIND --spec FILE\n\
 \x20 experiment list --path PATH\n\
 \x20 experiment show --path PATH --name NAME\n\
@@ -1665,7 +1665,7 @@ const MAX_EXPERIMENT_CORNER_VALUES: usize = 64;
 /// output shows every requested sample, so this also bounds the JSON line.
 const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 
-/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
+/// `experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
 ///
 /// Sweeps one schematic parameter over literal values: for each value, in
 /// input order, an in-memory copy of the stored schematic with that one
@@ -1843,6 +1843,43 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 /// members appended LAST (in the PSS pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no HB member.
+/// Alternatively, the quad `--dc-source NAME --dc-start V
+/// --dc-stop V --dc-step V` (all four together, mutually exclusive
+/// with either PSS pair and the HB pair, decided after the driven,
+/// autonomous, and HB pairs; see [`optional_pss`]) selects a DC
+/// sweep: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Dc`] with the supplied
+/// source/start/stop/step verbatim -- the source name resolved to
+/// its bound element name per evaluation
+/// ([`bound_experiment_dc_analysis`], the supply-resolution
+/// precedent: schematic instance or flattened name both resolve,
+/// an unmatched name passes through to spice's unknown-source
+/// refusal, while the descriptor and stored `dcSource` keep the
+/// given name) -- and the measured
+/// value is the endpoint (the final sweep sample at `--dc-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::dc_endpoint_node_voltage`] -- so the circuit
+/// is measured at the swept source's stop voltage instead of its
+/// operating point, and the quad folds into the persisted run
+/// identity (manifest analysis `dc`); measuring the swept source's
+/// own positive node reads its final swept value. At parse time the
+/// quad is all-or-none (the first present flag naming the first
+/// missing one), the source must be non-empty, start/stop are
+/// finite voltages of any sign, the step is finite and positive,
+/// `--dc-stop` must not be below `--dc-start` (equal is the core's
+/// single-point sweep), and the sweep must not exceed the core's
+/// 10000-point safety limit (counted with the core's own
+/// accumulation loop) -- the store validator's DC bounds mirrored
+/// before any run; the core rejections behind them (an unknown
+/// independent sweep source, a non-progressing step, the point
+/// cap) surface through this arm's usual per-evaluation failure
+/// routing verbatim, exactly as a DC extraction failure does.
+/// Absent is exactly the legacy operating-point behaviour
+/// byte-for-byte. Present, the descriptor gains trailing
+/// `,"dcSource":NAME,"dcStart":START,"dcStop":STOP,"dcStep":STEP`
+/// members appended LAST (in the PSS/HB pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no DC member.
 ///
 /// `--persist` stores each successfully measured corner through that same
 /// netlist entry point with `persist=true` — the path `simulate --persist`
@@ -1973,7 +2010,7 @@ fn experiment_corners_command(
     // never starts a run. Absent keeps the legacy operating-point measure
     // exactly (`Analysis::Op` in every run below).
     let pss = optional_pss(args, "experiment corners")?;
-    let analysis = experiment_measure_analysis(pss);
+    let analysis = experiment_measure_analysis(pss.clone());
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -2092,6 +2129,11 @@ fn experiment_corners_command(
                 Some(requested) => Some(resolve_supply_source(top_circuit, requested)?),
                 None => None,
             };
+            // Resolve a DC-sweep source name to its bound element
+            // name for this corner (`bound_experiment_dc_analysis`);
+            // any other analysis passes through unchanged, so the
+            // measure and persist runs below thread the bound analysis.
+            let analysis = bound_experiment_dc_analysis(&analysis, top_circuit)?;
             // The same netlist entry point as `simulate --param`, in its
             // supply form, at Moderate accuracy with the dense solver.
             // `temperature_k` is `None` absent `--temperature-celsius` --
@@ -2128,7 +2170,7 @@ fn experiment_corners_command(
                     Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
-                experiment_measure_voltage(&run_summary, pss, &measure, &schematic_name)
+                experiment_measure_voltage(&run_summary, pss.clone(), &measure, &schematic_name)
             })();
             match measured {
                 Ok(voltage) if persist => {
@@ -2228,7 +2270,7 @@ fn experiment_corners_command(
             ),
             supply.as_ref(),
         ),
-        pss,
+        pss.clone(),
     );
     record_experiment_history(
         &path,
@@ -2434,16 +2476,26 @@ fn append_supply_to_history_descriptor(
     }
 }
 
-/// The PSS/HB measure mode of an `experiment` arm: either the driven
-/// pair (`--pss-period S --pss-time-step S`, the supplied stimulus
-/// period and fixed integration step), the autonomous pair
+/// The PSS/HB/DC measure mode of an `experiment` arm: either the
+/// driven pair (`--pss-period S --pss-time-step S`, the supplied
+/// stimulus period and fixed integration step), the autonomous pair
 /// (`--pss-auto-period S --pss-auto-time-step S`, the initial period
 /// guess, the integration step that derives the fixed step count,
-/// and that derived count), or the harmonic-balance pair
+/// and that derived count), the harmonic-balance pair
 /// (`--hb-period S --hb-harmonics N`, the stimulus period and the
-/// retained harmonic count). The pairs are mutually exclusive
-/// (see [`optional_pss`]); absent all is the legacy operating point.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// retained harmonic count), or the DC-sweep quad
+/// (`--dc-source NAME --dc-start V --dc-stop V --dc-step V`, the
+/// independent source to sweep and its start/stop/step voltages).
+/// The pairs/quad are mutually exclusive (see [`optional_pss`]);
+/// absent all is the legacy operating point.
+///
+/// The enum keeps its historical `ExperimentPssMeasure` name even
+/// though it now also carries the DC measure mode: renaming it would
+/// churn every arm's wiring for no behavioral gain, and its variants
+/// are documented here. The DC variant's owned source name means the
+/// enum is `Clone` but no longer `Copy`; call sites clone it where
+/// the measure, analysis, and descriptor each need a copy.
+#[derive(Debug, Clone, PartialEq)]
 enum ExperimentPssMeasure {
     Driven {
         period: f64,
@@ -2458,22 +2510,31 @@ enum ExperimentPssMeasure {
         period: f64,
         harmonics: usize,
     },
+    Dc {
+        source: String,
+        start: f64,
+        stop: f64,
+        step: f64,
+    },
 }
 
-/// The PSS/HB measure mode of an `experiment` arm (`command` names
-/// it, e.g. `experiment corners`): the paired driven
+/// The PSS/HB/DC measure mode of an `experiment` arm (`command`
+/// names it, e.g. `experiment corners`): the paired driven
 /// `--pss-period S --pss-time-step S`, the paired autonomous
 /// `--pss-auto-period S --pss-auto-time-step S`, the paired
-/// harmonic-balance `--hb-period S --hb-harmonics N`, or `None` when
-/// no pair is present (the legacy operating-point measure on every
-/// arm).
+/// harmonic-balance `--hb-period S --hb-harmonics N`, the DC-sweep
+/// quad `--dc-source NAME --dc-start V --dc-stop V --dc-step V`, or
+/// `None` when no pair/quad is present (the legacy operating-point
+/// measure on every arm). The enum keeps its historical
+/// `ExperimentPssMeasure` name (see the enum's own docs).
 ///
 /// Error precedence matches the store validator
 /// (`experiment_validate_optional_pss_pair`, then
 /// `experiment_validate_optional_pss_auto_pair`, then
-/// `experiment_validate_optional_hb_pair` in icstudio-project;
-/// the saved-spec synthesis and the MCP/GUI handlers mirror it) --
-/// recorded deviation #32, now aligned on the direct arms:
+/// `experiment_validate_optional_hb_pair`, then the DC quad
+/// validator in icstudio-project; the saved-spec synthesis and the
+/// MCP/GUI handlers mirror it) -- recorded deviation #32, now
+/// aligned on the direct arms:
 ///
 /// 1. Driven pair: pairing first -- exactly one driven flag present
 ///    is a named usage error echoing the missing partner
@@ -2528,6 +2589,60 @@ enum ExperimentPssMeasure {
 ///    --analysis hb` discipline), then the harmonics through the
 ///    shared [`required_harmonics`] helper (an integer in
 ///    `1..=10`), never a second copy of either rule.
+/// 6. Mutual exclusion, PSS/HB versus DC: any `--dc-source`,
+///    `--dc-start`, `--dc-stop`, or `--dc-step` flag present
+///    (peeked, not yet consumed) together with a valid driven pair
+///    is the named usage error `{command}
+///    --pss-period/--dc-source are mutually exclusive;
+///    --pss-period/--pss-time-step and
+///    --dc-source/--dc-start/--dc-stop/--dc-step must not be given
+///    together`, together with a valid autonomous pair the
+///    autonomous analog (`{command}
+///    --pss-auto-period/--dc-source are mutually exclusive; ...`),
+///    and together with a valid HB pair the HB analog (`{command}
+///    --hb-period/--dc-source are mutually exclusive;
+///    --hb-period/--hb-harmonics and
+///    --dc-source/--dc-start/--dc-stop/--dc-step must not be given
+///    together`) -- the driven wording checked first, then the
+///    autonomous, then the HB, mirroring the store validator. Any
+///    PSS/HB presence reaching this step has already survived steps
+///    1-5, so this exclusion wins over the DC quad's grouping,
+///    values, and missing values, and loses to every
+///    PSS/HB pairing/value/steps error above.
+/// 7. DC grouping: all-or-none, by flag presence peeked without
+///    consuming any DC flag (the HB step-5 peek precedent) --
+///    exactly some but not all four present is the named grouping
+///    error naming the first present flag and the first missing
+///    flag in `--dc-source`, `--dc-start`, `--dc-stop`, `--dc-step`
+///    order (`{command} --dc-source requires --dc-start;
+///    --dc-source, --dc-start, --dc-stop and --dc-step must be given
+///    together`, or the generalized form), before any DC value (or
+///    missing value) is inspected.
+/// 8. DC values, consumed in order and mirrored against the core
+///    DC sweep (`Circuit::dc_sweep_with_accuracy` in icstudio-spice,
+///    via the store validator's DC quad): the source through
+///    `take_option`, kept exactly as given and required non-empty
+///    (`{command} requires a non-empty --dc-source value`, the
+///    [`optional_supply`] wording; the empty check fires when the
+///    source is consumed, before the numeric flags are consumed);
+///    `--dc-start` and `--dc-stop` through the shared
+///    [`required_number`] finite-number discipline (the signed
+///    finite parser the `simulate --analysis dc` arm enforces --
+///    voltages may be negative or zero, so the positive-only helper
+///    is deliberately not reused here); `--dc-step` through the
+///    shared [`required_positive_number`] helper (finite and
+///    strictly positive, as the store validator and the core sweep's
+///    progression require of the step this surface accepts). Then
+///    the progression bound (`dcStop` must not be less than
+///    `dcStart` for a positive step -- equal start/stop stays the
+///    core's valid single-point sweep, exactly as the store
+///    validator keeps it; a descending sweep would need a negative
+///    step the positive-step rule excludes) and the point-count
+///    bound (the sweep point count, counted with the core's
+///    accumulation-and-clamp loop in
+///    [`dc_sweep_point_count`], must not exceed the core's
+///    10000-point safety limit), each a named usage error echoing
+///    the parsed inputs, before any schematic load or run.
 ///
 /// A flag present without a value (at the end of argv, or followed
 /// by another option) is reported by `take_option` when its flag
@@ -2540,8 +2655,14 @@ enum ExperimentPssMeasure {
 /// and the step-5 pairing (both peeked) beat every HB missing
 /// value, a period missing value beats the harmonics value checks,
 /// and a harmonics missing value loses to a period value error.
-/// Every rejection is reported before any schematic load or
-/// simulation.
+/// The DC flags are consumed only in step 8, in
+/// source-then-start-then-stop-then-step order: the step-6 mutual
+/// exclusion and the step-7 grouping (both peeked) beat every DC
+/// missing value, the empty-source check fires with the source's
+/// consumption (before the numeric flags' missing values), and
+/// each numeric flag's missing value beats the later flags' value
+/// checks. Every rejection is reported before any schematic load
+/// or simulation.
 ///
 /// Parsing order on every arm (documented here because it decides which
 /// usage error wins when several flags are wrong at once): the pairs
@@ -2557,8 +2678,9 @@ enum ExperimentPssMeasure {
 /// parse, so a bad pack name still loses to a bad PSS pair here --
 /// the GUI/MCP surfaces and the canonical saved-spec/store order
 /// (temperature, model package, supply, device-package pair, driven
-/// PSS pair, autonomous PSS pair, HB pair, then `persist`) differ.
-/// This parse now matches the canonical PSS/HB internal order;
+/// PSS pair, autonomous PSS pair, HB pair, DC quad, then
+/// `persist`) differ.
+/// This parse now matches the canonical PSS/HB/DC internal order;
 /// moving pack resolution is deliberately not attempted here, and
 /// measure parsing stays where it is in every arm.
 fn optional_pss(
@@ -2705,7 +2827,140 @@ fn optional_pss(
             Some(ExperimentPssMeasure::Hb { period, harmonics })
         }
     };
-    Ok(driven.or(autonomous).or(hb))
+    // Step 6: mutual exclusion, PSS/HB versus DC, by flag presence
+    // (peeked, not yet consumed). Any PSS/HB pair still standing
+    // here is valid (steps 1-5 returned on every unpaired, invalid,
+    // or bad-ratio invocation, and the step-2/step-4 exclusions
+    // already fired on their mixes), so this wins over the DC
+    // quad's grouping, values, and missing values. The driven
+    // wording is checked first, then the autonomous, then the HB,
+    // mirroring the store validator.
+    let dc_flags = ["--dc-source", "--dc-start", "--dc-stop", "--dc-step"];
+    let dc_present: Vec<bool> = dc_flags
+        .iter()
+        .map(|flag| args.iter().any(|arg| arg == flag))
+        .collect();
+    if dc_present.iter().any(|present| *present) {
+        if driven.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-period/--dc-source are mutually exclusive; \
+                 --pss-period/--pss-time-step and \
+                 --dc-source/--dc-start/--dc-stop/--dc-step \
+                 must not be given together"
+            )));
+        }
+        if autonomous.is_some() {
+            return Err(usage(format!(
+                "{command} --pss-auto-period/--dc-source are mutually exclusive; \
+                 --pss-auto-period/--pss-auto-time-step and \
+                 --dc-source/--dc-start/--dc-stop/--dc-step \
+                 must not be given together"
+            )));
+        }
+        if hb.is_some() {
+            return Err(usage(format!(
+                "{command} --hb-period/--dc-source are mutually exclusive; \
+                 --hb-period/--hb-harmonics and \
+                 --dc-source/--dc-start/--dc-stop/--dc-step \
+                 must not be given together"
+            )));
+        }
+    }
+    // Step 7: DC grouping, all-or-none by peeked presence (the
+    // step-5 HB peek precedent): the named error echoes the first
+    // present flag and the first missing flag in
+    // source/start/stop/step order, before any DC value (or
+    // missing value) is inspected. Step 8 then consumes a fully
+    // present quad in source/start/stop/step order: the source
+    // verbatim (non-empty), start/stop through the signed finite
+    // `required_number` discipline, the step through
+    // `required_positive_number`, then the core-mirrored progression
+    // and point-count bounds echoing the parsed inputs.
+    let dc = if dc_present.iter().all(|present| !*present) {
+        None
+    } else if dc_present.iter().all(|present| *present) {
+        let source = take_option(args, "--dc-source")?.expect("peeked DC source present");
+        if source.is_empty() {
+            return Err(usage(format!(
+                "{command} requires a non-empty --dc-source value"
+            )));
+        }
+        let start = required_number(args, "--dc-start")?;
+        let stop = required_number(args, "--dc-stop")?;
+        let step = required_positive_number(args, "--dc-step")?;
+        if stop < start {
+            return Err(usage(format!(
+                "{command} --dc-stop must be greater than or equal to --dc-start \
+                 for a positive --dc-step, found --dc-start '{start}' and \
+                 --dc-stop '{stop}'"
+            )));
+        }
+        if dc_sweep_point_count(start, stop, step) > 10_000 {
+            return Err(usage(format!(
+                "{command} --dc-start/--dc-stop/--dc-step DC sweep must not \
+                 exceed 10000 points, found --dc-start '{start}', \
+                 --dc-stop '{stop}', --dc-step '{step}'"
+            )));
+        }
+        Some(ExperimentPssMeasure::Dc {
+            source,
+            start,
+            stop,
+            step,
+        })
+    } else {
+        let first_present = dc_flags[dc_present
+            .iter()
+            .position(|present| *present)
+            .expect("some DC flag present")];
+        let first_missing = dc_flags[dc_present
+            .iter()
+            .position(|present| !*present)
+            .expect("some DC flag missing")];
+        return Err(usage(format!(
+            "{command} {first_present} requires {first_missing}; \
+             --dc-source, --dc-start, --dc-stop and --dc-step must be given \
+             together"
+        )));
+    };
+    Ok(driven.or(autonomous).or(hb).or(dc))
+}
+
+/// The number of points the core DC sweep
+/// (`Circuit::dc_sweep_with_accuracy` in icstudio-spice) visits for
+/// `start` to `stop` in `step` increments, counted with the core's
+/// own accumulation-and-clamp loop (advance by `step`, clamped onto
+/// `stop`) so floating-point accumulation matches the sweep that
+/// would run -- never a closed-form `(stop - start) / step` estimate
+/// a rounding edge could slip past. The count stops as soon as it
+/// exceeds the core's 10000-point safety limit (returning 10001), so
+/// a tiny step against a wide span is refused in bounded time
+/// instead of looping the full span.
+///
+/// Callers must already have established the preconditions the core
+/// loop relies on: `step` finite and positive, `stop >= start`, and
+/// all three finite (the direct-flag parser's step 8 and the
+/// saved-spec DC synthesis both check exactly those first, in that
+/// order). Under them the loop always terminates: each iteration
+/// either reaches `stop` or advances by a positive step (or clamps
+/// onto `stop`), and the cap bounds the count regardless.
+fn dc_sweep_point_count(start: f64, stop: f64, step: f64) -> usize {
+    let mut value = start;
+    let mut points = 0usize;
+    loop {
+        points += 1;
+        if points > 10_000 {
+            return points;
+        }
+        if value >= stop {
+            break;
+        }
+        value += step;
+        if value > stop {
+            value = stop;
+        }
+    }
+    points
 }
 
 /// The spice analysis every measure (and `--persist` re-run) of an
@@ -2718,11 +2973,17 @@ fn optional_pss(
 /// count), harmonic balance when the
 /// `--hb-period`/`--hb-harmonics` pair is present
 /// ([`Analysis::Hb`](icstudio_spice::Analysis::Hb), supplied period
-/// and retained harmonic count verbatim), else the legacy operating
-/// point. Threaded identically into the first measure run and any
-/// persisted re-run, so a persisted driven run's manifest analysis
-/// is `pss`, a persisted autonomous run's is `pss-auto`, and an HB
-/// run's is `hb`, and each run id folds its pair's line.
+/// and retained harmonic count verbatim), a DC sweep when the
+/// `--dc-source`/`--dc-start`/`--dc-stop`/`--dc-step` quad is
+/// present ([`Analysis::Dc`](icstudio_spice::Analysis::Dc), supplied
+/// source name (resolved to its bound element name per evaluation
+/// by [`bound_experiment_dc_analysis`]) and start/stop/step
+/// verbatim), else
+/// the legacy operating point. Threaded identically into the first
+/// measure run and any persisted re-run, so a persisted driven
+/// run's manifest analysis is `pss`, a persisted autonomous run's
+/// is `pss-auto`, an HB run's is `hb`, and a DC run's is `dc`, and
+/// each run id folds its pair's/quad's line.
 ///
 /// Scope bound: driven PSS takes the caller's supplied stimulus
 /// period/step verbatim; autonomous PSS solves for the period from
@@ -2733,7 +2994,12 @@ fn optional_pss(
 /// supplied period/harmonics verbatim (the spice layer's sine-only
 /// single-tone rejections, its harmonic-count and
 /// `(2H + 1) * n <= 900` block-cap validations, tail guard, and
-/// Newton budgets apply unchanged and surface the same way).
+/// Newton budgets apply unchanged and surface the same way); DC
+/// takes the supplied source/start/stop/step verbatim (core DC
+/// rejections -- an unknown independent sweep source, a step that
+/// does not progress, the 10000-point safety limit -- apply
+/// unchanged behind the parse-time mirrors in [`optional_pss`] and
+/// surface through each arm's usual failure routing verbatim).
 fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_spice::Analysis {
     match pss {
         Some(ExperimentPssMeasure::Driven { period, time_step }) => {
@@ -2750,6 +3016,17 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
         Some(ExperimentPssMeasure::Hb { period, harmonics }) => {
             icstudio_spice::Analysis::Hb { period, harmonics }
         }
+        Some(ExperimentPssMeasure::Dc {
+            source,
+            start,
+            stop,
+            step,
+        }) => icstudio_spice::Analysis::Dc {
+            source,
+            start,
+            stop,
+            step,
+        },
         None => icstudio_spice::Analysis::Op,
     }
 }
@@ -2762,14 +3039,20 @@ fn experiment_measure_analysis(pss: Option<ExperimentPssMeasure>) -> icstudio_sp
 /// autonomous runs) node voltage through
 /// [`icstudio_spice::pss_endpoint_node_voltage`]; under HB, the
 /// endpoint (tau = T of the reconstruction grid, last-sample) node
-/// voltage through [`icstudio_spice::hb_endpoint_node_voltage`].
+/// voltage through [`icstudio_spice::hb_endpoint_node_voltage`];
+/// under DC, the endpoint (the final sweep sample at `dcStop`,
+/// last-sample) node voltage through
+/// [`icstudio_spice::dc_endpoint_node_voltage`] -- which also
+/// answers for the swept source's own positive node (its final
+/// swept value), the one node the DC summary does not carry as an
+/// output trace.
 /// Each helper's named failures (no sweep traces of that analysis,
 /// an absent/empty trace, a non-finite endpoint) propagate as this
 /// measure's error string. Callers route that error exactly as they
 /// routed the operating-point extraction failure before (per-corner,
 /// per-sample, `failedMeasures`, objective, or the whole-command
-/// sensitivity failure), so PSS/HB change the measured value, never
-/// the failure shape.
+/// sensitivity failure), so PSS/HB/DC change the measured value,
+/// never the failure shape.
 fn experiment_measure_voltage(
     run_summary: &icstudio_spice::SimulationSummary,
     measure_mode: Option<ExperimentPssMeasure>,
@@ -2779,6 +3062,10 @@ fn experiment_measure_voltage(
     match measure_mode {
         Some(ExperimentPssMeasure::Hb { .. }) => {
             return icstudio_spice::hb_endpoint_node_voltage(run_summary, measure)
+                .map_err(|error| error.message().to_string());
+        }
+        Some(ExperimentPssMeasure::Dc { .. }) => {
+            return icstudio_spice::dc_endpoint_node_voltage(run_summary, measure)
                 .map_err(|error| error.message().to_string());
         }
         Some(_) => {
@@ -2827,10 +3114,18 @@ fn experiment_measure_voltage(
 /// values, exactly as the driven pair's do). When the HB pair was
 /// present it gains `,"hbPeriod":PERIOD,"hbHarmonics":HARMONICS`
 /// appended LAST in the same position (the period at its shared
-/// [`json_number`] spelling, the harmonics as a plain integer). The
+/// [`json_number`] spelling, the harmonics as a plain integer).
+/// When the DC quad was present it gains
+/// `,"dcSource":NAME,"dcStart":START,"dcStop":STOP,"dcStep":STEP`
+/// appended LAST in the same position (the source name exactly as
+/// given, spelled through [`json_string`] as the supply source's
+/// descriptor member is, and the three voltages at their shared
+/// [`json_number`] spellings -- keyed on quad presence, so an
+/// explicit `0` start differs from absent). The
 /// structural `devicePackage` selection is validation-only and never
-/// appears in a descriptor, so a measure pair is the last member
-/// whenever present; the printed output gains no PSS/HB member.
+/// appears in a descriptor, so a measure pair/quad is the last
+/// member whenever present; the printed output gains no PSS/HB/DC
+/// member.
 fn append_pss_to_history_descriptor(
     descriptor: String,
     pss: Option<ExperimentPssMeasure>,
@@ -2859,6 +3154,18 @@ fn append_pss_to_history_descriptor(
         ExperimentPssMeasure::Hb { period, harmonics } => format!(
             "{base},\"hbPeriod\":{},\"hbHarmonics\":{harmonics}}}",
             json_number(period)
+        ),
+        ExperimentPssMeasure::Dc {
+            source,
+            start,
+            stop,
+            step,
+        } => format!(
+            "{base},\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}}}",
+            json_string(&source),
+            json_number(start),
+            json_number(stop),
+            json_number(step)
         ),
     }
 }
@@ -2997,7 +3304,7 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
     }
 }
 
-/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
+/// `experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
 ///
 /// Draws `--samples` deterministic samples with
 /// [`icstudio_experiment::MonteCarlo`] (algorithm
@@ -3136,6 +3443,43 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// members appended LAST (in the PSS pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no HB member.
+/// Alternatively, the quad `--dc-source NAME --dc-start V
+/// --dc-stop V --dc-step V` (all four together, mutually exclusive
+/// with either PSS pair and the HB pair, decided after the driven,
+/// autonomous, and HB pairs; see [`optional_pss`]) selects a DC
+/// sweep: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Dc`] with the supplied
+/// source/start/stop/step verbatim -- the source name resolved to
+/// its bound element name per evaluation
+/// ([`bound_experiment_dc_analysis`], the supply-resolution
+/// precedent: schematic instance or flattened name both resolve,
+/// an unmatched name passes through to spice's unknown-source
+/// refusal, while the descriptor and stored `dcSource` keep the
+/// given name) -- and the measured
+/// value is the endpoint (the final sweep sample at `--dc-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::dc_endpoint_node_voltage`] -- so the circuit
+/// is measured at the swept source's stop voltage instead of its
+/// operating point, and the quad folds into the persisted run
+/// identity (manifest analysis `dc`); measuring the swept source's
+/// own positive node reads its final swept value. At parse time the
+/// quad is all-or-none (the first present flag naming the first
+/// missing one), the source must be non-empty, start/stop are
+/// finite voltages of any sign, the step is finite and positive,
+/// `--dc-stop` must not be below `--dc-start` (equal is the core's
+/// single-point sweep), and the sweep must not exceed the core's
+/// 10000-point safety limit (counted with the core's own
+/// accumulation loop) -- the store validator's DC bounds mirrored
+/// before any run; the core rejections behind them (an unknown
+/// independent sweep source, a non-progressing step, the point
+/// cap) surface through this arm's usual per-evaluation failure
+/// routing verbatim, exactly as a DC extraction failure does.
+/// Absent is exactly the legacy operating-point behaviour
+/// byte-for-byte. Present, the descriptor gains trailing
+/// `,"dcSource":NAME,"dcStart":START,"dcStop":STOP,"dcStep":STEP`
+/// members appended LAST (in the PSS/HB pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no DC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured sample
@@ -3266,7 +3610,7 @@ fn experiment_montecarlo_command(
     // never starts a run. Absent keeps the legacy operating-point measure
     // exactly (`Analysis::Op` in every run below).
     let pss = optional_pss(args, "experiment montecarlo")?;
-    let analysis = experiment_measure_analysis(pss);
+    let analysis = experiment_measure_analysis(pss.clone());
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -3334,7 +3678,7 @@ fn experiment_montecarlo_command(
             ),
             supply.as_ref(),
         ),
-        pss,
+        pss.clone(),
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -3407,6 +3751,11 @@ fn experiment_montecarlo_command(
                 None => None,
             };
             let supply_volts = supply.as_ref().map_or(0.0, |(_source, volts)| *volts);
+            // Resolve a DC-sweep source name to its bound element
+            // name for this evaluation (`bound_experiment_dc_analysis`);
+            // any other analysis passes through unchanged, so the
+            // measure and persist runs below thread the bound analysis.
+            let analysis = bound_experiment_dc_analysis(&analysis, top_circuit)?;
             // First run never persists: it reproduces the legacy measure
             // exactly, and only a successful measure is persisted below,
             // so a failing sample stores no run (see the command docs).
@@ -3440,7 +3789,7 @@ fn experiment_montecarlo_command(
                 .map_err(|error| error.message().to_string())?;
                 experiment_measure_voltage(
                     &run_summary,
-                    pss,
+                    pss.clone(),
                     &measure,
                     &schematic_name,
                 )
@@ -3701,7 +4050,7 @@ fn experiment_montecarlo_json(
     )
 }
 
-/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
+/// `experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
 ///
 /// Draws deterministic Monte Carlo samples exactly as
 /// `experiment montecarlo` does (same `--variation` grammar parsed by
@@ -3848,6 +4197,43 @@ fn experiment_montecarlo_json(
 /// members appended LAST (in the PSS pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no HB member.
+/// Alternatively, the quad `--dc-source NAME --dc-start V
+/// --dc-stop V --dc-step V` (all four together, mutually exclusive
+/// with either PSS pair and the HB pair, decided after the driven,
+/// autonomous, and HB pairs; see [`optional_pss`]) selects a DC
+/// sweep: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Dc`] with the supplied
+/// source/start/stop/step verbatim -- the source name resolved to
+/// its bound element name per evaluation
+/// ([`bound_experiment_dc_analysis`], the supply-resolution
+/// precedent: schematic instance or flattened name both resolve,
+/// an unmatched name passes through to spice's unknown-source
+/// refusal, while the descriptor and stored `dcSource` keep the
+/// given name) -- and the measured
+/// value is the endpoint (the final sweep sample at `--dc-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::dc_endpoint_node_voltage`] -- so the circuit
+/// is measured at the swept source's stop voltage instead of its
+/// operating point, and the quad folds into the persisted run
+/// identity (manifest analysis `dc`); measuring the swept source's
+/// own positive node reads its final swept value. At parse time the
+/// quad is all-or-none (the first present flag naming the first
+/// missing one), the source must be non-empty, start/stop are
+/// finite voltages of any sign, the step is finite and positive,
+/// `--dc-stop` must not be below `--dc-start` (equal is the core's
+/// single-point sweep), and the sweep must not exceed the core's
+/// 10000-point safety limit (counted with the core's own
+/// accumulation loop) -- the store validator's DC bounds mirrored
+/// before any run; the core rejections behind them (an unknown
+/// independent sweep source, a non-progressing step, the point
+/// cap) surface through this arm's usual per-evaluation failure
+/// routing verbatim, exactly as a DC extraction failure does.
+/// Absent is exactly the legacy operating-point behaviour
+/// byte-for-byte. Present, the descriptor gains trailing
+/// `,"dcSource":NAME,"dcStart":START,"dcStop":STOP,"dcStep":STEP`
+/// members appended LAST (in the PSS/HB pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no DC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no result
 /// stored and no extra output key) stores each successfully measured
@@ -3981,7 +4367,7 @@ fn experiment_yield_command(
     // never starts a run. Absent keeps the legacy operating-point measure
     // exactly (`Analysis::Op` in every run below).
     let pss = optional_pss(args, "experiment yield")?;
-    let analysis = experiment_measure_analysis(pss);
+    let analysis = experiment_measure_analysis(pss.clone());
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -4052,7 +4438,7 @@ fn experiment_yield_command(
             ),
             supply.as_ref(),
         ),
-        pss,
+        pss.clone(),
     );
     let experiment = icstudio_experiment::MonteCarlo {
         seed,
@@ -4126,6 +4512,11 @@ fn experiment_yield_command(
                 None => None,
             };
             let supply_volts = supply.as_ref().map_or(0.0, |(_source, volts)| *volts);
+            // Resolve a DC-sweep source name to its bound element
+            // name for this evaluation (`bound_experiment_dc_analysis`);
+            // any other analysis passes through unchanged, so the
+            // measure and persist runs below thread the bound analysis.
+            let analysis = bound_experiment_dc_analysis(&analysis, top_circuit)?;
             // First run never persists: it reproduces the legacy measure
             // exactly, and only a successful measure is persisted below,
             // so a failing sample stores no run (see the command docs).
@@ -4159,7 +4550,7 @@ fn experiment_yield_command(
                 .map_err(|error| error.message().to_string())?;
                 experiment_measure_voltage(
                     &run_summary,
-                    pss,
+                    pss.clone(),
                     &measure,
                     &schematic_name,
                 )
@@ -4402,7 +4793,7 @@ fn experiment_yield_json(
 /// invocation. The exact history length is always reported separately.
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 
-/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
+/// `experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
 ///
 /// Minimizes the squared error between the operating-point voltage of
 /// `--measure NODE` and `--target` over one or more bounded schematic
@@ -4552,6 +4943,43 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// members appended LAST (in the PSS pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no HB member.
+/// Alternatively, the quad `--dc-source NAME --dc-start V
+/// --dc-stop V --dc-step V` (all four together, mutually exclusive
+/// with either PSS pair and the HB pair, decided after the driven,
+/// autonomous, and HB pairs; see [`optional_pss`]) selects a DC
+/// sweep: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Dc`] with the supplied
+/// source/start/stop/step verbatim -- the source name resolved to
+/// its bound element name per evaluation
+/// ([`bound_experiment_dc_analysis`], the supply-resolution
+/// precedent: schematic instance or flattened name both resolve,
+/// an unmatched name passes through to spice's unknown-source
+/// refusal, while the descriptor and stored `dcSource` keep the
+/// given name) -- and the measured
+/// value is the endpoint (the final sweep sample at `--dc-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::dc_endpoint_node_voltage`] -- so the circuit
+/// is measured at the swept source's stop voltage instead of its
+/// operating point, and the quad folds into the persisted run
+/// identity (manifest analysis `dc`); measuring the swept source's
+/// own positive node reads its final swept value. At parse time the
+/// quad is all-or-none (the first present flag naming the first
+/// missing one), the source must be non-empty, start/stop are
+/// finite voltages of any sign, the step is finite and positive,
+/// `--dc-stop` must not be below `--dc-start` (equal is the core's
+/// single-point sweep), and the sweep must not exceed the core's
+/// 10000-point safety limit (counted with the core's own
+/// accumulation loop) -- the store validator's DC bounds mirrored
+/// before any run; the core rejections behind them (an unknown
+/// independent sweep source, a non-progressing step, the point
+/// cap) surface through this arm's usual per-evaluation failure
+/// routing verbatim, exactly as a DC extraction failure does.
+/// Absent is exactly the legacy operating-point behaviour
+/// byte-for-byte. Present, the descriptor gains trailing
+/// `,"dcSource":NAME,"dcStart":START,"dcStop":STOP,"dcStep":STEP`
+/// members appended LAST (in the PSS/HB pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no DC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) never persists a minimization
@@ -4714,7 +5142,7 @@ fn experiment_optimize_command(
     // never starts a run. Absent keeps the legacy operating-point measure
     // exactly (`Analysis::Op` in every run below).
     let pss = optional_pss(args, "experiment optimize")?;
-    let analysis = experiment_measure_analysis(pss);
+    let analysis = experiment_measure_analysis(pss.clone());
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -4818,7 +5246,7 @@ fn experiment_optimize_command(
             ),
             supply.as_ref(),
         ),
-        pss,
+        pss.clone(),
     );
     let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
         CliError::Failure(format!(
@@ -4900,6 +5328,12 @@ fn experiment_optimize_command(
             None => None,
         };
         let supply_volts = supply.as_ref().map_or(0.0, |(_source, volts)| *volts);
+        // Resolve a DC-sweep source name to its bound element
+        // name for this evaluation (`bound_experiment_dc_analysis`);
+        // any other analysis passes through unchanged, so this call
+        // (evaluations and the persisted re-run alike) threads the
+        // bound analysis.
+        let analysis = bound_experiment_dc_analysis(&analysis, top_circuit)?;
         // `temperature_k` is `None` absent `--temperature-celsius` --
         // the value the legacy `run_netlist_simulation_with_solver`
         // delegates with -- and `Some(kelvin)` when present, so every
@@ -4929,7 +5363,8 @@ fn experiment_optimize_command(
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-        let voltage = experiment_measure_voltage(&run_summary, pss, &measure, &schematic_name)?;
+        let voltage =
+            experiment_measure_voltage(&run_summary, pss.clone(), &measure, &schematic_name)?;
         let error = voltage - target;
         // Only the post-minimization re-run passes `persist_run=true`;
         // minimization evaluations return no run id here. A persisted
@@ -5201,7 +5636,7 @@ fn experiment_optimize_json(
     )
 }
 
-/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]`.
+/// `experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]`.
 ///
 /// Computes the relative sensitivity `d(output)/d(param) * param / output`
 /// of the operating-point voltage of `--measure NODE` with respect to each
@@ -5355,6 +5790,43 @@ fn experiment_optimize_json(
 /// members appended LAST (in the PSS pairs' position; see
 /// [`append_pss_to_history_descriptor`]); the printed output gains
 /// no HB member.
+/// Alternatively, the quad `--dc-source NAME --dc-start V
+/// --dc-stop V --dc-step V` (all four together, mutually exclusive
+/// with either PSS pair and the HB pair, decided after the driven,
+/// autonomous, and HB pairs; see [`optional_pss`]) selects a DC
+/// sweep: every measure and `--persist` re-run passes
+/// [`icstudio_spice::Analysis::Dc`] with the supplied
+/// source/start/stop/step verbatim -- the source name resolved to
+/// its bound element name per evaluation
+/// ([`bound_experiment_dc_analysis`], the supply-resolution
+/// precedent: schematic instance or flattened name both resolve,
+/// an unmatched name passes through to spice's unknown-source
+/// refusal, while the descriptor and stored `dcSource` keep the
+/// given name) -- and the measured
+/// value is the endpoint (the final sweep sample at `--dc-stop`,
+/// last-sample) voltage of `--measure NODE` through
+/// [`icstudio_spice::dc_endpoint_node_voltage`] -- so the circuit
+/// is measured at the swept source's stop voltage instead of its
+/// operating point, and the quad folds into the persisted run
+/// identity (manifest analysis `dc`); measuring the swept source's
+/// own positive node reads its final swept value. At parse time the
+/// quad is all-or-none (the first present flag naming the first
+/// missing one), the source must be non-empty, start/stop are
+/// finite voltages of any sign, the step is finite and positive,
+/// `--dc-stop` must not be below `--dc-start` (equal is the core's
+/// single-point sweep), and the sweep must not exceed the core's
+/// 10000-point safety limit (counted with the core's own
+/// accumulation loop) -- the store validator's DC bounds mirrored
+/// before any run; the core rejections behind them (an unknown
+/// independent sweep source, a non-progressing step, the point
+/// cap) surface through this arm's usual per-evaluation failure
+/// routing verbatim, exactly as a DC extraction failure does.
+/// Absent is exactly the legacy operating-point behaviour
+/// byte-for-byte. Present, the descriptor gains trailing
+/// `,"dcSource":NAME,"dcStart":START,"dcStop":STOP,"dcStep":STEP`
+/// members appended LAST (in the PSS/HB pairs' position; see
+/// [`append_pss_to_history_descriptor`]); the printed output gains
+/// no DC member.
 ///
 /// `--persist` (default off, the legacy behaviour byte-for-byte: no
 /// result stored and no extra output key) persists ONLY the nominal run:
@@ -5496,7 +5968,7 @@ fn experiment_sensitivity_command(
     // never starts a run. Absent keeps the legacy operating-point measure
     // exactly (`Analysis::Op` in every run below).
     let pss = optional_pss(args, "experiment sensitivity")?;
-    let analysis = experiment_measure_analysis(pss);
+    let analysis = experiment_measure_analysis(pss.clone());
     let persist = take_flag(args, "--persist");
     require_empty(args)?;
     if schematic_name.is_empty() {
@@ -5595,7 +6067,7 @@ fn experiment_sensitivity_command(
             ),
             supply.as_ref(),
         ),
-        pss,
+        pss.clone(),
     );
     let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
         CliError::Failure(format!(
@@ -5662,6 +6134,12 @@ fn experiment_sensitivity_command(
             None => None,
         };
         let supply_volts = supply.as_ref().map_or(0.0, |(_source, volts)| *volts);
+        // Resolve a DC-sweep source name to its bound element
+        // name for this evaluation (`bound_experiment_dc_analysis`);
+        // any other analysis passes through unchanged, so this call
+        // (evaluations and the persisted re-run alike) threads the
+        // bound analysis.
+        let analysis = bound_experiment_dc_analysis(&analysis, top_circuit)?;
         // `temperature_k` is `None` absent `--temperature-celsius` --
         // the value the legacy `run_netlist_simulation_with_solver`
         // delegates with -- and `Some(kelvin)` when present, so the
@@ -5692,7 +6170,8 @@ fn experiment_sensitivity_command(
                 Some(&devices),
             )
             .map_err(|error| error.message().to_string())?;
-        let voltage = experiment_measure_voltage(&run_summary, pss, &measure, &schematic_name)?;
+        let voltage =
+            experiment_measure_voltage(&run_summary, pss.clone(), &measure, &schematic_name)?;
         // Only the post-gradient nominal re-run passes
         // `persist_run=true`; the nominal and perturbed evaluations
         // return no run id here. A persisted run that produced no
@@ -6100,7 +6579,8 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// arm accepts identically to absent), in the same field ordering as
 /// the store validator (temperature, then `modelPackage`, then the
 /// supply pair, then the device-package pair, then the PSS pair, then
-/// the autonomous PSS pair, then the HB pair, then `persist`); absent
+/// the autonomous PSS pair, then the HB pair, then the DC quad,
+/// then `persist`); absent
 /// synthesizes no flag and keeps
 /// the legacy default. The store validator checks an optional
 /// `modelPackage` naming a known package on every kind, so a
@@ -6147,6 +6627,23 @@ fn experiment_variation_arg(entry: &JsonValue) -> Result<String, String> {
 /// validator's mutual-exclusion wording (the driven wording first,
 /// then the autonomous analog), and an unpaired HB key is refused
 /// by name at synthesis too.
+/// A spec of any kind with the
+/// `"dcSource"`/`"dcStart"`/`"dcStop"`/`"dcStep"` quad likewise
+/// synthesizes all four `--dc-source`/`--dc-start`/`--dc-stop`/
+/// `--dc-step` flags with the exact stored texts immediately after
+/// the HB synthesis position and before `--persist` (see
+/// [`experiment_setup_dc_arg`] and [`experiment_setup_pss_args`]),
+/// so a saved run measures the DC endpoint and hashes exactly as
+/// the direct arm at the same quad does; any DC key together with
+/// either PSS pair or the HB pair is refused by name at synthesis
+/// with the validator's mutual-exclusion wording (the driven
+/// wording first, then the autonomous analog, then the HB analog),
+/// a partially-present quad is refused by name at synthesis too (the
+/// first present key naming the first missing key), and the quad's
+/// values -- non-empty source, finite start/stop of any sign,
+/// positive step, `dcStop` not below `dcStart`, at most the core's
+/// 10000 sweep points -- are refused by name with the validator's
+/// wording before any flag is synthesized from them.
 /// A spec of any kind with
 /// `"persist":true`
 /// synthesizes `--persist` (so a saved run reports its persisted
@@ -6447,7 +6944,107 @@ fn experiment_setup_hb_arg(spec: &JsonValue) -> Result<Option<(String, String)>,
     }
 }
 
-/// All stored PSS/HB measure selections of a saved experiment spec,
+/// The stored DC-sweep measure selection of a saved experiment
+/// spec, when present: the stored `dcSource` name verbatim and the
+/// stored `dcStart`/`dcStop`/`dcStep` number texts verbatim (so a
+/// saved run measures and hashes exactly as the direct
+/// `--dc-source`/`--dc-start`/`--dc-stop`/`--dc-step` arm at the
+/// same quad does). All four absent is `None` (no flags
+/// synthesized). Some but not all present is refused by name before
+/// any DC value is inspected, naming the first present key and the
+/// first missing key in `dcSource`, `dcStart`, `dcStop`, `dcStep`
+/// order (`'dcSource' requires 'dcStart'; dcSource, dcStart,
+/// dcStop and dcStep must be given together`, or the generalized
+/// form) -- the store validator's grouping wording; a present
+/// `null` counts as present for the grouping and is then
+/// wrong-typed. When all four are present, a wrong-typed source is
+/// [`experiment_string_value`]'s `'dcSource' must be a string`, an
+/// empty one `'dcSource' must be a non-empty string` (the
+/// `supplySource` precedent, no trimming); a wrong-typed/non-finite
+/// start, stop, or step is [`experiment_number_value`]'s
+/// `'<key>' must be a finite number` (any sign, including zero and
+/// negatives, for start/stop); a non-positive step is
+/// `'dcStep' must be positive, found '<text>'`; a stop below the
+/// start is `'dcStop' must be greater than or equal to 'dcStart'
+/// for a positive 'dcStep', found dcStart '<text>' and dcStop
+/// '<text>'` (equal start/stop stays the core's valid single-point
+/// sweep); and a sweep point count above the core's 10000-point
+/// safety limit -- counted with the shared [`dc_sweep_point_count`]
+/// accumulation loop -- is `'dcStart'/'dcStop'/'dcStep' DC sweep
+/// must not exceed 10000 points, found dcStart '<text>', dcStop
+/// '<text>', dcStep '<text>'`. The store validator applies the
+/// same named refusals at save and at open on every kind, so this
+/// is the same refusal if a spec ever reaches synthesis
+/// unvalidated; the CLI never drops any of the four keys.
+fn experiment_setup_dc_arg(
+    spec: &JsonValue,
+) -> Result<Option<(String, String, String, String)>, String> {
+    let keys = ["dcSource", "dcStart", "dcStop", "dcStep"];
+    let present: Vec<bool> = keys.iter().map(|key| spec.get(key).is_some()).collect();
+    if present.iter().all(|present| !*present) {
+        return Ok(None);
+    }
+    if !present.iter().all(|present| *present) {
+        let first_present = keys[present
+            .iter()
+            .position(|present| *present)
+            .expect("some DC key present")];
+        let first_missing = keys[present
+            .iter()
+            .position(|present| !*present)
+            .expect("some DC key missing")];
+        return Err(format!(
+            "'{first_present}' requires '{first_missing}'; dcSource, dcStart, \
+             dcStop and dcStep must be given together"
+        ));
+    }
+    let source = experiment_string_value(
+        spec.get("dcSource").expect("checked present above"),
+        "dcSource",
+    )?;
+    if source.is_empty() {
+        return Err("'dcSource' must be a non-empty string".to_string());
+    }
+    let start_text = experiment_number_value(
+        spec.get("dcStart").expect("checked present above"),
+        "dcStart",
+    )?;
+    let stop_text =
+        experiment_number_value(spec.get("dcStop").expect("checked present above"), "dcStop")?;
+    let step_text =
+        experiment_number_value(spec.get("dcStep").expect("checked present above"), "dcStep")?;
+    // `experiment_number_value` already proved each text is a finite
+    // number; the positivity, progression, and point-count bounds
+    // are this quad's own (the validator's wording).
+    let start = start_text.parse::<f64>().unwrap_or(f64::NAN);
+    let stop = stop_text.parse::<f64>().unwrap_or(f64::NAN);
+    let step = step_text.parse::<f64>().unwrap_or(f64::NAN);
+    if !step.is_finite() || step <= 0.0 {
+        return Err(format!("'dcStep' must be positive, found '{step_text}'"));
+    }
+    if stop < start {
+        return Err(format!(
+            "'dcStop' must be greater than or equal to 'dcStart' for a \
+             positive 'dcStep', found dcStart '{start_text}' and dcStop \
+             '{stop_text}'"
+        ));
+    }
+    if dc_sweep_point_count(start, stop, step) > 10_000 {
+        return Err(format!(
+            "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 \
+             points, found dcStart '{start_text}', dcStop '{stop_text}', \
+             dcStep '{step_text}'"
+        ));
+    }
+    Ok(Some((
+        source.to_string(),
+        start_text.to_string(),
+        stop_text.to_string(),
+        step_text.to_string(),
+    )))
+}
+
+/// All stored PSS/HB/DC measure selections of a saved experiment spec,
 /// with their mutual exclusions, in the store validator's ordering:
 /// the driven pair is synthesized (pairing and values) first, then a
 /// valid driven pair together with any autonomous key is refused by
@@ -6458,17 +7055,22 @@ fn experiment_setup_hb_arg(spec: &JsonValue) -> Result<Option<(String, String)>,
 /// then any HB key together with either PSS pair is refused by name
 /// with the validator's PSS/HB mutual-exclusion wording (the driven
 /// wording checked first, then the autonomous analog), then the HB
-/// pair is synthesized. Absent every pair is `(None, None, None)`
-/// (no flags, the legacy operating-point measure). The store
-/// validator applies the same named refusals at save and at open on
-/// every kind, so this is the same refusal if a spec ever reaches
-/// synthesis unvalidated.
-/// The driven, autonomous, and HB stored selections of a saved spec,
-/// in synthesis order (see [`experiment_setup_pss_args`]).
+/// pair is synthesized, then any DC key together with either PSS
+/// pair or the HB pair is refused by name with the validator's
+/// DC mutual-exclusion wording (the driven wording first, then the
+/// autonomous analog, then the HB analog), then the DC quad is
+/// synthesized (grouping and values). Absent every pair/quad is
+/// `(None, None, None, None)` (no flags, the legacy operating-point
+/// measure). The store validator applies the same named refusals
+/// at save and at open on every kind, so this is the same refusal
+/// if a spec ever reaches synthesis unvalidated.
+/// The driven, autonomous, HB, and DC stored selections of a saved
+/// spec, in synthesis order (see [`experiment_setup_pss_args`]).
 type ExperimentSetupMeasurePair = (
     Option<(String, String)>,
     Option<(String, String)>,
     Option<(String, String)>,
+    Option<(String, String, String, String)>,
 );
 
 fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasurePair, String> {
@@ -6497,7 +7099,32 @@ fn experiment_setup_pss_args(spec: &JsonValue) -> Result<ExperimentSetupMeasureP
         }
     }
     let hb = experiment_setup_hb_arg(spec)?;
-    Ok((driven, autonomous, hb))
+    if spec.get("dcSource").is_some()
+        || spec.get("dcStart").is_some()
+        || spec.get("dcStop").is_some()
+        || spec.get("dcStep").is_some()
+    {
+        if driven.is_some() {
+            return Err("'pssPeriod'/'dcSource' are mutually exclusive; \
+                 pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep \
+                 must not be given together"
+                .to_string());
+        }
+        if autonomous.is_some() {
+            return Err("'pssAutoPeriod'/'dcSource' are mutually exclusive; \
+                 pssAutoPeriod/pssAutoTimeStep and \
+                 dcSource/dcStart/dcStop/dcStep must not be given together"
+                .to_string());
+        }
+        if hb.is_some() {
+            return Err("'hbPeriod'/'dcSource' are mutually exclusive; \
+                 hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep \
+                 must not be given together"
+                .to_string());
+        }
+    }
+    let dc = experiment_setup_dc_arg(spec)?;
+    Ok((driven, autonomous, hb, dc))
 }
 
 fn experiment_setup_argv(
@@ -6587,13 +7214,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, or HB,
-            // mutually exclusive): both flags of the present pair
+            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
+            // mutually exclusive): the flags of the present pair/quad
             // are synthesized (exact stored texts; the canonical
             // harmonics integer for HB) only when the spec carries
-            // the pair, after the auto-PSS synthesis position and
+            // the pair/quad, after the preceding synthesis positions and
             // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -6606,6 +7233,12 @@ fn experiment_setup_argv(
             if let Some((period, harmonics)) = pss_hb {
                 experiment_push_arg(&mut argv, "--hb-period", period);
                 experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
+            }
+            if let Some((dc_source, dc_start, dc_stop, dc_step)) = pss_dc {
+                experiment_push_arg(&mut argv, "--dc-source", dc_source);
+                experiment_push_arg(&mut argv, "--dc-start", dc_start);
+                experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
+                experiment_push_arg(&mut argv, "--dc-step", dc_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -6649,13 +7282,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, or HB,
-            // mutually exclusive): both flags of the present pair
+            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
+            // mutually exclusive): the flags of the present pair/quad
             // are synthesized (exact stored texts; the canonical
             // harmonics integer for HB) only when the spec carries
-            // the pair, after the auto-PSS synthesis position and
+            // the pair/quad, after the preceding synthesis positions and
             // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -6668,6 +7301,12 @@ fn experiment_setup_argv(
             if let Some((period, harmonics)) = pss_hb {
                 experiment_push_arg(&mut argv, "--hb-period", period);
                 experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
+            }
+            if let Some((dc_source, dc_start, dc_stop, dc_step)) = pss_dc {
+                experiment_push_arg(&mut argv, "--dc-source", dc_source);
+                experiment_push_arg(&mut argv, "--dc-start", dc_start);
+                experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
+                experiment_push_arg(&mut argv, "--dc-step", dc_step);
             }
             let persist = experiment_optional_bool(spec, "persist").map_err(invalid)?;
             if stored.kind == "yield" {
@@ -6759,13 +7398,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, or HB,
-            // mutually exclusive): both flags of the present pair
+            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
+            // mutually exclusive): the flags of the present pair/quad
             // are synthesized (exact stored texts; the canonical
             // harmonics integer for HB) only when the spec carries
-            // the pair, after the auto-PSS synthesis position and
+            // the pair/quad, after the preceding synthesis positions and
             // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -6778,6 +7417,12 @@ fn experiment_setup_argv(
             if let Some((period, harmonics)) = pss_hb {
                 experiment_push_arg(&mut argv, "--hb-period", period);
                 experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
+            }
+            if let Some((dc_source, dc_start, dc_stop, dc_step)) = pss_dc {
+                experiment_push_arg(&mut argv, "--dc-source", dc_source);
+                experiment_push_arg(&mut argv, "--dc-start", dc_start);
+                experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
+                experiment_push_arg(&mut argv, "--dc-step", dc_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -6825,13 +7470,13 @@ fn experiment_setup_argv(
                     experiment_push_arg(&mut argv, "--pdk-registry", registry);
                 }
             }
-            // Paired measure (driven PSS, autonomous PSS, or HB,
-            // mutually exclusive): both flags of the present pair
+            // Paired measure (driven PSS, autonomous PSS, HB, or DC,
+            // mutually exclusive): the flags of the present pair/quad
             // are synthesized (exact stored texts; the canonical
             // harmonics integer for HB) only when the spec carries
-            // the pair, after the auto-PSS synthesis position and
+            // the pair/quad, after the preceding synthesis positions and
             // before `--persist`.
-            let (pss_driven, pss_autonomous, pss_hb) =
+            let (pss_driven, pss_autonomous, pss_hb, pss_dc) =
                 experiment_setup_pss_args(spec).map_err(invalid)?;
             if let Some((period, time_step)) = pss_driven {
                 experiment_push_arg(&mut argv, "--pss-period", period);
@@ -6844,6 +7489,12 @@ fn experiment_setup_argv(
             if let Some((period, harmonics)) = pss_hb {
                 experiment_push_arg(&mut argv, "--hb-period", period);
                 experiment_push_arg(&mut argv, "--hb-harmonics", harmonics);
+            }
+            if let Some((dc_source, dc_start, dc_stop, dc_step)) = pss_dc {
+                experiment_push_arg(&mut argv, "--dc-source", dc_source);
+                experiment_push_arg(&mut argv, "--dc-start", dc_start);
+                experiment_push_arg(&mut argv, "--dc-stop", dc_stop);
+                experiment_push_arg(&mut argv, "--dc-step", dc_step);
             }
             if experiment_optional_bool(spec, "persist").map_err(invalid)? == Some(true) {
                 argv.push("--persist".to_string());
@@ -8305,6 +8956,42 @@ fn resolve_supply_source(
             "ambiguous supply source '{requested}'; matches: {}",
             bounded_names(many)
         )),
+    }
+}
+
+/// Resolves a DC-sweep analysis's caller-named source to the bound
+/// element name the spice DC sweep matches on, against one flattened
+/// evaluation's netlist -- the [`resolve_supply_source`] precedent
+/// the supply override uses, and the same per-evaluation resolution
+/// the MCP/GUI experiment arms apply (`bound_experiment_analysis`
+/// there): the schematic instance name (`V1`) or the flattened
+/// netlisted name (`V_V1`) both resolve to the flattened bound
+/// name, while an unmatched name passes through verbatim so
+/// spice's own named unknown-source refusal surfaces unchanged in
+/// the arm's measure error surface. Any other analysis is returned
+/// cloned unchanged, byte-identical -- so the absent-quad (OP) and
+/// PSS/HB evaluations thread exactly the analysis they threaded
+/// before, and a DC evaluation threads this bound analysis
+/// identically into its measure run and any persisted re-run. The
+/// descriptor and the stored `dcSource` keep the caller's name
+/// exactly as given; only the spice-bound analysis is resolved.
+fn bound_experiment_dc_analysis(
+    analysis: &icstudio_spice::Analysis,
+    top_circuit: &icstudio_netlist::Circuit,
+) -> Result<icstudio_spice::Analysis, String> {
+    match analysis {
+        icstudio_spice::Analysis::Dc {
+            source,
+            start,
+            stop,
+            step,
+        } => Ok(icstudio_spice::Analysis::Dc {
+            source: resolve_supply_source(top_circuit, source)?,
+            start: *start,
+            stop: *stop,
+            step: *step,
+        }),
+        other => Ok(other.clone()),
     }
 }
 
@@ -15718,11 +16405,11 @@ mod tests {
             "[--verilog-a PATH]...",
             "[--device-package NAME]",
             "[--pdk-registry DIR]",
-            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--persist]",
-            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
-            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
-            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
-            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N]",
+            "experiment corners --path PATH --schematic NAME --param PARAM --values V1,V2,... --measure NODE [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V] [--persist]",
+            "experiment montecarlo --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA) [--variation PARAM=uniform(LO,HI)]... [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
+            "experiment yield --path PATH --schematic NAME --measure NODE --seed U64 --samples N --variation PARAM=normal(MU,SIGMA)|uniform(LO,HI) [--variation ...] --spec LOW:HIGH [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
+            "experiment optimize --path PATH --schematic NAME --measure NODE --target NUMBER --param PARAM=LOW:HIGH[:START]... [--max-iterations N] [--tolerance F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
+            "experiment sensitivity --path PATH --schematic NAME --measure NODE --param PARAM [--param ...] [--step-scale F64] [--package PACKAGE] [--temperature-celsius CELSIUS] [--supply-source NAME --supply-volts VOLTS] [--device-package NAME] [--pdk-registry DIR] [--pss-period S --pss-time-step S] [--pss-auto-period S --pss-auto-time-step S] [--hb-period S --hb-harmonics N] [--dc-source NAME --dc-start V --dc-stop V --dc-step V]",
             "experiment save --path PATH --name NAME --kind KIND --spec FILE",
             "experiment list --path PATH",
             "experiment show --path PATH --name NAME",
@@ -20011,6 +20698,39 @@ mod tests {
             period,
             harmonics
         )
+    }
+
+    /// The expected DC-extended history descriptor for a descriptor
+    /// and the source/start/stop/step texts (`source` is the shared
+    /// `json_string` spelling, the voltages the shared `json_number`
+    /// spellings), built the documented way (append last, in the
+    /// PSS/HB pairs' position) rather than through the production
+    /// helper.
+    fn extended_dc_descriptor(
+        descriptor: &str,
+        source: &str,
+        start: &str,
+        stop: &str,
+        step: &str,
+    ) -> String {
+        format!(
+            "{},\"dcSource\":{},\"dcStart\":{},\"dcStop\":{},\"dcStep\":{}}}",
+            descriptor.strip_suffix('}').expect("descriptor object"),
+            json_string(source),
+            start,
+            stop,
+            step
+        )
+    }
+
+    /// Analytic DC endpoint of the divider fixture
+    /// ([`simulate_param_project`]): a resistor `r_ohms` over the
+    /// fixed 1 kΩ `r2val` divides the swept source's stop voltage
+    /// onto `out` -- `stop * 1000 / (r + 1000)` -- where the
+    /// operating-point value is the same divider at the source's
+    /// declared 1 V.
+    fn dc_divider_endpoint_analytic(r_ohms: f64, stop_volts: f64) -> f64 {
+        stop_volts * 1000.0 / (r_ohms + 1000.0)
     }
 
     /// Asserts an experiment arm's printed output gained no package
@@ -28834,6 +29554,1216 @@ mod tests {
                 "corners-hb-with-auto.json",
                 r#"{"schematic":"rcsine","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":1e-3,"pssAutoTimeStep":5e-6,"hbPeriod":1e-3,"hbHarmonics":5}"#,
                 "mutually exclusive",
+            ),
+        ] {
+            let bad_spec = experiment_setup_spec_file(&root, file, text);
+            let (status, out, err) =
+                run_capture(&experiment_save_args(&path, setup, "corners", &bad_spec));
+            if status == 1 {
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+                assert!(
+                    !experiment_setup_stored_file(&root, setup).exists(),
+                    "{setup} stored despite the refusal"
+                );
+            } else {
+                assert_eq!(status, 0, "{setup}: {err}");
+                let (status, out, err) =
+                    run_capture(&["experiment", "run", "--path", &path, "--name", setup]);
+                assert_eq!(status, 1, "{setup}");
+                assert!(out.is_empty(), "{setup}");
+                assert!(err.contains(needle), "{setup}: {err}");
+            }
+        }
+        // Only the three successful runs recorded history.
+        assert_eq!(experiment_history_records(&root).len(), 3);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_dc_measures_endpoint_not_operating_point_and_persists() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let dc_flags = [
+            "--dc-source",
+            "V1",
+            "--dc-start",
+            "0",
+            "--dc-stop",
+            "2",
+            "--dc-step",
+            "1",
+        ];
+
+        // OP measures the divider at the source's declared 1 V. A DC
+        // sweep of `V1` measures its endpoint at `dcStop` = 2 V: the
+        // same divider driven twice as hard. The schematic instance
+        // name `V1` resolves to the bound `V_V1` per evaluation.
+        let base = experiment_corners_args(&path, "divider", "rval", "1k,2k,3k", "out");
+        let (status, op_out, err) = run_capture(&base);
+        assert_eq!(status, 0, "{err}");
+        let op_values = corners_values(&op_out);
+        for (actual, rval) in op_values.iter().zip([1000.0, 2000.0, 3000.0]) {
+            let expected = dc_divider_endpoint_analytic(rval, 1.0);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "OP corner {actual}, expected {expected}"
+            );
+        }
+        let mut dc_args = base.clone();
+        dc_args.extend(dc_flags.iter().copied());
+        let (status, dc_out, err) = run_capture(&dc_args);
+        assert_eq!(status, 0, "{err}");
+        let dc_parsed = summary(&dc_out);
+        assert_eq!(
+            dc_parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{dc_out}"
+        );
+        for key in ["dcSource", "dcStart", "dcStop", "dcStep"] {
+            assert!(
+                dc_parsed.get(key).is_none(),
+                "corners output gained '{key}': {dc_out}"
+            );
+        }
+        let dc_values = corners_values(&dc_out);
+        for ((actual, op), rval) in dc_values
+            .iter()
+            .zip(op_values.iter())
+            .zip([1000.0, 2000.0, 3000.0])
+        {
+            let expected = dc_divider_endpoint_analytic(rval, 2.0);
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "DC endpoint {actual}, expected analytic {expected}"
+            );
+            assert!(
+                (actual - op).abs() > 0.1,
+                "DC endpoint {actual} must differ from the OP value {op}"
+            );
+        }
+
+        // Persisted DC corners store `dc` runs with distinct ids.
+        let mut persist_args = dc_args.clone();
+        persist_args.push("--persist");
+        let (status, persist_out, err) = run_capture(&persist_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(corners_values(&persist_out), dc_values);
+        let persist_parsed = summary(&persist_out);
+        let persisted = persist_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 3, "{persist_out}");
+        let mut run_ids = Vec::new();
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("divider-dc-"), "{run_id}");
+            run_ids.push(run_id.to_string());
+        }
+        let distinct: std::collections::BTreeSet<&str> =
+            run_ids.iter().map(String::as_str).collect();
+        assert_eq!(distinct.len(), 3, "{run_ids:?}");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(&run_ids[0]))
+                .expect("persisted dc manifest");
+        assert_eq!(stored.manifest().analysis, "dc");
+
+        // An unknown measure node under DC fails per-corner exactly
+        // as under OP/PSS/HB: structured errors naming the DC traces.
+        let mut missing_args =
+            experiment_corners_args(&path, "divider", "rval", "1k,2k,3k", "missing-node");
+        missing_args.extend(dc_flags.iter().copied());
+        let (status, missing_out, err) = run_capture(&missing_args);
+        assert_eq!(status, 0, "{err}");
+        let missing_parsed = summary(&missing_out);
+        assert_eq!(
+            missing_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{missing_out}"
+        );
+        assert_eq!(
+            missing_parsed.get("summary"),
+            Some(&icstudio_platform::json::JsonValue::Null)
+        );
+        for corner in missing_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(error.contains("missing-node"), "{error}");
+            assert!(error.contains("DC sweep traces"), "{error}");
+        }
+
+        // An unknown sweep source surfaces the core DC rejection
+        // verbatim per corner (the name passes through unresolved).
+        let mut unknown_args = base.clone();
+        unknown_args.extend(
+            [
+                "--dc-source",
+                "NOPE",
+                "--dc-start",
+                "0",
+                "--dc-stop",
+                "2",
+                "--dc-step",
+                "1",
+            ]
+            .iter()
+            .copied(),
+        );
+        let (status, unknown_out, err) = run_capture(&unknown_args);
+        assert_eq!(status, 0, "{err}");
+        let unknown_parsed = summary(&unknown_out);
+        assert_eq!(
+            unknown_parsed
+                .get("failed")
+                .and_then(|value| value.as_i64()),
+            Some(3),
+            "{unknown_out}"
+        );
+        for corner in unknown_parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array")
+        {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(
+                error.contains("unknown independent source 'NOPE'"),
+                "{error}"
+            );
+        }
+
+        // Signed sweeps are legal: a sweep from -2 V to a 0 V stop
+        // endpoints at 0 V on `out` at every corner -- the OP value
+        // is 0.5 V on this fixture, so the measure still differs.
+        let mut signed_args = experiment_corners_args(&path, "divider", "rval", "1k", "out");
+        signed_args.extend(
+            [
+                "--dc-source",
+                "V1",
+                "--dc-start",
+                "-2",
+                "--dc-stop",
+                "0",
+                "--dc-step",
+                "1",
+            ]
+            .iter()
+            .copied(),
+        );
+        let (status, signed_out, err) = run_capture(&signed_args);
+        assert_eq!(status, 0, "{err}");
+        let signed_value = corners_values(&signed_out)[0];
+        assert!(
+            signed_value.abs() < 1e-9,
+            "signed-stop endpoint {signed_value}, expected 0"
+        );
+
+        // Equal start/stop is the core's valid single-point sweep
+        // (the store validator keeps it too): a 2 V to 2 V sweep
+        // endpoints at the 2 V divider value.
+        let mut single_args = experiment_corners_args(&path, "divider", "rval", "1k", "out");
+        single_args.extend(
+            [
+                "--dc-source",
+                "V1",
+                "--dc-start",
+                "2",
+                "--dc-stop",
+                "2",
+                "--dc-step",
+                "1",
+            ]
+            .iter()
+            .copied(),
+        );
+        let (status, single_out, err) = run_capture(&single_args);
+        assert_eq!(status, 0, "{err}");
+        let single_value = corners_values(&single_out)[0];
+        let expected_single = dc_divider_endpoint_analytic(1000.0, 2.0);
+        assert!(
+            (single_value - expected_single).abs() < 1e-6,
+            "single-point endpoint {single_value}, expected {expected_single}"
+        );
+
+        // History descriptors: OP is legacy byte-for-byte; every DC
+        // run (plain, persisted, all-failed, signed, single-point)
+        // appends the quad last, with the source as given.
+        let values = vec!["1k".to_string(), "2k".to_string(), "3k".to_string()];
+        let legacy = experiment_history_corners_descriptor("divider", "rval", &values, "out");
+        let dc_desc = extended_dc_descriptor(&legacy, "V1", "0", "2", "1");
+        assert_eq!(
+            append_pss_to_history_descriptor(legacy.clone(), None),
+            legacy
+        );
+        assert_eq!(
+            append_pss_to_history_descriptor(
+                legacy.clone(),
+                Some(ExperimentPssMeasure::Dc {
+                    source: "V1".to_string(),
+                    start: 0.0,
+                    stop: 2.0,
+                    step: 1.0,
+                }),
+            ),
+            dc_desc
+        );
+        let missing_legacy =
+            experiment_history_corners_descriptor("divider", "rval", &values, "missing-node");
+        let missing_dc_desc = extended_dc_descriptor(&missing_legacy, "V1", "0", "2", "1");
+        let unknown_dc_desc = extended_dc_descriptor(&legacy, "NOPE", "0", "2", "1");
+        let one_k = vec!["1k".to_string()];
+        let signed_legacy = experiment_history_corners_descriptor("divider", "rval", &one_k, "out");
+        let signed_dc_desc = extended_dc_descriptor(&signed_legacy, "V1", "-2", "0", "1");
+        let single_dc_desc = extended_dc_descriptor(&signed_legacy, "V1", "2", "2", "1");
+        assert_history_hashes(
+            &root,
+            &[
+                legacy,
+                dc_desc.clone(),
+                dc_desc,
+                missing_dc_desc,
+                unknown_dc_desc,
+                signed_dc_desc,
+                single_dc_desc,
+            ],
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_montecarlo_and_yield_dc_measure_endpoints() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let dc_flags = [
+            "--dc-source",
+            "V1",
+            "--dc-start",
+            "0",
+            "--dc-stop",
+            "2",
+            "--dc-step",
+            "1",
+        ];
+
+        // Montecarlo: DC samples measure the analytic endpoint at
+        // each draw (the 2 V divider), exactly twice the OP value.
+        let mc_base = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "3",
+            &["rval=uniform(1000,3000)"],
+        );
+        let (status, op_out, err) = run_capture(&mc_base);
+        assert_eq!(status, 0, "{err}");
+        let mut op_values = Vec::new();
+        for sample in summary(&op_out)
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("OP samples array")
+        {
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("OP value");
+            let expected = dc_divider_endpoint_analytic(drawn, 1.0);
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "drawn rval {drawn}: OP {value} vs analytic {expected}"
+            );
+            op_values.push(value);
+        }
+        let mut dc_args = mc_base.clone();
+        dc_args.extend(dc_flags.iter().copied());
+        let (status, dc_out, err) = run_capture(&dc_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&dc_out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(0),
+            "{dc_out}"
+        );
+        for (sample, op) in parsed
+            .get("samples")
+            .and_then(|value| value.as_array())
+            .expect("DC samples array")
+            .iter()
+            .zip(op_values.iter())
+        {
+            assert_eq!(
+                sample.get("error"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+            let drawn = sample
+                .get("parameters")
+                .and_then(|parameters| parameters.get("rval"))
+                .and_then(|value| value.as_f64())
+                .expect("drawn rval");
+            let value = sample
+                .get("value")
+                .and_then(|value| value.as_f64())
+                .expect("DC value");
+            let expected = dc_divider_endpoint_analytic(drawn, 2.0);
+            assert!(
+                (value - expected).abs() < 1e-6,
+                "drawn rval {drawn}: DC endpoint {value} vs analytic {expected}"
+            );
+            assert!(
+                (value - 2.0 * op).abs() < 1e-6,
+                "DC sample {value} must be twice the OP sample {op}"
+            );
+        }
+        let mc_legacy = experiment_history_montecarlo_descriptor(
+            "divider",
+            "out",
+            42,
+            3,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+        );
+        let mc_dc_desc = extended_dc_descriptor(&mc_legacy, "V1", "0", "2", "1");
+
+        // Yield: spec 0.45:1.05 contains every analytic DC endpoint
+        // for rval in [1000, 3000] (endpoints in [0.5, 1.0]) with
+        // margin, while the OP endpoints in [0.25, 0.5] pass for
+        // fewer draws -- so DC passes every sample where OP cannot
+        // pass them all. The in-test draws pin the OP count.
+        let direct = icstudio_experiment::MonteCarlo {
+            seed: 42,
+            samples: 4,
+            variations: vec![icstudio_experiment::Variation {
+                parameter: "rval".to_string(),
+                distribution: icstudio_experiment::Distribution::Uniform {
+                    low: 1000.0,
+                    high: 3000.0,
+                },
+            }],
+        }
+        .samples();
+        let analytic_op_passing = direct
+            .iter()
+            .filter(|draw| {
+                let endpoint = dc_divider_endpoint_analytic(draw["rval"], 1.0);
+                (0.45..=1.05).contains(&endpoint)
+            })
+            .count();
+        assert!(
+            analytic_op_passing < 4,
+            "seed-42 OP draws unexpectedly all pass 0.45:1.05: {draws:?}",
+            draws = direct.iter().map(|draw| draw["rval"]).collect::<Vec<_>>()
+        );
+        for draw in &direct {
+            let endpoint = dc_divider_endpoint_analytic(draw["rval"], 2.0);
+            assert!(
+                endpoint > 0.46 && endpoint < 1.04,
+                "analytic DC endpoint {endpoint} at rval {} is within solver \
+                 tolerance of a spec bound",
+                draw["rval"]
+            );
+        }
+        let yield_base = experiment_yield_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "4",
+            &["rval=uniform(1000,3000)"],
+            "0.45:1.05",
+        );
+        let (status, op_out, err) = run_capture(&yield_base);
+        assert_eq!(status, 0, "{err}");
+        let op_parsed = summary(&op_out);
+        assert_eq!(
+            op_parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(analytic_op_passing as i64),
+            "{op_out}"
+        );
+        let mut yield_dc_args = yield_base.clone();
+        yield_dc_args.extend(dc_flags.iter().copied());
+        let (status, yield_out, err) = run_capture(&yield_dc_args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&yield_out);
+        assert_eq!(
+            parsed.get("passing").and_then(|value| value.as_i64()),
+            Some(4),
+            "{yield_out}"
+        );
+        assert_eq!(
+            parsed
+                .get("failedMeasures")
+                .and_then(|value| value.as_i64()),
+            Some(0),
+            "{yield_out}"
+        );
+        let yield_fraction = parsed
+            .get("yield")
+            .and_then(|value| value.as_f64())
+            .expect("yield fraction");
+        assert!((yield_fraction - 1.0).abs() < 1e-12, "{yield_out}");
+
+        let yield_legacy = experiment_history_yield_descriptor(
+            "divider",
+            "out",
+            42,
+            4,
+            &[ExperimentHistoryVariation::Uniform {
+                parameter: "rval".to_string(),
+                low: 1000.0,
+                high: 3000.0,
+            }],
+            0.45,
+            1.05,
+        );
+        let yield_dc_desc = extended_dc_descriptor(&yield_legacy, "V1", "0", "2", "1");
+        assert_history_hashes(&root, &[mc_legacy, mc_dc_desc, yield_legacy, yield_dc_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_optimize_and_sensitivity_dc_use_the_endpoint_landscape() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let dc_flags = [
+            "--dc-source",
+            "V1",
+            "--dc-start",
+            "0",
+            "--dc-stop",
+            "2",
+            "--dc-step",
+            "1",
+        ];
+
+        // Optimize (honest assertion per the PSS/HB precedent):
+        // target the analytic endpoint at rval = 2000, capped at 25
+        // iterations. The claim is that the DC objective is finite,
+        // improves on its initial value, and moves rval from the
+        // 1000 start toward the target -- not full convergence.
+        let target_value = dc_divider_endpoint_analytic(2000.0, 2.0);
+        let target_text = format!("{target_value}");
+        let mut optimize_extra = vec!["--max-iterations", "25"];
+        optimize_extra.extend(dc_flags.iter().copied());
+        let args = experiment_optimize_args(
+            &path,
+            "divider",
+            "out",
+            &target_text,
+            &["rval=500:3000:1000"],
+            &optimize_extra,
+        );
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        let objective = parsed
+            .get("objective")
+            .and_then(|value| value.as_f64())
+            .expect("finite DC objective (never null on a successful measure)");
+        assert!(objective.is_finite(), "{out}");
+        let best = parsed
+            .get("parameters")
+            .and_then(|parameters| parameters.get("rval"))
+            .and_then(|value| value.as_f64())
+            .expect("best rval");
+        assert!(
+            (500.0..=3000.0).contains(&best),
+            "best rval {best} outside its bounds: {out}"
+        );
+        assert!(
+            best > 1000.0,
+            "best rval {best} must move from the 1000 start toward the 2000 target: {out}"
+        );
+        let history = parsed
+            .get("history")
+            .and_then(|value| value.as_array())
+            .expect("history array");
+        let initial_objective = history[0].as_f64().expect("initial objective");
+        assert!(
+            objective < initial_objective,
+            "objective {objective} must improve on the initial {initial_objective}: {out}"
+        );
+        // The initial point (rval = 1000) objective is the squared
+        // endpoint-target gap; its square root matches the analytic
+        // gap within the linear-solve tolerance.
+        let analytic_initial_gap = (dc_divider_endpoint_analytic(1000.0, 2.0) - target_value).abs();
+        assert!(
+            (initial_objective.sqrt() - analytic_initial_gap).abs() < 1e-6,
+            "initial objective {initial_objective} vs analytic gap {analytic_initial_gap}: {out}"
+        );
+
+        // Sensitivity: DC gradient of the endpoint function at
+        // rval = 1000. Step scale 1000 gives h ~= 1 ohm; the
+        // endpoint is a rational function whose central-difference
+        // truncation at that h is ~1e-10, and each DC solve is the
+        // same linear-system tolerance as the OP divider, so the
+        // asserted 5% band is generously above both error terms.
+        // The analytic derivative of 2000 / (r + 1000) at r = 1000
+        // is -2000 / 2000^2 = -5e-4 (the endpoint falls as rval
+        // grows), where the OP gradient is -2.5e-4 at the 1 V input.
+        let mut sensitivity_extra = vec!["--step-scale", "1000"];
+        sensitivity_extra.extend(dc_flags.iter().copied());
+        let sens_args =
+            experiment_sensitivity_args(&path, "divider", "out", &["rval"], &sensitivity_extra);
+        let (status, sens_out, err) = run_capture(&sens_args);
+        assert_eq!(status, 0, "{err} (out: {sens_out})");
+        let parsed = summary(&sens_out);
+        let nominal = parsed
+            .get("nominal")
+            .and_then(|value| value.as_f64())
+            .expect("DC nominal");
+        let expected_nominal = dc_divider_endpoint_analytic(1000.0, 2.0);
+        assert!(
+            (nominal - expected_nominal).abs() < 1e-6,
+            "DC nominal {nominal} vs analytic {expected_nominal}: {sens_out}"
+        );
+        let entries = parsed
+            .get("sensitivities")
+            .and_then(|value| value.as_array())
+            .expect("DC sensitivities");
+        assert_eq!(entries.len(), 1, "{sens_out}");
+        let entry = &entries[0];
+        assert_eq!(
+            entry.get("parameter").and_then(|value| value.as_str()),
+            Some("rval")
+        );
+        let gradient = entry
+            .get("gradient")
+            .and_then(|value| value.as_f64())
+            .expect("DC gradient");
+        let expected_gradient = -2000.0 / (1000.0_f64 + 1000.0).powi(2);
+        assert!(
+            gradient.is_finite() && gradient < 0.0,
+            "gradient {gradient}"
+        );
+        assert!(
+            (gradient - expected_gradient).abs() <= 0.05 * expected_gradient.abs(),
+            "DC gradient {gradient} vs analytic {expected_gradient}"
+        );
+        let value = entry
+            .get("value")
+            .and_then(|value| value.as_f64())
+            .expect("DC relative sensitivity");
+        let expected_value = expected_gradient * 1000.0 / expected_nominal;
+        assert!(
+            (value - expected_value).abs() <= 0.05,
+            "relative sensitivity {value} vs analytic {expected_value}"
+        );
+        assert_eq!(
+            entry.get("nonFinite"),
+            Some(&icstudio_platform::json::JsonValue::Bool(false)),
+            "{sens_out}"
+        );
+
+        let nominal_parameters = std::collections::BTreeMap::from([("rval".to_string(), 1000.0)]);
+        let sens_legacy = experiment_history_sensitivity_descriptor(
+            "divider",
+            "out",
+            &nominal_parameters,
+            1000.0,
+        );
+        let sens_dc_desc = extended_dc_descriptor(&sens_legacy, "V1", "0", "2", "1");
+        let opt_legacy = experiment_history_optimize_descriptor(
+            "divider",
+            "out",
+            target_value,
+            &["rval=500:3000:1000".to_string()],
+            25,
+            icstudio_experiment::OptimizeOptions::default().tolerance,
+        );
+        let opt_dc_desc = extended_dc_descriptor(&opt_legacy, "V1", "0", "2", "1");
+        assert_history_hashes(&root, &[opt_dc_desc, sens_dc_desc]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_dc_precedence_and_rejections_before_any_run() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        let base = experiment_corners_args(&path, "divider", "rval", "1k,2k", "out");
+        let dc_quad = [
+            "--dc-source",
+            "V1",
+            "--dc-start",
+            "0",
+            "--dc-stop",
+            "2",
+            "--dc-step",
+            "1",
+        ];
+        let driven_mutual = "experiment corners \
+                             --pss-period/--dc-source are mutually exclusive";
+        let auto_mutual = "experiment corners \
+                           --pss-auto-period/--dc-source are mutually exclusive";
+        let hb_mutual = "experiment corners \
+                         --hb-period/--dc-source are mutually exclusive";
+
+        // The direct-arm order: driven pairing/values, driven/auto
+        // mutual, auto pairing/values/steps, PSS/HB mutual, HB
+        // pairing/period/harmonics, DC mutual (peeked), DC grouping
+        // (peeked), DC values (source, start, stop, step), DC
+        // progression, DC point count. Each row pins the winning
+        // error and, where it distinguishes the order, the losing
+        // error that must not appear.
+        for (label, extra, needle, forbidden) in [
+            (
+                "(a) dc + driven PSS, both valid: driven/DC mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                driven_mutual,
+                "--dc-source requires",
+            ),
+            (
+                "(b) dc + autonomous PSS, both valid: auto/DC mutual exclusion",
+                vec![
+                    "--pss-auto-period",
+                    "1e-3",
+                    "--pss-auto-time-step",
+                    "5e-6",
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                auto_mutual,
+                "--dc-source requires",
+            ),
+            (
+                "(c) dc + HB, both valid: HB/DC mutual exclusion",
+                vec![
+                    "--hb-period",
+                    "1e-3",
+                    "--hb-harmonics",
+                    "5",
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                hb_mutual,
+                "--dc-source requires",
+            ),
+            (
+                "(d) driven-invalid beats the DC mutual exclusion",
+                vec![
+                    "--pss-period",
+                    "0",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                "--pss-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(d) hb-invalid beats the DC mutual exclusion",
+                vec![
+                    "--hb-period",
+                    "0",
+                    "--hb-harmonics",
+                    "5",
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                "--hb-period must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(e) dc grouping, source missing: first present requires source",
+                vec!["--dc-start", "0", "--dc-stop", "2", "--dc-step", "1"],
+                "experiment corners --dc-start requires --dc-source",
+                "requires a number",
+            ),
+            (
+                "(e) dc grouping, start missing",
+                vec!["--dc-source", "V1", "--dc-stop", "2", "--dc-step", "1"],
+                "experiment corners --dc-source requires --dc-start",
+                "requires a number",
+            ),
+            (
+                "(e) dc grouping, stop missing",
+                vec!["--dc-source", "V1", "--dc-start", "0", "--dc-step", "1"],
+                "experiment corners --dc-source requires --dc-stop",
+                "requires a number",
+            ),
+            (
+                "(e) dc grouping, step missing",
+                vec!["--dc-source", "V1", "--dc-start", "0", "--dc-stop", "2"],
+                "experiment corners --dc-source requires --dc-step",
+                "requires a number",
+            ),
+            (
+                "(e) dc grouping beats the empty-source value check",
+                vec!["--dc-source", ""],
+                "experiment corners --dc-source requires --dc-start",
+                "non-empty",
+            ),
+            (
+                "(f) dc source empty: named empty-source error",
+                vec![
+                    "--dc-source",
+                    "",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                "experiment corners requires a non-empty --dc-source value",
+                "mutually exclusive",
+            ),
+            (
+                "(f) dc start unparseable: start error",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "abc",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "1",
+                ],
+                "--dc-start requires a number, found 'abc'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) dc stop non-finite: stop error",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "inf",
+                    "--dc-step",
+                    "1",
+                ],
+                "--dc-stop requires a finite number, found 'inf'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) dc step zero: step error",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "0",
+                ],
+                "--dc-step must be finite and positive (seconds), found '0'",
+                "mutually exclusive",
+            ),
+            (
+                "(f) dc step negative: step error",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "-1",
+                ],
+                "--dc-step must be finite and positive (seconds), found '-1'",
+                "mutually exclusive",
+            ),
+            (
+                "(g) dc stop below start: progression error (core-mirrored)",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "2",
+                    "--dc-stop",
+                    "0",
+                    "--dc-step",
+                    "1",
+                ],
+                "--dc-stop must be greater than or equal to --dc-start for a \
+                 positive --dc-step, found --dc-start '2' and --dc-stop '0'",
+                "10000 points",
+            ),
+            (
+                "(h) dc sweep over the core point cap: count error",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                    "0.0001",
+                ],
+                "must not exceed 10000 points, found --dc-start '0', \
+                 --dc-stop '2', --dc-step '0.0001'",
+                "mutually exclusive",
+            ),
+            (
+                "(i) dc step missing its value (full quad present)",
+                vec![
+                    "--dc-source",
+                    "V1",
+                    "--dc-start",
+                    "0",
+                    "--dc-stop",
+                    "2",
+                    "--dc-step",
+                ],
+                "--dc-step requires a value",
+                "mutually exclusive",
+            ),
+            (
+                "(i) driven/DC mutual beats a dc missing value (peeked)",
+                vec![
+                    "--pss-period",
+                    "1e-3",
+                    "--pss-time-step",
+                    "5e-6",
+                    "--dc-source",
+                ],
+                driven_mutual,
+                "requires a value",
+            ),
+        ] {
+            let mut args = base.clone();
+            args.extend(extra.iter().copied());
+            let (status, out, err) = run_capture(&args);
+            assert_eq!(status, 1, "{label}");
+            assert!(out.is_empty(), "{label}: {out}");
+            assert!(err.contains(needle), "{label}: {err}");
+            assert!(!err.contains(forbidden), "{label}: {err}");
+            assert!(err.contains("Usage: icstudio"), "{label}: {err}");
+        }
+        // The full quad is referenced so the table above stays the
+        // single spelling of a valid quad.
+        assert_eq!(dc_quad.len(), 8);
+
+        // Spot-check another arm through the shared parser: an
+        // incomplete DC quad on montecarlo names that arm.
+        let mut mc_args = experiment_montecarlo_args(
+            &path,
+            "divider",
+            "out",
+            "42",
+            "2",
+            &["rval=uniform(1000,3000)"],
+        );
+        mc_args.extend(["--dc-source", "V1"]);
+        let (status, out, err) = run_capture(&mc_args);
+        assert_eq!(status, 1, "montecarlo spot-check");
+        assert!(out.is_empty(), "montecarlo spot-check: {out}");
+        assert!(
+            err.contains("experiment montecarlo --dc-source requires --dc-start"),
+            "montecarlo spot-check: {err}"
+        );
+
+        // Nothing was measured, persisted, or recorded on any arm.
+        assert!(!root.join(".icstudio/results").exists());
+        assert!(!experiment_history_file(&root).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn saved_corners_setup_with_dc_runs_like_direct() {
+        let root = simulate_param_project();
+        let path = root.to_string_lossy().to_string();
+        // The exact stored quad texts are preserved by the canonical
+        // store and synthesized verbatim, so the saved run is the
+        // direct DC arm's twin (parsed values identical, hence
+        // byte-identical output including the descriptor hash); the
+        // source name is the schematic instance name, resolved to
+        // its bound element name per evaluation on both runs.
+        let spec = experiment_setup_spec_file(
+            &root,
+            "corners-dc-spec.json",
+            r#"{"schematic":"divider","param":"rval","values":["1k","2k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1,"persist":true}"#,
+        );
+        let (status, _out, err) = run_capture(&experiment_save_args(
+            &path,
+            "corners-dc-setup",
+            "corners",
+            &spec,
+        ));
+        assert_eq!(status, 0, "{err}");
+        let stored_text =
+            std::fs::read_to_string(experiment_setup_stored_file(&root, "corners-dc-setup"))
+                .expect("stored setup text");
+        for text in [
+            "\"dcSource\":\"V1\"",
+            "\"dcStart\":0",
+            "\"dcStop\":2",
+            "\"dcStep\":1",
+        ] {
+            assert!(
+                stored_text.contains(text),
+                "stored text lost {text}: {stored_text}"
+            );
+        }
+
+        let (status, saved_out, err) = run_capture(&[
+            "experiment",
+            "run",
+            "--path",
+            &path,
+            "--name",
+            "corners-dc-setup",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let mut direct_args = experiment_corners_args(&path, "divider", "rval", "1k,2k", "out");
+        direct_args.extend([
+            "--dc-source",
+            "V1",
+            "--dc-start",
+            "0.0",
+            "--dc-stop",
+            "2.0",
+            "--dc-step",
+            "1.0",
+            "--persist",
+        ]);
+        let (status, direct_out, err) = run_capture(&direct_args);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(saved_out, direct_out);
+        let saved_parsed = summary(&saved_out);
+        let persisted = saved_parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2, "{saved_out}");
+        for run in persisted {
+            let run_id = run.as_str().expect("persisted run id");
+            assert!(run_id.starts_with("divider-dc-"), "{run_id}");
+        }
+        let first_id = persisted[0].as_str().expect("persisted run id");
+        let stored =
+            icstudio_results::ResultStore::open(&root.join(".icstudio/results").join(first_id))
+                .expect("persisted dc manifest");
+        assert_eq!(stored.manifest().analysis, "dc");
+
+        // A direct OP run hashes the legacy descriptor; both DC
+        // runs hash the DC-extended one.
+        let (status, op_out, err) = run_capture(&experiment_corners_args(
+            &path, "divider", "rval", "1k,2k", "out",
+        ));
+        assert_eq!(status, 0, "{err}");
+        assert_ne!(saved_out, op_out);
+        let values = vec!["1k".to_string(), "2k".to_string()];
+        let legacy = experiment_history_corners_descriptor("divider", "rval", &values, "out");
+        let dc_desc = extended_dc_descriptor(&legacy, "V1", "0", "2", "1");
+        assert_history_hashes(&root, &[dc_desc.clone(), dc_desc, legacy]);
+
+        // Synthesis-level placement and refusals, exercised on specs
+        // that never reach the store validator: a valid DC quad
+        // synthesizes all four flags (exact stored texts) after the
+        // HB synthesis position and before `--persist`, on every
+        // kind; any PSS/HB pair with any DC key, a partial quad,
+        // and out-of-bounds DC values are refused by name with the
+        // validator's wording.
+        let argv_spec = |kind: &str, text: &str| StoredExperiment {
+            name: "corners-dc-setup".to_string(),
+            kind: kind.to_string(),
+            spec: icstudio_platform::json::parse(text).expect("spec JSON"),
+            document: icstudio_platform::json::parse(text).expect("spec JSON"),
+        };
+        for (kind, text) in [
+            (
+                "corners",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":-1.5,"dcStop":2.5,"dcStep":0.5,"persist":true}"#,
+            ),
+            (
+                "montecarlo",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"dcSource":"V1","dcStart":-1.5,"dcStop":2.5,"dcStep":0.5,"persist":true}"#,
+            ),
+            (
+                "yield",
+                r#"{"schematic":"divider","measure":"out","seed":42,"samples":2,"variations":[{"parameter":"rval","uniform":{"low":1000,"high":3000}}],"dcSource":"V1","dcStart":-1.5,"dcStop":2.5,"dcStep":0.5,"spec":{"low":0,"high":1},"persist":true}"#,
+            ),
+            (
+                "optimize",
+                r#"{"schematic":"divider","measure":"out","target":0.5,"parameters":[{"name":"rval","low":500,"high":3000,"start":1000}],"dcSource":"V1","dcStart":-1.5,"dcStop":2.5,"dcStep":0.5,"persist":true}"#,
+            ),
+            (
+                "sensitivity",
+                r#"{"schematic":"divider","measure":"out","parameters":["rval"],"dcSource":"V1","dcStart":-1.5,"dcStop":2.5,"dcStep":0.5,"persist":true}"#,
+            ),
+        ] {
+            let argv = experiment_setup_argv(&root, "corners-dc-setup", &argv_spec(kind, text))
+                .unwrap_or_else(|error| panic!("{kind} DC spec synthesizes: {error:?}"));
+            let dc_index = argv
+                .iter()
+                .position(|arg| arg == "--dc-source")
+                .unwrap_or_else(|| panic!("{kind} synthesized --dc-source: {argv:?}"));
+            assert_eq!(argv[dc_index + 1], "V1", "{kind}: {argv:?}");
+            assert_eq!(argv[dc_index + 2], "--dc-start", "{kind}: {argv:?}");
+            assert_eq!(argv[dc_index + 3], "-1.5", "{kind}: {argv:?}");
+            assert_eq!(argv[dc_index + 4], "--dc-stop", "{kind}: {argv:?}");
+            assert_eq!(argv[dc_index + 5], "2.5", "{kind}: {argv:?}");
+            assert_eq!(argv[dc_index + 6], "--dc-step", "{kind}: {argv:?}");
+            assert_eq!(argv[dc_index + 7], "0.5", "{kind}: {argv:?}");
+            let persist_index = argv
+                .iter()
+                .position(|arg| arg == "--persist")
+                .unwrap_or_else(|| panic!("{kind} synthesized --persist: {argv:?}"));
+            assert!(dc_index < persist_index, "{kind}: {argv:?}");
+        }
+
+        let failure_text = |error: CliError| match error {
+            CliError::Failure(message) => message,
+            other => panic!("expected a failure, got {other:?}"),
+        };
+        for (label, text, needle) in [
+            (
+                "driven PSS + DC",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1}"#,
+                "'pssPeriod'/'dcSource' are mutually exclusive; pssPeriod/pssTimeStep and dcSource/dcStart/dcStop/dcStep must not be given together",
+            ),
+            (
+                "autonomous PSS + DC",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssAutoPeriod":1e-3,"pssAutoTimeStep":5e-6,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1}"#,
+                "'pssAutoPeriod'/'dcSource' are mutually exclusive; pssAutoPeriod/pssAutoTimeStep and dcSource/dcStart/dcStop/dcStep must not be given together",
+            ),
+            (
+                "HB + DC",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","hbPeriod":1e-3,"hbHarmonics":5,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1}"#,
+                "'hbPeriod'/'dcSource' are mutually exclusive; hbPeriod/hbHarmonics and dcSource/dcStart/dcStop/dcStep must not be given together",
+            ),
+            (
+                "partial DC quad (stop missing)",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStep":1}"#,
+                "'dcSource' requires 'dcStop'; dcSource, dcStart, dcStop and dcStep must be given together",
+            ),
+            (
+                "empty dcSource",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"","dcStart":0,"dcStop":2,"dcStep":1}"#,
+                "'dcSource' must be a non-empty string",
+            ),
+            (
+                "dcStart wrong-typed",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":"0","dcStop":2,"dcStep":1}"#,
+                "'dcStart' must be a finite number",
+            ),
+            (
+                "dcStep zero",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0}"#,
+                "'dcStep' must be positive, found '0'",
+            ),
+            (
+                "dcStop below dcStart",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":2,"dcStop":0,"dcStep":1}"#,
+                "'dcStop' must be greater than or equal to 'dcStart' for a positive 'dcStep', found dcStart '2' and dcStop '0'",
+            ),
+            (
+                "DC sweep over the point cap",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0.0001}"#,
+                "'dcStart'/'dcStop'/'dcStep' DC sweep must not exceed 10000 points, found dcStart '0', dcStop '2', dcStep '0.0001'",
+            ),
+        ] {
+            let message = failure_text(
+                experiment_setup_argv(&root, "corners-dc-setup", &argv_spec("corners", text))
+                    .unwrap_err(),
+            );
+            assert!(message.contains(needle), "{label}: {message}");
+        }
+
+        // At the CLI surface the same bad specs are never silently
+        // dropped: either the store validator refuses the save
+        // (naming the key, storing nothing) or -- if the save
+        // somehow succeeds -- `experiment run` refuses at synthesis
+        // (naming the key) and prints nothing.
+        for (setup, file, text, needle) in [
+            (
+                "corners-dc-source-only",
+                "corners-dc-source-only.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1"}"#,
+                "dcSource",
+            ),
+            (
+                "corners-dc-missing-step",
+                "corners-dc-missing-step.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2}"#,
+                "dcStep",
+            ),
+            (
+                "corners-dc-zero-step",
+                "corners-dc-zero-step.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":0}"#,
+                "dcStep",
+            ),
+            (
+                "corners-dc-empty-source",
+                "corners-dc-empty-source.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"","dcStart":0,"dcStop":2,"dcStep":1}"#,
+                "dcSource",
+            ),
+            (
+                "corners-dc-with-driven",
+                "corners-dc-with-driven.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","pssPeriod":1e-3,"pssTimeStep":5e-6,"dcSource":"V1","dcStart":0,"dcStop":2,"dcStep":1}"#,
+                "mutually exclusive",
+            ),
+            (
+                "corners-dc-descending",
+                "corners-dc-descending.json",
+                r#"{"schematic":"divider","param":"rval","values":["1k"],"measure":"out","dcSource":"V1","dcStart":2,"dcStop":0,"dcStep":1}"#,
+                "dcStop",
             ),
         ] {
             let bad_spec = experiment_setup_spec_file(&root, file, text);
