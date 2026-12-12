@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path};
 
+use icstudio_models::{DeviceModel, DeviceModelPackage};
 use icstudio_netlist::{DeviceKind, Netlist, SpiceParser};
 use icstudio_platform::json::{JsonValue, Members, escape, parse};
 use icstudio_project::{
@@ -785,6 +786,23 @@ impl McpServer {
     /// empty `verilogA` is an empty registry and keeps the legacy
     /// wrapper call (and run identity) byte-identically.
     ///
+    /// Diode `.model` cards in a `netlist` deck (`.model NAME D(IS=..)`):
+    /// the structural parser rejects every `.model` directive, so the
+    /// netlist branch extracts `D`-type card lines with
+    /// `parse_diode_model_card` before structural parsing (the
+    /// spice-level caller precedent; see `extract_diode_model_cards`),
+    /// folds them into the selected model package as
+    /// `DeviceModel::Diode` entries, and the package-threading binder
+    /// binds `D` instances by name -- an undefined model name is the
+    /// binder's named `unknown diode model ...` runtime error
+    /// (`-32001`). A card parse failure (for example an unsupported
+    /// parameter such as `RS=`, named verbatim by the card parser) and a
+    /// duplicate or package-colliding model name are `-32001` invalid-
+    /// netlist errors before any simulation, so nothing is persisted.
+    /// Non-`D` `.model` lines are left for the structural parser to
+    /// reject exactly as before, and a deck with no diode cards keeps
+    /// the legacy call byte-identically.
+    ///
     /// Structural `DevicePackage` selection and threading: the
     /// resolved structural package is threaded as `Some(package)` into
     /// the package-aware spice entries on every branch -- schematic
@@ -1316,7 +1334,17 @@ impl McpServer {
                     );
                 }
             };
-            let netlist = match parse_netlist_text(&text) {
+            let (cleaned, diode_models) = match extract_diode_model_cards(&text) {
+                Ok(extracted) => extracted,
+                Err(message) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("invalid netlist '{path}': {message}"),
+                    );
+                }
+            };
+            let netlist = match parse_netlist_text(&cleaned) {
                 Ok(netlist) => netlist,
                 Err(message) => {
                     return error_response(
@@ -1334,6 +1362,16 @@ impl McpServer {
                         "unknown model package '{model_package_name}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                     ),
                 );
+            };
+            let models = match with_diode_models(models, &diode_models) {
+                Ok(models) => models,
+                Err(message) => {
+                    return error_response(
+                        id,
+                        -32001,
+                        &format!("invalid netlist '{path}': {message}"),
+                    );
+                }
             };
             let top = netlist.top().to_string();
             return match run_netlist_simulation_with_supply_verilog_a_and_device_package(
@@ -6854,6 +6892,105 @@ fn parse_netlist_text(text: &str) -> Result<Netlist, String> {
         body
     };
     SpiceParser::parse(&input).map_err(|error| error.0)
+}
+
+/// Extracts diode `.model` cards from raw netlist text, returning the deck
+/// with those lines blanked (line count preserved, so structural error
+/// line numbers are unchanged) and the parsed cards keyed by model name.
+///
+/// This mirrors the spice-level caller precedent documented on
+/// `parse_level1_model_card`/`parse_diode_model_card` in `icstudio-spice`
+/// (and the CLI `simulate --netlist` extraction): the structural parser
+/// rejects every `.model` directive, so a caller extracts each card line
+/// with the card parser and binds the returned cards by name -- here by
+/// folding them into the model package as `DeviceModel::Diode` entries
+/// (see [`with_diode_models`]), which the package-threading binder
+/// entries consume. No MCP deck extraction existed before this helper
+/// (Level-1/BSIM cards reached netlist runs only through the built-in
+/// model package).
+///
+/// Detection is case-insensitive and parenthesis-insensitive, exactly as
+/// the card parser tokenises (`(`, `)` and `,` are mere separators), so
+/// both `.model dmod D (IS=1e-14 N=1)` and `.model dmod D(IS=1e-14)`
+/// match. Only `D`-type cards are claimed: every other `.model` line is
+/// left in the deck for the structural parser to reject, byte-identically
+/// to the pre-extraction behaviour. Cards are single-line (the card
+/// parser's bound); a card for a model no instance references is still
+/// parsed, so a strict unsupported-parameter error (for example `RS=`)
+/// fires whether or not the model is instantiated. A duplicate model
+/// name is a named error, mirroring the duplicate-companion-module
+/// refusal in this file's Verilog-A registry loader. Inline `;` comments
+/// are stripped before parsing, as [`parse_netlist_text`] strips them
+/// before structural parsing.
+fn extract_diode_model_cards(
+    text: &str,
+) -> Result<(String, BTreeMap<String, icstudio_models::DiodeModel>), String> {
+    let mut models = BTreeMap::new();
+    let mut cleaned = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split(';').next().unwrap_or_default();
+        let trimmed = line.trim();
+        if trimmed.starts_with('*') || !is_diode_model_line(trimmed) {
+            cleaned.push(raw.to_string());
+            continue;
+        }
+        let (name, card) = icstudio_spice::parse_diode_model_card(line).map_err(|error| error.0)?;
+        if models.insert(name.clone(), card).is_some() {
+            return Err(format!("duplicate diode model '{name}'"));
+        }
+        cleaned.push(String::new());
+    }
+    Ok((cleaned.join("\n"), models))
+}
+
+/// Whether a trimmed line is a diode `.model` card: `.model <name> D`
+/// with the card parser's separator-insensitive tokenisation.
+fn is_diode_model_line(trimmed: &str) -> bool {
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c == '(' || c == ')' || c == ',' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut tokens = normalized.split_whitespace();
+    tokens
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case(".model"))
+        && tokens.next().is_some()
+        && tokens
+            .next()
+            .is_some_and(|model_type| model_type.eq_ignore_ascii_case("D"))
+}
+
+/// Folds extracted diode cards into a clone of the selected model package
+/// as `DeviceModel::Diode` entries, for the package-threading binder
+/// entry behind `run_netlist_simulation_with_supply_verilog_a_and_device_package`
+/// (which derives its diode-model map from the package). An extracted
+/// name that already exists in the package (any family) is a named
+/// collision error rather than a silent overwrite of that card,
+/// mirroring `DeviceModelPackage::new`'s duplicate refusal. An empty
+/// diode map returns the package unchanged, so decks without diode cards
+/// keep byte-identical behaviour.
+fn with_diode_models(
+    mut models: DeviceModelPackage,
+    diode_models: &BTreeMap<String, icstudio_models::DiodeModel>,
+) -> Result<DeviceModelPackage, String> {
+    for (name, card) in diode_models {
+        if models.models.contains_key(name) {
+            return Err(format!(
+                "diode model '{name}' collides with an existing model in model package '{}'",
+                models.name
+            ));
+        }
+        models
+            .models
+            .insert(name.clone(), DeviceModel::Diode(*card));
+    }
+    Ok(models)
 }
 
 pub(crate) fn required_u64(object: &JsonValue, key: &str) -> Result<u64, String> {

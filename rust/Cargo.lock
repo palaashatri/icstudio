@@ -3553,6 +3553,7 @@ dependencies = [
  "icstudio-drc",
  "icstudio-experiment",
  "icstudio-lvs",
+ "icstudio-models",
  "icstudio-netlist",
  "icstudio-pdk",
  "icstudio-pex",

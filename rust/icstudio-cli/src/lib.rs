@@ -1267,6 +1267,23 @@ fn commit_manager_mutation(
 /// functions beyond the parser grammar (`$temperature`/`$vt` only). Absent
 /// the flag the registry is empty and every run is the legacy behaviour
 /// byte-for-byte.
+///
+/// Diode `.model` cards in a `--netlist` deck (`.model NAME D(IS=..)`):
+/// the structural parser rejects every `.model` directive, so the
+/// netlist load extracts `D`-type card lines with
+/// `parse_diode_model_card` before structural parsing (the spice-level
+/// caller precedent; see [`extract_diode_model_cards`]), folds them
+/// into the selected model package as `DeviceModel::Diode` entries
+/// ([`with_diode_models`]), and the package-threading binder binds `D`
+/// instances by name in both the execution run and the DC/noise
+/// source-circuit bind -- an undefined model name is the binder's named
+/// `unknown diode model ...` failure. A card parse failure (for
+/// example an unsupported parameter such as `RS=`, named verbatim by
+/// the card parser) and a duplicate or package-colliding model name
+/// are named invalid-netlist failures before any simulation, so
+/// nothing is persisted. Non-`D` `.model` lines are left for the
+/// structural parser to reject exactly as before, and a deck with no
+/// diode cards keeps the legacy behaviour byte-for-byte.
 fn simulate_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1570,11 +1587,14 @@ fn simulate_command(
             icstudio_spice::run_simulation_with_device_package(&path, &request, Some(&devices))
         }
         (None, Some(netlist_file), Some(display)) => {
-            let netlist = load_netlist_file(netlist_file, display)?;
+            let (netlist, diode_models) = load_netlist_file(netlist_file, display)?;
             let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
+            })?;
+            let models = with_diode_models(models, &diode_models).map_err(|error| {
+                CliError::Failure(format!("invalid netlist '{display}': {error}"))
             })?;
             let top = netlist.top().to_string();
             // The selected structural package threads into the
@@ -7728,11 +7748,126 @@ fn resolve_netlist_path(root: &Path, project: &Path, value: &str) -> PathBuf {
 /// the structural parser would otherwise reject as a malformed parameter.
 /// Error messages name the path as the user gave it, matching the MCP
 /// `simulate` tool's messages for the same relative path.
-fn load_netlist_file(path: &Path, display: &str) -> Result<icstudio_netlist::Netlist, CliError> {
+fn load_netlist_file(
+    path: &Path,
+    display: &str,
+) -> Result<
+    (
+        icstudio_netlist::Netlist,
+        std::collections::BTreeMap<String, icstudio_spice::DiodeModel>,
+    ),
+    CliError,
+> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| CliError::Failure(format!("cannot read netlist '{display}': {error}")))?;
-    parse_netlist_text(&text)
-        .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))
+    let (cleaned, diode_models) = extract_diode_model_cards(&text)
+        .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
+    let netlist = parse_netlist_text(&cleaned)
+        .map_err(|error| CliError::Failure(format!("invalid netlist '{display}': {error}")))?;
+    Ok((netlist, diode_models))
+}
+
+/// Extracts diode `.model` cards from raw netlist text, returning the deck
+/// with those lines blanked (line count preserved, so structural error
+/// line numbers are unchanged) and the parsed cards keyed by model name.
+///
+/// This mirrors the spice-level caller precedent documented on
+/// `parse_level1_model_card`/`parse_diode_model_card` in `icstudio-spice`:
+/// the structural parser rejects every `.model` directive, so a caller
+/// extracts each card line with the card parser and binds the returned
+/// cards by name. No CLI/MCP deck extraction existed before this helper
+/// (Level-1/BSIM cards reach netlist runs only through the built-in model
+/// package); this is the diode instance of that documented pattern.
+///
+/// Detection is case-insensitive and parenthesis-insensitive, exactly as
+/// the card parser tokenises (`(`, `)` and `,` are mere separators), so
+/// both `.model dmod D (IS=1e-14 N=1)` and `.model dmod D(IS=1e-14)`
+/// match. Only `D`-type cards are claimed: every other `.model` line is
+/// left in the deck for the structural parser to reject, byte-identically
+/// to the pre-extraction behaviour. Cards are single-line (the card
+/// parser's bound); a card for a model no instance references is still
+/// parsed, so a strict unsupported-parameter error (for example `RS=`)
+/// fires whether or not the model is instantiated. A duplicate model
+/// name is a named error, mirroring the duplicate-companion-module
+/// refusal in [`load_verilog_a_registry`]. Inline `;` comments are
+/// stripped before parsing, as [`parse_netlist_text`] strips them before
+/// structural parsing.
+fn extract_diode_model_cards(
+    text: &str,
+) -> Result<
+    (
+        String,
+        std::collections::BTreeMap<String, icstudio_spice::DiodeModel>,
+    ),
+    String,
+> {
+    let mut models = std::collections::BTreeMap::new();
+    let mut cleaned = Vec::new();
+    for raw in text.lines() {
+        let line = raw.split(';').next().unwrap_or_default();
+        let trimmed = line.trim();
+        if trimmed.starts_with('*') || !is_diode_model_line(trimmed) {
+            cleaned.push(raw.to_string());
+            continue;
+        }
+        let (name, card) = icstudio_spice::parse_diode_model_card(line).map_err(|error| error.0)?;
+        if models.insert(name.clone(), card).is_some() {
+            return Err(format!("duplicate diode model '{name}'"));
+        }
+        cleaned.push(String::new());
+    }
+    Ok((cleaned.join("\n"), models))
+}
+
+/// Folds extracted diode cards into a clone of the selected model package
+/// as `DeviceModel::Diode` entries, for the package-threading binder
+/// entries (`from_netlist_with_model_package`,
+/// `from_netlist_with_verilog_a`, and the netlist simulate entry built on
+/// the latter, which derive their diode-model map from the package).
+/// An extracted name that already exists in the package (any family) is
+/// a named collision error rather than a silent overwrite of that card,
+/// mirroring `DeviceModelPackage::new`'s duplicate refusal. An empty
+/// diode map returns the package unchanged, so decks without diode cards
+/// keep byte-identical behaviour.
+fn with_diode_models(
+    mut models: icstudio_models::DeviceModelPackage,
+    diode_models: &std::collections::BTreeMap<String, icstudio_spice::DiodeModel>,
+) -> Result<icstudio_models::DeviceModelPackage, String> {
+    for (name, card) in diode_models {
+        if models.models.contains_key(name) {
+            return Err(format!(
+                "diode model '{name}' collides with an existing model in model package '{}'",
+                models.name
+            ));
+        }
+        models
+            .models
+            .insert(name.clone(), icstudio_models::DeviceModel::Diode(*card));
+    }
+    Ok(models)
+}
+
+/// Whether a trimmed line is a diode `.model` card: `.model <name> D`
+/// with the card parser's separator-insensitive tokenisation.
+fn is_diode_model_line(trimmed: &str) -> bool {
+    let normalized: String = trimmed
+        .chars()
+        .map(|c| {
+            if c == '(' || c == ')' || c == ',' {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut tokens = normalized.split_whitespace();
+    tokens
+        .next()
+        .is_some_and(|head| head.eq_ignore_ascii_case(".model"))
+        && tokens.next().is_some()
+        && tokens
+            .next()
+            .is_some_and(|model_type| model_type.eq_ignore_ascii_case("D"))
 }
 
 /// Loads every `--verilog-a PATH` companion file into the X-spelling
@@ -7859,12 +7994,15 @@ fn source_circuit(
             let display = netlist_display
                 .map(str::to_string)
                 .unwrap_or_else(|| file.display().to_string());
-            let netlist = load_netlist_file(file, &display)?;
+            let (netlist, diode_models) = load_netlist_file(file, &display)?;
             validate_netlist_against_device_package(&netlist, devices)?;
             let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
+            })?;
+            let models = with_diode_models(models, &diode_models).map_err(|error| {
+                CliError::Failure(format!("invalid netlist '{display}': {error}"))
             })?;
             if verilog_a_modules.is_empty() {
                 icstudio_spice::from_netlist_with_model_package(&netlist, &models)
@@ -30984,6 +31122,389 @@ mod tests {
                 .and_then(|transfer| transfer.get("samples"))
                 .and_then(|value| value.as_i64()),
             Some(2)
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Bare current-source -> diode detector deck with its `.model` card
+    /// in the file: `I1` forces 1 mA into `D1(out, 0)` (`dmod`), no
+    /// parallel resistor, so the closed form is a plain Shockley
+    /// inversion. Written to `name` under `root`.
+    fn diode_detector_deck(root: &Path, name: &str, model_line: &str) -> PathBuf {
+        let file = root.join(name);
+        std::fs::write(
+            &file,
+            format!(
+                "diode detector\n\
+                 {model_line}\n\
+                 .subckt top out 0\n\
+                 I1 out 0 1m\n\
+                 D1 out 0 dmod\n\
+                 .ends top\n"
+            ),
+        )
+        .expect("write diode deck");
+        file
+    }
+
+    #[test]
+    fn simulate_netlist_diode_model_op_tran_and_temperature() {
+        // OP against the closed form, tran against its settled closed
+        // form, and the XTI temperature path through
+        // `--temperature-celsius` on the netlist arm. The thermal
+        // voltage is the card default (0.025852 V, never rescaled); at
+        // XTI=2 the saturation current scales by `(T/300.15)^2` only.
+        // Bands: the Moderate Newton band at ~0.65 V is
+        // `1e-9 + 1e-6 * 0.65` (~7e-7 V) and the six-significant-digit
+        // summary rounding at this magnitude is <=5e-7 V, so 1e-5 V
+        // carries ~8x margin over the derived ~1.2e-6 V bound.
+        const BAND: f64 = 1e-5;
+        const VT: f64 = 0.025_852;
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+
+        let deck = diode_detector_deck(&root, "diode_op.spice", ".model dmod D (IS=1e-14 N=1)");
+        let deck = deck.to_string_lossy().to_string();
+        let expected = VT * (1e-3_f64 / 1e-14_f64 + 1.0).ln();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &deck,
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("op")
+        );
+        let vd = node_voltage(&parsed, "out");
+        assert!(vd < 1.0, "bare diode vd {vd} must be sane");
+        assert!(
+            (vd - expected).abs() <= BAND,
+            "vd {vd} vs closed form {expected} outside band {BAND}"
+        );
+
+        // XTI temperature corner on the same bare topology: at 125 C
+        // (398.15 K) `Is` grows by `(398.15/300.15)^2`, so `vd` falls by
+        // `Vt * ln` of that ratio (~14.6 mV) under an unchanged `Vt`.
+        let hot_deck = diode_detector_deck(
+            &root,
+            "diode_hot.spice",
+            ".model dmod D (IS=1e-14 N=1 XTI=2)",
+        );
+        let hot_deck = hot_deck.to_string_lossy().to_string();
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &hot_deck,
+            "--analysis",
+            "op",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let default_summary = summary(&out);
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &hot_deck,
+            "--analysis",
+            "op",
+            "--temperature-celsius",
+            "125",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let hot = summary(&out);
+        let is_hot = 1e-14 * (398.15_f64 / 300.15_f64).powi(2);
+        let expected_hot = VT * (1e-3_f64 / is_hot + 1.0).ln();
+        let vd_hot = node_voltage(&hot, "out");
+        assert!(
+            (vd_hot - expected_hot).abs() <= BAND,
+            "hot vd {vd_hot} vs closed form {expected_hot} outside band {BAND}"
+        );
+        assert!(
+            vd_hot < node_voltage(&default_summary, "out") - 0.01,
+            "hot vd {vd_hot} must sit >10 mV below nominal {}",
+            node_voltage(&default_summary, "out")
+        );
+        assert_ne!(
+            hot.get("runId").and_then(|value| value.as_str()),
+            default_summary
+                .get("runId")
+                .and_then(|value| value.as_str())
+        );
+
+        // Tran: a PWL ramp to 5 V through 1 k into the diode-clamped
+        // node settles where `(5 - Vd)/1k = Is (exp(Vd/Vt) - 1)`, solved
+        // by fixed-point iteration here; the 1 pF load's time constant
+        // against the diode's ~6 ohm incremental resistance is ~6 ps,
+        // so the 2 us endpoint is the settled value.
+        let tran_file = root.join("diode_tran.spice");
+        std::fs::write(
+            &tran_file,
+            "diode tran\n\
+             .model dmod D (IS=1e-14 N=1)\n\
+             .subckt top in out 0\n\
+             V1 in 0 PWL(0,0,1u,5,2u,5)\n\
+             R1 in out 1k\n\
+             D1 out 0 dmod\n\
+             C1 out 0 1p\n\
+             .ends top\n",
+        )
+        .expect("write tran deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &tran_file.to_string_lossy(),
+            "--analysis",
+            "tran",
+            "--stop-time",
+            "2e-6",
+            "--time-step",
+            "0.05e-6",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("tran")
+        );
+        let mut settled = VT * (5e-3_f64 / 1e-14_f64 + 1.0).ln();
+        for _ in 0..10 {
+            settled = VT * (((5.0 - settled) / 1e3) / 1e-14 + 1.0).ln();
+        }
+        let out_signal = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("out signal");
+        let last = out_signal
+            .get("last")
+            .and_then(|value| value.as_f64())
+            .expect("out last");
+        assert!(
+            (last - settled).abs() <= 1e-3,
+            "tran settled {last} vs closed form {settled}"
+        );
+        let first = out_signal
+            .get("first")
+            .and_then(|value| value.as_f64())
+            .expect("out first");
+        assert!(last > first, "diode node must rise: {first} -> {last}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_netlist_diode_model_card_errors_are_named_and_persist_nothing() {
+        // Unsupported parameters are named verbatim by the card parser
+        // -- whether or not the model is instantiated -- a duplicate
+        // card name is a named refusal, a diode card colliding with a
+        // built-in package model is a named refusal, and a `D` instance
+        // naming an undefined model is the binder's named unknown-model
+        // error. Every case runs with `--persist` and stores nothing.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let cases: Vec<(PathBuf, &str)> = vec![
+            (
+                diode_detector_deck(&root, "diode_rs.spice", ".model dmod D (IS=1e-14 N=1 RS=1)"),
+                "unsupported diode model parameter 'RS' in model 'dmod'",
+            ),
+            (
+                {
+                    let file = root.join("diode_unused_rs.spice");
+                    std::fs::write(
+                        &file,
+                        "unused card\n\
+                         .model dmod D (IS=1e-14 RS=1)\n\
+                         .subckt top out 0\n\
+                         R1 out 0 1k\n\
+                         V1 out 0 1\n\
+                         .ends top\n",
+                    )
+                    .expect("write unused-card deck");
+                    file
+                },
+                "unsupported diode model parameter 'RS' in model 'dmod'",
+            ),
+            (
+                {
+                    let file = root.join("diode_duplicate.spice");
+                    std::fs::write(
+                        &file,
+                        "duplicate card\n\
+                         .model dmod D (IS=1e-14 N=1)\n\
+                         .model dmod D (IS=2e-14 N=1)\n\
+                         .subckt top out 0\n\
+                         I1 out 0 1m\n\
+                         D1 out 0 dmod\n\
+                         .ends top\n",
+                    )
+                    .expect("write duplicate-card deck");
+                    file
+                },
+                "duplicate diode model 'dmod'",
+            ),
+            (
+                diode_detector_deck(&root, "diode_collision.spice", ".model nmos D (IS=1e-14)"),
+                "collides with an existing model",
+            ),
+            (
+                {
+                    let file = root.join("diode_unknown.spice");
+                    std::fs::write(
+                        &file,
+                        "unknown model\n\
+                         .subckt top out 0\n\
+                         I1 out 0 1m\n\
+                         D1 out 0 nosuch\n\
+                         .ends top\n",
+                    )
+                    .expect("write unknown-model deck");
+                    file
+                },
+                "unknown diode model 'nosuch' for instance 'D1'",
+            ),
+            (
+                // A SPICE `SIN(...)` source literal has no binder path
+                // (only the canonical `waveform=sine:...` parameter and
+                // generic `PWL(...)` bind), so it is rejected by name
+                // rather than silently read as a DC value.
+                {
+                    let file = root.join("diode_sin_literal.spice");
+                    std::fs::write(
+                        &file,
+                        "sin literal\n\
+                         .model dmod D (IS=1e-14 N=1)\n\
+                         .subckt top in out 0\n\
+                         V1 in 0 SIN(1.4,0.2,1k)\n\
+                         R1 in out 1k\n\
+                         D1 out 0 dmod\n\
+                         .ends top\n",
+                    )
+                    .expect("write SIN-literal deck");
+                    file
+                },
+                "invalid SPICE value 'SIN(1.4,0.2,1k)'",
+            ),
+        ];
+        for (file, expected) in &cases {
+            let deck = file.to_string_lossy().to_string();
+            let (status, out, err) = run_capture(&[
+                "simulate",
+                "--path",
+                &path,
+                "--netlist",
+                &deck,
+                "--analysis",
+                "op",
+                "--persist",
+            ]);
+            assert_eq!(status, 1, "{deck}: {out} {err}");
+            assert!(out.is_empty(), "{deck}");
+            assert!(err.contains(expected), "{deck}: {err}");
+            assert!(
+                !root.join(".icstudio/results").exists(),
+                "{deck}: failed run persisted a result set"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn simulate_netlist_diode_hb_end_to_end() {
+        // HB through the netlist path with a diode `.model` card. The
+        // sine rides the canonical netlist `waveform=sine:...` instance
+        // parameter (the form the schematic netlister emits); a SPICE
+        // `SIN(...)` value literal has no binder path (only the
+        // waveform parameter and generic `PWL(...)` bind). The fixture
+        // is small-signal and resistive -- a 1.4 V bias with a 50 mV
+        // drive keeps the diode node swing at a few mV (a small
+        // fraction of `Vt`), so the spectrum decays inside the
+        // Moderate tail gate the CLI hardcodes: the sharp spice HB
+        // detector fixture (300 mV drive into a 100 nF reservoir) is
+        // documented there as passing only at Liberal accuracy.
+        let root = inverter_project();
+        let path = root.to_string_lossy().to_string();
+        let file = root.join("diode_hb.spice");
+        std::fs::write(
+            &file,
+            "hb diode detector\n\
+             .model dmod D (IS=1e-14 N=1)\n\
+             .subckt top in out 0\n\
+             V1 in 0 0 waveform=sine:1.4,0.05,1k,0,0\n\
+             R1 in out 1k\n\
+             D1 out 0 dmod\n\
+             R2 out 0 1k\n\
+             .ends top\n",
+        )
+        .expect("write hb deck");
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--netlist",
+            &file.to_string_lossy(),
+            "--analysis",
+            "hb",
+            "--period",
+            "1e-3",
+            "--harmonics",
+            "10",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("analysis").and_then(|value| value.as_str()),
+            Some("hb")
+        );
+        let hb = parsed.get("hb").expect("hb block");
+        assert_eq!(
+            hb.get("harmonics").and_then(|value| value.as_i64()),
+            Some(10)
+        );
+        let tail = hb
+            .get("tailRatio")
+            .and_then(|value| value.as_f64())
+            .expect("tailRatio");
+        assert!((0.0..=1.0 + 1e-6).contains(&tail), "tailRatio {tail}");
+        let out_signal = parsed
+            .get("signals")
+            .and_then(|value| value.as_array())
+            .expect("signals")
+            .iter()
+            .find(|signal| signal.get("name").and_then(|value| value.as_str()) == Some("out"))
+            .expect("out signal");
+        let (minimum, maximum) = (
+            out_signal
+                .get("min")
+                .and_then(|value| value.as_f64())
+                .expect("out min"),
+            out_signal
+                .get("max")
+                .and_then(|value| value.as_f64())
+                .expect("out max"),
+        );
+        assert!(
+            minimum.is_finite() && maximum.is_finite() && maximum > minimum,
+            "finite non-flat swing [{minimum}, {maximum}]"
+        );
+        assert!(
+            maximum - minimum > 0.001,
+            "diode node swing [{minimum}, {maximum}] must move"
+        );
+        assert!(
+            minimum > 0.3 && maximum < 1.0,
+            "swing [{minimum}, {maximum}] outside biased detector range"
         );
         let _ = std::fs::remove_dir_all(root);
     }
