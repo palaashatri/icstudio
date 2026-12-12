@@ -590,6 +590,56 @@ impl ViewLinks {
         Ok(affected)
     }
 
+    /// Rekeys the link of the view `(library, cell, old_view)` to
+    /// `new_view`; returns the number of links rekeyed (at most `1`, since
+    /// a view has at most one link). The view analogue of
+    /// [`ViewLinks::rename_cell`]: a destination collision (including
+    /// rename-to-self with a source link) is
+    /// `view link destination view '<library>/<cell>/<new>' already exists`,
+    /// checked before mutation; no source link is a no-op returning `0`,
+    /// so a re-run after an already-applied rename converges.
+    pub fn rename_view(
+        &mut self,
+        library: &str,
+        cell: &str,
+        old_view: &str,
+        new_view: &str,
+    ) -> Result<usize, ViewLinksError> {
+        let library = validate_view_component("library", library)?;
+        let cell = validate_view_component("cell", cell)?;
+        let old_view = validate_view_component("view", old_view)?;
+        let new_view = validate_view_component("view", new_view)?;
+        let has_source = self
+            .links
+            .keys()
+            .any(|key| key.0 == library && key.1 == cell && key.2 == old_view);
+        if !has_source {
+            return Ok(0);
+        }
+        if self
+            .links
+            .keys()
+            .any(|key| key.0 == library && key.1 == cell && key.2 == new_view)
+        {
+            return Err(ViewLinksError::DestinationExists(format!(
+                "view link destination view '{library}/{cell}/{new_view}' already exists"
+            )));
+        }
+        let mut rebuilt = BTreeMap::new();
+        let mut affected = 0;
+        for ((lib, cell_name, view), link) in std::mem::take(&mut self.links) {
+            let view = if lib == library && cell_name == cell && view == old_view {
+                affected += 1;
+                new_view.clone()
+            } else {
+                view
+            };
+            rebuilt.insert((lib, cell_name, view), link);
+        }
+        self.links = rebuilt;
+        Ok(affected)
+    }
+
     /// Drops every link of `library`; returns the number dropped. A
     /// library with no links drops `0`, so re-runs converge.
     pub fn drop_library(&mut self, library: &str) -> Result<usize, ViewLinksError> {
@@ -607,6 +657,24 @@ impl ViewLinks {
         let before = self.links.len();
         self.links
             .retain(|key, _| !(key.0 == library && key.1 == cell));
+        Ok(before - self.links.len())
+    }
+
+    /// Drops the link of the view `(library, cell, view)`; returns the
+    /// number dropped (`1` if a link was stored, else `0`). A view with
+    /// no link drops `0`, so re-runs converge.
+    pub fn drop_view(
+        &mut self,
+        library: &str,
+        cell: &str,
+        view: &str,
+    ) -> Result<usize, ViewLinksError> {
+        let library = validate_view_component("library", library)?;
+        let cell = validate_view_component("cell", cell)?;
+        let view = validate_view_component("view", view)?;
+        let before = self.links.len();
+        self.links
+            .retain(|key, _| !(key.0 == library && key.1 == cell && key.2 == view));
         Ok(before - self.links.len())
     }
 
@@ -694,6 +762,61 @@ impl ViewLinks {
         let mut affected = 0;
         for (view, link) in sources {
             let key = (dest_library.clone(), dest_cell.clone(), view);
+            if !self.links.contains_key(&key) {
+                affected += 1;
+            }
+            self.links.insert(key, link);
+        }
+        Ok(affected)
+    }
+
+    /// Duplicates the link of the view
+    /// `(source_library, source_cell, source_view)` under
+    /// `(dest_library, dest_cell, dest_view)`, pointing at the same
+    /// stored artifact; returns the number of links newly inserted
+    /// (at most `1`). The view analogue of [`ViewLinks::copy_cell`],
+    /// with the same pre-mutation differing-destination check
+    /// (`view link destination '<dest>/<cell>/<view>' already exists`)
+    /// and identical-destination skip, so copying a view onto itself —
+    /// or re-running after a partial copy — inserts `0`. With no
+    /// source link this is a no-op returning `0`.
+    pub fn copy_view(
+        &mut self,
+        source_library: &str,
+        source_cell: &str,
+        source_view: &str,
+        dest_library: &str,
+        dest_cell: &str,
+        dest_view: &str,
+    ) -> Result<usize, ViewLinksError> {
+        let source_library = validate_view_component("library", source_library)?;
+        let source_cell = validate_view_component("cell", source_cell)?;
+        let source_view = validate_view_component("view", source_view)?;
+        let dest_library = validate_view_component("library", dest_library)?;
+        let dest_cell = validate_view_component("cell", dest_cell)?;
+        let dest_view = validate_view_component("view", dest_view)?;
+        let sources: Vec<ViewLink> = self
+            .links
+            .iter()
+            .filter(|((library, cell, view), _)| {
+                library == &source_library && cell == &source_cell && view == &source_view
+            })
+            .map(|(_, link)| link.clone())
+            .collect();
+        for link in &sources {
+            if let Some(existing) =
+                self.links
+                    .get(&(dest_library.clone(), dest_cell.clone(), dest_view.clone()))
+                && existing != link
+            {
+                return Err(ViewLinksError::DestinationExists(format!(
+                    "view link destination '{dest_library}/{dest_cell}/{dest_view}' already exists"
+                )));
+            }
+        }
+        let mut affected = 0;
+        for link in sources {
+            let key = (dest_library.clone(), dest_cell.clone(), dest_view.clone());
             if !self.links.contains_key(&key) {
                 affected += 1;
             }
@@ -1254,6 +1377,214 @@ mod tests {
         assert!(links.drop_cell("analog", "../escape").is_err());
         assert!(links.copy_library("analog", "").is_err());
         assert!(links.copy_cell("analog", "inv", "digital", "a/b").is_err());
+        assert_eq!(links, before);
+    }
+
+    #[test]
+    fn rename_view_fixup_rekeys_counts_and_converges() {
+        let mut links = fixup_links();
+        assert_eq!(
+            links
+                .rename_view("analog", "inv", "schematic", "sch")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            links
+                .get("analog", "inv", "sch")
+                .map(|link| link.name.as_str()),
+            Some("inv_sch")
+        );
+        assert_eq!(links.get("analog", "inv", "schematic"), None);
+        // Sibling views and other cells are untouched.
+        assert_eq!(
+            links
+                .get("analog", "inv", "symbol")
+                .map(|link| link.name.as_str()),
+            Some("inv_sym")
+        );
+        assert_eq!(links.len(), 4);
+        // Re-running with no source entries converges.
+        assert_eq!(
+            links
+                .rename_view("analog", "inv", "schematic", "sch")
+                .unwrap(),
+            0
+        );
+        // An absent source view is also Ok(0).
+        assert_eq!(
+            links.rename_view("analog", "inv", "nope", "other").unwrap(),
+            0
+        );
+        assert_eq!(links.len(), 4);
+    }
+
+    #[test]
+    fn drop_view_fixup_removes_one_and_converges() {
+        let mut links = fixup_links();
+        assert_eq!(links.drop_view("analog", "inv", "symbol").unwrap(), 1);
+        assert_eq!(links.get("analog", "inv", "symbol"), None);
+        assert_eq!(
+            links
+                .get("analog", "inv", "schematic")
+                .map(|link| link.name.as_str()),
+            Some("inv_sch")
+        );
+        assert_eq!(links.len(), 3);
+        // Re-runs and absent sources drop 0.
+        assert_eq!(links.drop_view("analog", "inv", "symbol").unwrap(), 0);
+        assert_eq!(links.drop_view("analog", "inv", "nope").unwrap(), 0);
+        assert_eq!(links.drop_view("nope", "inv", "schematic").unwrap(), 0);
+        assert_eq!(links.len(), 3);
+    }
+
+    #[test]
+    fn copy_view_fixup_duplicates_same_artifact_and_is_idempotent() {
+        let mut links = fixup_links();
+
+        // Copy across libraries/cells under a new view name.
+        assert_eq!(
+            links
+                .copy_view(
+                    "analog",
+                    "inv",
+                    "schematic",
+                    "digital",
+                    "nand",
+                    "schematic_copy",
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            links.get("digital", "nand", "schematic_copy"),
+            links.get("analog", "inv", "schematic")
+        );
+        assert_eq!(links.len(), 5);
+        // Crash re-run: identical destination is skipped.
+        assert_eq!(
+            links
+                .copy_view(
+                    "analog",
+                    "inv",
+                    "schematic",
+                    "digital",
+                    "nand",
+                    "schematic_copy",
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(links.len(), 5);
+        // Copying a view onto itself inserts nothing.
+        assert_eq!(
+            links
+                .copy_view("analog", "inv", "schematic", "analog", "inv", "schematic")
+                .unwrap(),
+            0
+        );
+        assert_eq!(links.len(), 5);
+        // No source link is a no-op.
+        assert_eq!(
+            links
+                .copy_view("analog", "inv", "nope", "digital", "nand", "layout_copy")
+                .unwrap(),
+            0
+        );
+        assert_eq!(links.len(), 5);
+    }
+
+    #[test]
+    fn view_fixup_collisions_abort_before_mutation() {
+        // rename_view onto a view that already has a link.
+        let mut links = fixup_links();
+        let before = links.clone();
+        let error = links
+            .rename_view("analog", "inv", "schematic", "symbol")
+            .unwrap_err();
+        assert!(
+            matches!(error, ViewLinksError::DestinationExists(_)),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "view link destination view 'analog/inv/symbol' already exists"
+        );
+        assert_eq!(links, before);
+
+        // rename_view to itself (with a source link present).
+        let error = links
+            .rename_view("analog", "inv", "schematic", "schematic")
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "view link destination view 'analog/inv/schematic' already exists"
+        );
+        assert_eq!(links, before);
+
+        // copy_view where the destination holds a different link:
+        // nothing is inserted and the map is unchanged.
+        links.links.insert(
+            ("digital".into(), "nand".into(), "layout_copy".into()),
+            ViewLink {
+                kind: LinkKind::Layout,
+                name: "other_layout".into(),
+            },
+        );
+        let before = links.clone();
+        let error = links
+            .copy_view(
+                "analog",
+                "inv",
+                "schematic",
+                "digital",
+                "nand",
+                "layout_copy",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(error, ViewLinksError::DestinationExists(_)),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "view link destination 'digital/nand/layout_copy' already exists"
+        );
+        assert_eq!(links, before);
+    }
+
+    #[test]
+    fn view_fixups_reject_invalid_names_without_mutation() {
+        let mut links = fixup_links();
+        let before = links.clone();
+        assert!(
+            links
+                .rename_view("analog", "inv", "schematic", "bad/name")
+                .is_err()
+        );
+        assert!(links.rename_view("analog", "inv", "", "sch").is_err());
+        assert!(
+            links
+                .rename_view("bad/name", "inv", "schematic", "sch")
+                .is_err()
+        );
+        assert!(links.drop_view("analog", "a b", "schematic").is_err());
+        assert!(links.drop_view("analog", "inv", "../escape").is_err());
+        assert!(
+            links
+                .copy_view("analog", "inv", "schematic", "digital", "nand", "")
+                .is_err()
+        );
+        assert!(
+            links
+                .copy_view("analog", "inv", "schematic", "digital", "a/b", "x")
+                .is_err()
+        );
+        assert!(
+            links
+                .copy_view("", "inv", "schematic", "digital", "nand", "x")
+                .is_err()
+        );
         assert_eq!(links, before);
     }
 }
