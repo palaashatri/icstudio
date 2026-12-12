@@ -1469,6 +1469,22 @@ const TRAN_STOP_TIME: f64 = 1e-9;
 /// fields, blank-as-named-error rule, and `--param` override path (the
 /// override runner hands the request's analysis verbatim, so an
 /// autonomous run with overrides re-runs autonomously).
+///
+/// The fifth chip, `Hb`, is the bounded single-tone harmonic-balance
+/// analysis: the typed (shared PSS) period field is the stimulus period
+/// and the new harmonics field (`inspector-simulate-hb-harmonics-input`,
+/// integer 1..=10, blank or invalid is a named error echoing the typed
+/// text -- see [`parse_simulate_hb_harmonics`]) is the retained harmonic
+/// count; there is no time-step field under this chip (HB steps in
+/// frequency, not time -- the shared time-step field is neither shown
+/// nor parsed under `Hb`). The readout's HB row prints the summary's
+/// harmonic-balance counters (period, harmonics, samples per period,
+/// Newton iterations, residual and tail ratios -- see the readout in
+/// `simulation_section`). Like Op and PSS, `Hb` clears adaptive step
+/// control (see [`SimulationControls::set_analysis`]) and reuses the
+/// same `--param` override path. Experiments gain no HB toggles: the
+/// experiment arms keep their PSS/PSS-auto measure toggles and their
+/// operating-point default, untouched (deferred).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum SimulationAnalysisChoice {
     /// DC operating point (the default, exactly the pre-controls behaviour).
@@ -1484,15 +1500,21 @@ enum SimulationAnalysisChoice {
     /// guess, typed time step derives the steps per period, and the
     /// solved period comes back in the readout (see the type docs).
     PssAuto,
+    /// Bounded single-tone harmonic balance: typed (shared) period is
+    /// the stimulus period, the harmonics field is the retained
+    /// harmonic count, and the readout prints the summary counters
+    /// (see the type docs).
+    Hb,
 }
 
 impl SimulationAnalysisChoice {
     /// Analyses in chip order.
-    const ALL: [SimulationAnalysisChoice; 4] = [
+    const ALL: [SimulationAnalysisChoice; 5] = [
         SimulationAnalysisChoice::Op,
         SimulationAnalysisChoice::Tran,
         SimulationAnalysisChoice::Pss,
         SimulationAnalysisChoice::PssAuto,
+        SimulationAnalysisChoice::Hb,
     ];
 
     /// Visible chip text.
@@ -1502,6 +1524,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Tran => "Tran",
             SimulationAnalysisChoice::Pss => "Pss",
             SimulationAnalysisChoice::PssAuto => "Pss auto",
+            SimulationAnalysisChoice::Hb => "HB",
         }
     }
 
@@ -1512,6 +1535,7 @@ impl SimulationAnalysisChoice {
             SimulationAnalysisChoice::Tran => "inspector-simulate-analysis-tran",
             SimulationAnalysisChoice::Pss => "inspector-simulate-analysis-pss",
             SimulationAnalysisChoice::PssAuto => "inspector-simulate-analysis-pss-auto",
+            SimulationAnalysisChoice::Hb => "inspector-simulate-analysis-hb",
         }
     }
 
@@ -1537,12 +1561,20 @@ impl SimulationAnalysisChoice {
         matches!(self, SimulationAnalysisChoice::PssAuto)
     }
 
+    /// Whether this is the harmonic-balance analysis (the shared
+    /// period field is the stimulus period there and the harmonics
+    /// field replaces the time-step field).
+    fn is_hb(self) -> bool {
+        matches!(self, SimulationAnalysisChoice::Hb)
+    }
+
     /// Label of the shared period field under this choice: driven PSS
     /// keeps the historical `pss period (s)` text byte-identically,
     /// while autonomous PSS names the initial-guess semantics.
     fn pss_period_label(self) -> &'static str {
         match self {
             SimulationAnalysisChoice::PssAuto => "pss-auto initial period guess (s)",
+            SimulationAnalysisChoice::Hb => "hb period (s)",
             _ => "pss period (s)",
         }
     }
@@ -1740,18 +1772,22 @@ impl SimulationStructuralPackageChoice {
 /// The default is the historical workbench behaviour: operating point,
 /// dense solver, fixed step, `open_demo_level1` model package. Adaptive
 /// step control is only ever effective for a transient analysis:
-/// selecting Op, Pss, or PssAuto clears it, toggling it under any of
+/// selecting Op, Pss, PssAuto, or Hb clears it, toggling it under any of
 /// those is a no-op, and [`Self::request`]/[`Self::pss_request`]/
-/// [`Self::pss_autonomous_request`] never build an adaptive non-Tran
-/// request, so an adaptive flag can never be silently applied to (or
+/// [`Self::pss_autonomous_request`]/[`Self::hb_request`] never build an
+/// adaptive non-Tran request, so an adaptive flag can never be silently
+/// applied to (or
 /// rejected by) the shared runner from this state. The PSS
 /// period/time step are not state here either: like the temperature,
 /// they are Simulation-section form text parsed on every Simulate click
 /// (see [`parse_simulate_pss_period`]) and threaded into
 /// [`Self::pss_request`] (driven) or [`Self::pss_autonomous_request`]
 /// (autonomous, with the step count derived by
-/// [`pss_autonomous_steps_per_period`]); experiment arms are
-/// operating-point only and never read them.
+/// [`pss_autonomous_steps_per_period`]); the HB period (the same shared
+/// period field) and harmonics count are likewise click-time form text
+/// threaded into [`Self::hb_request`] (see
+/// [`parse_simulate_hb_harmonics`]); experiment arms are
+/// operating-point only and never read them (no HB experiment toggles).
 ///
 /// The model package ([`SimulationModelPackageChoice`]) is a closed
 /// two-chip list (`open_demo_level1` default, `open_demo_bsim4`): at the
@@ -1862,7 +1898,7 @@ impl SimulationControls {
     const SOLVERS: [SolverKind; 2] = [SolverKind::Dense, SolverKind::Sparse];
 
     /// Selects an analysis. Switching to a non-Tran analysis (Op, Pss,
-    /// or PssAuto) clears adaptive step control: it is disabled (with a
+    /// PssAuto, or Hb) clears adaptive step control: it is disabled (with a
     /// hint) there, never carried silently into an operating-point or
     /// steady-state request.
     fn set_analysis(&mut self, analysis: SimulationAnalysisChoice) {
@@ -1948,7 +1984,9 @@ impl SimulationControls {
     /// which never runs the request), and a run built this way is
     /// rejected by name by the spice PSS validator (non-finite period /
     /// steps below 2) rather than silently simulating at a default. The
-    /// handler never runs a Pss/PssAuto request built here.
+    /// handler never runs a Pss/PssAuto/Hb request built here (the Hb
+    /// placeholder below likewise carries a non-finite period and a
+    /// zero harmonic count the spice HB validator rejects by name).
     fn request(&self, schematic_name: &str) -> SimulationRequest {
         let request = match self.analysis {
             SimulationAnalysisChoice::Op => SimulationRequest::op(schematic_name),
@@ -1961,6 +1999,7 @@ impl SimulationControls {
             SimulationAnalysisChoice::PssAuto => {
                 SimulationRequest::pss_autonomous(schematic_name, f64::NAN, 0)
             }
+            SimulationAnalysisChoice::Hb => SimulationRequest::hb(schematic_name, f64::NAN, 0),
         };
         self.with_shared_choices(request)
     }
@@ -2012,6 +2051,27 @@ impl SimulationControls {
             initial_period,
             steps_per_period,
         ))
+    }
+
+    /// The shared harmonic-balance [`SimulationRequest`] for a stored
+    /// schematic at the already-parsed `period` (seconds; the handler
+    /// parses the shared period field, see
+    /// [`parse_simulate_pss_period`]) and `harmonics` (the retained
+    /// harmonic count; the handler parses the HB harmonics field, see
+    /// [`parse_simulate_hb_harmonics`], at least 1 and at most 10),
+    /// through the same `with_*` setters as the Op/Tran/PSS arms
+    /// ([`Self::with_shared_choices`]): the selected model package and
+    /// solver apply, adaptive stays cleared (HB is not Tran -- the
+    /// surface-consistent PSS precedent: selecting Hb clears adaptive
+    /// and the toggle is a no-op there). The temperature hook is
+    /// applied by the handler on top, exactly as for Op/Tran. Both
+    /// Simulate paths consume this request: the plain
+    /// `run_simulation` path and the `--param` override runner, which
+    /// re-runs the overridden netlist with the passed request's
+    /// analysis verbatim, so an HB run with parameter overrides
+    /// re-runs the HB analysis it names.
+    fn hb_request(&self, schematic_name: &str, period: f64, harmonics: usize) -> SimulationRequest {
+        self.with_shared_choices(SimulationRequest::hb(schematic_name, period, harmonics))
     }
 
     /// Inspector text naming the transient defaults in use.
@@ -2289,6 +2349,43 @@ fn parse_simulate_pss_period(text: &str) -> Result<f64, String> {
 /// seconds): see [`parse_simulate_pss_seconds`].
 fn parse_simulate_pss_time_step(text: &str) -> Result<f64, String> {
     parse_simulate_pss_seconds("time-step", text)
+}
+
+/// Parses the HB harmonics field (`inspector-simulate-hb-harmonics-input`):
+/// an integer in `1..=10` (the core HB harmonic cap).
+///
+/// Like the PSS seconds fields there is no absent value: HB has no sane
+/// default harmonic count in this panel, so the field is prefilled blank
+/// and a blank field is a named error on Simulate, never a silent
+/// default (see [`SimulationAnalysisChoice`]). A blank field,
+/// non-integer text, or an integer outside `1..=10` is a named error
+/// echoing the field and the found (trimmed) text, reported before
+/// anything is simulated (see [`Workbench::simulate_open_schematic`]),
+/// in the shared PSS field errors' slot. The period is parsed first
+/// through [`parse_simulate_pss_period`], so a blank period under the
+/// HB chip names the period error, not this one.
+fn parse_simulate_hb_harmonics(text: &str) -> Result<usize, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "simulate HB harmonics is required (blank field): enter an integer \
+             between 1 and 10, found ''"
+                .to_string(),
+        );
+    }
+    let harmonics: usize = trimmed.parse().map_err(|_| {
+        format!(
+            "simulate HB harmonics must be an integer between 1 and 10, \
+             found '{trimmed}'"
+        )
+    })?;
+    if !(1..=10).contains(&harmonics) {
+        return Err(format!(
+            "simulate HB harmonics must be an integer between 1 and 10, \
+             found '{trimmed}'"
+        ));
+    }
+    Ok(harmonics)
 }
 
 /// Derives the autonomous PSS step count from the shared period/time-step
@@ -5059,6 +5156,9 @@ fn simulate_replay_argv(
 /// [`parse_simulate_pss_period`] / [`parse_simulate_pss_time_step`]
 /// accepted them (and, for `pss-auto`,
 /// [`pss_autonomous_steps_per_period`] accepted their ratio).
+/// Test-only: production goes through
+/// [`simulate_replay_argv_with_pss_and_hb`] directly.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn simulate_replay_argv_with_pss(
     root: &Path,
@@ -5069,6 +5169,44 @@ fn simulate_replay_argv_with_pss(
     temperature_text: &str,
     pss_period_text: &str,
     pss_time_step_text: &str,
+    structural_registry_text: &str,
+    structural_pack_text: &str,
+) -> Vec<String> {
+    simulate_replay_argv_with_pss_and_hb(
+        root,
+        schematic,
+        controls,
+        overrides,
+        temperature_k,
+        temperature_text,
+        pss_period_text,
+        pss_time_step_text,
+        "",
+        structural_registry_text,
+        structural_pack_text,
+    )
+}
+
+/// [`simulate_replay_argv_with_pss`] with the HB harmonics field text:
+/// under an HB selection the argv carries `--analysis hb --period
+/// <exact typed text> --harmonics <exact typed text>` (the validated
+/// trimmed texts, verbatim like the PSS/temperature elements; the
+/// period is the shared PSS period field's text); Op/Tran/PSS arms
+/// are byte-identical to [`simulate_replay_argv_with_pss`]. Only the
+/// Simulate handler calls this with a non-blank harmonics text, and
+/// only after [`parse_simulate_pss_period`] /
+/// [`parse_simulate_hb_harmonics`] accepted the fields.
+#[allow(clippy::too_many_arguments)]
+fn simulate_replay_argv_with_pss_and_hb(
+    root: &Path,
+    schematic: &str,
+    controls: &SimulationControls,
+    overrides: &BTreeMap<String, String>,
+    temperature_k: Option<f64>,
+    temperature_text: &str,
+    pss_period_text: &str,
+    pss_time_step_text: &str,
+    hb_harmonics_text: &str,
     structural_registry_text: &str,
     structural_pack_text: &str,
 ) -> Vec<String> {
@@ -5102,6 +5240,13 @@ fn simulate_replay_argv_with_pss(
             argv.push(pss_period_text.trim().to_string());
             argv.push("--time-step".to_string());
             argv.push(pss_time_step_text.trim().to_string());
+        }
+        SimulationAnalysisChoice::Hb => {
+            argv.push("hb".to_string());
+            argv.push("--period".to_string());
+            argv.push(pss_period_text.trim().to_string());
+            argv.push("--harmonics".to_string());
+            argv.push(hb_harmonics_text.trim().to_string());
         }
     }
     argv.push("--package".to_string());
@@ -9345,6 +9490,19 @@ struct SchematicForm {
     /// exactly like [`Self::simulate_pss_period`] (see
     /// [`parse_simulate_pss_time_step`]).
     simulate_pss_time_step: Entity<InputState>,
+    /// Run-only HB retained harmonic count
+    /// (`inspector-simulate-hb-harmonics-input`): rendered only when
+    /// the HB analysis chip is selected (beside the shared
+    /// [`Self::simulate_pss_period`] field, whose label reads
+    /// `hb period (s)` there; the PSS time-step field is not rendered
+    /// under HB) and read by every Simulate run under that selection,
+    /// never applied to the schematic and never read by any
+    /// experiment arm (experiments gain no HB toggles). Prefilled
+    /// blank by the PSS precedent's inverse: HB has no sane default
+    /// harmonic count in this panel, so a blank field is the named
+    /// blank-field error on Simulate, never a silent default (see
+    /// [`parse_simulate_hb_harmonics`]).
+    simulate_hb_harmonics: Entity<InputState>,
     /// Experiment PSS measure toggle (`inspector-experiment-pss-toggle`,
     /// label "PSS measure"): session-only form state, off by default.
     /// When on, every experiment-arm run (corners, Monte Carlo,
@@ -18140,6 +18298,24 @@ impl Workbench {
     /// including a lossless LC tank's singular map) lands in the same
     /// slot as the runner's named error, previous readout kept.
     ///
+    /// Harmonic balance (`Hb`) reuses the shared period field (parsed
+    /// first, through [`parse_simulate_pss_period`] -- a blank period
+    /// under HB names that shared period error) and parses the HB
+    /// harmonics field next through [`parse_simulate_hb_harmonics`]
+    /// (integer 1..=10; blank, non-integer, or out-of-range text names
+    /// itself in the same slot, before argv construction, so a parse
+    /// failure records the plain params and keeps the previous
+    /// readout -- the PSS discipline). The time-step field is neither
+    /// shown nor parsed under HB. Adaptive is cleared by selecting HB
+    /// (the non-Tran PSS precedent) and the request goes through
+    /// [`SimulationControls::hb_request`] with the identical shared
+    /// setters/temperature/override-runner treatment; the inspector's
+    /// HB row prints the summary counters. A well-formed HB request
+    /// the engine refuses (non-single-tone sources, period not an
+    /// integer multiple of a source fundamental, harmonic cap, ...)
+    /// lands in the same slot as the runner's named error, previous
+    /// readout kept.
+    ///
     /// Structural selection (the scaffold chips plus the
     /// `pdk registry`/`device pack` fields): resolved by
     /// [`resolve_structural_selection`] after the PSS fields and
@@ -18173,6 +18349,7 @@ impl Workbench {
             temperature_text,
             pss_period_text,
             pss_time_step_text,
+            hb_harmonics_text,
             structural_registry_text,
             structural_pack_text,
         )) = self.schematic.as_ref().and_then(|canvas| {
@@ -18197,6 +18374,11 @@ impl Workbench {
                 .as_ref()
                 .map(|form| form.simulate_pss_time_step.read(cx).value().to_string())
                 .unwrap_or_default();
+            let hb_harmonics_text = session
+                .form
+                .as_ref()
+                .map(|form| form.simulate_hb_harmonics.read(cx).value().to_string())
+                .unwrap_or_default();
             let structural_registry_text = session
                 .form
                 .as_ref()
@@ -18216,6 +18398,7 @@ impl Workbench {
                 temperature_text,
                 pss_period_text,
                 pss_time_step_text,
+                hb_harmonics_text,
                 structural_registry_text,
                 structural_pack_text,
             ))
@@ -18231,7 +18414,10 @@ impl Workbench {
         // The PSS field texts ride the recorded params only under a
         // PSS-family chip (driven Pss or autonomous PssAuto, which
         // reuses the same fields): Op/Tran entries stay byte-identical
-        // to the pre-PSS params.
+        // to the pre-PSS params. The HB field texts ride them
+        // analogously only under the HB chip (`hbPeriod` is the shared
+        // period field's text, `hbHarmonics` the harmonics field's);
+        // every other entry stays byte-identical.
         let mut console_param_pairs: Vec<(&str, &str)> = vec![
             ("schematic", &name),
             ("params", &params_text),
@@ -18240,6 +18426,10 @@ impl Workbench {
         if controls.analysis.is_pss() {
             console_param_pairs.push(("pssPeriod", &pss_period_text));
             console_param_pairs.push(("pssTimeStep", &pss_time_step_text));
+        }
+        if controls.analysis.is_hb() {
+            console_param_pairs.push(("hbPeriod", &pss_period_text));
+            console_param_pairs.push(("hbHarmonics", &hb_harmonics_text));
         }
         let console_params = console_params_json(&console_param_pairs);
         let overrides = match parse_simulate_parameter_overrides(&params_text) {
@@ -18305,6 +18495,36 @@ impl Workbench {
         } else {
             None
         };
+        // HB period/harmonics parse after the PSS fields (the handler's
+        // parse order) and only under the HB chip, period first through
+        // the shared PSS period parser (a blank period under HB names
+        // that shared error), then the harmonics count through its own
+        // parser: a blank/invalid/out-of-range field names itself in
+        // the same error slot and nothing is simulated, still before
+        // argv construction below, so its console entry records the
+        // plain params like every other parse failure. Under
+        // Op/Tran/PSS the HB fields are not parsed at all.
+        let hb_period_harmonics = if controls.analysis.is_hb() {
+            let period = match parse_simulate_pss_period(&pss_period_text) {
+                Ok(period) => period,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            let harmonics = match parse_simulate_hb_harmonics(&hb_harmonics_text) {
+                Ok(harmonics) => harmonics,
+                Err(error) => {
+                    self.last_error = Some(error.clone());
+                    self.record_console_action("simulate", &console_params, "error", &error);
+                    return;
+                }
+            };
+            Some((period, harmonics))
+        } else {
+            None
+        };
         // Structural selection resolves after the PSS fields (the
         // handler's parse order) and before argv construction: a
         // pairing failure or a verbatim registry failure lands in
@@ -18340,7 +18560,7 @@ impl Workbench {
         // records `{}` -- ephemeral sessions are never replayable.
         let console_params = console_params_with_argv(
             &console_params,
-            &simulate_replay_argv_with_pss(
+            &simulate_replay_argv_with_pss_and_hb(
                 &root,
                 &name,
                 &controls,
@@ -18349,16 +18569,21 @@ impl Workbench {
                 &temperature_text,
                 &pss_period_text,
                 &pss_time_step_text,
+                &hb_harmonics_text,
                 &structural_registry_text,
                 &structural_pack_text,
             ),
         );
-        let request = match (pss_period_step, pss_auto_steps) {
-            (Some((period, _)), Some(steps_per_period)) => {
-                controls.pss_autonomous_request(&name, period, steps_per_period)
+        let request = if let Some((period, harmonics)) = hb_period_harmonics {
+            controls.hb_request(&name, period, harmonics)
+        } else {
+            match (pss_period_step, pss_auto_steps) {
+                (Some((period, _)), Some(steps_per_period)) => {
+                    controls.pss_autonomous_request(&name, period, steps_per_period)
+                }
+                (Some((period, time_step)), None) => controls.pss_request(&name, period, time_step),
+                _ => controls.request(&name),
             }
-            (Some((period, time_step)), None) => controls.pss_request(&name, period, time_step),
-            _ => controls.request(&name),
         }
         .with_temperature_k(temperature_k);
         let result = if overrides.is_empty() {
@@ -21393,6 +21618,13 @@ impl Workbench {
                 Some(text) => InputState::new(window, cx).default_value(text),
                 None => InputState::new(window, cx),
             }),
+            // The HB harmonics field likewise starts blank: HB has no
+            // sane default harmonic count in this panel, so a blank
+            // field is the named blank-field error on Simulate under
+            // the HB chip, never a silent default (see
+            // `parse_simulate_hb_harmonics`). No saved-experiment load
+            // seeds it: experiments have no HB surface.
+            simulate_hb_harmonics: cx.new(|cx| InputState::new(window, cx)),
             // The PSS measure toggle starts off (a new form has no
             // prior toggle to leave untouched); a queued load carrying
             // the PSS pair turns it on at creation (see above).
@@ -44571,6 +44803,38 @@ fn pss_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> i
     ])
 }
 
+/// The HB fields row, shown only under the HB chip: the shared period
+/// field (id `inspector-simulate-pss-period-input`, label
+/// [`SimulationAnalysisChoice::pss_period_label`] reads `hb period (s)`
+/// there) beside the HB harmonics field
+/// (`inspector-simulate-hb-harmonics-input`). There is deliberately no
+/// time-step field under HB: harmonic balance has no integration step,
+/// so the shared PSS time-step field is neither rendered nor parsed
+/// under this chip (the chip-conditional visibility `pss_fields_row`'s
+/// period label already practises, taken one field further). Blank
+/// stays a named error on Simulate for both fields (see
+/// [`parse_simulate_pss_period`] / [`parse_simulate_hb_harmonics`]).
+///
+/// `#[inline(never)]`, outside `inspector` (and outside
+/// `simulation_section` itself), per the frame-size discipline: this
+/// row's construction must not grow either caller's stack frame (the
+/// chop test at the default stack is the regressor that pins it).
+#[inline(never)]
+fn hb_fields_row(form: &SchematicForm, analysis: SimulationAnalysisChoice) -> impl IntoElement {
+    field_row([
+        text_field(
+            "inspector-simulate-pss-period-input",
+            analysis.pss_period_label(),
+            &form.simulate_pss_period,
+        ),
+        text_field(
+            "inspector-simulate-hb-harmonics-input",
+            "hb harmonics",
+            &form.simulate_hb_harmonics,
+        ),
+    ])
+}
+
 /// The corners Persist chip and the shared experiment "PSS measure"
 /// chips (`inspector-experiment-pss-toggle`, driven, and
 /// `inspector-experiment-pss-auto-toggle`, autonomous) on the one
@@ -44982,6 +45246,16 @@ fn simulation_section(
             // outside `inspector`; see its docs).
             if controls.analysis.is_pss() {
                 simulation = simulation.child(pss_fields_row(form, controls.analysis));
+            }
+            // HB period/harmonics fields (only under the HB chip -- the
+            // shared period field and the harmonics field beside it, no
+            // time-step field; see `hb_fields_row`): the same micro-row
+            // position the PSS fields occupy, so the Op/Tran panel
+            // height is byte-identical and the HB tests use the taller
+            // window helper like the PSS tests. Construction lives in
+            // `hb_fields_row` (`#[inline(never)]`, outside `inspector`).
+            if controls.analysis.is_hb() {
+                simulation = simulation.child(hb_fields_row(form, controls.analysis));
             }
             simulation = simulation.child(
                 div()
@@ -45817,6 +46091,25 @@ fn simulation_section(
                 format!(
                     "pss: period {:e} s, shooting {}, evaluations {}, residual {:e}",
                     pss.period, pss.shooting_iterations, pss.period_evaluations, pss.residual_ratio
+                ),
+            ));
+        }
+        // The HB row prints the summary's harmonic-balance counters
+        // verbatim (never recomputed here): period, retained harmonics,
+        // samples per period, Newton iterations, residual ratio, tail
+        // ratio. Absent on every non-HB summary, so those readouts stay
+        // byte-identical.
+        if let Some(hb) = summary.hb() {
+            simulation = simulation.child(info_row(
+                "inspector-simulate-hb",
+                format!(
+                    "hb: period {:e} s, harmonics {}, samples {}, newton {}, residual {:e}, tail {:e}",
+                    hb.period,
+                    hb.harmonics,
+                    hb.samples_per_period,
+                    hb.newton_iterations,
+                    hb.residual_ratio,
+                    hb.tail_ratio
                 ),
             ));
         }
@@ -54893,6 +55186,532 @@ mod tests {
                 "{error}"
             );
             assert_readout_kept!();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn simulate_hb_harmonics_parse_blank_invalid_and_valid() {
+        // Valid: integers in 1..=10, surrounding whitespace trimmed.
+        assert_eq!(parse_simulate_hb_harmonics("1").expect("lower bound"), 1);
+        assert_eq!(parse_simulate_hb_harmonics("10").expect("upper bound"), 10);
+        assert_eq!(parse_simulate_hb_harmonics(" 5\t").expect("trimmed"), 5);
+        // Blank is the named required error (no silent default).
+        let error = parse_simulate_hb_harmonics("  ").expect_err("blank field");
+        assert!(
+            error.contains("simulate HB harmonics is required") && error.contains("blank"),
+            "{error}"
+        );
+        // Non-integer and out-of-range text names the field and echoes
+        // the found (trimmed) text.
+        for text in ["abc", "2.5", "1e1", "0", "11", "-1"] {
+            let error = parse_simulate_hb_harmonics(text).expect_err("invalid harmonics");
+            assert!(
+                error.contains("simulate HB harmonics must be an integer between 1 and 10")
+                    && error.contains(&format!("'{text}'")),
+                "{text}: {error}"
+            );
+        }
+        let error = parse_simulate_hb_harmonics(" 11 ").expect_err("trimmed echo");
+        assert!(error.contains("'11'"), "{error}");
+    }
+
+    #[test]
+    fn simulation_controls_hb_request_mirrors_setters_and_clears_adaptive() {
+        // Adaptive on under Tran, then Hb selected: cleared (the
+        // non-Tran clearing precedent, HB included), toggling there is
+        // a no-op, and the HB request carries the same
+        // package/solver setters as Op/Tran/PSS with adaptive off.
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Tran);
+        controls.toggle_adaptive();
+        assert!(controls.adaptive_enabled());
+        controls.set_analysis(SimulationAnalysisChoice::Hb);
+        assert!(!controls.adaptive);
+        assert!(!controls.adaptive_enabled());
+        assert!(!controls.adaptive_available());
+        controls.toggle_adaptive();
+        assert!(!controls.adaptive_enabled());
+
+        let request = controls.hb_request("rcsine", 1e-3, 5);
+        assert_eq!(
+            request.analysis,
+            icstudio_spice::Analysis::Hb {
+                period: 1e-3,
+                harmonics: 5,
+            }
+        );
+        assert_eq!(request.solver, SolverKind::Dense);
+        assert!(!request.adaptive);
+        assert_eq!(request.model_package, "open_demo_level1");
+        assert_eq!(request.temperature_k, None);
+
+        // Solver/package choices thread identically on the HB arm.
+        controls.set_solver(SimulationControls::SOLVERS[1]);
+        controls.set_model_package(SimulationModelPackageChoice::Bsim4);
+        let request = controls.hb_request("rcsine", 1e-3, 5);
+        assert_eq!(request.solver, SolverKind::Sparse);
+        assert_eq!(request.model_package, "open_demo_bsim4");
+
+        // The analysis-independent builder stays total under Hb with
+        // the rejected-by-validator placeholder (non-finite period,
+        // zero harmonics), exactly like the PSS arms: the handler
+        // never runs a request built this way.
+        let mut placeholder_controls = SimulationControls::default();
+        placeholder_controls.set_analysis(SimulationAnalysisChoice::Hb);
+        let placeholder = placeholder_controls.request("rcsine");
+        assert!(matches!(
+            placeholder.analysis,
+            icstudio_spice::Analysis::Hb { period, harmonics }
+                if period.is_nan() && harmonics == 0
+        ));
+    }
+
+    #[test]
+    fn simulate_hb_replay_argv_carries_exact_period_and_harmonics_tokens() {
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Hb);
+        let overrides: BTreeMap<String, String> = [("gain".to_string(), "3".to_string())]
+            .into_iter()
+            .collect();
+        // Exact typed texts (trimmed, verbatim like the PSS/temperature
+        // elements), period/harmonics immediately after `--analysis hb`;
+        // the period text is the shared PSS period field's. The typed
+        // time-step text rides along unused (no such token under hb).
+        let argv = simulate_replay_argv_with_pss_and_hb(
+            Path::new("/tmp/proj"),
+            "rcsine",
+            &controls,
+            &overrides,
+            Some(293.25),
+            " 20.1 ",
+            " 1e-3 ",
+            "2e-6",
+            " 5 ",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcsine",
+                "--analysis",
+                "hb",
+                "--period",
+                "1e-3",
+                "--harmonics",
+                "5",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--temperature-celsius",
+                "20.1",
+                "--param",
+                "gain=3",
+            ]
+        );
+
+        // Non-HB entries are unchanged by the HB arm: PSS through the
+        // HB-aware builder (with a stray harmonics text present) still
+        // carries exactly the PSS tokens and no `--harmonics`.
+        controls.set_analysis(SimulationAnalysisChoice::Pss);
+        let argv = simulate_replay_argv_with_pss_and_hb(
+            Path::new("/tmp/proj"),
+            "rcsine",
+            &controls,
+            &overrides,
+            None,
+            "",
+            "1e-3",
+            "2e-6",
+            "5",
+            "",
+            "",
+        );
+        assert_eq!(
+            argv,
+            vec![
+                "simulate",
+                "--path",
+                "/tmp/proj",
+                "--schematic",
+                "rcsine",
+                "--analysis",
+                "pss",
+                "--period",
+                "1e-3",
+                "--time-step",
+                "2e-6",
+                "--package",
+                "open_demo_level1",
+                "--solver",
+                "dense",
+                "--param",
+                "gain=3",
+            ]
+        );
+    }
+
+    /// HB through the `--param` override runner: at `rval=2k` the RC
+    /// tau doubles to 2 ms (omega*tau = 4*pi), so the overridden HB
+    /// run's `out` fundamental follows the 2 ms analytic steady state
+    /// -- proving the runner re-runs the overridden netlist with the
+    /// request's HB analysis (an Op/Tran/PSS fallthrough would carry a
+    /// different analysis and fundamental).
+    #[test]
+    fn simulate_hb_with_parameter_overrides_runs_hb_analysis() {
+        let root = TempRoot::new();
+        icstudio_project::ProjectStore::create(
+            root.path(),
+            "simulate-hb-override-demo",
+            ObjectId::new(0x1111_2222_3333_4444, 0x5555_6666_7777_8888),
+        )
+        .expect("create project");
+        let fixture = pss_rc_fixture();
+        SchematicStore::save(root.path(), 0, &fixture).expect("save rcsine");
+
+        let mut controls = SimulationControls::default();
+        controls.set_analysis(SimulationAnalysisChoice::Hb);
+        let request = controls.hb_request("rcsine", 1e-3, 1);
+        let overrides: BTreeMap<String, String> = [("rval".to_string(), "2k".to_string())]
+            .into_iter()
+            .collect();
+        let summary = run_simulation_with_parameter_overrides(
+            root.path(),
+            "rcsine",
+            &fixture,
+            &overrides,
+            &request,
+            &icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
+                .expect("default structural package"),
+        )
+        .expect("hb override run");
+        assert_eq!(summary.analysis(), "hb");
+        let counters = summary.hb().expect("hb counters");
+        assert_eq!(counters.harmonics, 1);
+        assert_eq!(counters.samples_per_period, 9);
+        assert!(counters.residual_ratio <= 1.0 + 1e-6, "{counters:?}");
+
+        // Independent DFT over the first `samplesPerPeriod` preview
+        // points (the last point is the duplicated period endpoint),
+        // the CLI HB test's extraction. At tau = 2 ms, omega*tau =
+        // 4*pi, so cos1 = -wtau/(1+(wtau)^2) and sin1 = 1/(1+(wtau)^2).
+        // Band: the CLI test's Moderate derivation (spectral exactness
+        // up to GMIN plus the weighted Newton stopping rule bounded by
+        // `(vntol + reltol * |x|) / |Y|`), asserted at 1e-3.
+        let omega_tau = 2.0 * std::f64::consts::PI * 2.0;
+        let denominator = 1.0 + omega_tau * omega_tau;
+        let expected_cos = -omega_tau / denominator;
+        let expected_sin = 1.0 / denominator;
+        let out = summary
+            .sweep()
+            .expect("hb sweep")
+            .signals
+            .iter()
+            .find(|signal| signal.name == "out")
+            .expect("out signal");
+        let mut cos_sum = 0.0f64;
+        let mut sin_sum = 0.0f64;
+        for (axis, value) in out.preview.iter().take(9) {
+            let theta = 2.0 * std::f64::consts::PI * axis / counters.period;
+            cos_sum += value * theta.cos();
+            sin_sum += value * theta.sin();
+        }
+        let cos1 = 2.0 * cos_sum / 9.0;
+        let sin1 = 2.0 * sin_sum / 9.0;
+        assert!(
+            (cos1 - expected_cos).abs() <= 1e-3 && (sin1 - expected_sin).abs() <= 1e-3,
+            "fundamental ({cos1}, {sin1}) vs analytic ({expected_cos}, {expected_sin})"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn simulate_hb_on_sine_rc_matches_the_analytic_fundamental(cx: &mut TestAppContext) {
+        let (_root, window, content) = pss_rc_workbench(cx, "simulate-hb-rc-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // No HB (or PSS) fields under the default Op selection; the
+            // fifth chip renders (and stays inside the 288 px inspector).
+            assert!(
+                window
+                    .try_find("inspector-simulate-hb-harmonics-input")
+                    .is_none()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-time-step-input")
+                    .is_none()
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-hb").selected(),
+                Some(false)
+            );
+            assert!(window.find("inspector-simulate-analysis-hb").visible());
+
+            // Baseline Tran run (adaptive on), for the run-id comparison.
+            window.click("inspector-simulate-analysis-tran", cx);
+            window.click("inspector-simulate-adaptive-toggle", cx);
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(true)
+            );
+            window.click("simulate-schematic", cx);
+            let tran_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("tran run label")
+                .to_string();
+            assert!(tran_run.starts_with("run: rcsine-tran-"), "{tran_run}");
+
+            // Selecting HB clears adaptive (non-Tran precedent), shows
+            // the shared period field (hb label) and the harmonics
+            // field beside it, hides the time-step field and the Tran
+            // defaults row.
+            window.click("inspector-simulate-analysis-hb", cx);
+            assert_eq!(
+                window.find("inspector-simulate-analysis-hb").selected(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-analysis-tran").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").disabled(),
+                Some(true)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-toggle").selected(),
+                Some(false)
+            );
+            assert_eq!(
+                window.find("inspector-simulate-adaptive-hint").value(),
+                Some("adaptive: tran only")
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-tran-defaults")
+                    .is_none()
+            );
+            assert!(window.find("inspector-simulate-pss-period-input").visible());
+            assert!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input")
+                    .visible()
+            );
+            assert!(
+                window
+                    .try_find("inspector-simulate-pss-time-step-input")
+                    .is_none(),
+                "no time-step field under HB"
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-pss-period-input-label")
+                    .value(),
+                Some("hb period (s)")
+            );
+            assert_eq!(
+                window
+                    .find("inspector-simulate-hb-harmonics-input-label")
+                    .value(),
+                Some("hb harmonics")
+            );
+
+            // 1 ms period (the 1 kHz fundamental), H = 1.
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            window.click("simulate-schematic", cx);
+
+            let run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("hb run label")
+                .to_string();
+            assert!(run.starts_with("run: rcsine-hb-"), "{run}");
+            assert_ne!(run, tran_run, "hb identity must differ from tran");
+            assert_eq!(
+                window.find("inspector-simulate-analysis").value(),
+                Some("analysis: hb")
+            );
+            let hb_row = window
+                .find("inspector-simulate-hb")
+                .value()
+                .expect("hb readout row")
+                .to_string();
+            assert!(
+                hb_row.starts_with("hb: period 1e-3 s, harmonics 1, samples 9, newton "),
+                "{hb_row}"
+            );
+            assert!(hb_row.contains(", residual "), "{hb_row}");
+            assert!(hb_row.contains(", tail "), "{hb_row}");
+            assert!(window.try_find("inspector-error").is_none());
+            assert!(window.try_find("inspector-simulate-adaptive").is_none());
+            assert!(window.try_find("inspector-simulate-pss").is_none());
+
+            // Analytic fundamental, derived in-test (the CLI HB test's
+            // fixture and band): unit sine at 1 kHz into R = 1 k,
+            // C = 1 uF (tau = 1 ms), so omega*tau = 2*pi and the output
+            // fundamental is `(sin(wt) - 2*pi*cos(wt)) / (1 + (2*pi)^2)`.
+            // Band derivation: HB is spectral, so a linear circuit's
+            // retained fundamental is exact up to the engine GMIN shunt
+            // (~1e-9 V here) and the weighted Newton stopping rule at
+            // Moderate (reltol 1e-6) bounding a coefficient error by
+            // `(vntol + reltol * |x|) / |Y| ~ 1.6e-4` V; the asserted
+            // 1e-3 band is that bound with ~6x margin (the summary
+            // struct values here are full precision, so the CLI test's
+            // 6-digit JSON term does not apply).
+            const BAND: f64 = 1.0e-3;
+            let summary = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.simulation.clone())
+                .expect("stored hb summary");
+            assert_eq!(summary.analysis(), "hb");
+            let counters = summary.hb().expect("hb counters");
+            assert!((counters.period - 1e-3).abs() <= 1e-9, "{counters:?}");
+            assert_eq!(counters.harmonics, 1);
+            assert_eq!(counters.samples_per_period, 9);
+            assert!(counters.newton_iterations >= 1, "{counters:?}");
+            assert!(
+                (0.0..=1.0 + 1e-6).contains(&counters.residual_ratio),
+                "{counters:?}"
+            );
+            // At H = 1 the tail ratio is reported without gating (the
+            // CLI test's note); only finiteness is asserted.
+            assert!(
+                counters.tail_ratio.is_finite() && counters.tail_ratio >= 0.0,
+                "{counters:?}"
+            );
+            let omega_tau = 2.0 * std::f64::consts::PI * 1.0e3 * 1.0e-3;
+            let denominator = 1.0 + omega_tau * omega_tau;
+            let expected_cos = -omega_tau / denominator;
+            let expected_sin = 1.0 / denominator;
+            let out = summary
+                .sweep()
+                .expect("hb sweep")
+                .signals
+                .iter()
+                .find(|signal| signal.name == "out")
+                .expect("out signal");
+            let mut cos_sum = 0.0f64;
+            let mut sin_sum = 0.0f64;
+            for (axis, value) in out.preview.iter().take(9) {
+                let theta = 2.0 * std::f64::consts::PI * axis / counters.period;
+                cos_sum += value * theta.cos();
+                sin_sum += value * theta.sin();
+            }
+            let cos1 = 2.0 * cos_sum / 9.0;
+            let sin1 = 2.0 * sin_sum / 9.0;
+            println!(
+                "gui hb-rc: err_cos={:e} err_sin={:e} (band {BAND:e})",
+                (cos1 - expected_cos).abs(),
+                (sin1 - expected_sin).abs()
+            );
+            assert!(
+                (cos1 - expected_cos).abs() <= BAND && (sin1 - expected_sin).abs() <= BAND,
+                "fundamental ({cos1}, {sin1}) vs analytic ({expected_cos}, {expected_sin})"
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn simulate_hb_blank_and_invalid_fields_name_errors_and_keep_the_readout(
+        cx: &mut TestAppContext,
+    ) {
+        let (_root, window, content) = pss_rc_workbench(cx, "simulate-hb-errors-demo");
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Baseline Op readout the failures must keep.
+            window.click("simulate-schematic", cx);
+            let kept_run = window
+                .find("inspector-simulate-run")
+                .value()
+                .expect("op run label")
+                .to_string();
+            assert!(kept_run.starts_with("run: rcsine-op-"), "{kept_run}");
+
+            window.click("inspector-simulate-analysis-hb", cx);
+            let harmonics_state = content
+                .read(cx)
+                .schematic
+                .as_ref()
+                .and_then(|canvas| canvas.session.as_ref())
+                .and_then(|session| session.form.as_ref())
+                .map(|form| form.simulate_hb_harmonics.clone())
+                .expect("hb harmonics field");
+            macro_rules! assert_readout_kept {
+                () => {
+                    assert_eq!(
+                        window
+                            .find("inspector-simulate-run")
+                            .value()
+                            .map(|value| value.to_string()),
+                        Some(kept_run.clone()),
+                        "hb field failure must keep the previous readout"
+                    )
+                };
+            }
+
+            // Blank period (valid harmonics): the shared PSS period
+            // parser names it, nothing simulated.
+            type_into(window, cx, "inspector-simulate-hb-harmonics-input", "1");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank period error")
+                .to_string();
+            assert!(
+                error.contains("simulate PSS period is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Valid period, blank harmonics: the HB field names itself.
+            type_into(window, cx, "inspector-simulate-pss-period-input", "1e-3");
+            set_input_value(window, cx, &harmonics_state, "");
+            window.click("simulate-schematic", cx);
+            let error = window
+                .find("inspector-error")
+                .value()
+                .expect("blank harmonics error")
+                .to_string();
+            assert!(
+                error.contains("simulate HB harmonics is required") && error.contains("blank"),
+                "{error}"
+            );
+            assert_readout_kept!();
+
+            // Invalid, zero, and over-cap harmonics: named, echoing
+            // the typed text, readout kept, nothing simulated.
+            for text in ["abc", "0", "11"] {
+                set_input_value(window, cx, &harmonics_state, text);
+                window.click("simulate-schematic", cx);
+                let error = window
+                    .find("inspector-error")
+                    .value()
+                    .expect("invalid harmonics error")
+                    .to_string();
+                assert!(
+                    error.contains("simulate HB harmonics") && error.contains(&format!("'{text}'")),
+                    "{error}"
+                );
+                assert_readout_kept!();
+            }
         })
         .unwrap();
     }
