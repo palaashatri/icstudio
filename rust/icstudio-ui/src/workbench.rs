@@ -59,7 +59,7 @@ use icstudio_schematic::{
     DeviceKind, Instance, MAX_WIRE_VIA_POINTS, Master, NetLabel, Orientation, PatchOp, PinBinding,
     PinDirection, PinRef, PinShape, SCHEMATIC_GRID, Schematic, SchematicCodec, SchematicError,
     SchematicPatch, SchematicStore, Symbol, SymbolError, SymbolPatch, SymbolPatchOp, SymbolPin,
-    SymbolShape, SymbolStore, Wire,
+    SymbolShape, SymbolStore, Wire, generate_symbol,
 };
 use icstudio_spice::{MAX_SUMMARY_NODES, SimulationRequest, SimulationSummary, SolverKind};
 
@@ -10652,6 +10652,133 @@ impl Workbench {
             binding: None,
         });
         self.last_error = None;
+    }
+
+    /// Generates a symbol from the open schematic and opens it in the
+    /// symbol editor (the schematic editor's Generate symbol button,
+    /// `inspector-symbol-generate-button`): the GUI counterpart of CLI
+    /// `symbol generate` / MCP `symbol.generate`, through the same core
+    /// [`generate_symbol`] and [`SymbolStore`].
+    ///
+    /// Source schematic: the store-backed session copy read through
+    /// [`Workbench::schematic_in_session`], exactly like Simulate's
+    /// session read, so unsaved session edits are what gets generated
+    /// and the stored schematic file/revision are never modified.
+    /// With no such session (no schematic canvas, or an ephemeral
+    /// one) the named error `no editable schematic is open` lands in
+    /// `last_error`, an `error` session-log entry is recorded, and
+    /// nothing is written. The button lives in the session-only
+    /// schematic editor, so this gate is reached by a programmatic
+    /// call there -- the same documented shape as Simulate's.
+    ///
+    /// Generation errors from [`generate_symbol`] (a zero-port
+    /// schematic, a schematic validation failure, the pin limit)
+    /// surface verbatim in `last_error` and write nothing: generation
+    /// runs before the collision check and before any save, mirroring
+    /// CLI/MCP order.
+    ///
+    /// Collision: this GUI slice is refuse-if-exists only. When
+    /// [`SymbolStore::list`] under the open project root already
+    /// contains the generated name (the schematic's name verbatim),
+    /// the refusal is the bare GUI create form
+    /// `symbol '<name>' already exists` -- aligning with the GUI
+    /// layout/schematic create refusals (`layout '<name>' already
+    /// exists`, `schematic '<name>' already exists`, neither of which
+    /// carries an available list) rather than the CLI `symbol
+    /// generate` form, which appends `; available: ...`. Nothing is
+    /// written and the existing file's bytes are unchanged.
+    /// Overwrite stays CLI/MCP-owned (`symbol generate --overwrite`,
+    /// `symbol.generate` with `overwrite`): no GUI overwrite path
+    /// exists in this slice.
+    ///
+    /// Success: the generated symbol is saved through
+    /// [`SymbolStore::save`] at expected revision 0, so the store
+    /// assigns revision 1; this is artifact-only -- it writes only
+    /// `<root>/.icstudio/symbols/<name>.icsym` and creates no view
+    /// link or other project record (linking remains CLI/MCP
+    /// `project link-view`'s job). The stored listing is refreshed
+    /// and the saved symbol is loaded into the symbol editor through
+    /// the existing [`Workbench::open_stored_symbol`] path. The
+    /// confirmation `generated symbol '<name>' (<n> pin(s))` is then
+    /// recorded in the shared `last_error` inspector slot (the
+    /// filed-issue success precedent), after `install_symbol` cleared
+    /// it, and the session-log entry leaves it untouched.
+    ///
+    /// Session log: every exit records exactly one `symbol.generate`
+    /// entry through [`Workbench::record_console_action`] -- `ok`
+    /// with the one-line confirmation summary, `error` with the named
+    /// message -- with params `{"schematic": "<name>"}` (the session
+    /// schematic's name; `{}` when no session schematic is open, like
+    /// Simulate's no-session entry). An open-editor failure after a
+    /// successful save records `generated symbol '<name>' but could
+    /// not open it: ...` as an `error` entry (the saved revision
+    /// stays, mirroring the create actions' open-failure shape).
+    fn generate_symbol_from_open_schematic(&mut self) {
+        let Some(schematic) = self.schematic_in_session().cloned() else {
+            let message = "no editable schematic is open".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action("symbol.generate", "{}", "error", &message);
+            return;
+        };
+        let schematic_name = schematic.name().to_string();
+        let console_params = console_params_json(&[("schematic", &schematic_name)]);
+        let Some(root) = self.project_root.clone() else {
+            let message = "no project root is open".to_string();
+            self.last_error = Some(message.clone());
+            self.record_console_action("symbol.generate", &console_params, "error", &message);
+            return;
+        };
+        let generated = match generate_symbol(&schematic) {
+            Ok(generated) => generated,
+            Err(error) => {
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                self.record_console_action("symbol.generate", &console_params, "error", &message);
+                return;
+            }
+        };
+        let symbol_name = generated.name().to_string();
+        let available = match SymbolStore::list(&root) {
+            Ok(available) => available,
+            Err(error) => {
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                self.record_console_action("symbol.generate", &console_params, "error", &message);
+                return;
+            }
+        };
+        if available.iter().any(|name| name == &symbol_name) {
+            let message = format!("symbol '{symbol_name}' already exists");
+            self.last_error = Some(message.clone());
+            self.record_console_action("symbol.generate", &console_params, "error", &message);
+            return;
+        }
+        let saved = match SymbolStore::save(&root, 0, &generated) {
+            Ok(saved) => saved,
+            Err(error) => {
+                let message = error.to_string();
+                self.last_error = Some(message.clone());
+                self.record_console_action("symbol.generate", &console_params, "error", &message);
+                return;
+            }
+        };
+        self.refresh_stored();
+        match self.open_stored_symbol(&symbol_name) {
+            Ok(()) => {
+                let confirmation = format!(
+                    "generated symbol '{symbol_name}' ({} pin(s))",
+                    saved.pins().len()
+                );
+                self.last_error = Some(confirmation.clone());
+                self.record_console_action("symbol.generate", &console_params, "ok", &confirmation);
+            }
+            Err(error) => {
+                let message =
+                    format!("generated symbol '{symbol_name}' but could not open it: {error}");
+                self.last_error = Some(message.clone());
+                self.record_console_action("symbol.generate", &console_params, "error", &message);
+            }
+        }
     }
 
     /// Commits a symbol patch through the revision-checked store.
@@ -40697,27 +40824,60 @@ fn schematic_editor(schematic: &SchematicCanvas, cx: &mut Context<Workbench>) ->
                 )),
         );
     }
+    // Placement (measured at the 288 px inspector): the Generate
+    // symbol button joins the Simulate button's existing row in this
+    // schematic-editor section instead of taking a row of its own, so
+    // it adds no height and pushes no existing control below the
+    // fold -- the two short labels (`Simulate`, compact `Generate
+    // symbol`) plus one gap fit the inspector's inner width, and the
+    // headless suite clicking both at 288 px is the evidence. No
+    // dedicated micro-row (and no taller-window growth) is needed.
     section = section.child(
-        // The chosen analysis/solver/adaptive controls (Simulation section)
-        // with the shared default packages; the summary is kept in the
-        // canvas, not persisted to the store.
-        Button::new("simulate-schematic")
-            .label("Simulate")
-            .tooltip(
-                "Run the opened schematic with the analysis/solver choices above; \
-                 the temp \u{00b0}C field is a run-only temperature in degrees \
-                 Celsius (blank: no temperature corner; a set value is converted \
-                 to kelvin and folds into the run identity)",
+        div()
+            .flex()
+            .flex_row()
+            .gap(gpui_kit::px(space.xs))
+            .child(
+                // The chosen analysis/solver/adaptive controls (Simulation section)
+                // with the shared default packages; the summary is kept in the
+                // canvas, not persisted to the store.
+                Button::new("simulate-schematic")
+                    .label("Simulate")
+                    .tooltip(
+                        "Run the opened schematic with the analysis/solver choices above; \
+                         the temp \u{00b0}C field is a run-only temperature in degrees \
+                         Celsius (blank: no temperature corner; a set value is converted \
+                         to kelvin and folds into the run identity)",
+                    )
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         _: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.simulate_open_schematic(cx);
+                            cx.notify();
+                        },
+                    )),
             )
-            .on_click(cx.listener(
-                |this: &mut Workbench,
-                 _: &ClickEvent,
-                 _: &mut Window,
-                 cx: &mut Context<Workbench>| {
-                    this.simulate_open_schematic(cx);
-                    cx.notify();
-                },
-            )),
+            .child(
+                Button::new("inspector-symbol-generate-button")
+                    .label("Generate symbol")
+                    .compact()
+                    .tooltip(
+                        "Generate a symbol from the open schematic's ports and open \
+                         it in the symbol editor; refused when a symbol of the same \
+                         name already exists (overwrite is CLI/MCP-owned)",
+                    )
+                    .on_click(cx.listener(
+                        |this: &mut Workbench,
+                         _: &ClickEvent,
+                         _: &mut Window,
+                         cx: &mut Context<Workbench>| {
+                            this.generate_symbol_from_open_schematic();
+                            cx.notify();
+                        },
+                    )),
+            ),
     );
     let Some(form) = session.form.as_ref() else {
         return section;
@@ -67933,6 +68093,242 @@ END LIBRARY
             assert_eq!(on_disk.pins()[0].position(), (50, 0));
         })
         .unwrap();
+    }
+
+    // --- Generate symbol from the open schematic ---
+
+    /// Mixed-direction ports in declaration order, including the bus
+    /// port `data[3:0]` (one generated pin, verbatim name): two inputs
+    /// on the left column, the bidirectional bus on the left, and the
+    /// output on the right.
+    fn generated_symbol_fixture() -> Schematic {
+        Schematic::new("genamp")
+            .expect("schematic")
+            .with_port("in")
+            .expect("port in")
+            .with_port_direction("in", PinDirection::Input)
+            .expect("in direction")
+            .with_port("clk")
+            .expect("port clk")
+            .with_port_direction("clk", PinDirection::Input)
+            .expect("clk direction")
+            .with_port("data[3:0]")
+            .expect("bus port")
+            .with_port_direction("data[3:0]", PinDirection::Bidirectional)
+            .expect("bus direction")
+            .with_port("out")
+            .expect("port out")
+            .with_port_direction("out", PinDirection::Output)
+            .expect("out direction")
+    }
+
+    /// Saves [`generated_symbol_fixture`] at revision 1.
+    fn root_with_generate_fixture() -> TempRoot {
+        let root = TempRoot::new();
+        let saved = SchematicStore::save(root.path(), 0, &generated_symbol_fixture())
+            .expect("save generate fixture");
+        assert_eq!(saved.revision(), 1);
+        root
+    }
+
+    #[gpui_kit::test]
+    fn generate_symbol_button_saves_at_revision_1_opens_in_symbol_editor_and_logs(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = root_with_generate_fixture();
+        let expected_saved = generate_symbol(&generated_symbol_fixture())
+            .expect("generate fixture symbol")
+            .with_revision(1);
+        let workbench = Workbench::open_schematic(root.path(), "genamp").expect("open schematic");
+        // Tall window: the Ports section (four ports with chips) and
+        // the Simulation section sit above the schematic editor in
+        // the inspector, pushing the Generate symbol button (which
+        // joins the Simulate row there, adding no height of its own)
+        // below the default window's fold -- the taller window moves
+        // only the fold, assertions unchanged (see
+        // `open_tall_workbench`).
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("inspector-symbol-generate-button").visible());
+            assert!(
+                SymbolStore::list(root.path())
+                    .expect("list symbols")
+                    .is_empty(),
+                "no symbol before the click"
+            );
+
+            window.click("inspector-symbol-generate-button", cx);
+
+            // Confirmation in the shared inspector slot, with pin count.
+            assert_eq!(
+                window.find("inspector-error").value(),
+                Some("error: generated symbol 'genamp' (4 pin(s))")
+            );
+            // The artifact exists at revision 1 and equals the core
+            // generation (ports in declaration order, bus verbatim).
+            let path = root.path().join(".icstudio/symbols/genamp.icsym");
+            assert!(path.is_file(), "generated .icsym exists");
+            assert_eq!(
+                SymbolStore::open(root.path(), "genamp").expect("reopen generated"),
+                expected_saved
+            );
+            let bytes = std::fs::read(&path).expect("read generated bytes");
+            assert_eq!(
+                bytes,
+                icstudio_schematic::SymbolCodec::serialize(&expected_saved)
+                    .expect("serialize expected")
+                    .into_bytes()
+            );
+            // The generated symbol is open in the symbol editor (the
+            // existing editor-state assertions pattern).
+            assert_eq!(
+                window.find("inspector-symbol-name").value(),
+                Some("symbol: genamp")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-revision").value(),
+                Some("revision: 1")
+            );
+            assert_eq!(
+                window.find("inspector-symbol-store").value(),
+                Some("store: genamp")
+            );
+            assert!(window.find("inspector-symbol-selection").visible());
+            assert!(window.find("symbol-pin-0").visible());
+            assert!(window.find("symbol-pin-3").visible());
+            assert_eq!(window.find("symbol-pin-label-0").value(), Some("in"));
+            assert_eq!(window.find("symbol-pin-label-1").value(), Some("clk"));
+            assert_eq!(window.find("symbol-pin-label-2").value(), Some("data[3:0]"));
+            assert_eq!(window.find("symbol-pin-label-3").value(), Some("out"));
+            // Exactly one `symbol.generate` ok console entry.
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "symbol.generate");
+            assert_eq!(entries[0].outcome, "ok");
+            assert_eq!(
+                entries[0]
+                    .params
+                    .get("schematic")
+                    .and_then(JsonValue::as_str),
+                Some("genamp")
+            );
+            assert_eq!(entries[0].summary, "generated symbol 'genamp' (4 pin(s))");
+
+            // Second click: refuse-if-exists (overwrite stays CLI/MCP),
+            // named in the same slot, file bytes unchanged.
+            window.click("inspector-symbol-generate-button", cx);
+            assert_eq!(
+                window.find("inspector-error").value(),
+                Some("error: symbol 'genamp' already exists")
+            );
+            assert_eq!(
+                std::fs::read(&path).expect("reread generated bytes"),
+                bytes,
+                "refused second click leaves the file bytes unchanged"
+            );
+            assert_eq!(
+                SymbolStore::open(root.path(), "genamp").expect("reopen after refusal"),
+                expected_saved
+            );
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 2, "{entries:?}");
+            assert_eq!(entries[1].kind, "symbol.generate");
+            assert_eq!(entries[1].outcome, "error");
+            assert_eq!(
+                entries[1]
+                    .params
+                    .get("schematic")
+                    .and_then(JsonValue::as_str),
+                Some("genamp")
+            );
+            assert_eq!(entries[1].summary, "symbol 'genamp' already exists");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn generate_symbol_button_zero_port_schematic_errors_and_writes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(gpui_kit::init);
+        let root = TempRoot::new();
+        let schematic = Schematic::new("emptyamp").expect("empty schematic");
+        SchematicStore::save(root.path(), 0, &schematic).expect("save empty schematic");
+        let workbench = Workbench::open_schematic(root.path(), "emptyamp").expect("open schematic");
+        // Tall window, as in the happy-path test above: the Simulation
+        // section above the schematic editor pushes the button below
+        // the default window's fold.
+        let (window, _content) = open_tall_workbench(cx, workbench);
+
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(window.find("inspector-symbol-generate-button").visible());
+
+            window.click("inspector-symbol-generate-button", cx);
+
+            // The core generation error verbatim, nothing written.
+            assert_eq!(
+                window.find("inspector-error").value(),
+                Some("error: schematic 'emptyamp' has no ports")
+            );
+            assert!(
+                SymbolStore::list(root.path())
+                    .expect("list symbols")
+                    .is_empty()
+            );
+            assert!(
+                !root
+                    .path()
+                    .join(".icstudio/symbols/emptyamp.icsym")
+                    .is_file()
+            );
+            assert!(window.try_find("inspector-symbol-name").is_none());
+            let entries = console_entries(root.path());
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert_eq!(entries[0].kind, "symbol.generate");
+            assert_eq!(entries[0].outcome, "error");
+            assert_eq!(
+                entries[0]
+                    .params
+                    .get("schematic")
+                    .and_then(JsonValue::as_str),
+                Some("emptyamp")
+            );
+            assert_eq!(entries[0].summary, "schematic 'emptyamp' has no ports");
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn generate_symbol_without_open_schematic_names_error_and_writes_nothing() {
+        // No schematic canvas at all (the button's schematic-editor
+        // section is session-only, so this gate is a programmatic
+        // call -- the same no-session shape as Simulate's): the named
+        // error lands in the slot, one error console entry is logged,
+        // and no symbol file is written.
+        let root = TempRoot::new();
+        let mut workbench = Workbench::new(None, Some(root.path().to_path_buf()));
+        workbench.generate_symbol_from_open_schematic();
+        assert_eq!(
+            workbench.last_error.as_deref(),
+            Some("no editable schematic is open")
+        );
+        assert!(
+            SymbolStore::list(root.path())
+                .expect("list symbols")
+                .is_empty()
+        );
+        let entries = console_entries(root.path());
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].kind, "symbol.generate");
+        assert_eq!(entries[0].outcome, "error");
+        assert_eq!(entries[0].summary, "no editable schematic is open");
+        assert!(entries[0].params.get("schematic").is_none());
     }
 
     /// Stores the symbol fixture and a schematic with one subcircuit
