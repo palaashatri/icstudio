@@ -76,8 +76,9 @@ const MAX_EXPERIMENT_MONTECARLO_SAMPLES: usize = 256;
 const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// Maximum parameters measured by one `experiment.sensitivity` call.
 const MAX_EXPERIMENT_SENSITIVITY_PARAMETERS: usize = 64;
-/// Maximum retained harmonics of one `simulate` `hb` call (the core
-/// harmonic-balance cap; at least one harmonic is required).
+/// Maximum retained harmonics of one `simulate` `hb`/`pac` call
+/// (the core harmonic-balance/PAC cap; at least one harmonic is
+/// required).
 const MAX_HB_HARMONICS: i64 = 10;
 
 impl McpServer {
@@ -740,8 +741,9 @@ impl McpServer {
     /// discipline mirrors the `pss` precedent exactly: a `period`
     /// present with a legacy analysis (`op`/`dc`/`tran`/`ac`/`noise`)
     /// is `-32602` naming `period`, and a `harmonics` present with any
-    /// other known analysis (including `pss`/`pss-auto`) is `-32602`
-    /// naming `harmonics`, rather than either being silently ignored.
+    /// other known analysis (including `pss`/`pss-auto`, but not
+    /// `pac`, which shares the argument) is `-32602` naming
+    /// `harmonics`, rather than either being silently ignored.
     /// The existing adaptive guard rejects `hb` with `adaptive` as
     /// `-32602` ("adaptive is only supported for tran analysis"),
     /// before the `-32003`, exactly as for `pss`. Accuracy, solver,
@@ -752,6 +754,42 @@ impl McpServer {
     /// block, and every other summary is byte-identical with no such
     /// block. The `experiment.*` tools gain no `hb` arguments in this
     /// slice (the core defers HB measure wiring).
+    ///
+    /// The `pac` analysis is bounded periodic AC: the small-signal
+    /// sideband response about the single-tone HB trajectory at the
+    /// LO period (see the `icstudio-spice` `pac` module): `period`
+    /// (seconds) and `harmonics` (an integer from 1 to
+    /// [`MAX_HB_HARMONICS`]) exactly as for `hb` (through
+    /// [`required_positive_finite_number`] and
+    /// [`required_hb_harmonics`]), `startFrequency`/`stopFrequency`
+    /// (Hz) through [`required_positive_finite_number`], and
+    /// `points` through [`required_usize`] exactly as for `ac` --
+    /// every refusal `-32602` naming the field (`period` before
+    /// `harmonics` before `inputSource` before `startFrequency`
+    /// before `stopFrequency` before `points`) and checked before
+    /// the active-project `-32003`. `inputSource` is optional,
+    /// mirroring the landed core `resolve` contract (an empty
+    /// `input_source` selects the first independent source, like
+    /// the noise input-source default): absent or empty (including
+    /// whitespace-only) passes through to that core default, while
+    /// a wrong-typed value is `-32602` naming `inputSource`.
+    /// Stray-argument discipline mirrors `hb`, with the family
+    /// lists extended to `pac`: a `period` present with a legacy
+    /// analysis is `-32602` naming `period` (now listing `pac`
+    /// among the analyses that take it), and a `harmonics` present
+    /// with any known analysis other than `hb`/`pac` is `-32602`
+    /// naming `harmonics`. The existing adaptive guard rejects
+    /// `pac` with `adaptive` as `-32602` ("adaptive is only
+    /// supported for tran analysis"), before the `-32003`, exactly
+    /// as for `hb`. Accuracy, solver, temperature, `verilogA`, and
+    /// package arguments compose exactly as for `hb` on every
+    /// branch (schematic, `parameters`-override flattened, and
+    /// `netlist`), because all branches share the one analysis
+    /// value; a `pac` summary carries the `pac` counters block
+    /// plus the `k = 0` sweep preview, and a persisted run carries
+    /// the full `<node>|sb{k:+}|mag|` sideband signals. The
+    /// `experiment.*` tools gain no `pac` arguments in this slice
+    /// (documented deferred, as for `hb`).
     ///
     /// The optional `parameters` object (parameter name to string value)
     /// overrides schematic parameters for this run only, mirroring the CLI
@@ -1013,20 +1051,21 @@ impl McpServer {
             Ok(analysis) => analysis,
             Err(message) => return error_response(id, -32602, &message),
         };
-        // `period` belongs to `pss`, `pss-auto`, and `hb` alone, and
-        // `harmonics` to `hb` alone: present with a known analysis
-        // that does not take them, either is refused by name here
-        // (before the `-32003`), mirroring the CLI's refusal of a
-        // leftover `--period` (stray arguments are rejected, never
-        // silently ignored). An unknown analysis name falls through
-        // to the unsupported-analysis refusal below.
+        // `period` belongs to `pss`, `pss-auto`, `hb`, and `pac`
+        // alone, and `harmonics` to `hb` and `pac` alone: present
+        // with a known analysis that does not take them, either is
+        // refused by name here (before the `-32003`), mirroring the
+        // CLI's refusal of a leftover `--period` (stray arguments
+        // are rejected, never silently ignored). An unknown
+        // analysis name falls through to the unsupported-analysis
+        // refusal below.
         if matches!(analysis.as_str(), "op" | "dc" | "tran" | "ac" | "noise")
             && arguments.get("period").is_some()
         {
             return error_response(
                 id,
                 -32602,
-                "invalid 'period': 'period' is only supported for pss, pss-auto, and hb analysis",
+                "invalid 'period': 'period' is only supported for pss, pss-auto, hb, and pac analysis",
             );
         }
         if matches!(
@@ -1037,7 +1076,7 @@ impl McpServer {
             return error_response(
                 id,
                 -32602,
-                "invalid 'harmonics': 'harmonics' is only supported for hb analysis",
+                "invalid 'harmonics': 'harmonics' is only supported for hb and pac analysis",
             );
         }
         let package_name = match optional_string(arguments, "package") {
@@ -1215,6 +1254,53 @@ impl McpServer {
                 };
                 Analysis::Hb { period, harmonics }
             }
+            "pac" => {
+                let period = match required_positive_finite_number(arguments, "period") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                let harmonics = match required_hb_harmonics(arguments) {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                // Optional, mirroring the landed core `resolve`
+                // contract: an absent or empty `input_source`
+                // selects the first independent source, so the
+                // empty string passes through to the core; a
+                // wrong-typed value is refused naming the field.
+                let input_source = match optional_string(arguments, "inputSource") {
+                    Ok(source) => source.unwrap_or_default(),
+                    Err(message) => {
+                        return error_response(
+                            id,
+                            -32602,
+                            &format!("invalid 'inputSource': {message}; expected a string"),
+                        );
+                    }
+                };
+                let start_frequency =
+                    match required_positive_finite_number(arguments, "startFrequency") {
+                        Ok(value) => value,
+                        Err(message) => return error_response(id, -32602, &message),
+                    };
+                let stop_frequency =
+                    match required_positive_finite_number(arguments, "stopFrequency") {
+                        Ok(value) => value,
+                        Err(message) => return error_response(id, -32602, &message),
+                    };
+                let points = match required_usize(arguments, "points") {
+                    Ok(value) => value,
+                    Err(message) => return error_response(id, -32602, &message),
+                };
+                Analysis::Pac {
+                    period,
+                    harmonics,
+                    input_source,
+                    start_frequency,
+                    stop_frequency,
+                    points,
+                }
+            }
             "ac" => {
                 let start_frequency = match required_number(arguments, "startFrequency") {
                     Ok(value) => value,
@@ -1268,7 +1354,7 @@ impl McpServer {
                     id,
                     -32602,
                     &format!(
-                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', or 'hb'"
+                        "unsupported analysis '{other}'; expected 'op', 'dc', 'tran', 'ac', 'noise', 'pss', 'pss-auto', 'hb', or 'pac'"
                     ),
                 );
             }
@@ -1522,8 +1608,9 @@ impl McpServer {
             };
         }
         // Schematic branch: `pss-auto` builds through the
-        // `SimulationRequest::pss_autonomous` builder and `hb` through
-        // `SimulationRequest::hb` (then the same
+        // `SimulationRequest::pss_autonomous` builder, `hb` through
+        // `SimulationRequest::hb`, and `pac` through
+        // `SimulationRequest::pac` (then the same
         // package/model/persist/solver/adaptive/temperature plumbing
         // as every other analysis); the netlist and parameters
         // branches above already consumed the same `analysis` value
@@ -1546,6 +1633,28 @@ impl McpServer {
                 .with_solver(solver)
                 .with_adaptive(adaptive)
                 .with_temperature_k(temperature_k),
+            Analysis::Pac {
+                period,
+                harmonics,
+                input_source,
+                start_frequency,
+                stop_frequency,
+                points,
+            } => SimulationRequest::pac(
+                name,
+                period,
+                harmonics,
+                input_source,
+                start_frequency,
+                stop_frequency,
+                points,
+            )
+            .with_device_package(binding_package_name)
+            .with_model_package(model_package_name)
+            .with_persist(persist)
+            .with_solver(solver)
+            .with_adaptive(adaptive)
+            .with_temperature_k(temperature_k),
             analysis => SimulationRequest {
                 schematic_name: name,
                 analysis,
@@ -7904,7 +8013,7 @@ fn required_finite_number(object: &JsonValue, key: &str) -> Result<f64, String> 
     }
 }
 
-/// Reads the required `hb` retained-harmonic count (`harmonics`):
+/// Reads the required `hb`/`pac` retained-harmonic count (`harmonics`):
 /// an integer in `1..=[`MAX_HB_HARMONICS`]` (the core HB cap), naming
 /// `harmonics` on every refusal -- missing, wrong-typed (including
 /// `null`, a boolean, or a string such as `"5"`), non-integer (such
@@ -7916,7 +8025,7 @@ fn required_hb_harmonics(object: &JsonValue) -> Result<usize, String> {
 }
 
 /// Reads the retained-harmonic count named by `key` (`harmonics` for
-/// the `simulate` `hb` arm, `hbHarmonics` for the `experiment.*` HB
+/// the `simulate` `hb`/`pac` arms, `hbHarmonics` for the `experiment.*` HB
 /// pair): an integer in `1..=[`MAX_HB_HARMONICS`]` (the core HB cap),
 /// naming `key` on every refusal -- missing, wrong-typed (including
 /// `null`, a boolean, or a string such as `"5"`), non-integer (such

@@ -277,7 +277,9 @@ fn tools_list_advertises_the_m2_surface_after_the_recorded_tools() {
         .collect();
     assert_eq!(
         analyses,
-        ["op", "dc", "tran", "pss", "pss-auto", "hb", "ac", "noise"]
+        [
+            "op", "dc", "tran", "pss", "pss-auto", "hb", "pac", "ac", "noise"
+        ]
     );
     for parameter in [
         "name",
