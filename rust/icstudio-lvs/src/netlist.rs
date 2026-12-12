@@ -4,15 +4,37 @@
 //!
 //! Voltage sources and subcircuit instances are not physical devices: sources
 //! are stimuli and subcircuits must already be flattened by the netlister, so
-//! both are skipped. Diodes are skipped for now as well, like the sources:
-//! diode matching is polarity-sensitive (anode/cathode are not
-//! interchangeable), and the matcher's two-terminal alignment treats
-//! resistor/capacitor terminals symmetrically, so including diodes before
-//! polarity-sensitive matching exists would silently symmetric-match them.
-//! Diode comparison is deferred until the matcher can honour polarity; the
-//! exclusion is documented here so LVS stays subset-honest rather than
-//! claiming a diode match it did not check. Resistors and capacitors keep
-//! their two terminals and their value, parsed with the SPICE SI rules
+//! both are skipped. Diodes are excluded as well, but for a stronger reason
+//! than the sources:
+//!
+//! * The netlist side *can* represent diode polarity: a SPICE diode's
+//!   terminals are in SPICE order, index 0 = anode and index 1 = cathode,
+//!   with the model name in `model_or_value` (not a value to parse).
+//! * The layout side cannot. The deck grammar has no diode (or p-/n-type
+//!   diffusion) role, `TerminalRole` has no anode/cathode, and extraction
+//!   recognises only MOSFETs, resistors, and capacitors, so no extracted
+//!   `DeviceKind::Diode` is ever produced for an expected diode to pair
+//!   with (the matcher only pairs equal kinds). Including diodes would
+//!   report `missing_device` for every layout, however good the diode
+//!   geometry, and routing them through the symmetric resistor/capacitor
+//!   alignment would be worse: a reversed diode would silently pass,
+//!   because anode/cathode are not interchangeable.
+//!
+//! Diode comparison is therefore deferred until layout extraction can
+//! assign anode/cathode from junction geometry: which material is p-type
+//! determines polarity, not coordinate order (the MOSFET drain/source
+//! assignment by coordinate is rotation-variant and survives only because
+//! that matching accepts the swap). That future work must also make the
+//! net signatures role-aware (they are currently kind plus other-terminal
+//! nets, blind to which end is the anode) and decide model-name
+//! comparison, which no device kind performs today: matching compares
+//! only W/L and R/C values. Until then an LVS `matched` result covers
+//! only the recognised MOSFET/resistor/capacitor subset, and neither
+//! [`ExpectedGraph`] nor the LVS report carries an excluded-device count
+//! or flag to make the omission visible there; the exclusion is
+//! observable only indirectly, through the device counts. Resistors and
+//! capacitors keep their two terminals and their value, parsed with the
+//! SPICE SI rules
 //! ([`parse_si`]). MOSFET parameters are read case-insensitively as SPICE
 //! SI values.
 
@@ -144,14 +166,14 @@ impl ExpectedGraph {
                     });
                 }
                 // Sources are stimuli and subcircuits must be flattened
-                // already. Diodes are excluded with them, deliberately:
-                // their matching is polarity-sensitive and deferred (see
-                // the module doc), so they never enter the expected graph
-                // and can never be silently symmetric-matched as R/C are.
-                DeviceKind::VoltageSource
-                | DeviceKind::CurrentSource
-                | DeviceKind::Diode
-                | DeviceKind::Subcircuit => {}
+                // already.
+                DeviceKind::VoltageSource | DeviceKind::CurrentSource | DeviceKind::Subcircuit => {}
+                // Diodes are excluded deliberately (see the module doc):
+                // the netlist side can represent (anode, cathode) order,
+                // but layout extraction produces no diode devices to pair
+                // with them, and the symmetric R/C alignment must never
+                // be reused for a polarity-sensitive device.
+                DeviceKind::Diode => {}
             }
         }
         Ok(ExpectedGraph {

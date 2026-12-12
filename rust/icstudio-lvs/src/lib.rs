@@ -83,6 +83,16 @@
 //! tolerance is reported as a `parameter_mismatch` while a contradictory
 //! terminal connection is reported as a `net_mismatch`.
 //!
+//! Diodes are part of neither graph: the netlist side drops them (see
+//! the `netlist` module) because layout extraction recognises no diode
+//! device — there is no diode deck role, no anode/cathode terminal
+//! role, and no junction recognition — to pair them with. A `matched`
+//! result therefore verifies only the MOSFET/resistor/capacitor subset
+//! of a netlist that also contains diodes, and reversing a netlist
+//! diode's terminals changes no count, correspondence, or mismatch in
+//! the report. The report carries no excluded-device count or flag;
+//! the omission is observable only through the device counts.
+//!
 //! No proprietary rule decks or foundry material are used; the deck and the
 //! extraction are generic geometric operations over public GDSII concepts.
 

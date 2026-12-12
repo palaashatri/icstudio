@@ -508,6 +508,12 @@ fn best_alignment(
 }
 
 /// Terminal index pairs for both symmetric orientations of a device.
+///
+/// Diodes have no arm here, deliberately: expected diodes are excluded
+/// (see the `netlist` module) and extraction never yields one, so the
+/// identity-only fallback below is not diode support and is unreachable
+/// for diodes today. Never add `Diode` to the resistor/capacitor arm:
+/// that would match a reversed diode.
 fn alignments(extracted: &ExtractedDevice, expected: &ExpectedDevice) -> Vec<Vec<(usize, usize)>> {
     match extracted.kind {
         DeviceKind::Mosfet => {

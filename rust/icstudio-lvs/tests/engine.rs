@@ -420,6 +420,46 @@ fn a_missing_resistor_is_diagnosed() {
 }
 
 #[test]
+fn a_netlist_diode_is_excluded_from_lvs_not_matched() {
+    // Pins the documented exclusion (see the `netlist` module docs):
+    // layout extraction recognises no diode device, so a netlist diode
+    // never enters either graph. This is NOT polarity verification —
+    // the reversed diode passes too, which is exactly the gap: the
+    // diode must gain support only through junction extraction with
+    // anode/cathode roles, never through the symmetric R/C alignment.
+    // When that lands, replace this with matched / reversed-fails cases.
+    // There is no excluded-device field in the report, so the expected
+    // device count (R1 only, no D1) is the observable proof.
+    let layout = single_cell_layout("diode_excluded", resistor_shapes(LABEL_A, LABEL_B));
+    for diode_card in ["D1 a b dmod", "D1 b a dmod"] {
+        let netlist = SpiceParser::parse(&format!(
+            "ICStudio diode exclusion\n.subckt top a b\nR1 a b 1k\n{diode_card}\n.ends top\n"
+        ))
+        .unwrap();
+        let report = run(&layout, &netlist, &rc_deck()).unwrap();
+        assert!(report.matched, "{diode_card}: {report:?}");
+        assert_eq!(report.extracted_devices, 1, "{diode_card}");
+        assert_eq!(report.expected_devices, 1, "{diode_card}: {report:?}");
+        assert_eq!(report.matched_devices, 1, "{diode_card}");
+        assert_eq!(
+            report.device_correspondence.get("R0").map(String::as_str),
+            Some("R1"),
+            "{diode_card}: {:?}",
+            report.device_correspondence
+        );
+        assert!(
+            !report
+                .device_correspondence
+                .values()
+                .any(|name| name == "D1"),
+            "{diode_card}: {:?}",
+            report.device_correspondence
+        );
+        assert!(report.mismatches.is_empty(), "{:?}", report.mismatches);
+    }
+}
+
+#[test]
 fn a_resistor_inside_a_rotated_instance_is_extracted() {
     let leaf = LayoutCell {
         name: "RES".to_string(),
