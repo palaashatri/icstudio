@@ -850,7 +850,22 @@ fn commit_manager_mutation(
 ///
 /// `--package` selects the compact device-model package (default
 /// [`icstudio_spice::DEFAULT_MODEL_PACKAGE`]); the structural device package is
-/// the shared default because the CLI has no separate option for it.
+/// the shared default because the CLI has no separate option for it. That
+/// shared structural default is resolved once per command through
+/// [`icstudio_spice::device_package`] (see
+/// `default_structural_device_package`) and threaded, as `Some(...)`, into
+/// every schematic-derived validation entry: the stored-schematic request
+/// run, the DC/noise source-circuit load, the `--param` flattening and its
+/// netlist run, and (in the experiment arms) every measure flattening and
+/// measure/persist run. Validation is rejection-only -- the package is not
+/// folded into any run identity -- so a passing run's summary and run id are
+/// byte-identical to the legacy behaviour, while a primitive parameter that
+/// violates its device definition is a named error before any run exists
+/// (and nothing is persisted). The `--netlist` file arm is the documented
+/// bound: it selects no structural package today (it binds with the model
+/// package only, and no `--device-package` flag exists in this arm), so its
+/// execution entry receives `None` and its behaviour is exactly the legacy
+/// one until a structural-selection surface exists for netlist files.
 /// `--solver dense|sparse` selects the real linear solver (default dense) and
 /// `--adaptive` enables adaptive LTE step control for a transient analysis
 /// only; using it with any other analysis is a usage error. Both are part of
@@ -971,6 +986,13 @@ fn simulate_command(
     // simulation, so a bad companion file never starts a run. Empty when
     // the flag is absent: every path below then keeps its legacy behaviour.
     let verilog_a_modules = load_verilog_a_registry(root, &path, &verilog_a_specs)?;
+    // The structural package for validation: the shared default resolved
+    // through the spice resolver (there is no --device-package flag in this
+    // arm; --package above is the model package only). Threaded into the
+    // schematic-derived paths below (source-circuit load/flattening and the
+    // execution entries); the --netlist file arm passes None instead (see
+    // the command docs -- documented bound).
+    let devices = default_structural_device_package()?;
     let mut dc_context: Option<DcContext> = None;
     let analysis = match analysis_name.as_str() {
         "op" => icstudio_spice::Analysis::Op,
@@ -987,6 +1009,7 @@ fn simulate_command(
                 netlist_path.as_deref(),
                 netlist_arg.as_deref(),
                 &package,
+                &devices,
                 &param_overrides,
                 &verilog_a_modules,
             )?;
@@ -1027,6 +1050,7 @@ fn simulate_command(
                         netlist_path.as_deref(),
                         netlist_arg.as_deref(),
                         &package,
+                        &devices,
                         &param_overrides,
                         &verilog_a_modules,
                     )?;
@@ -1060,43 +1084,39 @@ fn simulate_command(
             // run identity and result persistence as the schematic entry
             // point below. The overrides were already applied when the
             // DC/noise source circuit was resolved above, so every analysis
-            // honours them identically.
-            let flattened = overridden_flattened(&path, name, &param_overrides, &package)?;
+            // honours them identically. The flattening validates the
+            // resolved primitive parameters against `devices` (the shared
+            // structural default), and the same package threads into the
+            // package-aware netlist entry below (the spice validation runs
+            // before binding; a violation is a named error here and no run
+            // is produced or persisted). The unified entry is the one the
+            // legacy temperature/supply/Verilog-A wrappers delegate to: its
+            // absent supply pair and (possibly empty) registry reproduce
+            // both former branches byte-identically, and the validation
+            // package folds nothing into the run identity.
+            let flattened =
+                overridden_flattened(&path, name, &param_overrides, &package, &devices)?;
             let models = icstudio_spice::device_model_package(&package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
                 ))
             })?;
-            if verilog_a_modules.is_empty() {
-                icstudio_spice::run_netlist_simulation_with_temperature(
-                    &path,
-                    &flattened,
-                    name,
-                    &models,
-                    &analysis,
-                    icstudio_spice::AccuracyMode::Moderate,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                )
-            } else {
-                icstudio_spice::run_netlist_simulation_with_supply_and_verilog_a(
-                    &path,
-                    &flattened,
-                    name,
-                    &models,
-                    &analysis,
-                    icstudio_spice::AccuracyMode::Moderate,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                    None,
-                    0.0,
-                    &verilog_a_modules,
-                )
-            }
+            icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                &path,
+                &flattened,
+                name,
+                &models,
+                &analysis,
+                icstudio_spice::AccuracyMode::Moderate,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
+                None,
+                0.0,
+                &verilog_a_modules,
+                Some(&devices),
+            )
         }
         (Some(name), None, None) => {
             let request = icstudio_spice::SimulationRequest {
@@ -1110,7 +1130,11 @@ fn simulate_command(
                 temperature_k: None,
             }
             .with_temperature_k(temperature_k);
-            icstudio_spice::run_simulation(&path, &request)
+            // The request's named structural package still selects the
+            // binding package inside spice; `devices` (the same shared
+            // default, resolved above) additionally validates the stored
+            // schematic's resolved primitive parameters during loading.
+            icstudio_spice::run_simulation_with_device_package(&path, &request, Some(&devices))
         }
         (None, Some(netlist_file), Some(display)) => {
             let netlist = load_netlist_file(netlist_file, display)?;
@@ -1120,36 +1144,29 @@ fn simulate_command(
                 ))
             })?;
             let top = netlist.top().to_string();
-            if verilog_a_modules.is_empty() {
-                icstudio_spice::run_netlist_simulation_with_temperature(
-                    &path,
-                    &netlist,
-                    &top,
-                    &models,
-                    &analysis,
-                    icstudio_spice::AccuracyMode::Moderate,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                )
-            } else {
-                icstudio_spice::run_netlist_simulation_with_supply_and_verilog_a(
-                    &path,
-                    &netlist,
-                    &top,
-                    &models,
-                    &analysis,
-                    icstudio_spice::AccuracyMode::Moderate,
-                    persist,
-                    solver,
-                    adaptive,
-                    temperature_k,
-                    None,
-                    0.0,
-                    &verilog_a_modules,
-                )
-            }
+            // Documented bound: this arm selects no structural package (it
+            // binds with the model package only, and no --device-package
+            // flag exists here), so the package-aware entry receives None
+            // -- exactly the legacy behaviour -- until a structural
+            // selection surface exists for netlist files. The unified
+            // entry reproduces both former branches byte-identically (see
+            // the --param arm above).
+            icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                &path,
+                &netlist,
+                &top,
+                &models,
+                &analysis,
+                icstudio_spice::AccuracyMode::Moderate,
+                persist,
+                solver,
+                adaptive,
+                temperature_k,
+                None,
+                0.0,
+                &verilog_a_modules,
+                None,
+            )
         }
         _ => {
             return Err(usage(
@@ -1352,6 +1369,17 @@ fn experiment_command(
     }
 }
 
+/// Structural validation: every corner measure (and `--persist` re-run)
+/// also validates the resolved primitive parameters against the shared
+/// structural default (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there
+/// is no structural-selection flag -- `--package` is the model package
+/// only) through `netlist_with_package` at flattening and the spice
+/// package-aware netlist entry at the run. Validation is rejection-only
+/// and folds nothing into run identity or output, so a passing sweep is
+/// byte-identical to the legacy behaviour; a violation fails that corner
+/// by name through the usual per-corner error slot before any persist
+/// re-run, so nothing is stored for it. See `simulate_command` for the
+/// reachable-bounds bound.
 fn experiment_corners_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -1444,13 +1472,7 @@ fn experiment_corners_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            ))
-        })?;
+    let devices = default_structural_device_package()?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Persisted run id per corner, in corner order (`None` for a failed
     // corner), collected beside the checked results `run_corners_checked`
@@ -1476,7 +1498,8 @@ fn experiment_corners_command(
             let mut library = base_library.clone();
             library.insert(top.name().to_string(), top.clone());
             let flattened =
-                icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+                icstudio_schematic::netlist_with_package(&top, &library, Some(&devices))
+                    .map_err(|error| error.to_string())?;
             let top_circuit = flattened
                 .circuits()
                 .get(flattened.top())
@@ -1527,7 +1550,7 @@ fn experiment_corners_command(
             // a successful measure is persisted below, so a failing
             // corner stores no run.
             let measured = (|| {
-                let run_summary = icstudio_spice::run_netlist_simulation_with_supply(
+                let run_summary = icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
                     &path,
                     &flattened,
                     &schematic_name,
@@ -1540,6 +1563,8 @@ fn experiment_corners_command(
                     temperature_k,
                     supply_source.as_deref(),
                     corner.supply_volts,
+                    &std::collections::BTreeMap::new(),
+                    Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
                 match run_summary
@@ -1582,7 +1607,7 @@ fn experiment_corners_command(
                     // override into its run identity exactly as measured
                     // (and a measure that failed on the override never
                     // reaches this re-run, so nothing is stored for it).
-                    let persisted = icstudio_spice::run_netlist_simulation_with_supply(
+                    let persisted = icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
                         &path,
                         &flattened,
                         &schematic_name,
@@ -1595,6 +1620,8 @@ fn experiment_corners_command(
                         temperature_k,
                         supply_source.as_deref(),
                         corner.supply_volts,
+                    &std::collections::BTreeMap::new(),
+                    Some(&devices),
                     )
                     .map_err(|error| error.message().to_string())?;
                     let run_id = persisted
@@ -2135,6 +2162,17 @@ fn experiment_summary_json(summary: Option<&icstudio_experiment::Summary>) -> St
 /// from the JSON rather than from the exit status. Usage and execution
 /// failures before the run (missing options, an unknown schematic, an
 /// undeclared varied parameter) still exit 1 with a named error.
+/// Structural validation: every sample measure (and `--persist` re-run)
+/// also validates the resolved primitive parameters against the shared
+/// structural default (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there
+/// is no structural-selection flag -- `--package` is the model package
+/// only) through `netlist_with_package` at flattening and the spice
+/// package-aware netlist entry at the run. Validation is rejection-only
+/// and folds nothing into run identity or output, so a passing sweep is
+/// byte-identical to the legacy behaviour; a violation fails that sample
+/// by name through the usual per-sample error slot before any persist
+/// re-run, so nothing is stored for it. See `simulate_command` for the
+/// reachable-bounds bound.
 fn experiment_montecarlo_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -2250,13 +2288,7 @@ fn experiment_montecarlo_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            ))
-        })?;
+    let devices = default_structural_device_package()?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one sample, mirroring the per-corner closure of
     // `experiment_corners_command`: the overridden copy, flattened over the
@@ -2275,7 +2307,8 @@ fn experiment_montecarlo_command(
             let mut library = base_library.clone();
             library.insert(top.name().to_string(), top.clone());
             let flattened =
-                icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+                icstudio_schematic::netlist_with_package(&top, &library, Some(&devices))
+                .map_err(|error| error.to_string())?;
             let top_circuit = flattened
                 .circuits()
                 .get(flattened.top())
@@ -2324,7 +2357,7 @@ fn experiment_montecarlo_command(
             // named-source refusal from spice surfaces as-is in this
             // sample's error slot, before any persist re-run.
             let measured = (|| {
-                let run_summary = icstudio_spice::run_netlist_simulation_with_supply(
+                let run_summary = icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
                     &path,
                     &flattened,
                     &schematic_name,
@@ -2337,6 +2370,8 @@ fn experiment_montecarlo_command(
                     temperature_k,
                     supply_source.as_deref(),
                     supply_volts,
+                    &std::collections::BTreeMap::new(),
+                    Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
                 match run_summary
@@ -2375,7 +2410,7 @@ fn experiment_montecarlo_command(
                     // its override into its run identity exactly as
                     // measured (and a measure that failed on the override
                     // never reaches this re-run, so nothing is stored).
-                    let persisted = icstudio_spice::run_netlist_simulation_with_supply(
+                    let persisted = icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
                         &path,
                         &flattened,
                         &schematic_name,
@@ -2388,6 +2423,8 @@ fn experiment_montecarlo_command(
                         temperature_k,
                         supply_source.as_deref(),
                         supply_volts,
+                    &std::collections::BTreeMap::new(),
+                    Some(&devices),
                     )
                     .map_err(|error| error.message().to_string())?;
                     let run_id = persisted
@@ -2761,6 +2798,17 @@ fn experiment_montecarlo_json(
 /// before the run (missing options, a malformed `--spec`, an unknown
 /// schematic, an undeclared varied parameter) still exit 1 with a named
 /// error.
+/// Structural validation: every sample measure (and `--persist` re-run)
+/// also validates the resolved primitive parameters against the shared
+/// structural default (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there
+/// is no structural-selection flag -- `--package` is the model package
+/// only) through `netlist_with_package` at flattening and the spice
+/// package-aware netlist entry at the run. Validation is rejection-only
+/// and folds nothing into run identity or output, so a passing sweep is
+/// byte-identical to the legacy behaviour; a violation fails that sample's
+/// measure by name (counted as a failed measure) before any persist
+/// re-run, so nothing is stored for it. See `simulate_command` for the
+/// reachable-bounds bound.
 fn experiment_yield_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -2881,13 +2929,7 @@ fn experiment_yield_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            ))
-        })?;
+    let devices = default_structural_device_package()?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one sample, mirroring the per-sample closure of
     // `experiment_montecarlo_command`: the overridden copy, flattened over
@@ -2906,7 +2948,8 @@ fn experiment_yield_command(
             let mut library = base_library.clone();
             library.insert(top.name().to_string(), top.clone());
             let flattened =
-                icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+                icstudio_schematic::netlist_with_package(&top, &library, Some(&devices))
+                .map_err(|error| error.to_string())?;
             let top_circuit = flattened
                 .circuits()
                 .get(flattened.top())
@@ -2956,7 +2999,7 @@ fn experiment_yield_command(
             // named-source refusal from spice surfaces as-is as this
             // sample's failed measure, before any persist re-run.
             let measured = (|| {
-                let run_summary = icstudio_spice::run_netlist_simulation_with_supply(
+                let run_summary = icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
                     &path,
                     &flattened,
                     &schematic_name,
@@ -2969,6 +3012,8 @@ fn experiment_yield_command(
                     temperature_k,
                     supply_source.as_deref(),
                     supply_volts,
+                    &std::collections::BTreeMap::new(),
+                    Some(&devices),
                 )
                 .map_err(|error| error.message().to_string())?;
                 match run_summary
@@ -3008,7 +3053,7 @@ fn experiment_yield_command(
                     // its override into its run identity exactly as
                     // measured (and a measure that failed on the override
                     // never reaches this re-run, so nothing is stored).
-                    let persisted = icstudio_spice::run_netlist_simulation_with_supply(
+                    let persisted = icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
                         &path,
                         &flattened,
                         &schematic_name,
@@ -3021,6 +3066,8 @@ fn experiment_yield_command(
                         temperature_k,
                         supply_source.as_deref(),
                         supply_volts,
+                    &std::collections::BTreeMap::new(),
+                    Some(&devices),
                     )
                     .map_err(|error| error.message().to_string())?;
                     let run_id = persisted
@@ -3404,6 +3451,18 @@ const MAX_EXPERIMENT_OPTIMIZE_HISTORY: usize = 64;
 /// execution failures before the run (missing options, an unknown
 /// schematic, an undeclared `--param`, malformed specs) still exit 1 with
 /// a named error.
+/// Structural validation: every objective evaluation (and the single
+/// persisted re-run of the best parameters) also validates the resolved
+/// primitive parameters against the shared structural default
+/// (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there is no
+/// structural-selection flag -- `--package` is the model package only)
+/// through `netlist_with_package` at flattening and the spice
+/// package-aware netlist entry at the run. Validation is rejection-only
+/// and folds nothing into run identity or output, so a passing
+/// minimization is byte-identical to the legacy behaviour; a violation
+/// surfaces as that evaluation's named objective error before any
+/// persisted re-run, so nothing is stored for it. See `simulate_command`
+/// for the reachable-bounds bound.
 fn experiment_optimize_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -3550,13 +3609,7 @@ fn experiment_optimize_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            ))
-        })?;
+    let devices = default_structural_device_package()?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // The measure: override every optimized parameter on an in-memory
     // copy, flatten over the project library with the named schematic
@@ -3592,8 +3645,8 @@ fn experiment_optimize_command(
             .map_err(|error| error.to_string())?;
         let mut library = base_library.clone();
         library.insert(top.name().to_string(), top.clone());
-        let flattened =
-            icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+        let flattened = icstudio_schematic::netlist_with_package(&top, &library, Some(&devices))
+            .map_err(|error| error.to_string())?;
         let top_circuit = flattened
             .circuits()
             .get(flattened.top())
@@ -3637,21 +3690,24 @@ fn experiment_optimize_command(
         // pair the temperature entry point delegates with (`None`,
         // 0.0), so the absent-pair evaluation is byte-identical, while
         // a present pair replaces the named source's DC for this run.
-        let run_summary = icstudio_spice::run_netlist_simulation_with_supply(
-            &path,
-            &flattened,
-            &schematic_name,
-            &models,
-            &icstudio_spice::Analysis::Op,
-            icstudio_spice::AccuracyMode::Moderate,
-            persist_run,
-            icstudio_spice::SolverKind::Dense,
-            false,
-            temperature_k,
-            supply_source.as_deref(),
-            supply_volts,
-        )
-        .map_err(|error| error.message().to_string())?;
+        let run_summary =
+            icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                &path,
+                &flattened,
+                &schematic_name,
+                &models,
+                &icstudio_spice::Analysis::Op,
+                icstudio_spice::AccuracyMode::Moderate,
+                persist_run,
+                icstudio_spice::SolverKind::Dense,
+                false,
+                temperature_k,
+                supply_source.as_deref(),
+                supply_volts,
+                &std::collections::BTreeMap::new(),
+                Some(&devices),
+            )
+            .map_err(|error| error.message().to_string())?;
         let voltage = match run_summary
             .node_voltages()
             .iter()
@@ -4110,6 +4166,18 @@ fn experiment_optimize_json(
 /// number with `"nonFinite":false`. The `nonFinite` member is always
 /// present, so consumers never have to guess which case they are in,
 /// and no invalid JSON number (`inf`/`NaN`) is ever printed.
+/// Structural validation: every evaluation (nominal, perturbed, and the
+/// single persisted nominal re-run) also validates the resolved primitive
+/// parameters against the shared structural default
+/// (`DEFAULT_DEVICE_PACKAGE`, resolved once here; there is no
+/// structural-selection flag -- `--package` is the model package only)
+/// through `netlist_with_package` at flattening and the spice
+/// package-aware netlist entry at the run. Validation is rejection-only
+/// and folds nothing into run identity or output, so a passing
+/// sensitivity run is byte-identical to the legacy behaviour; a violation
+/// surfaces through this arm's usual named measure-error channel before
+/// any persisted re-run, so nothing is stored for it. See
+/// `simulate_command` for the reachable-bounds bound.
 fn experiment_sensitivity_command(
     root: &Path,
     args: &mut Vec<String>,
@@ -4248,13 +4316,7 @@ fn experiment_sensitivity_command(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            ))
-        })?;
+    let devices = default_structural_device_package()?;
     let base_library = icstudio_spice::schematic_library(&path)?;
     // Measure one evaluation, mirroring the per-corner closure of
     // `experiment_corners_command`: the overridden copy, flattened over
@@ -4275,8 +4337,8 @@ fn experiment_sensitivity_command(
             .map_err(|error| error.to_string())?;
         let mut library = base_library.clone();
         library.insert(top.name().to_string(), top.clone());
-        let flattened =
-            icstudio_schematic::netlist(&top, &library).map_err(|error| error.to_string())?;
+        let flattened = icstudio_schematic::netlist_with_package(&top, &library, Some(&devices))
+            .map_err(|error| error.to_string())?;
         let top_circuit = flattened
             .circuits()
             .get(flattened.top())
@@ -4321,21 +4383,24 @@ fn experiment_sensitivity_command(
         // with (`None`, 0.0), so the absent-pair evaluations are
         // byte-identical, while a present pair replaces the named
         // source's DC for this run.
-        let run_summary = icstudio_spice::run_netlist_simulation_with_supply(
-            &path,
-            &flattened,
-            &schematic_name,
-            &models,
-            &icstudio_spice::Analysis::Op,
-            icstudio_spice::AccuracyMode::Moderate,
-            persist_run,
-            icstudio_spice::SolverKind::Dense,
-            false,
-            temperature_k,
-            supply_source.as_deref(),
-            supply_volts,
-        )
-        .map_err(|error| error.message().to_string())?;
+        let run_summary =
+            icstudio_spice::run_netlist_simulation_with_supply_verilog_a_and_device_package(
+                &path,
+                &flattened,
+                &schematic_name,
+                &models,
+                &icstudio_spice::Analysis::Op,
+                icstudio_spice::AccuracyMode::Moderate,
+                persist_run,
+                icstudio_spice::SolverKind::Dense,
+                false,
+                temperature_k,
+                supply_source.as_deref(),
+                supply_volts,
+                &std::collections::BTreeMap::new(),
+                Some(&devices),
+            )
+            .map_err(|error| error.message().to_string())?;
         let voltage = match run_summary
             .node_voltages()
             .iter()
@@ -5880,17 +5945,49 @@ fn number_text(value: &JsonValue) -> Option<&str> {
     }
 }
 
-/// Loads the stored schematic into its bound native circuit for the CLI.
+/// The structural device package every CLI simulation path validates
+/// against: the shared default, resolved through the spice resolver
+/// ([`icstudio_spice::device_package`]) rather than by constructing a
+/// package here.
+///
+/// The CLI has no structural-selection flag today -- `--package` selects
+/// only the compact *model* package (`open_demo_level1`/`open_demo_bsim4`)
+/// -- so the structural selection is the single hardcoded
+/// [`icstudio_spice::DEFAULT_DEVICE_PACKAGE`] (`sky130_style`), exactly as
+/// the stored-schematic request's `device_package` field has always named
+/// it. The resolved package is passed as `Some(...)` to the package-aware
+/// spice/schematic entries (validation only: it is not folded into any run
+/// identity, so a passing run keeps its legacy run id and summary, and a
+/// violation is rejected by name before any run or persistence). The
+/// default scaffold's MOSFET `w`/`l` definitions are unbounded `number`
+/// definitions, so today validation through this CLI surface fires on the
+/// *type* (a finite SPICE number) only; min/max bound enforcement activates
+/// when a bounded structural package becomes selectable here.
+fn default_structural_device_package() -> Result<icstudio_schematic::DevicePackage, CliError> {
+    icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE).ok_or_else(|| {
+        CliError::Failure(format!(
+            "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
+            icstudio_spice::DEFAULT_DEVICE_PACKAGE
+        ))
+    })
+}
+
+/// Loads the stored schematic into its bound native circuit for the CLI,
+/// validating its resolved primitive parameters against `devices` (the
+/// shared structural default; see [`default_structural_device_package`])
+/// before binding.
 fn load_circuit(
     path: &Path,
     schematic: &str,
     package: &str,
+    devices: &icstudio_schematic::DevicePackage,
 ) -> Result<icstudio_spice::Circuit, CliError> {
-    icstudio_spice::load_circuit(
+    icstudio_spice::load_circuit_with_device_package(
         path,
         schematic,
         icstudio_spice::DEFAULT_DEVICE_PACKAGE,
         package,
+        Some(devices),
     )
     .map_err(|error| CliError::Failure(error.message().to_string()))
 }
@@ -6004,12 +6101,24 @@ fn parse_netlist_text(
 /// `from_netlist_with_verilog_a`, so DC/noise source resolution binds the
 /// same X instances the execution run binds; an empty registry keeps the
 /// legacy `from_netlist_with_model_package` bind byte-for-byte.
+///
+/// Structural validation threads through the schematic-derived binds:
+/// the plain stored-schematic bind validates against `devices` (the
+/// shared structural default) in [`load_circuit`], and the `--param`
+/// bind flattens through [`overridden_flattened`], which validates the
+/// same way, so a violation surfaces here -- before the execution run --
+/// through the same named error channel. The `--netlist` file bind is
+/// the documented bound: that arm selects no structural package (it
+/// binds with the model package only; see `simulate_command`), so it
+/// receives no `devices` validation here either.
+#[allow(clippy::too_many_arguments)]
 fn source_circuit(
     project: &Path,
     schematic: Option<&str>,
     netlist_path: Option<&Path>,
     netlist_display: Option<&str>,
     package: &str,
+    devices: &icstudio_schematic::DevicePackage,
     param_overrides: &[(String, String)],
     verilog_a_modules: &std::collections::BTreeMap<String, icstudio_spice::VerilogAModule>,
 ) -> Result<icstudio_spice::Circuit, CliError> {
@@ -6021,10 +6130,10 @@ fn source_circuit(
                      use --netlist (or --schematic with --param)",
                 ));
             }
-            load_circuit(project, name, package)
+            load_circuit(project, name, package, devices)
         }
         (Some(name), None) => {
-            let flattened = overridden_flattened(project, name, param_overrides, package)?;
+            let flattened = overridden_flattened(project, name, param_overrides, package, devices)?;
             let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
                 CliError::Failure(format!(
                     "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
@@ -6153,29 +6262,29 @@ fn apply_parameter_overrides(
 /// with the same messages that entry point's binding reports. The library
 /// is the stored project schematics with the named one replaced by its
 /// overridden copy, so only the target schematic's parameters change.
+/// Flattening itself validates the resolved primitive parameters against
+/// `devices` (the shared structural default; see
+/// [`default_structural_device_package`]) through
+/// [`icstudio_schematic::netlist_with_package`], so an override that
+/// drives a primitive parameter outside its device definition is rejected
+/// by name here, before any binding or run.
 fn overridden_flattened(
     project: &Path,
     name: &str,
     overrides: &[(String, String)],
     package: &str,
+    devices: &icstudio_schematic::DevicePackage,
 ) -> Result<icstudio_netlist::Netlist, CliError> {
     let models = icstudio_spice::device_model_package(package).ok_or_else(|| {
         CliError::Failure(format!(
             "unknown model package '{package}'; expected 'open_demo_level1' or 'open_demo_bsim4'"
         ))
     })?;
-    let devices = icstudio_spice::device_package(icstudio_spice::DEFAULT_DEVICE_PACKAGE)
-        .ok_or_else(|| {
-            CliError::Failure(format!(
-                "unknown device package '{}'; expected 'sky130_style' or 'gf180_style'",
-                icstudio_spice::DEFAULT_DEVICE_PACKAGE
-            ))
-        })?;
     let stored = icstudio_schematic::SchematicStore::open(project, name)?;
     let top = apply_parameter_overrides(&stored, overrides)?;
     let mut library = icstudio_spice::schematic_library(project)?;
     library.insert(top.name().to_string(), top.clone());
-    let flattened = icstudio_schematic::netlist(&top, &library)?;
+    let flattened = icstudio_schematic::netlist_with_package(&top, &library, Some(devices))?;
     let top_circuit = flattened
         .circuits()
         .get(flattened.top())
@@ -6184,7 +6293,7 @@ fn overridden_flattened(
         if instance.kind != icstudio_netlist::DeviceKind::Mosfet {
             continue;
         }
-        if icstudio_spice::mosfet_model(&devices, &instance.model_or_value).is_none() {
+        if icstudio_spice::mosfet_model(devices, &instance.model_or_value).is_none() {
             return Err(CliError::Failure(format!(
                 "unknown MOSFET model '{}' in package '{}'",
                 instance.model_or_value,
@@ -13132,6 +13241,229 @@ mod tests {
             .unwrap();
         SchematicStore::save(&directory, 0, &inverter).expect("save schematic");
         directory
+    }
+
+    /// A project root holding the inverter shape above, except the NMOS
+    /// width comes from the schematic parameter `wv`, whose stored default
+    /// is the non-numeric token `nope`. The structural scaffold reachable
+    /// from the CLI today (`sky130_style`) declares `w`/`l` as unbounded
+    /// `number` definitions, so no min/max bound can fire through this
+    /// surface -- but the *type* check can: a resolved `w` that is not a
+    /// finite SPICE number violates the device definition. Before the
+    /// structural package was threaded through the CLI, such a width was
+    /// rejected only by the spice binder (`invalid SPICE value 'nope'`);
+    /// now the netlister's primitive-parameter validation rejects it by
+    /// instance path and parameter name first.
+    fn bad_width_inverter_project() -> PathBuf {
+        use icstudio_schematic::{DeviceKind, Instance, Schematic, SchematicStore};
+
+        static TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "icstudio-cli-bad-width-inverter-{}-{}",
+            std::process::id(),
+            TEMPORARY.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&directory);
+        icstudio_project::ProjectStore::create(
+            &directory,
+            "bad-width-inverter-demo",
+            icstudio_project::ObjectId::new(0x4444_5555_6666_7777, 0x8888_9999_aaaa_bbbb),
+        )
+        .expect("create project");
+        let nets = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let inverter = Schematic::new("inverter")
+            .unwrap()
+            .with_port("in")
+            .unwrap()
+            .with_port("out")
+            .unwrap()
+            .with_parameter("wv", "nope")
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VDD", DeviceKind::VoltageSource, nets(&["vdd", "0"]), "1.8")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("VIN", DeviceKind::VoltageSource, nets(&["in", "0"]), "0.9")
+                    .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MP",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "vdd", "vdd"]),
+                    "pmos",
+                )
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive(
+                    "MN",
+                    DeviceKind::Mosfet,
+                    nets(&["out", "in", "0", "0"]),
+                    "nmos",
+                )
+                .unwrap()
+                .with_parameter("w", "wv")
+                .unwrap(),
+            )
+            .unwrap()
+            .with_instance(
+                Instance::primitive("CL", DeviceKind::Capacitor, nets(&["out", "0"]), "1p")
+                    .unwrap(),
+            )
+            .unwrap();
+        SchematicStore::save(&directory, 0, &inverter).expect("save schematic");
+        directory
+    }
+
+    #[test]
+    fn simulate_rejects_a_non_numeric_mosfet_width_through_structural_validation() {
+        // The reachable-bounds bound, stated plainly: the CLI's structural
+        // selection is the hardcoded `sky130_style` scaffold, whose `w`/`l`
+        // definitions are unbounded numbers, and no CLI flag (or registry)
+        // selects a custom bounded package today. What validation can fire
+        // through this surface is therefore the definition *type*: the
+        // resolved width below (`nope`, via the `wv` parameter) is not a
+        // finite SPICE number. The named netlister error (instance path,
+        // device, parameter, expected form) proves the structural package
+        // reached validation; the legacy binder wording must not surface.
+        let root = bad_width_inverter_project();
+        let path = root.to_string_lossy().to_string();
+
+        // Plain stored-schematic run (with --persist): rejected by name,
+        // no summary, and nothing persisted.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains("invalid parameters at primitive instance 'MN' of 'nmos'"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'nope'"
+            ),
+            "{err}"
+        );
+        assert!(!err.contains("invalid SPICE value 'nope'"), "{err}");
+        assert!(!root.join(".icstudio/results").exists());
+
+        // The --param overridden path validates the *resolved* width the
+        // same way: overriding to another non-number is rejected by name
+        // through the overridden flattening, still with nothing persisted.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--param",
+            "wv=banana",
+            "--persist",
+        ]);
+        assert_eq!(status, 1);
+        assert!(out.is_empty(), "{out}");
+        assert!(
+            err.contains(
+                "instance 'MN' parameter 'w': expected a finite number (SPICE value), found 'banana'"
+            ),
+            "{err}"
+        );
+        assert!(!root.join(".icstudio/results").exists());
+
+        // Control: overriding the same parameter to a numeric width passes
+        // validation (the resolved value is checked, not the written
+        // reference) and simulates normally.
+        let (status, out, err) = run_capture(&[
+            "simulate",
+            "--path",
+            &path,
+            "--schematic",
+            "inverter",
+            "--analysis",
+            "op",
+            "--param",
+            "wv=2u",
+        ]);
+        assert_eq!(status, 0, "{err}");
+        assert_eq!(
+            summary(&out)
+                .get("analysis")
+                .and_then(|value| value.as_str()),
+            Some("op")
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn experiment_corners_rejects_a_non_numeric_mosfet_width_per_corner_and_stores_no_run() {
+        // The experiment measure path threads the same shared structural
+        // package: sweeping `wv` over non-numeric widths fails every
+        // corner's measure with the netlister's named validation error in
+        // that corner's error slot (the arm's usual checked channel), and
+        // --persist stores nothing for a failed measure.
+        let root = bad_width_inverter_project();
+        let path = root.to_string_lossy().to_string();
+
+        let mut args = experiment_corners_args(&path, "inverter", "wv", "nope,banana", "out");
+        args.push("--persist");
+        let (status, out, err) = run_capture(&args);
+        assert_eq!(status, 0, "{err}");
+        let parsed = summary(&out);
+        assert_eq!(
+            parsed.get("failed").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        let corners = parsed
+            .get("corners")
+            .and_then(|value| value.as_array())
+            .expect("corners array");
+        assert_eq!(corners.len(), 2);
+        for (corner, bad) in corners.iter().zip(["nope", "banana"]) {
+            let error = corner
+                .get("error")
+                .and_then(|value| value.as_str())
+                .expect("corner error");
+            assert!(
+                error.contains("invalid parameters at primitive instance 'MN' of 'nmos'"),
+                "{error}"
+            );
+            assert!(
+                error.contains(&format!(
+                    "instance 'MN' parameter 'w': expected a finite number (SPICE value), found '{bad}'"
+                )),
+                "{error}"
+            );
+            assert_eq!(
+                corner.get("value"),
+                Some(&icstudio_platform::json::JsonValue::Null)
+            );
+        }
+        let persisted = parsed
+            .get("persistedRuns")
+            .and_then(|value| value.as_array())
+            .expect("persistedRuns array");
+        assert_eq!(persisted.len(), 2);
+        for entry in persisted {
+            assert_eq!(entry, &icstudio_platform::json::JsonValue::Null);
+        }
+        assert!(!root.join(".icstudio/results").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A project root holding a stored RC step: a pulse source (0 until a
